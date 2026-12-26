@@ -240,7 +240,7 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         });
     driver
         .expect_starts_process()
-        .returning(|_, _| async { false }.boxed());
+        .returning(|_| async { false }.boxed());
     let creating = Arc::clone(calls);
     driver.expect_create_session().returning(move |_| {
         creating.creates.fetch_add(1, Ordering::SeqCst);
@@ -358,6 +358,9 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         }
         .boxed()
     });
+    driver
+        .expect_check_session_start()
+        .returning(|_| async { Ok(None) }.boxed());
     let process = Arc::clone(calls);
     driver.expect_session_process_state().returning(move |_| {
         if process.is_process_down.load(Ordering::SeqCst) {

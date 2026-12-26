@@ -18,7 +18,7 @@ use futures::StreamExt as _;
 use lru::LruCache;
 use semver::Version;
 use sidekicks_contracts::machine::settings::{MachineSettings, ProviderRowValues};
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{
     FileFacts, LoginEnvironment, PathRules, ProgramFolder, ProgramStart, Spawner, file_facts,
@@ -74,11 +74,18 @@ enum SearchPaths {
     Guest(Arc<[(String, String)]>),
 }
 
+/// Admission needs a runnable command. Only a launch or installation read ranks builds.
+#[derive(Clone)]
+pub(crate) enum CommandPurpose {
+    Admission(Arc<[(String, String)]>),
+    Select(Vec<(String, String)>),
+}
+
 /// Only the selected launch receives the caller's session environment.
 pub(crate) struct CommandEnvironments {
     /// The trusted path and extensions used to search for the command itself.
     pub(crate) runtime: Vec<(String, String)>,
-    launch: Vec<(String, String)>,
+    purpose: CommandPurpose,
 }
 
 /// Where this lookup can select a command, including the program behind its launcher.
@@ -210,7 +217,10 @@ impl CommandScope {
         else {
             return Ok(None);
         };
-        let mut environment = prepare(&environments.launch);
+        let mut environment = match &environments.purpose {
+            CommandPurpose::Admission(_) => prepare(&environments.runtime),
+            CommandPurpose::Select(launch) => prepare(launch),
+        };
         // Return the same effective program and launcher settings to every consumer.
         let start = program.launch(self, &mut environment, native)?;
         Ok(Some(SelectedCommand {
@@ -284,7 +294,7 @@ impl ProviderCommandSearch {
         &self,
         descriptor: &ProviderDescriptor,
         home: &Path,
-        launch: Vec<(String, String)>,
+        purpose: CommandPurpose,
         typed: bool,
     ) -> (CommandEnvironments, Vec<ProgramFolder>) {
         let captured = match &self.paths {
@@ -292,7 +302,10 @@ impl ProviderCommandSearch {
             SearchPaths::Guest(login) => Some(Arc::clone(login)),
             SearchPaths::Supplied => None,
         };
-        let source = captured.as_deref().unwrap_or(&launch);
+        let source = captured.as_deref().unwrap_or(match &purpose {
+            CommandPurpose::Select(launch) => launch,
+            CommandPurpose::Admission(login) => login,
+        });
         let folders = if typed {
             Vec::new()
         } else {
@@ -300,7 +313,7 @@ impl ProviderCommandSearch {
         };
         let mut runtime = version::runtime_environment(source);
         self.include_service_path(&mut runtime);
-        (CommandEnvironments { runtime, launch }, folders)
+        (CommandEnvironments { runtime, purpose }, folders)
     }
 
     /// Resolve command paths and launch settings from the source that handles Settings edits.
@@ -358,7 +371,35 @@ impl ProviderCommandSearch {
         Ok(auto_command(descriptor).to_owned())
     }
 
-    /// The newest build `command` names in `folders`, searched in order, or `None` where none holds
+    /// Checks a new session launch in its original place. A stopped guest cannot be
+    /// inspected until the actual start. No provider or version probe runs here.
+    pub async fn check_session_command(
+        &self,
+        descriptor: &ProviderDescriptor,
+        home: &Path,
+        login: &LoginEnvironment,
+        distribution: Option<&WslPlace>,
+    ) -> Result<(), DriverError> {
+        if let Some(place) = distribution {
+            let command = self
+                .override_for(&descriptor.provider_id(), Some(&Place::Wsl(place.clone())))
+                .await?;
+            return crate::wsl::check_command(&self.spawner, place, descriptor, command).await;
+        }
+        let command = self.native_command(descriptor).await?;
+        crate::spawned_version::resolve_command(
+            self,
+            descriptor,
+            command,
+            CommandPurpose::Admission(login.snapshot()),
+            home,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Admission checks for any runnable build. A launch chooses the newest build in
+    /// `folders`, searched in order, or `None` where none holds
     /// it. A build whose version cannot be read ranks below every build whose can; among equal
     /// versions the earlier folder wins. Only isolated version probes run during
     /// discovery. The winning command keeps its full provider environment.
@@ -375,6 +416,7 @@ impl ProviderCommandSearch {
         let homes = descriptor.credential_home_environment_names;
         let owned_command = command.to_owned();
         let scope = self.scope.clone();
+        let admission = matches!(environments.purpose, CommandPurpose::Admission(_));
         let hits = tokio::task::spawn_blocking(move || {
             list_builds(
                 &scope,
@@ -389,7 +431,7 @@ impl ProviderCommandSearch {
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?
         .map_err(|error| unresolvable(provider, command.to_owned(), error, true))?;
-        if hits.len() <= 1 {
+        if admission || hits.len() <= 1 {
             return Ok(hits.into_iter().next());
         }
         let versions =
@@ -754,7 +796,7 @@ mod tests {
             let (environments, _) = search.lookup(
                 STAND_IN_PROVIDERS[0],
                 root.path(),
-                environment.clone(),
+                super::CommandPurpose::Select(environment.clone()),
                 false,
             );
             let hit = search

@@ -68,10 +68,15 @@ impl CodexService {
 
     /// Refuse new work on the previous launch. A later acquisition retries a failed move.
     pub(crate) fn check_personal_home(&self) -> Result<(), CodexError> {
+        self.check_selected_home()
+            .inspect_err(|_| self.request_home_change(false))
+    }
+
+    /// Preflight must not initiate a move on the person's behalf.
+    pub(in crate::service) fn check_selected_home(&self) -> Result<(), CodexError> {
         if !self.personal_home_changed() {
             return Ok(());
         }
-        self.request_home_change(false);
         Err(CodexError::Transport {
             detail: "Personal Codex folder changed".to_owned(),
             cause: None,

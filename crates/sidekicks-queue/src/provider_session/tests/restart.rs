@@ -117,7 +117,7 @@ async fn the_start_after_a_crash_loop_restarts_its_provider_or_is_refused_naming
     .await;
     let session_id = opening.session_id;
     let pool = DatabaseReadPool::new(opening.database.path(), READ_STATEMENT_CAPACITY);
-    let provider = read_lead_leg(
+    let leg = read_lead_leg(
         &pool,
         opening.sessions.deps.read_damaged_from_sequence.as_ref(),
         session_id,
@@ -125,8 +125,8 @@ async fn the_start_after_a_crash_loop_restarts_its_provider_or_is_refused_naming
     )
     .await
     .expect("the leg reads")
-    .expect("the session has a leg")
-    .provider_name;
+    .expect("the session has a leg");
+    let provider = leg.provider_name;
     let driver = opening
         .sessions
         .deps
@@ -134,9 +134,12 @@ async fn the_start_after_a_crash_loop_restarts_its_provider_or_is_refused_naming
         .lookup(&provider)
         .expect("the provider has a driver");
     let restart = || {
-        opening
-            .sessions
-            .restart_after_crash_loop(session_id, &provider, driver.as_ref())
+        opening.sessions.restart_after_crash_loop(
+            session_id,
+            &provider,
+            &leg.spawn_config.provider_account_id,
+            driver.as_ref(),
+        )
     };
 
     restart().await.expect("a session merely down answers");

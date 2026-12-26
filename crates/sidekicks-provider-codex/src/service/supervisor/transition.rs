@@ -50,12 +50,19 @@ pub(crate) enum CodexServiceAvailability {
     Restarting,
     /// The last start failed.
     StartFailed(Arc<CodexError>),
-    /// It ended too many times and stays down.
-    CrashLoop,
+    /// The terminal start failure, or None when the process itself exited.
+    CrashLoop(Option<Arc<CodexError>>),
     /// A stop is under way.
     Stopping,
     /// It was shut down with the daemon.
     ShutDown,
+}
+
+// A process can exit during startup. Keep its diagnostic for the session
+// notice while the caller gets the same outcome as an exit after startup.
+struct FailedStart {
+    failure: Arc<CodexError>,
+    process_exited: bool,
 }
 
 /// One supervisor's state, its kind and its crash window.
@@ -165,7 +172,7 @@ impl Supervision {
     fn crash(
         &mut self,
         at: Option<SystemTime>,
-        start_failure: Option<Arc<CodexError>>,
+        start_failure: Option<FailedStart>,
         silent_for: Option<Duration>,
         mut actions: Vec<SupervisorAction>,
     ) -> (SupervisorState, Vec<SupervisorAction>) {
@@ -200,10 +207,16 @@ impl Supervision {
             }
             // Published first, so a session's state reads down by the time the loop is reported.
             CrashOutcome::CrashLoop => {
+                let failure = start_failure
+                    .as_ref()
+                    .filter(|start| !start.process_exited)
+                    .map(|start| Arc::clone(&start.failure));
                 actions.push(SupervisorAction::Publish(
-                    CodexServiceAvailability::CrashLoop,
+                    CodexServiceAvailability::CrashLoop(failure),
                 ));
-                actions.push(SupervisorAction::ReportCrashLoop(start_failure));
+                actions.push(SupervisorAction::ReportCrashLoop(
+                    start_failure.map(|start| start.failure),
+                ));
                 (SupervisorState::CrashLoop, actions)
             }
         }
@@ -215,18 +228,20 @@ impl Supervision {
         &mut self,
         recovery: Option<CodexServiceRecoveryCause>,
         at: SystemTime,
-        failure: Arc<CodexError>,
+        start: FailedStart,
         mut actions: Vec<SupervisorAction>,
     ) -> (SupervisorState, Vec<SupervisorAction>) {
         if matches!(
             recovery,
             Some(CodexServiceRecoveryCause::Crash | CodexServiceRecoveryCause::LoopRestart)
         ) {
-            actions.push(SupervisorAction::ReportStartFailed(Arc::clone(&failure)));
-            return self.crash(Some(at), Some(failure), None, actions);
+            actions.push(SupervisorAction::ReportStartFailed(Arc::clone(
+                &start.failure,
+            )));
+            return self.crash(Some(at), Some(start), None, actions);
         }
         actions.push(SupervisorAction::Publish(
-            CodexServiceAvailability::StartFailed(failure),
+            CodexServiceAvailability::StartFailed(start.failure),
         ));
         actions.push(SupervisorAction::ReportStoppedOnFailedStart);
         (SupervisorState::Stopped, actions)

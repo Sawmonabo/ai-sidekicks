@@ -41,7 +41,9 @@ use crate::service::supervisor::connection_events::ServiceConnectionEvents;
 use crate::service::supervisor::drain::LastingServiceDrains;
 use crate::service::supervisor::events::CodexServiceEvents;
 use crate::service::supervisor::own_record::OwnedServiceRecord;
-use crate::service::supervisor::refusals::{crash_loop_refusal, shut_down_refusal, start_failure};
+use crate::service::supervisor::refusals::{
+    crash_loop_refusal, process_ended, shut_down_refusal, start_failure,
+};
 use crate::service::supervisor::routing::CodexServiceRouting;
 use crate::service::supervisor::runner::{PendingStop, RunnerInput, ServiceRunner};
 use crate::service::supervisor::transition::event::SupervisorEvent;
@@ -433,7 +435,7 @@ impl CodexService {
             CodexServiceAvailability::Up if self.is_ready(None) => {
                 return self.check_personal_home();
             }
-            CodexServiceAvailability::CrashLoop => return Err(crash_loop_refusal()),
+            CodexServiceAvailability::CrashLoop(_) => return Err(crash_loop_refusal()),
             CodexServiceAvailability::ShutDown => return Err(shut_down_refusal()),
             CodexServiceAvailability::Up
             | CodexServiceAvailability::Stopped
@@ -496,10 +498,11 @@ impl CodexService {
                             return self.check_personal_home();
                         }
                     }
-                    CodexServiceAvailability::StartFailed(failure) => {
+                    CodexServiceAvailability::StartFailed(failure)
+                    | CodexServiceAvailability::CrashLoop(Some(failure)) => {
                         return Err(start_failure(failure));
                     }
-                    CodexServiceAvailability::CrashLoop => return Err(crash_loop_refusal()),
+                    CodexServiceAvailability::CrashLoop(None) => return Err(process_ended()),
                     CodexServiceAvailability::ShutDown => return Err(shut_down_refusal()),
                     CodexServiceAvailability::Stopped => {
                         return Err(CodexError::Transport {
@@ -595,7 +598,7 @@ impl CodexService {
     pub(crate) fn is_crash_looped(&self) -> bool {
         matches!(
             *self.availability.borrow(),
-            CodexServiceAvailability::CrashLoop
+            CodexServiceAvailability::CrashLoop(_)
         )
     }
 
@@ -635,31 +638,18 @@ impl CodexService {
         }
     }
 
-    /// Restarts a service left down after its crash loop, forgetting the crash window, and answers
-    /// once it is up again, the restart and the start together bounded by `bound`; a service not
-    /// down after a crash loop is only started or joined. Fails as [`Self::ensure_started`] fails,
-    /// and with the crash loop's refusal when the service never left it within `bound`.
+    /// Restart a crash loop or start or join an ordinary service within the same bound.
+    /// Only a new publication can answer a restart. Keep this subscription through
+    /// startup so even a quick return to a crash loop retains that attempt's failure.
     pub(crate) async fn restart_after_crash_loop(&self, bound: Duration) -> Result<(), CodexError> {
-        let deadline = tokio::time::Instant::now() + bound;
         let mut availability = self.availability.subscribe();
-        let is_crash_looped = matches!(
-            *availability.borrow_and_update(),
-            CodexServiceAvailability::CrashLoop
-        );
-        if is_crash_looped {
+        let current = availability.borrow_and_update().clone();
+        if matches!(current, CodexServiceAvailability::CrashLoop(_)) {
             self.send(SupervisorEvent::Restart);
-            // Started only once it left the crash loop, so the loop's own state is never read as
-            // the restart's answer; a replaced service that stays in it is answered at the bound.
-            let has_left = availability
-                .wait_for(|current| !matches!(current, CodexServiceAvailability::CrashLoop));
-            match tokio::time::timeout_at(deadline, has_left).await {
-                Ok(Ok(_left)) => {}
-                Ok(Err(_closed)) => return Err(shut_down_refusal()),
-                Err(_elapsed) => return Err(crash_loop_refusal()),
-            }
+        } else if !current.is_coming_back() {
+            return self.ensure_started(bound).await;
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        self.ensure_started(remaining).await
+        self.wait_for_start(availability, bound, None).await
     }
 
     /// A start on the program as it is now: an account service stops and starts, a terminal

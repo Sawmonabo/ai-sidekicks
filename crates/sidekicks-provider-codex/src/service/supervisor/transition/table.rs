@@ -4,10 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{CodexServiceAvailability, Supervision};
+use super::{CodexServiceAvailability, FailedStart, Supervision};
 use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::events::CodexServiceRecoveryCause;
 use crate::service::supervisor::reconnect::RECONNECT_STABLE_UPTIME;
+use crate::service::supervisor::start::lasting_launch::ExitBeforeAnswer;
 use crate::service::supervisor::transition::action::{LastingServiceEnd, SupervisorAction};
 use crate::service::supervisor::transition::event::SupervisorEvent;
 use crate::service::supervisor::transition::state::{StoppingThen, SupervisorState};
@@ -95,16 +96,10 @@ impl Supervision {
                 (state, Vec::new())
             }
             // A replaced service is never started again: its home's socket is the second's now.
-            (state @ (State::Stopped | State::CrashLoop), Event::Start | Event::Restart)
-                if self.is_replaced =>
-            {
-                let availability = if state == State::CrashLoop {
-                    CodexServiceAvailability::CrashLoop
-                } else {
-                    CodexServiceAvailability::Stopped
-                };
-                (state, vec![Action::Publish(availability)])
-            }
+            (State::Stopped, Event::Start | Event::Restart) if self.is_replaced => (
+                State::Stopped,
+                vec![Action::Publish(CodexServiceAvailability::Stopped)],
+            ),
             (State::Stopped, Event::Start) => self.start(None, Vec::new()),
             (State::Stopped, Event::Restart) => {
                 self.forget_crashes();
@@ -153,10 +148,18 @@ impl Supervision {
             }
             (State::Starting { launch, recovery }, Event::StartFailed { at, failure, .. }) => {
                 let end = self.lasting_end(None);
+                let process_exited = matches!(
+                    failure.as_ref(),
+                    CodexError::Transport { cause: Some(cause), .. }
+                        if cause.is::<ExitBeforeAnswer>()
+                );
                 self.fail_start(
                     recovery,
                     at,
-                    failure,
+                    FailedStart {
+                        failure,
+                        process_exited,
+                    },
                     vec![Action::TearDown {
                         ticket: launch,
                         end,
@@ -165,15 +168,29 @@ impl Supervision {
             }
             // The start's own connection or process ended before it was up: the start fails, and
             // its outcome, stale once it arrives, is torn down.
-            (State::Starting { launch, recovery }, Event::Dropped { dial, wall_at, .. })
-                if dial == launch =>
-            {
+            (
+                State::Starting { launch, recovery },
+                Event::Dropped {
+                    dial,
+                    wall_at,
+                    is_unwaited_process_gone,
+                    ..
+                },
+            ) if dial == launch => {
                 let failure = Arc::new(CodexError::Transport {
                     detail: "The Codex service's connection closed while it was starting."
                         .to_owned(),
                     cause: None,
                 });
-                self.fail_start(recovery, wall_at, failure, vec![Action::CancelPending])
+                self.fail_start(
+                    recovery,
+                    wall_at,
+                    FailedStart {
+                        failure,
+                        process_exited: is_unwaited_process_gone,
+                    },
+                    vec![Action::CancelPending],
+                )
             }
             (State::Starting { launch, recovery }, Event::ProcessExited { launch: ended, at })
                 if ended == launch =>
@@ -182,7 +199,15 @@ impl Supervision {
                     detail: "The Codex service ended before it answered.".to_owned(),
                     cause: None,
                 });
-                self.fail_start(recovery, at, failure, vec![Action::CancelPending])
+                self.fail_start(
+                    recovery,
+                    at,
+                    FailedStart {
+                        failure,
+                        process_exited: true,
+                    },
+                    vec![Action::CancelPending],
+                )
             }
             // A login can change after startup has already read the previous account.
             // Wait for that exact start's teardown before launching its successor.
@@ -602,10 +627,11 @@ impl Supervision {
                 )
             }
 
-            (State::CrashLoop, Event::Start) => (
-                State::CrashLoop,
-                vec![Action::Publish(CodexServiceAvailability::CrashLoop)],
-            ),
+            // Keep the terminal cause until a real restart changes availability.
+            (State::CrashLoop, Event::Start) => (State::CrashLoop, Vec::new()),
+            (State::CrashLoop, Event::Restart) if self.is_replaced => {
+                (State::CrashLoop, Vec::new())
+            }
             (State::CrashLoop, Event::Restart) => {
                 self.forget_crashes();
                 self.start(Some(CodexServiceRecoveryCause::LoopRestart), Vec::new())

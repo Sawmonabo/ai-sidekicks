@@ -14,7 +14,7 @@ use sidekicks_platforms::{
 
 use crate::command_search::version::VersionProgram;
 use crate::command_search::{
-    CommandEnvironments, CommandScope, ProviderCommandSearch, SelectedCommand,
+    CommandEnvironments, CommandPurpose, CommandScope, ProviderCommandSearch, SelectedCommand,
 };
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
@@ -128,6 +128,25 @@ pub async fn resolve_provider_executable(
     spawn_environment: Vec<(String, String)>,
     home: &Path,
 ) -> Result<ResolvedCommand, DriverError> {
+    resolve_command(
+        command_search,
+        descriptor,
+        requested_command,
+        CommandPurpose::Select(spawn_environment),
+        home,
+    )
+    .await
+}
+
+/// Resolve through the same typed path, trusted runtime and fallback folders for
+/// both admission and launch. Admission never executes competing candidates.
+pub(crate) async fn resolve_command(
+    command_search: &ProviderCommandSearch,
+    descriptor: &ProviderDescriptor,
+    requested_command: String,
+    purpose: CommandPurpose,
+    home: &Path,
+) -> Result<ResolvedCommand, DriverError> {
     let provider = &descriptor.provider_id();
     if requested_command.chars().all(is_ecmascript_whitespace) {
         let cause = io::Error::new(
@@ -140,8 +159,7 @@ pub async fn resolve_provider_executable(
     let scope = command_search.scope.clone();
     let native = descriptor.command.native_program;
     let typed = is_path_command(&command);
-    let (environments, search_folders) =
-        command_search.lookup(descriptor, home, spawn_environment, typed);
+    let (environments, search_folders) = command_search.lookup(descriptor, home, purpose, typed);
     let (along_search_path, environments) = tokio::task::spawn_blocking(move || {
         (
             resolve_along_search_path(&scope, &command, &environments, native),

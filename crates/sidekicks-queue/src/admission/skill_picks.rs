@@ -1,23 +1,22 @@
 //! Resolves the skills a send picked as the session's provider loads them, behind the memory gate
 //! when the read would start the provider's process.
 
-use serde_json::json;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::{MessageText, QueuedSkillPick};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::{ProviderDriver, SessionLaunch};
 use sidekicks_provider::driver::run_control::PickedSkill;
+use sidekicks_provider::driver::session_control::SessionAccountPin;
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
-use super::{QueueAdmission, provider_work};
+use super::QueueAdmission;
+use super::gate::provider_timed_out;
 use crate::error::QueueError;
-use crate::memory_gate::MemoryAdmissionState;
 use crate::refusals::skill_not_listed;
+use crate::send::run_changed;
 
 impl QueueAdmission {
     /// The skills `picks` names as the session's provider loads them: none asked, none read. A
@@ -72,28 +71,27 @@ impl QueueAdmission {
         }
         let place = if driver.skill_resolve_starts_process()
             && driver
-                .starts_process(session_id, provider_account_id.clone())
+                // A cold command listing reads the account home independently
+                // of the service that will eventually own the turn.
+                .starts_process(SessionLaunch {
+                    is_fresh: false,
+                    session_id,
+                    provider_account_id: provider_account_id.clone(),
+                    account_pin: SessionAccountPin::Pinned,
+                    runtime_metadata: None,
+                })
                 .await
         {
-            let place = self.deps.memory_gate.enqueue(provider_work(
-                &self.deps.providers,
-                provider,
-                false,
-                None,
-            )?);
-            let mut admitted = place.admitted();
-            let waited = tokio::time::timeout(
-                self.deps.delivery_timeout,
-                admitted.wait_for(Option::is_some),
-            )
-            .await;
-            if waited.is_err() || place.state() != MemoryAdmissionState::Admitted {
-                return Err(provider_timed_out(session_id).into());
-            }
-            Some(place)
+            Some(self.wait_for_start(session_id, provider).await?)
         } else {
             None
         };
+        let current = self.work_target(session_id).await?;
+        if &current.provider != provider
+            || current.launch.provider_account_id != provider_account_id
+        {
+            return Err(run_changed(session_id).into());
+        }
         let resolved = driver
             .resolve_skill_picks(session_id, provider_account_id, picks)
             .await;
@@ -104,13 +102,4 @@ impl QueueAdmission {
             Err(error) => Err(error.into()),
         }
     }
-}
-
-// The refusal of a skill read whose wait outlived the delivery timeout.
-fn provider_timed_out(session_id: SessionId) -> DomainError {
-    DomainError::new(
-        "The session's provider could not be started within the delivery timeout",
-        RefusalCode::ProviderTimeout,
-    )
-    .with_detail(json!({ "sessionId": session_id }))
 }

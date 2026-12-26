@@ -167,6 +167,8 @@ pub(crate) struct QueueSendsDeps {
 
 /// The specific destination or prior delivery a send depends on.
 pub(crate) enum SendTarget {
+    /// A hand-off can withdraw its seed until this send starts writing.
+    Plan(tokio_util::sync::CancellationToken),
     /// Hold the first message to the draft's choice through the enqueue write.
     First(FirstSendDestination),
     /// Retry a not-delivered message.
@@ -215,11 +217,12 @@ impl QueueSends {
         target: Option<SendTarget>,
     ) -> Result<WrittenSend, QueueError> {
         let session_id = *hold.key();
-        let (retries, limit, first_send) = match target {
-            Some(SendTarget::Retry(item)) => (Some(*item), None, None),
-            Some(SendTarget::Limit(release)) => (None, Some(release), None),
-            Some(SendTarget::First(destination)) => (None, None, Some(destination)),
-            None => (None, None, None),
+        let (retries, limit, first_send, canceled) = match target {
+            Some(SendTarget::Plan(cancel)) => (None, None, None, Some(cancel)),
+            Some(SendTarget::Retry(item)) => (Some(*item), None, None, None),
+            Some(SendTarget::Limit(release)) => (None, Some(release), None, None),
+            Some(SendTarget::First(destination)) => (None, None, Some(destination), None),
+            None => (None, None, None, None),
         };
         let waits_behind_turn = match &item {
             QueueSendItem::Message { .. } => false,
@@ -232,6 +235,20 @@ impl QueueSends {
         let mut attempt = 1;
         loop {
             let (live_run_id, interrupted_run_id) = self.read_lead_runs(session_id).await?;
+            // The route can change while admission is waiting for a provider or skills.
+            // A parent's child dispatch has its own target checks.
+            if !matches!(&item, QueueSendItem::Message { message, .. } if message.body.followup.is_some())
+                && self
+                    .deps
+                    .admission
+                    .work_target(session_id)
+                    .await?
+                    .launch
+                    .provider_account_id
+                    != *admitted_with(&item).0
+            {
+                return Err(run_changed(session_id).into());
+            }
             // A pending edit only settles when a new run opens. Never steer the old one.
             if first_send
                 .as_ref()
@@ -294,6 +311,12 @@ impl QueueSends {
             };
             #[cfg(test)]
             self.route_write_pause.pass().await;
+            if canceled
+                .as_ref()
+                .is_some_and(|cancel| cancel.is_cancelled())
+            {
+                return Err(QueueError::Stopped);
+            }
             let recorded = match self.record(send).await {
                 Ok(recorded) => recorded,
                 Err(SendFailure::RouteChanged) if attempt < SEND_ATTEMPTS => {
@@ -749,15 +772,7 @@ impl QueueSends {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                let items = QueueItemReader::new(reader);
-                if let Some(live_run_id) = items.read_live_lead_run(&session_id)? {
-                    return Ok::<_, QueueError>((Some(live_run_id), None));
-                }
-                let interrupted = items
-                    .read_current_lead_run(&session_id)?
-                    .filter(|current| current.state == RunState::Interrupted)
-                    .map(|current| current.run_id);
-                Ok((None, interrupted))
+                lead_runs(reader, session_id)
             })
             .await
     }
@@ -808,6 +823,22 @@ impl QueueSends {
     }
 }
 
+/// One routing decision for admission and the final queue write.
+pub(crate) fn lead_runs(
+    reader: &rusqlite::Connection,
+    session_id: SessionId,
+) -> Result<(Option<RunId>, Option<RunId>), QueueError> {
+    let items = QueueItemReader::new(reader);
+    if let Some(live_run_id) = items.read_live_lead_run(&session_id)? {
+        return Ok((Some(live_run_id), None));
+    }
+    let interrupted = items
+        .read_current_lead_run(&session_id)?
+        .filter(|current| current.state == RunState::Interrupted)
+        .map(|current| current.run_id);
+    Ok((None, interrupted))
+}
+
 // The members of `body` only a person's message takes, by their wire names: its files, skills,
 // answered question and speed.
 fn message_extras(body: &QueueMessageBody) -> Vec<&'static str> {
@@ -832,8 +863,8 @@ fn not_own_words_refusal(queue_item_id: QueueItemId) -> DomainError {
     )
 }
 
-// The refusal of a send whose session's lead run kept changing under every attempt.
-fn run_changed(session_id: SessionId) -> DomainError {
+/// The intended run or payer moved before this send could commit.
+pub(crate) fn run_changed(session_id: SessionId) -> DomainError {
     DomainError::new(
         "The target run changed while the message was queued. Nothing was queued.",
         RefusalCode::AgentQueueItemRunChanged,

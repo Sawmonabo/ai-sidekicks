@@ -1,7 +1,7 @@
 //! Native and guest service registration, including the account directories bound at selection.
 
 use std::collections::hash_map::Entry;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -9,6 +9,7 @@ use sidekicks_platforms::{PathRules, create_missing_private_folders, create_priv
 use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::{ServiceWake, SessionLaunch};
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::run_on_blocking_thread;
 
@@ -23,6 +24,126 @@ use crate::service::supervisor::{CodexService, CodexServiceDependencies, CodexSe
 use crate::session::errors::CodexError;
 
 impl CodexServiceRegistry {
+    /// Find the active service on the session's disk without creating a home,
+    /// registering a supervisor or starting a distribution.
+    pub(crate) async fn session_service_read(
+        &self,
+        launch: &SessionLaunch,
+        loaded: Option<Arc<CodexService>>,
+    ) -> Result<
+        (
+            Option<Arc<CodexService>>,
+            Option<sidekicks_contracts::place::WslPlace>,
+        ),
+        DriverError,
+    > {
+        let deps = &self.dependencies;
+        let place = sidekicks_provider::wsl::session_distribution(
+            &deps.spawner,
+            &deps.pool,
+            launch.session_id,
+        )
+        .await?;
+        let home = CodexConversationHome::for_session(
+            launch.account_pin,
+            launch.runtime_metadata.as_ref(),
+        );
+        let service = loaded.or_else(|| {
+            self.lock()
+                .by_home
+                .values()
+                .find(|service| {
+                    let guest = service.dependencies().guest.as_ref();
+                    guest.map(|guest| &guest.place) == place.as_ref()
+                        && match home {
+                            CodexConversationHome::Switching => {
+                                service.home().kind == CodexHomeKind::Switching
+                            }
+                            CodexConversationHome::Account => {
+                                service.home().provider_account_id()
+                                    == Some(&launch.provider_account_id)
+                            }
+                        }
+                })
+                .cloned()
+        });
+        Ok((service, place))
+    }
+
+    /// Only an unavailable service needs an executable. A running one must
+    /// still accept this work after any concurrent reconnect finishes.
+    pub(crate) async fn check_session_start(
+        self: &Arc<Self>,
+        launch: SessionLaunch,
+        loaded: Option<Arc<CodexService>>,
+        home_folder: &Path,
+        login: &sidekicks_platforms::LoginEnvironment,
+    ) -> Result<Option<ServiceWake>, DriverError> {
+        let deps = &self.dependencies;
+        let (service, place) = self.session_service_read(&launch, loaded).await?;
+        if let Some(service) = &service {
+            self.lock().check_admission(
+                Some(&launch.provider_account_id),
+                &service.home().codex_home,
+            )?;
+            if service.is_serving() {
+                service.check_selected_home()?;
+                // The same wait also checks an already-up connection. A
+                // failed restart between these reads must retain its cause.
+                service.join_start(deps.startup_timeout).await?;
+                service.check_takes_new_work(crate::app_server_protocol::THREAD_START_METHOD)?;
+                return Ok(None);
+            }
+        }
+        deps.command_search
+            .check_session_command(&crate::DESCRIPTOR, home_folder, login, place.as_ref())
+            .await?;
+        let Some(service) = service else {
+            return Ok(None);
+        };
+        if !service.needs_recovery()? {
+            return Ok(None);
+        }
+        // A memory wait can outlive this service or its credential home. Resolve
+        // again through the normal start path before waking a failed supervisor.
+        let registry = Arc::clone(self);
+        Ok(Some(Box::new(move |canceled| {
+            Box::pin(async move {
+                let home = CodexConversationHome::for_session(
+                    launch.account_pin,
+                    launch.runtime_metadata.as_ref(),
+                );
+                let current = registry
+                    .session_service(launch.session_id, &launch.provider_account_id, home)
+                    .await?;
+                if !Arc::ptr_eq(&current, &service) {
+                    return Err(withdrawn_refusal().into());
+                }
+                // A timed-out hand-off can withdraw until the supervisor takes
+                // the start. Once sent, the caller keeps both holds until it settles.
+                if canceled.is_cancelled() {
+                    return Ok(());
+                }
+                let bound = service.dependencies().startup_timeout;
+                let result = if service.is_coming_back() {
+                    service.join_start(bound).await
+                } else if service.needs_recovery()? {
+                    service.restart_after_crash_loop(bound).await
+                } else {
+                    Ok(())
+                };
+                // The supervisor owns its launch deadline independently of
+                // the caller's wait. Keep admission until it leaves startup.
+                if result.is_err() && service.is_coming_back() {
+                    service.when_back().await;
+                }
+                result?;
+                service.check_takes_new_work(crate::app_server_protocol::THREAD_START_METHOD)?;
+                Ok(())
+            })
+        })))
+    }
+
     /// The service of `provider_account_id`'s home, made but not started when it is the home's
     /// first use. Fails as the home's resolve does.
     pub(crate) async fn service_for(

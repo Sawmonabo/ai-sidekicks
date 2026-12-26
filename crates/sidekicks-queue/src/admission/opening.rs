@@ -408,6 +408,7 @@ impl QueueAdmission {
                             .take_place(
                                 &target.lead.binding.provider_name,
                                 target.account.clone(),
+                                Some(&target),
                                 driver.as_ref(),
                                 session_id,
                                 run_id,
@@ -732,12 +733,11 @@ impl DaemonTurnBindingResolver for QueueAdmission {
                     .admit_session_account(session_id)
                     .await
                     .map_err(|error| not_admitted(session_id, error))?;
-                // The process start waits its turn at the gate, weighed on the admitted account;
-                // the place is the run's until the run ends.
                 let placed = self
                     .take_place(
                         &provider,
                         admitted_account,
+                        None,
                         driver.as_ref(),
                         session_id,
                         run_id,

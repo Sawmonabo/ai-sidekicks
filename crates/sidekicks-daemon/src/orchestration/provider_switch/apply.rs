@@ -2,7 +2,7 @@
 //! A move with history waits for its first turn to carry the hand-over brief.
 
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
+use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingChangeSource, AgentBindingContinuity, AgentBindingSwitchAccountState,
     AgentBindingSwitchDisposition, AgentBindingSwitchFailureReason, AgentBindingSwitchTarget,
@@ -16,7 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_provider::account::resolver::{current_account_guard, registered_account_guard};
-use sidekicks_provider::driver::binding_switch::{check_binding_switch, moved_options};
+use sidekicks_provider::driver::binding_switch::{check_binding_switch, target_binding};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::ProviderAxis;
 use sidekicks_provider::driver::session_control::PermissionCheck;
@@ -315,43 +315,6 @@ impl ProviderSwitches {
             Err(error) if error.refused_statement_index() == Some(SWITCH_STANDS_INDEX) => Ok(false),
             Err(error) => Err(error.into()),
         }
-    }
-}
-
-// A pin and provider-specific settings belong only to the driver that declared them.
-fn target_binding(
-    binding: &AgentProviderBinding,
-    target: &AgentBindingSwitchTarget,
-    effort: Option<ProviderToken>,
-) -> AgentProviderBinding {
-    let provider_name = target
-        .provider_name
-        .as_ref()
-        .unwrap_or(&binding.provider_name);
-    let retained = (*provider_name == binding.provider_name).then_some(binding);
-    let options = retained.and_then(|current| current.options.as_ref());
-    AgentProviderBinding {
-        provider_name: provider_name.clone(),
-        model_id: target
-            .model_id
-            .clone()
-            .unwrap_or_else(|| binding.model_id.clone()),
-        provider_account_id: target
-            .provider_account_id
-            .clone()
-            .or_else(|| retained.and_then(|current| current.provider_account_id.clone())),
-        effort,
-        output_speed: target
-            .output_speed
-            .clone()
-            .or_else(|| retained.and_then(|current| current.output_speed.clone())),
-        options: match &target.options {
-            Some(moved) => moved_options(options, moved),
-            None => options.cloned(),
-        },
-        larger_window: target
-            .larger_window
-            .unwrap_or_else(|| retained.and_then(|current| current.larger_window)),
     }
 }
 

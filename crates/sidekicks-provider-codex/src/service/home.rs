@@ -186,10 +186,15 @@ impl CodexConversationHome {
     /// The home holding an inspected `session`'s conversation while no live view shows it: the
     /// one its latest binding's recovery data names, else the one its account pin picks.
     pub(crate) fn of_inspected(session: &InspectedSession) -> Self {
-        session
-            .runtime_metadata
-            .as_ref()
-            .map_or(Self::for_pin(session.account_pin), Self::read)
+        Self::for_session(session.account_pin, session.runtime_metadata.as_ref())
+    }
+
+    /// A stored thread remains on its original home regardless of the current account pin.
+    pub(crate) fn for_session(
+        pin: SessionAccountPin,
+        metadata: Option<&Map<String, Value>>,
+    ) -> Self {
+        metadata.map_or(Self::for_pin(pin), Self::read)
     }
 
     /// Writes the home into recovery data `runtime_metadata`: the switching home by name, the

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_platforms::read_socket_link;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::service_log::{
@@ -160,6 +161,11 @@ fn record_unkept(error: io::Error) -> CodexError {
     }
 }
 
+/// A process observed to exit before the supervisor could adopt its connection.
+#[derive(Debug, thiserror::Error)]
+#[error("{0:?}")]
+pub(in crate::service::supervisor) struct ExitBeforeAnswer(ProcessExit);
+
 /// Dials the service's socket at `socket` under the ticket `dial` and opens the connection,
 /// within the start's deadline and ended early by `exit`, the process's end, or `cancel`; a
 /// connection to another process than the last one's begins a new reading of its settings.
@@ -196,12 +202,15 @@ pub(in crate::service::supervisor) async fn connect(
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(super::start_stood_down().error),
-        exit = ended.fuse() => Err(CodexError::Transport {
-            detail: "The Codex service ended before it answered.".to_owned(),
-            cause: Some(match exit {
-                Ok(exit) => format!("{exit:?}").into(),
-                Err(error) => Box::new(std::io::Error::new(error.kind(), error.to_string())),
-            }),
+        exit = ended.fuse() => Err(match exit {
+            Ok(exit) => CodexError::Transport {
+                detail: "The Codex service ended before it answered.".to_owned(),
+                cause: Some(Box::new(ExitBeforeAnswer(exit))),
+            },
+            Err(error) => CodexError::Transport {
+                detail: "The Codex service's exit could not be read.".to_owned(),
+                cause: Some(Box::new(io::Error::new(error.kind(), error))),
+            },
         }),
         // The handshake owns its remaining deadline. Preserve whether a request
         // was sent and went unanswered, distinct from never reaching a listener.

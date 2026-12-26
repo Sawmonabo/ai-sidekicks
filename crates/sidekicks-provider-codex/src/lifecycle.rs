@@ -114,6 +114,7 @@ pub(crate) const CODEX_SERVICE_STARTUP_TIMEOUT: Duration = Duration::from_secs(3
 
 /// The Codex driver: what it builds at once, and the session pieces it composes once.
 pub(crate) struct CodexDriver {
+    home_folder: PathBuf,
     base_environment: sidekicks_platforms::LoginEnvironment,
     reserved_names: Arc<ReservedEnvironmentNames>,
     spawn_contexts: Arc<PortRegistration<Arc<dyn SessionSpawnContextResolver>>>,
@@ -455,6 +456,7 @@ impl CodexDriver {
             None,
         );
         Self {
+            home_folder: services.home_folder.clone(),
             base_environment: services.base_environment.clone(),
             reserved_names: Arc::clone(&services.reserved_names),
             spawn_contexts: Arc::clone(&services.ports.spawn_contexts),

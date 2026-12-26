@@ -155,7 +155,7 @@ fn read_rest(availability: &CodexServiceAvailability) -> Option<CodexServiceRest
         CodexServiceAvailability::ShutDown => Some(CodexServiceRest::ShutDown),
         CodexServiceAvailability::Stopped
         | CodexServiceAvailability::StartFailed(_)
-        | CodexServiceAvailability::CrashLoop => Some(CodexServiceRest::Down),
+        | CodexServiceAvailability::CrashLoop(_) => Some(CodexServiceRest::Down),
         CodexServiceAvailability::Starting
         | CodexServiceAvailability::Reconnecting
         | CodexServiceAvailability::Restarting

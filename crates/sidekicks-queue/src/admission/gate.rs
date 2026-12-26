@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use serde_json::json;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -9,8 +11,10 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
-use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::{ProviderDriver, SessionLaunch};
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_control::SessionAccountPin;
+use sidekicks_session::run::stored_leg::read_lead_binding;
 use sidekicks_workflow::engine::ports::AdmissionOutcome;
 use tokio::sync::watch;
 
@@ -18,7 +22,10 @@ use super::QueueAdmission;
 use crate::agent_switch::RunTarget;
 use crate::changes::QueueKey;
 use crate::error::QueueError;
-use crate::memory_gate::{AdmissionWork, MemoryAdmissionState, ProviderStartEstimate};
+use crate::memory_gate::{
+    AdmissionWork, MemoryAdmission, MemoryAdmissionState, ProviderStartEstimate,
+};
+use crate::provider_session::errors::ProviderSessionError;
 
 /// How a run's wait at the gate ended.
 pub(super) enum Placed {
@@ -41,6 +48,30 @@ pub(super) enum LeadAdmission {
 }
 
 impl QueueAdmission {
+    /// Reserve memory while a pre-queue operation needs to start a provider.
+    pub(super) async fn wait_for_start(
+        &self,
+        session_id: SessionId,
+        provider: &ProviderId,
+    ) -> Result<MemoryAdmission, QueueError> {
+        let place = self.deps.memory_gate.enqueue(provider_work(
+            &self.deps.providers,
+            provider,
+            false,
+            None,
+        )?);
+        let mut admitted = place.admitted();
+        let waited = tokio::time::timeout(
+            self.deps.delivery_timeout,
+            admitted.wait_for(Option::is_some),
+        )
+        .await;
+        if waited.is_err() || place.state() != MemoryAdmissionState::Admitted {
+            return Err(provider_timed_out(session_id).into());
+        }
+        Ok(place)
+    }
+
     /// Resolves a lead's driver and posture around its wait for memory. A refusal here
     /// reaches the same pending switch as a failure to open the process.
     pub(super) async fn admit_lead(
@@ -62,6 +93,7 @@ impl QueueAdmission {
             .take_place(
                 provider,
                 target.account.clone(),
+                Some(target),
                 driver.as_ref(),
                 session_id,
                 run_id,
@@ -95,11 +127,44 @@ impl QueueAdmission {
         &self,
         provider: &ProviderId,
         provider_account_id: ProviderAccountId,
+        target: Option<&RunTarget>,
         driver: &dyn ProviderDriver,
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<Placed, QueueError> {
-        let starts_process = driver.starts_process(session_id, provider_account_id).await;
+        let is_fresh = target.is_some_and(|target| target.is_fresh);
+        let source = if is_fresh {
+            None
+        } else {
+            read_lead_binding(
+                &self.deps.pool,
+                &*self.deps.read_damaged_from_sequence,
+                session_id,
+                Some(provider.clone()),
+                true,
+            )
+            .await
+            .map_err(ProviderSessionError::from)?
+        };
+        let pin = match target {
+            Some(target) => target.lead.binding.provider_account_id.as_ref(),
+            None => source
+                .as_ref()
+                .and_then(|source| source.lead.binding.provider_account_id.as_ref()),
+        };
+        let account_pin = SessionAccountPin::for_binding(pin);
+        let runtime_metadata = source
+            .and_then(|source| source.binding)
+            .map(|leg| leg.runtime_metadata);
+        let starts_process = driver
+            .starts_process(SessionLaunch {
+                is_fresh,
+                session_id,
+                provider_account_id,
+                account_pin,
+                runtime_metadata,
+            })
+            .await;
         self.wait_for_place(provider, starts_process, session_id, run_id)
             .await
     }
@@ -183,4 +248,13 @@ pub(super) fn provider_work(
         start: ProviderStartEstimate::new(providers.descriptor(provider)?, joins_running_process),
         workflow_node_key,
     })
+}
+
+/// Refuse an admission whose wait for a provider outlived the delivery timeout.
+pub(super) fn provider_timed_out(session_id: SessionId) -> DomainError {
+    DomainError::new(
+        "The session's provider could not be started within the delivery timeout",
+        RefusalCode::ProviderTimeout,
+    )
+    .with_detail(json!({ "sessionId": session_id }))
 }

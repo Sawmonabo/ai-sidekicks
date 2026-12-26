@@ -33,6 +33,7 @@ pub(crate) use read_folder::{GuestReadCheck, GuestReadFolder};
 pub use watch::wait_for_change;
 
 pub use crate::command::channel::guest::guest_child_process;
+pub(crate) use command::check_command;
 pub use command::{CommandCheck, CommandReading, executable, inspect, read_build, run_installer};
 pub use home::{
     DistributionHomes, GuestAccount, GuestAccountRequest, GuestHome, GuestRoots, GuestScope,
@@ -70,6 +71,13 @@ pub enum Request {
         command: Option<String>,
         /// A watch only needs a version if this file changed.
         previous: Option<Box<crate::installation::CommandTarget>>,
+    },
+    /// Check for a runnable build without executing it or preparing a launch.
+    CheckCommand {
+        /// The provider whose command the session needs.
+        provider: ProviderId,
+        /// The override on this distribution's own row.
+        command: Option<String>,
     },
     /// Observe the command only while its guest is already up.
     Watch {
@@ -281,6 +289,10 @@ pub async fn serve(
             .await
             .unwrap_or_else(|error| CommandReading::Failed(error.to_string()));
             stream.reply(&reading).await
+        }
+        Request::CheckCommand { provider, command } => {
+            let checked = command::runnable(spawner, descriptor(&provider)?, command).await?;
+            stream.reply(&checked).await
         }
         Request::Watch {
             provider,

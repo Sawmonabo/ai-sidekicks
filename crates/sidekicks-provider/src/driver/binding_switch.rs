@@ -160,6 +160,43 @@ pub async fn check_binding_switch(
     })
 }
 
+/// A pin and provider-specific settings belong only to the driver that declared them.
+pub fn target_binding(
+    binding: &AgentProviderBinding,
+    target: &AgentBindingSwitchTarget,
+    effort: Option<ProviderToken>,
+) -> AgentProviderBinding {
+    let provider_name = target
+        .provider_name
+        .as_ref()
+        .unwrap_or(&binding.provider_name);
+    let retained = (*provider_name == binding.provider_name).then_some(binding);
+    let options = retained.and_then(|current| current.options.as_ref());
+    AgentProviderBinding {
+        provider_name: provider_name.clone(),
+        model_id: target
+            .model_id
+            .clone()
+            .unwrap_or_else(|| binding.model_id.clone()),
+        provider_account_id: target
+            .provider_account_id
+            .clone()
+            .or_else(|| retained.and_then(|current| current.provider_account_id.clone())),
+        effort,
+        output_speed: target
+            .output_speed
+            .clone()
+            .or_else(|| retained.and_then(|current| current.output_speed.clone())),
+        options: match &target.options {
+            Some(moved) => moved_options(options, moved),
+            None => options.cloned(),
+        },
+        larger_window: target
+            .larger_window
+            .unwrap_or_else(|| retained.and_then(|current| current.larger_window)),
+    }
+}
+
 /// The options a switch lands: `current` with each setting of `moved` in place of the one for its
 /// option, in order, then each option of `moved` that `current` does not set; `None` when the
 /// result holds no setting.

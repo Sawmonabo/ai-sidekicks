@@ -28,7 +28,6 @@ use sidekicks_provider::command::channel::stop::StoppedCommandParties;
 use sidekicks_provider::command::helper_background::HelperBackgroundParams;
 use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolRoute};
 use sidekicks_provider::driver::context_window::CompactionSetting;
-use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::generation::{
@@ -48,6 +47,7 @@ use sidekicks_provider::driver::contract::sign_in::{
     McpNativeSignIn, McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading,
     ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
+use sidekicks_provider::driver::contract::{ProviderDriver, ServiceWake, SessionLaunch};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
@@ -329,12 +329,15 @@ impl ProviderDriver for CodexDriver {
         crate::run::steer::CODEX_MESSAGE_HANDING
     }
 
-    fn starts_process(
+    fn check_session_start(
         &self,
-        session_id: SessionId,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, bool> {
-        self.starts_process(session_id, provider_account_id).boxed()
+        launch: SessionLaunch,
+    ) -> BoxFuture<'_, Result<Option<ServiceWake>, DriverError>> {
+        self.check_session_start(launch).boxed()
+    }
+
+    fn starts_process(&self, launch: SessionLaunch) -> BoxFuture<'_, bool> {
+        self.starts_process(launch).boxed()
     }
 
     fn resolve_skill_picks(

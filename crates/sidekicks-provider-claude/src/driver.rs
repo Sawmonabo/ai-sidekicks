@@ -29,7 +29,6 @@ use sidekicks_provider::command::running_set::takes_no_input;
 use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolRoute};
 use sidekicks_provider::driver::attachments::PictureRefusal;
 use sidekicks_provider::driver::context_window::CompactionSetting;
-use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::generation::{
@@ -47,6 +46,7 @@ use sidekicks_provider::driver::contract::sign_in::{
     McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
     ProviderSignInTakeoverRequest,
 };
+use sidekicks_provider::driver::contract::{ProviderDriver, ServiceWake, SessionLaunch};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
@@ -365,13 +365,16 @@ impl ProviderDriver for ClaudeDriver {
         read_claude_row_choice(app_values, CLAUDE_ADVISOR_ROW_ID)
     }
 
-    // Each Claude Code session runs a process of its own, so the account weighs nothing here.
-    fn starts_process(
+    fn check_session_start(
         &self,
-        session_id: SessionId,
-        _provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, bool> {
-        ready(self.starts_process(session_id)).boxed()
+        launch: SessionLaunch,
+    ) -> BoxFuture<'_, Result<Option<ServiceWake>, DriverError>> {
+        self.check_session_start(launch).boxed()
+    }
+
+    // Each Claude Code session runs a process of its own, so the account weighs nothing here.
+    fn starts_process(&self, launch: SessionLaunch) -> BoxFuture<'_, bool> {
+        ready(launch.is_fresh || self.starts_process(launch.session_id)).boxed()
     }
 
     // A pick opens the turn with the name and folder from `skill.list`.

@@ -13,13 +13,13 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{GuestHome, GuestInstall, GuestTarget, Request, user_home};
-use crate::command_search::{CommandScope, ProviderCommandSearch, typed_command};
+use crate::command_search::{CommandPurpose, CommandScope, ProviderCommandSearch, typed_command};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
 use crate::driver::error_causes::ExecutableUnresolvable;
 use crate::installation::{self, CheckedBuild, CommandTarget, InstallOutcome};
 use crate::spawned_version::{
-    LaunchSelection, ResolvedCommand, ResolvedProviderExecutable, resolve_provider_executable,
+    LaunchSelection, ResolvedCommand, ResolvedProviderExecutable, resolve_command,
 };
 
 /// The executable and any script it must receive, sent over the private launch channel only.
@@ -73,6 +73,68 @@ pub(super) struct GuestBuildFailure {
     is_build_found: bool,
     is_not_found: bool,
     detail: String,
+}
+
+impl GuestBuildFailure {
+    fn into_error(self, provider: &ProviderDescriptor) -> ExecutableUnresolvable {
+        ExecutableUnresolvable {
+            provider: provider.provider_id(),
+            requested_command: self.requested_command,
+            is_typed_path: self.is_typed_path,
+            is_build_found: self.is_build_found,
+            cause: if self.is_not_found {
+                io::Error::new(io::ErrorKind::NotFound, self.detail)
+            } else {
+                io::Error::other(self.detail)
+            },
+        }
+    }
+}
+
+// Keep the launcher's identity and typed path on a lookup failure. A transport
+// failure cannot say anything about an installation.
+fn guest_result<T>(result: Result<T, DriverError>) -> io::Result<Result<T, GuestBuildFailure>> {
+    match result {
+        Ok(build) => Ok(Ok(build)),
+        Err(DriverError::ExecutableUnresolvable(error)) => Ok(Err(GuestBuildFailure {
+            requested_command: error.requested_command,
+            is_typed_path: error.is_typed_path,
+            is_build_found: error.is_build_found,
+            is_not_found: error.cause.kind() == io::ErrorKind::NotFound,
+            detail: error.cause.to_string(),
+        })),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+/// A stopped server leaves command discovery to the real start.
+pub(crate) async fn check_command(
+    spawner: &Spawner,
+    place: &WslPlace,
+    provider: &ProviderDescriptor,
+    command: Option<String>,
+) -> Result<(), DriverError> {
+    let request = Request::CheckCommand {
+        provider: provider.provider_id(),
+        command,
+    };
+    let checked: Option<Result<(), GuestBuildFailure>> =
+        wsl::request_if_running(spawner, place, &request)
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    if let Some(checked) = checked {
+        checked.map_err(|failure| failure.into_error(provider))?;
+    }
+    Ok(())
+}
+
+/// Check the distribution's launchers without starting a probe or preparing a folder.
+pub(super) async fn runnable(
+    spawner: &Spawner,
+    provider: &ProviderDescriptor,
+    command: Option<String>,
+) -> io::Result<Result<(), GuestBuildFailure>> {
+    guest_result(resolve(spawner, provider, command, None).await.map(drop))
 }
 
 /// Which startup the caller of a command check permits.
@@ -181,17 +243,7 @@ impl GuestHome {
         let build = read
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?
-            .map_err(|failure| ExecutableUnresolvable {
-                provider: provider.provider_id(),
-                requested_command: failure.requested_command,
-                is_typed_path: failure.is_typed_path,
-                is_build_found: failure.is_build_found,
-                cause: if failure.is_not_found {
-                    io::Error::new(io::ErrorKind::NotFound, failure.detail)
-                } else {
-                    io::Error::other(failure.detail)
-                },
-            })?;
+            .map_err(|failure| failure.into_error(provider))?;
         Arc::make_mut(&mut self).selected = Some(build.selected.clone());
         Ok(ResolvedProviderExecutable {
             guest: Some(self),
@@ -224,18 +276,9 @@ pub(super) async fn launch_build(
     command: Option<String>,
     environment: Vec<(String, String)>,
 ) -> io::Result<Result<GuestBuild, GuestBuildFailure>> {
-    let build = match executable(spawner, provider, command, environment).await {
+    let build = match guest_result(executable(spawner, provider, command, environment).await)? {
         Ok(build) => build,
-        Err(DriverError::ExecutableUnresolvable(error)) => {
-            return Ok(Err(GuestBuildFailure {
-                requested_command: error.requested_command,
-                is_typed_path: error.is_typed_path,
-                is_build_found: error.is_build_found,
-                is_not_found: error.cause.kind() == io::ErrorKind::NotFound,
-                detail: error.cause.to_string(),
-            }));
-        }
-        Err(error) => return Err(io::Error::other(error)),
+        Err(failure) => return Ok(Err(failure)),
     };
     let target = CommandTarget::capture(&build)?;
     let selection = build.program;
@@ -284,6 +327,15 @@ pub async fn executable(
     command: Option<String>,
     environment: Vec<(String, String)>,
 ) -> Result<ResolvedCommand, DriverError> {
+    resolve(spawner, provider, command, Some(environment)).await
+}
+
+async fn resolve(
+    spawner: &Spawner,
+    provider: &ProviderDescriptor,
+    command: Option<String>,
+    environment: Option<Vec<(String, String)>>,
+) -> Result<ResolvedCommand, DriverError> {
     let command = command
         .map(|name| typed_command(&provider.provider_id(), name))
         .transpose()?;
@@ -316,16 +368,14 @@ pub async fn executable(
         .snapshot();
     let home = user_home(&login).map_err(|error| DriverError::Internal(Box::new(error)))?;
     let search = ProviderCommandSearch::guest(spawner.clone(), data, mounts, Arc::clone(&login));
+    let purpose = environment.map_or_else(
+        || CommandPurpose::Admission(Arc::clone(&login)),
+        CommandPurpose::Select,
+    );
     let mut failure = None;
     for name in names {
-        let resolved = resolve_provider_executable(
-            &search,
-            provider,
-            name.to_owned(),
-            environment.clone(),
-            home,
-        )
-        .await;
+        let resolved =
+            resolve_command(&search, provider, name.to_owned(), purpose.clone(), home).await;
         match resolved {
             Ok(build) => return Ok(build),
             Err(DriverError::ExecutableUnresolvable(error)) => {

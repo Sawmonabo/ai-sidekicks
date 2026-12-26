@@ -9,7 +9,6 @@ use std::sync::Arc;
 use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
@@ -18,6 +17,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_tools::AgentToolCaller;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
+use sidekicks_provider::driver::contract::{ServiceWake, SessionLaunch};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, WrittenItems};
@@ -508,31 +508,35 @@ impl CodexDriver {
         }
     }
 
-    /// Whether a run on `session_id` brings a Codex service up: `false` while the session's
-    /// conversation is loaded on a service that runs, or, with none loaded, while the service of
-    /// `provider_account_id`, the account the run is admitted against, runs. A home that cannot
-    /// be resolved reads as a start, which then fails on it.
-    pub(crate) async fn starts_process(
+    /// A loaded session stays with its service across a service replacement.
+    pub(crate) async fn check_session_start(
         &self,
-        session_id: SessionId,
-        provider_account_id: ProviderAccountId,
-    ) -> bool {
-        let service = match self.sessions.views.service(session_id) {
-            Some(service) => service,
-            None => match self
-                .registry
-                .session_service(
-                    session_id,
-                    &provider_account_id,
-                    CodexConversationHome::Account,
-                )
-                .await
-            {
-                Ok(service) => service,
-                Err(_) => return true,
-            },
+        launch: SessionLaunch,
+    ) -> Result<Option<ServiceWake>, DriverError> {
+        let loaded = self.sessions.views.service(launch.session_id);
+        self.registry
+            .check_session_start(launch, loaded, &self.home_folder, &self.base_environment)
+            .await
+    }
+
+    /// Charge a process start unless this exact home already has a connection.
+    /// Estimates never register a service or prepare a guest.
+    pub(crate) async fn starts_process(&self, launch: SessionLaunch) -> bool {
+        let loaded = if launch.is_fresh {
+            None
+        } else {
+            self.sessions
+                .views
+                .command_source(launch.session_id)
+                .filter(|source| source.provider_account_id == launch.provider_account_id)
+                .map(|source| source.service)
         };
-        service.connection().is_err()
+        match self.registry.session_service_read(&launch, loaded).await {
+            Ok((Some(service), _)) => {
+                service.personal_home_changed() || service.connection().is_err()
+            }
+            Ok((None, _)) | Err(_) => true,
+        }
     }
 
     /// Releases the session's pending notifications after every resumed run has been compared.

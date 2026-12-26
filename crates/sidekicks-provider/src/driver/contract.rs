@@ -78,9 +78,9 @@ use crate::driver::session_control::{
     ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionGoalTarget, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
-    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
-    UpdateSessionModeParams,
+    SessionAccountPin, SessionGoalTarget, SetSessionGoalParams, SettleHeldToolCallsParams,
+    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use crate::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
 use crate::driver::session_messages::{
@@ -103,6 +103,28 @@ pub mod plan_verdict;
 pub mod rules;
 pub mod settings;
 pub mod sign_in;
+
+/// The home a new turn will open, without composing or starting a provider process.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionLaunch {
+    /// The opening will close any loaded conversation before starting a new one.
+    pub is_fresh: bool,
+    /// The session whose place selects the installation.
+    pub session_id: SessionId,
+    /// The account that owns the conversation or will pay for the first turn.
+    pub provider_account_id: ProviderAccountId,
+    /// Which home to open before the first binding.
+    pub account_pin: SessionAccountPin,
+    /// Recovery data of a stored conversation, when resuming.
+    pub runtime_metadata: Option<Map<String, Value>>,
+}
+
+/// A failed shared service's recovery, polled only after memory admission.
+/// A repeated exit is reported by the supervisor that attempted the start.
+pub type ServiceWake = Box<
+    dyn FnOnce(tokio_util::sync::CancellationToken) -> BoxFuture<'static, Result<(), DriverError>>
+        + Send,
+>;
 
 /// The provider operations, with [`DriverError::Refused`] for refusals. The daemon checks
 /// required capability flags before dispatch.
@@ -345,12 +367,15 @@ pub trait ProviderDriver:
         None
     }
 
-    /// Whether a run here starts a process against this account for the memory gate.
-    fn starts_process(
+    /// Check a cold session without starting a process. A failed shared service can
+    /// require recovery before the queue accepts work even without a loaded session.
+    fn check_session_start(
         &self,
-        session_id: SessionId,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, bool>;
+        launch: SessionLaunch,
+    ) -> BoxFuture<'_, Result<Option<ServiceWake>, DriverError>>;
+
+    /// Whether a run here starts a process against this account for the memory gate.
+    fn starts_process(&self, launch: SessionLaunch) -> BoxFuture<'_, bool>;
 
     /// Resolves picks in order or refuses an unlisted pick with [`DriverError::SkillNotListed`].
     fn resolve_skill_picks(

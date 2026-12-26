@@ -15,6 +15,8 @@ use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::agent_run::AgentRuns;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
+use sidekicks_provider::driver::contract::{ServiceWake, SessionLaunch};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::pricing::live::LivePricing;
@@ -180,6 +182,36 @@ pub(crate) fn compose_claude_launcher(
 }
 
 impl ClaudeDriver {
+    /// Each Claude session owns its process. Only the stored session can require a restart.
+    pub(crate) async fn check_session_start(
+        &self,
+        launch: SessionLaunch,
+    ) -> Result<Option<ServiceWake>, DriverError> {
+        if matches!(
+            self.session_process_state(launch.session_id),
+            SessionProcessState::Live | SessionProcessState::Restarting
+        ) {
+            return Ok(None);
+        }
+        let sources = &self.sources;
+        let place = sidekicks_provider::wsl::session_distribution(
+            &sources.spawner,
+            &sources.pool,
+            launch.session_id,
+        )
+        .await?;
+        sources
+            .command_search
+            .check_session_command(
+                &DESCRIPTOR,
+                &sources.home_folder,
+                &sources.base_environment,
+                place.as_ref(),
+            )
+            .await?;
+        Ok(None)
+    }
+
     /// The driver over the shared services, starting every process from the installed build the
     /// command names, whose reported versions the Agent SDK is fetched for, and handing each
     /// account folder the setup in the config folder the person's own environment names. Stores

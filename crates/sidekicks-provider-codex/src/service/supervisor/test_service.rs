@@ -200,7 +200,7 @@ impl ScriptedCodexService {
     /// Publishes the service down after a crash loop, its connection set aside as the reconnect
     /// sets it aside.
     pub(crate) fn publish_crash_loop(&self) -> Option<Arc<CodexAppServerConnection>> {
-        self.publish_disconnected(CodexServiceAvailability::CrashLoop)
+        self.publish_disconnected(CodexServiceAvailability::CrashLoop(None))
     }
 
     /// Publishes the service stopped, as a service another took its home over from ends, its

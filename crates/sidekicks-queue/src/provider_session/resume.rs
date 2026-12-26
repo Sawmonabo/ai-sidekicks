@@ -241,7 +241,7 @@ impl ProviderSessions {
 
     // A hand-over can have an open destination before it commits. Never wake that process
     // with the old lead's settings or start another process over it.
-    async fn read_start_source(
+    pub(super) async fn read_start_source(
         &self,
         session_id: SessionId,
     ) -> Result<(SessionLead, RuntimeBinding), ProviderSessionError> {
@@ -294,16 +294,6 @@ impl ProviderSessions {
                 );
                 continue;
             }
-            if matches!(relaunch, Relaunch::Restart)
-                && let Err(refusal) = self
-                    .deps
-                    .providers
-                    .check_capability(&leg.provider_name, DriverCapabilityFlag::Resume)
-            {
-                return Err(self
-                    .answer_failed_start(session_id, &leg.provider_name, refusal.into())
-                    .await);
-            }
             return match self.relaunch(session_id, leg, relaunch, lead).await {
                 Err(failed) if matches!(relaunch, Relaunch::Continue(_)) => {
                     let failure = self.answer_failed_continue(session_id, failed).await;
@@ -340,6 +330,16 @@ impl ProviderSessions {
         relaunch: Relaunch<'_>,
         lead: SessionLead,
     ) -> Result<ResumedSession, ProviderSessionError> {
+        if matches!(relaunch, Relaunch::Restart)
+            && let Err(refusal) = self
+                .deps
+                .providers
+                .check_capability(&leg.provider_name, DriverCapabilityFlag::Resume)
+        {
+            return Err(self
+                .answer_failed_start(session_id, &leg.provider_name, refusal.into())
+                .await);
+        }
         self.check_reviewed(
             session_id,
             Some((&lead, &leg.spawn_config.provider_account_id)),

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::method::KEYED_CALL_RESEND_WINDOW;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::compaction::{
     CompactionAnswer, CompactionNotApplied, CompactionRefusal, SessionContextCompactResponse,
 };
@@ -164,20 +165,30 @@ impl RunQueue {
                 }
             }
         };
-        let hold = self.session_lock.hold_checked(session_id).await?;
-        if let Some(saved) = self.read_saved(session_id, &key).await? {
-            return Ok(held_of(&saved));
-        }
-        let driver = self.read_compaction_driver(session_id).await?;
-        let is_lead_waiting = !self
-            .read_queue(session_id, None, Some(QueueItemState::Queued))
-            .await?
-            .is_empty();
-        if is_lead_waiting || self.delivery.is_lead_held(session_id) {
-            let answer = self.hold_compaction(&hold, key).await?;
-            first.answer(&answer);
-            return Ok(answer);
-        }
+        // A process already admitted can need the queue lock to release its
+        // place. Recheck the receipt and the waiting items after admission.
+        let mut prepared: Option<Result<ProviderAccountId, QueueError>> = None;
+        let (hold, driver) = loop {
+            let hold = self.session_lock.hold_checked(session_id).await?;
+            if let Some(saved) = self.read_saved(session_id, &key).await? {
+                return Ok(held_of(&saved));
+            }
+            if self
+                .read_queue(session_id, None, Some(QueueItemState::Queued))
+                .await?
+                .is_empty()
+                && !self.delivery.is_lead_held(session_id)
+            {
+                break (hold, self.read_compaction_driver(session_id).await?);
+            }
+            if let Some(admitted) = prepared {
+                let answer = self.hold_compaction(&hold, key, admitted?).await?;
+                first.answer(&answer);
+                return Ok(answer);
+            }
+            drop(hold);
+            prepared = Some(self.compaction_account(session_id).await);
+        };
         if !self.has_conversation(session_id).await? {
             let answer = no_conversation().into();
             first.answer(&answer);
@@ -190,13 +201,23 @@ impl RunQueue {
             .call_compaction(session_id, driver.as_ref(), None)
             .await;
         drop(call);
+        let fallback = match &answered {
+            Err(error) if is_refused_for_now(error) => {
+                Some(self.compaction_account(session_id).await)
+            }
+            _ => None,
+        };
         let (queue_hold, settled) = self.session_lock.hold_settled(session_id).await;
-        let answered = match answered {
-            Err(error) if is_refused_for_now(&error) => match settled {
-                Ok(()) => self.hold_compaction(&queue_hold, key).await,
+        let answered = match fallback {
+            Some(admitted) => match self.read_saved(session_id, &key).await {
                 Err(error) => Err(error),
+                Ok(Some(saved)) => Ok(held_of(&saved)),
+                Ok(None) => match settled.and(admitted) {
+                    Ok(account) => self.hold_compaction(&queue_hold, key, account).await,
+                    Err(error) => Err(error),
+                },
             },
-            answered => {
+            None => {
                 if let Err(error) = settled {
                     tracing::error!(
                         %session_id,
@@ -331,6 +352,17 @@ impl RunQueue {
         })
     }
 
+    async fn compaction_account(
+        &self,
+        session_id: SessionId,
+    ) -> Result<ProviderAccountId, QueueError> {
+        self.refuse_unchangeable(session_id).await?;
+        let (provider, account, _) = self.admission.admit_new_work(session_id).await?;
+        self.providers
+            .check_capability(&provider, DriverCapabilityFlag::ContextCompaction)?;
+        Ok(account)
+    }
+
     // Sends the compaction under `key` behind the lead's waiting items and answers it `held`, the
     // account and the limits a run its leftovers move to is admitted on read first, as a review's
     // send reads them. Called under `hold`; refuses as `queue_review` refuses.
@@ -338,10 +370,10 @@ impl RunQueue {
         &self,
         hold: &KeyHold<'_, SessionId>,
         key: ClientUuid,
+        provider_account_id: ProviderAccountId,
     ) -> Result<SessionContextCompactResponse, QueueError> {
         let session_id = *hold.key();
         self.refuse_unchangeable(session_id).await?;
-        let (_, provider_account_id, _) = self.admission.admit_session_account(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
         let item = QueueSendItem::Compaction {
             item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),

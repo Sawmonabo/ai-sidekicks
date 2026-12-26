@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::declaration::{ProviderOptionSettings, Provide
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
+use sidekicks_contracts::run::queue::refusals::ProviderProcessEndedDetails;
 use sidekicks_contracts::session::controls::methods::SideQuestionId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -189,6 +190,21 @@ pub fn provider_failure_refusal(
     DomainError::new(message, code)
         .with_detail(detail)
         .with_source(source)
+}
+
+/// A fresh attempt to restart a failed provider ended in another process exit.
+pub fn provider_process_ended(
+    provider: &ProviderId,
+    cause: impl Error + Send + Sync + 'static,
+) -> DomainError {
+    DomainError::new(
+        "The provider's process ended again as it started, so the message was not sent.",
+        RefusalCode::ProviderProcessEnded,
+    )
+    .with_detail(ProviderProcessEndedDetails {
+        provider: provider.clone(),
+    })
+    .with_source(cause)
 }
 
 /// The refusal of a call on a session whose provider process is down, starting or ending, or did

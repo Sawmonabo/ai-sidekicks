@@ -11,8 +11,7 @@
 //! sends the edited message ahead of every send held meanwhile; a compaction holds it while the
 //! provider compacts, asked at rest or held on the lead's queue behind a running turn.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -50,6 +49,7 @@ use sidekicks_session::queue_store::{
 };
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::pause::RunPauseControl;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
@@ -184,9 +184,9 @@ pub struct RunQueue {
     this: Weak<RunQueue>,
     // The releases settling once the session's hold is free.
     releases: TaskTracker,
-    // Child dispatch prepares its target outside the session lock. The next lock must
+    // A limit release prepares its target outside the session lock. The next lock must
     // not start another dispatch while this one prepares or reacquires it.
-    continuing_children: Mutex<HashSet<ClientUuid>>,
+    continuing_limits: KeyedLock<(RunId, i64)>,
     // Holds a lead hold's release before it resumes the paused run it opened.
     #[cfg(test)]
     resume_pause: sidekicks_std::pause_point::PausePoint,
@@ -334,7 +334,7 @@ impl RunQueue {
                 sends,
                 session_lock,
                 this: this.clone(),
-                continuing_children: Mutex::default(),
+                continuing_limits: KeyedLock::new(),
                 #[cfg(test)]
                 resume_pause: sidekicks_std::pause_point::PausePoint::default(),
                 continues: TaskTracker::new(),
@@ -445,11 +445,7 @@ impl RunQueue {
             .refuse_lost_folder(session_id, request.workspace_id)
             .await?;
         let (provider, provider_account_id, driver) =
-            self.admission.admit_session_account(session_id).await?;
-        // The skill read asks the provider, so a process its crash loop stopped runs first.
-        self.provider_sessions
-            .restart_after_crash_loop(session_id, &provider, driver.as_ref())
-            .await?;
+            self.admission.admit_new_work(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
         let skills = self
             .admission
@@ -535,7 +531,7 @@ impl RunQueue {
             return Ok(created_response_of(saved));
         }
         self.refuse_unchangeable(session_id).await?;
-        let (_, provider_account_id, _) = self.admission.admit_session_account(session_id).await?;
+        let (_, provider_account_id, _) = self.admission.admit_new_work(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
         let hold = self.session_lock.hold_checked(session_id).await?;
         if let Some(saved) = self.read_saved(session_id, &key).await? {
@@ -569,7 +565,7 @@ impl RunQueue {
             return saved_plan_message(saved, &plan_message);
         }
         self.refuse_unchangeable(session_id).await?;
-        let (_, provider_account_id, _) = self.admission.admit_session_account(session_id).await?;
+        let (_, provider_account_id, _) = self.admission.admit_new_work(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
         // A hand-off timeout can cancel a wait for the lock. Once writing starts, the queue
         // must still start the run even if the caller leaves during the commit.
@@ -597,7 +593,10 @@ impl RunQueue {
                 provider_account_id,
                 run_config,
             };
-            let written = queue.sends.send(&hold, item, None).await?;
+            let written = queue
+                .sends
+                .send(&hold, item, Some(SendTarget::Plan(canceled)))
+                .await?;
             saved_plan_message(written.item, &plan_message)
         });
         match sending.await {
