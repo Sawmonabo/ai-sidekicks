@@ -94,6 +94,7 @@ impl PermissionCheck {
         }
         self.ask_by_daemon_card(DaemonCardAsk {
             standing: Some(standing.clone()),
+            step_cancel: None,
             session_id: invocation.session_id,
             holder: ApprovalHolder::Run {
                 run_id: invocation.run_id,

@@ -22,6 +22,8 @@ use crate::secrets::redaction::RunRedaction;
 /// What the client needs to reach exactly the server this workflow was granted.
 #[derive(Clone, Copy)]
 pub struct StepToolTarget<'step> {
+    /// The agent that requested this tool, only for a call on an attached node.
+    pub caller: Option<&'step super::attached::AttachedCall>,
     /// The exact server selected by the workflow author.
     pub binding: &'step McpServerBindingRef,
     /// The run's level determines which sandbox the server needs.

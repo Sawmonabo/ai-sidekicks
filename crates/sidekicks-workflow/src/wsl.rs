@@ -397,6 +397,7 @@ impl StepLaunch {
             }),
         };
         Ok(Self {
+            caller: None,
             session_id: launch.session_id,
             step: launch.step,
             requested_by: launch.requested_by,

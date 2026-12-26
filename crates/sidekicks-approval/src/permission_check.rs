@@ -70,7 +70,9 @@ use crate::ask_description::{
     ProviderAskDescription, bounded_wire_text, describe_provider_ask, may_allow_stand_over,
     read_command_line, rule_action,
 };
-use crate::callback_tool_approvals::{CANCELED_REFUSAL, decided_outcome, deny_by_policy};
+use crate::callback_tool_approvals::{
+    CANCELED_REFUSAL, CANCELED_STEP_REFUSAL, decided_outcome, deny_by_policy,
+};
 use crate::permission_asks::REMOVED_SERVER_REFUSAL;
 use crate::provider_ask_answers::{ProviderAskAnswer, answer_provider_ask};
 use crate::request_create::{
@@ -203,6 +205,7 @@ pub struct PermissionCheck {
 // One ask the daemon raises its own card for, on the session and run the card names.
 struct DaemonCardAsk {
     standing: Option<CallbackToolStanding>,
+    step_cancel: Option<CancellationToken>,
     session_id: SessionId,
     holder: ApprovalHolder,
     category: ApprovalCategory,
@@ -397,6 +400,7 @@ impl PermissionCheck {
         let tool_name = invocation.tool_name.as_str();
         self.ask_by_daemon_card(DaemonCardAsk {
             standing: Some(standing.clone()),
+            step_cancel: None,
             session_id,
             holder: ApprovalHolder::Run {
                 run_id: invocation.run_id,
@@ -507,6 +511,7 @@ impl PermissionCheck {
             StepGate::Card => {
                 self.ask_by_daemon_card(DaemonCardAsk {
                     standing: None,
+                    step_cancel: Some(check.cancel),
                     session_id: check.session_id,
                     holder: ApprovalHolder::Wait {
                         workflow_run_id: check.step.workflow_run_id,
@@ -602,6 +607,15 @@ impl PermissionCheck {
                 .await?
             }
         };
+        if ask
+            .step_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Ok(ToolCallVerdict::Settled(deny_by_policy(
+                CANCELED_STEP_REFUSAL,
+            )));
+        }
         let card = self
             .deps
             .approvals

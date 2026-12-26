@@ -11,12 +11,13 @@ use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
 
 use super::run::execute;
 use super::{StepDispatch, error_members, prepare_program_admission};
 use crate::engine::ports::attached::{
-    AgentStepScope, AgentStepTools, AttachedTool, AttachedToolResult,
+    AgentStepScope, AgentStepTools, AttachedCall, AttachedTool, AttachedToolResult,
 };
 use crate::engine::ports::{AdmissionOutcome, AgentStepRun, PortError, StepAdmissionTicket};
 use crate::engine::tick::live_runs::{LiveRun, LiveStep};
@@ -139,8 +140,9 @@ impl AgentStepTools for AttachedNodes {
         target: WorkflowNodeId,
         input: Map<String, Value>,
         cancel: CancellationToken,
+        before: AppendCancellation,
     ) -> BoxFuture<'_, Result<AttachedToolResult, PortError>> {
-        Box::pin(self.execute_target(level, target, input, cancel))
+        Box::pin(self.execute_target(level, target, input, cancel, before))
     }
 }
 
@@ -151,6 +153,7 @@ impl AttachedNodes {
         target: WorkflowNodeId,
         input: Map<String, Value>,
         cancel: CancellationToken,
+        before: AppendCancellation,
     ) -> Result<AttachedToolResult, PortError> {
         if !self.scope.tools[&self.step.node_id].contains(&target) {
             return Err("This tool is not attached to the calling sidekick.".into());
@@ -213,7 +216,9 @@ impl AttachedNodes {
             .launch(&self.scope, &snapshot, &ready, kind, cancel.clone())
             .await
             .map_err(failed_call)?;
-        context.is_tool_call = true;
+        let call = Arc::new(AttachedCall::new(before));
+        call.check()?;
+        context.tool_call = Some(Arc::clone(&call));
         if cancel.is_cancelled() {
             return Err("The tool call was canceled.".into());
         }
@@ -247,10 +252,11 @@ impl AttachedNodes {
             let ticket: Arc<dyn StepAdmissionTicket> =
                 Arc::from(self.dispatch.ports.admission.enqueue(work));
             let mut admitted = ticket.admitted();
+            let waiting = admitted.wait_for(Option::is_some);
             let outcome = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err("The tool call was canceled.".into()),
-                outcome = admitted.wait_for(Option::is_some) => *outcome?,
+                outcome = AttachedCall::prepare(Some(&call), waiting) => *outcome??,
             };
             if cancel.is_cancelled() {
                 return Err("The tool call was canceled.".into());
@@ -259,12 +265,14 @@ impl AttachedNodes {
                 return Err("The tool left the memory queue.".into());
             }
             context.admission = Some(ticket);
+            call.check()?;
         }
-        match self
+        let answer = self
             .dispatch
             .run_executor(node, kind, &context, ready.inputs)
-            .await
-        {
+            .await;
+        call.check()?;
+        match answer {
             Some(StepSettlement::Completed { outputs, .. }) => {
                 let mut items: Vec<_> = outputs.into_iter().flatten().collect();
                 // A main path can continue with a failed item's input. That input is never a
@@ -364,7 +372,13 @@ mod tests {
         let level = PermissionLevel::Ask;
         assert!(
             tools
-                .call(level, nested.id.clone(), task(), CancellationToken::new())
+                .call(
+                    level,
+                    nested.id.clone(),
+                    task(),
+                    CancellationToken::new(),
+                    CancellationToken::new().into()
+                )
                 .await
                 .is_err()
         );
@@ -372,7 +386,13 @@ mod tests {
             request,
             tools: Some(peers_tools),
         } = tools
-            .call(level, peer.id.clone(), task(), CancellationToken::new())
+            .call(
+                level,
+                peer.id.clone(),
+                task(),
+                CancellationToken::new(),
+                CancellationToken::new().into(),
+            )
             .await
             .expect("an attached peer")
         else {
@@ -384,12 +404,24 @@ mod tests {
         );
         assert!(
             peers_tools
-                .call(level, lead.id, task(), CancellationToken::new())
+                .call(
+                    level,
+                    lead.id,
+                    task(),
+                    CancellationToken::new(),
+                    CancellationToken::new().into()
+                )
                 .await
                 .is_err()
         );
         let AttachedToolResult::Peer { request, .. } = peers_tools
-            .call(level, nested.id.clone(), task(), CancellationToken::new())
+            .call(
+                level,
+                nested.id.clone(),
+                task(),
+                CancellationToken::new(),
+                CancellationToken::new().into(),
+            )
             .await
             .expect("the peer can delegate")
         else {

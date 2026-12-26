@@ -367,6 +367,8 @@ impl ApprovedProgram {
 
 /// One process a step launches.
 pub struct StepLaunch {
+    /// Original caller of an attached tool, through process admission.
+    pub caller: Option<Arc<attached::AttachedCall>>,
     /// The session holding the approval card.
     pub session_id: SessionId,
     /// The step whose action is checked before each launch.

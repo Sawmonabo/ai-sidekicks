@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::records::{StepRecords, StepRunVariable};
 use super::{StepFailure, coded_step_error, uncoded_step_error};
+use crate::engine::ports::attached::AttachedCall;
 use crate::engine::ports::{
     ApprovedProgram, PortError, StepAdmissionTicket, StepCommand, StepDeclined, StepLaunch,
     StepPayloadArtifacts, StepProcessEnd, StepProcessLauncher, WorkflowNodeKey,
@@ -245,7 +246,7 @@ pub(super) fn process_failure(error: PortError) -> StepFailure {
 #[expect(dead_code, reason = "the kinds' executors, which read it")]
 pub(crate) struct StepContext {
     /// A tool call shares its caller's execution index and needs independent command receipts.
-    pub(crate) is_tool_call: bool,
+    pub(crate) tool_call: Option<Arc<AttachedCall>>,
     file_writes: crate::engine::files::WorkflowFileWrites,
     written_paths: Mutex<Vec<PathBuf>>,
     /// The daemon stopped before a call ended. Keep the running row for recovery.
@@ -450,7 +451,7 @@ impl StepContext {
             file_writes,
             is_stopping: AtomicBool::new(false),
             written_paths: Mutex::default(),
-            is_tool_call: false,
+            tool_call: None,
             session_id,
             step,
             node_key,
@@ -614,20 +615,26 @@ impl StepContext {
 
     /// Asks at the run's current level and retains a person's decline as a distinct outcome.
     pub(crate) async fn approve(&self, action: StepAction) -> Result<(), StepFailure> {
-        let verdict = self
-            .step_actions
-            .check_step_action(StepActionCheck {
-                session_id: self.session_id,
-                step: self.step.clone(),
-                requested_by: self.node_name.clone(),
-                action,
-                level: self.permission_level,
-                provider: self.provider.clone(),
-                admission: self.admission.clone(),
-                cancel: self.cancel.clone(),
-            })
-            .await
-            .map_err(process_failure)?;
+        let cancel = if self.tool_call.is_some() {
+            self.cancel.child_token()
+        } else {
+            self.cancel.clone()
+        };
+        let answer = self.step_actions.check_step_action(StepActionCheck {
+            session_id: self.session_id,
+            step: self.step.clone(),
+            requested_by: self.node_name.clone(),
+            action,
+            level: self.permission_level,
+            provider: self.provider.clone(),
+            admission: self.admission.clone(),
+            cancel: cancel.clone(),
+        });
+        let verdict = match &self.tool_call {
+            Some(caller) => caller.approve(answer, cancel).await,
+            None => answer.await,
+        }
+        .map_err(process_failure)?;
         match verdict {
             StepActionVerdict::Allowed => Ok(()),
             StepActionVerdict::Declined { words, at } => Err(StepFailure::Declined { words, at }),
@@ -670,6 +677,7 @@ impl StepContext {
         let process = self
             .processes
             .launch(StepLaunch {
+                caller: self.tool_call.clone(),
                 session_id: self.session_id,
                 step: self.step.clone(),
                 requested_by: self.node_name.clone(),

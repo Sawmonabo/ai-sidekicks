@@ -190,6 +190,9 @@ pub(super) async fn run(
         cancel,
         delivery: Delivery::Local(Arc::clone(&context.redaction)),
     };
+    if let Some(caller) = &context.tool_call {
+        caller.admit().map_err(failed)?;
+    }
     let result = on_thread(step).await?;
     for line in result.log.lines {
         context.write_log(&line);
@@ -243,6 +246,9 @@ async fn run_in(
         .await
         .map_err(failed)?
         .map_err(failed)?;
+    if let Some(caller) = &context.tool_call {
+        caller.admit().map_err(failed)?;
+    }
     stream
         .reply(&(source, budget, timeout, input.len()))
         .await

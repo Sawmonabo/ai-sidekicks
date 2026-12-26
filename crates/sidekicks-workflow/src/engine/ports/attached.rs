@@ -1,16 +1,97 @@
 //! What one agent step may call through its tool edges.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
 
 use super::{AgentStepRequest, PortError};
+use crate::agent_tools::expired;
+use crate::runs::step_action::StepActionVerdict;
 use crate::secrets::redaction::RunRedaction;
+
+/// One admission shared by the parts of a single attached Code or MCP action.
+/// The first effect resolves it. Step failures can be converted to output items,
+/// so the caller also needs the original refusal outside the step result.
+pub struct AttachedCall {
+    before: AppendCancellation,
+    admitted: OnceLock<bool>,
+}
+
+impl AttachedCall {
+    /// Retain the original workflow callback for this one step.
+    pub(crate) fn new(before: AppendCancellation) -> Self {
+        Self {
+            before,
+            admitted: OnceLock::new(),
+        }
+    }
+
+    /// Refuse preparation if the caller lost authority before this action started.
+    pub fn check(&self) -> Result<(), DomainError> {
+        if self.admitted.get().is_none() && self.before.is_canceled() {
+            self.admitted.get_or_init(|| false);
+        }
+        if self.admitted.get() == Some(&false) {
+            return Err(expired());
+        }
+        Ok(())
+    }
+
+    /// Refuse an expired caller at first dispatch. Once accepted, the workflow owns the action.
+    pub fn admit(&self) -> Result<(), DomainError> {
+        self.admitted.get_or_init(|| !self.before.is_canceled());
+        self.check()
+    }
+
+    /// Stop an outstanding read or gate wait on withdrawal. Never wrap dispatch.
+    pub async fn prepare<F: Future>(
+        caller: Option<&Self>,
+        work: F,
+    ) -> Result<F::Output, DomainError> {
+        let Some(caller) = caller else {
+            return Ok(work.await);
+        };
+        caller.before.prepare(work).await.ok_or_else(|| {
+            caller.admitted.get_or_init(|| false);
+            expired()
+        })
+    }
+
+    /// Withdraw a pending step card through its original owner and drain the answer.
+    pub(crate) async fn approve(
+        &self,
+        mut answer: BoxFuture<'_, Result<StepActionVerdict, PortError>>,
+        cancel: CancellationToken,
+    ) -> Result<StepActionVerdict, PortError> {
+        let mut started = false;
+        let waiting = async {
+            started = true;
+            answer.as_mut().await
+        };
+        match Self::prepare(Some(self), waiting).await {
+            Ok(result) => result,
+            Err(refusal) => {
+                if started {
+                    cancel.cancel();
+                    if let Err(error) = answer.await {
+                        tracing::warn!(
+                            error = &*error as &(dyn std::error::Error + 'static),
+                            "withdrawing the workflow tool's approval failed"
+                        );
+                    }
+                }
+                Err(refusal.into())
+            }
+        }
+    }
+}
 
 /// A capability wired to a single workflow agent.
 pub enum AttachedTool {
@@ -57,6 +138,7 @@ pub trait AgentStepTools: Send + Sync {
         target: WorkflowNodeId,
         input: Map<String, Value>,
         cancel: CancellationToken,
+        before: AppendCancellation,
     ) -> BoxFuture<'_, Result<AttachedToolResult, PortError>>;
 }
 

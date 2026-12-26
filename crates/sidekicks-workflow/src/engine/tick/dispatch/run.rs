@@ -54,7 +54,7 @@ impl StepDispatch {
                     let records = context.take_records();
                     let progressed=records.has_progressed;
                     recorded.extend(records);
-                    if progressed && is_reporting && !context.is_tool_call {
+                    if progressed && is_reporting && context.tool_call.is_none() {
                         is_reporting = self
                             .report(&context.step, &context.cancel, StepReportKind::Progressed)
                             .await;

@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use sidekicks_agent::definition::run_start_resolution::helper_description;
 use sidekicks_agent::tools::bridge::{ATTACHED_TOOL, WorkflowToolArguments};
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::WorkflowAgentOpening;
@@ -15,17 +16,22 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
-use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::callback_tool::{
+    CallbackToolInvocation, CallbackToolResult, CallbackWrite,
+};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_workflow::engine::ports::attached::{
     AgentStepScope, AgentStepTools, AttachedTool, AttachedToolResult,
 };
 use sidekicks_workflow::engine::ports::{
-    AgentStepOutcome, AgentStepRefusal, AgentStepRequest, AgentStepRunner, PortError,
+    AgentStepOutcome, AgentStepRefusal, AgentStepRequest, PortError,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{QueueAdmission, WorkflowTurn};
+use crate::error::QueueError;
 use crate::service::RunQueue;
 
 const NODE: &str = "node/";
@@ -117,8 +123,7 @@ impl QueueAdmission {
 }
 
 impl RunQueue {
-    /// Runs an approved tool call in its caller's scope. Dropping the callback cancels the
-    /// work, but leaves the task alive to stop a running child and close its provider leg.
+    /// Losing the caller prevents a new effect. Only the workflow cancels admitted work.
     pub async fn call_workflow_tool(
         self: &Arc<Self>,
         invocation: CallbackToolInvocation,
@@ -132,18 +137,50 @@ impl RunQueue {
                 };
             }
         };
+        let (Some(level), Some(standing)) = (invocation.acting_level(), invocation.standing) else {
+            return CallbackToolResult::expired();
+        };
         let redaction = Arc::clone(&turn.scope.redaction);
-        let cancel = turn.signals.canceled.child_token();
-        let _guard = cancel.clone().drop_guard();
+        let abandoned = CancellationToken::new();
+        let _guard = abandoned.clone().drop_guard();
+        let original = Arc::downgrade(&turn);
+        let standing = standing
+            .until(abandoned.clone().cancelled_owned())
+            .until(turn.signals.canceled.clone().cancelled_owned())
+            .requiring(move || {
+                !abandoned.is_cancelled()
+                    && original.upgrade().is_some_and(|turn| {
+                        turn.admission
+                            .workflow_caller(turn.session_id, turn.run_id)
+                            .is_ok_and(|current| Arc::ptr_eq(&current, &turn))
+                    })
+            });
         let queue = Arc::clone(self);
         let task = admission.tasks.spawn(async move {
-            let mut invocation = invocation;
-            let arguments =
-                serde_json::from_value(Value::Object(std::mem::take(&mut invocation.arguments)))?;
-            queue.run_tool(&turn, arguments, &invocation, cancel).await
+            let arguments = serde_json::from_value(Value::Object(invocation.arguments))?;
+            CallbackWrite::Action
+                .submit(Some(&standing), |guard| {
+                    queue.run_tool(
+                        &turn,
+                        arguments,
+                        level,
+                        guard.expect("a hosted workflow call"),
+                    )
+                })
+                .await
         });
         match task.await {
             Ok(Ok(reply)) => reply,
+            Ok(Err(error))
+                if error
+                    .downcast_ref::<QueueError>()
+                    .is_some_and(QueueError::is_canceled)
+                    || error
+                        .downcast_ref::<DomainError>()
+                        .is_some_and(|error| error.code == RefusalCode::AuthCallerRefused) =>
+            {
+                CallbackToolResult::expired()
+            }
             Ok(Err(error)) => {
                 let words = match error.downcast::<AgentStepRefusal>() {
                     Ok(refused) => failure_message(refused.0),
@@ -163,12 +200,11 @@ impl RunQueue {
         &self,
         turn: &WorkflowTurn,
         arguments: WorkflowToolArguments,
-        invocation: &CallbackToolInvocation,
-        cancel: CancellationToken,
+        level: PermissionLevel,
+        guard: AppendCancellation,
     ) -> Result<CallbackToolResult, PortError> {
-        let Some(level) = invocation.acting_level() else {
-            return Ok(CallbackToolResult::expired());
-        };
+        QueueError::check_admission(Some(&guard))?;
+        let cancel = turn.signals.canceled.child_token();
         let WorkflowToolArguments { target, input } = arguments;
         let wait_for_tool = || {
             let place = turn.admission.lock().places.get(&turn.run_id).cloned();
@@ -185,7 +221,10 @@ impl RunQueue {
                 .needs_admission(&node_id)
                 .then(wait_for_tool)
                 .flatten();
-            match edges.call(level, node_id, input, cancel.clone()).await? {
+            match edges
+                .call(level, node_id, input, cancel.clone(), guard.clone())
+                .await?
+            {
                 AttachedToolResult::Output(output) => return Ok(turn.completed(output)),
                 AttachedToolResult::Mcp(reply) => {
                     // The workflow scrubbed the JSON and the decoded media before encoding.
@@ -202,11 +241,8 @@ impl RunQueue {
         if cancel.is_cancelled() {
             return Err("The tool call was canceled.".into());
         }
-        if invocation.acting_level().is_none() {
-            return Ok(CallbackToolResult::expired());
-        }
         let peer = self
-            .run(
+            .run_workflow_agent(
                 request,
                 AgentStepScope {
                     processes: Arc::clone(&turn.scope.processes),
@@ -214,6 +250,7 @@ impl RunQueue {
                     caller: Some(turn.run_id),
                     tools,
                 },
+                Some(guard),
             )
             .await?;
         let outcome = tokio::select! {

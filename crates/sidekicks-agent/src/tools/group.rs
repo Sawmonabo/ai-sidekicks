@@ -32,7 +32,6 @@ const CANCELABLE_SESSION_TOOLS: &[&str] = &[
     super::shell::RUN,
     super::shell::WAIT,
     super::tasks::OUTPUT,
-    super::bridge::ATTACHED_TOOL.description.name,
 ];
 
 /// One of the daemon's own agent tools: what the model reads about it, how it is gated, and its
@@ -117,7 +116,9 @@ impl AgentTool {
     /// Withdrawal belongs to just one owner after approval.
     pub(super) fn execution(&self) -> CallbackExecution {
         let name = self.description.name;
-        if name != AGENT_LIST && BRIDGE_TOOLS.contains(&name) {
+        if name == super::bridge::ATTACHED_TOOL.description.name
+            || (name != AGENT_LIST && BRIDGE_TOOLS.contains(&name))
+        {
             CallbackExecution::Settle
         } else if CANCELABLE_SESSION_TOOLS.contains(&name) {
             CallbackExecution::Cancelable

@@ -67,7 +67,7 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
             .map_err(|_| failed("Choose a tool from an MCP server."))?;
     let arguments = match params.get("arguments") {
         Some(Value::Object(arguments)) => Some(arguments.clone()),
-        None if context.is_tool_call => Some(
+        None if context.tool_call.is_some() => Some(
             serde_json::from_value(input)
                 .map_err(|_| failed("Tool arguments must be an object."))?,
         ),
@@ -84,7 +84,7 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
         server: binding.binding.server_name().clone(),
         tool: McpToolName::new(binding.tool_name.as_str().to_owned()).map_err(failed)?,
         arguments,
-        command_id: if context.is_tool_call {
+        command_id: if context.tool_call.is_some() {
             ToolCommandId::Independent(mint_uuid_v7().to_string())
         } else {
             ToolCommandId::Item {
@@ -96,6 +96,7 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
         cancel: cancel.clone(),
     };
     let target = StepToolTarget {
+        caller: context.tool_call.as_deref(),
         binding: &binding.binding,
         permission_level: context.permission_level,
         project: context.project,
@@ -104,7 +105,7 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
         environment_rows: &context.environment_rows,
         redaction: &context.redaction,
     };
-    if !context.is_tool_call
+    if context.tool_call.is_none()
         && context.is_continuing
         && let Some(end) = timed(
             context.tool_calls.reattach(&call, target),
@@ -184,12 +185,12 @@ async fn output(context: &StepContext, end: StepToolCallEnd) -> Items {
     let is_error = result.get("isError") == Some(&Value::Bool(true));
     let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) else {
         // The native result reader also accepts structured answers with no content list.
-        if context.is_tool_call {
+        if context.tool_call.is_some() {
             return Ok(vec![data_item(Value::Object(result))]);
         }
         return Err(failed("The tool returned no content list."));
     };
-    if !context.is_tool_call && is_error {
+    if context.tool_call.is_none() && is_error {
         let reason = content
             .iter()
             .filter_map(|block| block.get("text")?.as_str())
@@ -203,7 +204,7 @@ async fn output(context: &StepContext, end: StepToolCallEnd) -> Items {
     let mut item = data_item(Value::Null);
     let attachments = content
         .iter_mut()
-        .filter_map(|block| attachment(block, context.is_tool_call));
+        .filter_map(|block| attachment(block, context.tool_call.is_some()));
     for (index, (fields, key)) in attachments.enumerate() {
         let Some(Value::String(data)) = fields.remove(key) else {
             return Err(failed("The tool omitted attachment data."));
@@ -228,7 +229,7 @@ async fn output(context: &StepContext, end: StepToolCallEnd) -> Items {
         attach(&mut item, field, file);
     }
     // A caller needs the native metadata and error blocks. Main steps pass only the data on.
-    if !context.is_tool_call {
+    if context.tool_call.is_none() {
         result.retain(|key, _| matches!(key.as_str(), "content" | "structuredContent"));
     }
     item.json.0 = Value::Object(result);

@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::CodePackages;
 use super::locks::{LockedPackages, write_manifest};
+use crate::engine::ports::attached::AttachedCall;
 use crate::engine::ports::{PortError, ScriptRuntime};
 use crate::kinds::code::Program;
 use crate::kinds::{StepFailure, coded_step_error};
@@ -137,9 +138,11 @@ impl CodePackages {
         packages: &LockedPackages,
         cache_limit: Option<SafeInt<1>>,
         cancel: &CancellationToken,
+        caller: Option<&AttachedCall>,
     ) -> Result<(), PortError> {
+        let folder_lock = self.folders.acquire(installation.definition);
         let _folder = tokio::select! {
-            guard = self.folders.acquire(installation.definition) => guard,
+            guard = AttachedCall::prepare(caller, folder_lock) => guard?,
             () = cancel.cancelled() => return Err("package setup was canceled".into()),
         };
         let folder = installation.folder.as_path();
@@ -154,10 +157,15 @@ impl CodePackages {
         {
             return Ok(());
         }
+        let cache_lock = self.cache_lock(program.runtime).lock();
         let _guard = tokio::select! {
-            guard = self.cache_lock(program.runtime).lock() => guard,
+            guard = AttachedCall::prepare(caller, cache_lock) => guard?,
             () = cancel.cancelled() => return Err("package setup was canceled".into()),
         };
+        // A cache hit leaves admission to the actual process launch.
+        if let Some(caller) = caller {
+            caller.admit()?;
+        }
         tokio::fs::remove_dir_all(folder).await.none_if_missing()?;
         let install = async {
             tokio::fs::create_dir_all(folder).await?;

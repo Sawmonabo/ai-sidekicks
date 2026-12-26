@@ -424,7 +424,11 @@ impl StepLauncher {
                 if let Some(overlay) = overlay {
                     overlay(command, intent.nonce());
                 }
-                check_start(command, limits).map_err(io::Error::other)
+                check_start(command, limits).map_err(io::Error::other)?;
+                if let Some(caller) = launch.caller {
+                    caller.admit().map_err(io::Error::other)?;
+                }
+                Ok(())
             },
         )
         .await;

@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Code, Program, StepContext, StepFailure, checked_output, failed};
 use crate::definitions::versions::history::WorkflowVersions;
+use crate::engine::ports::attached::AttachedCall;
 use crate::engine::ports::{PortError, ScriptRuntime};
 use crate::packages::{CodePackages, locks::LockedPackages};
 use crate::wsl::{self, Request};
@@ -49,6 +50,9 @@ impl Code {
                     .await);
             }
         };
+        if let Some(caller) = &context.tool_call {
+            caller.check().map_err(failed)?;
+        }
         // A project run can need its first private folder for this step. Finish
         // creating it before the cancellable approval and installation exchange.
         if let Err(error) = wsl::ensure_run_folder(
@@ -63,11 +67,17 @@ impl Code {
         {
             return Err(self.packages.install_failure(error).await);
         }
+        if let Some(caller) = &context.tool_call {
+            caller.check().map_err(failed)?;
+        }
         let cache_limit = self.packages.tools.cache_limit();
         let (command, temporary) = if let Some(mut stream) =
             wsl::open(context, Request::Install).await.map_err(failed)?
         {
             let prepare = async {
+                if let Some(caller) = &context.tool_call {
+                    caller.check().map_err(failed)?;
+                }
                 stream
                     .reply(&(
                         definition,
@@ -84,7 +94,16 @@ impl Code {
                 let command = context
                     .approve_program(argv.into_iter().map(OsString::from).collect(), folder)
                     .await?;
-                let _hold = self.packages.folders.acquire(definition).await;
+                let _hold = AttachedCall::prepare(
+                    context.tool_call.as_deref(),
+                    self.packages.folders.acquire(definition),
+                )
+                .await
+                .map_err(failed)?;
+                // Releasing the guest installer starts the approved Code action.
+                if let Some(caller) = &context.tool_call {
+                    caller.admit().map_err(failed)?;
+                }
                 stream.reply(&()).await.map_err(failed)?;
                 receive::<()>(&mut stream).await?;
                 Ok::<_, StepFailure>(command)
@@ -117,6 +136,7 @@ impl Code {
                     packages,
                     cache_limit,
                     &context.cancel,
+                    context.tool_call.as_deref(),
                 )
                 .await
             {
@@ -232,7 +252,7 @@ pub(crate) async fn serve(service: &CodePackages, mut stream: WslStream) -> io::
     let cancel = CancellationToken::new();
     let _stop = cancel.clone().drop_guard();
     let result = {
-        let install = service.install(&installation, program, &packages, limit, &cancel);
+        let install = service.install(&installation, program, &packages, limit, &cancel, None);
         tokio::pin!(install);
         tokio::select! {
             result=&mut install=>result,

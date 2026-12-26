@@ -50,6 +50,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::settle_all;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::session_place::read_session_place;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_workflow::engine::ports::attached::AgentStepScope;
 use sidekicks_workflow::engine::ports::{
     AdmissionOutcome, AgentStepOutcome, AgentStepRefusal, AgentStepRequest, AgentStepRun,
@@ -63,7 +64,7 @@ use super::QueueAdmission;
 use super::gate::provider_work;
 use crate::error::QueueError;
 use crate::memory_gate::MemoryAdmissionState;
-use crate::recorder::{RecordedSend, SendRoute};
+use crate::recorder::{RecordSendError, RecordedSend, SendRoute};
 use crate::service::RunQueue;
 
 mod start;
@@ -117,15 +118,16 @@ struct AgentRun {
     admitted: Mutex<watch::Receiver<Option<AdmissionOutcome>>>,
 }
 
-impl AgentStepRunner for RunQueue {
-    fn run(
+impl RunQueue {
+    async fn run_workflow_agent(
         &self,
         request: AgentStepRequest,
         scope: AgentStepScope,
-    ) -> BoxFuture<'_, Result<Box<dyn AgentStepRun>, PortError>> {
-        Box::pin(async move {
+        cancel: Option<AppendCancellation>,
+    ) -> Result<Box<dyn AgentStepRun>, PortError> {
+        let admission = self.admission();
+        let prepare = async {
             let params: AgentParams = serde_json::from_value(Value::Object(request.params))?;
-            let admission = self.admission();
             let deps = &admission.deps;
             let session_id = request.session_id;
             let mut agent = resolve_agent(
@@ -241,22 +243,19 @@ impl AgentStepRunner for RunQueue {
                 replaces_queue_item_id: None,
                 now: WireInstant::now(),
             };
-            let message = deps
-                .recorder
-                .record_send(RecordedSend {
-                    cancel_before_queue: None,
-                    first_send: None,
-                    release: None,
-                    verdict: None,
-                    mentions: Vec::new(),
-                    spend_limit: None,
-                    item,
-                    route: SendRoute::NewRun { queued },
-                    retries: None,
-                    attachments: Vec::new(),
-                })
-                .await?;
-            let turn = WorkflowTurn {
+            let send = RecordedSend {
+                cancel_before_queue: cancel.clone(),
+                first_send: None,
+                release: None,
+                verdict: None,
+                mentions: Vec::new(),
+                spend_limit: None,
+                item,
+                route: SendRoute::NewRun { queued },
+                retries: None,
+                attachments: Vec::new(),
+            };
+            let attach = move |admission, message| WorkflowTurn {
                 admission,
                 driver,
                 session_id,
@@ -271,8 +270,38 @@ impl AgentStepRunner for RunQueue {
                 signals: WorkflowSignals::default(),
                 prepared: OnceCell::new_with(Some(Arc::new(prepared))),
             };
-            turn.attach(RunState::Queued).await
-        })
+            Ok::<_, PortError>((send, attach))
+        };
+        let (send, attach) = match &cancel {
+            Some(guard) => guard.prepare(prepare).await.ok_or(QueueError::Canceled)??,
+            None => prepare.await?,
+        };
+        // A queued opening belongs to the workflow, even if the caller has since left.
+        let message =
+            admission
+                .deps
+                .recorder
+                .record_send(send)
+                .await
+                .map_err(|error| match error {
+                    RecordSendError::Record(error) if cancel.is_some() => {
+                        PortError::from(QueueError::Record(error))
+                    }
+                    error @ (RecordSendError::Record(_) | RecordSendError::Refused(_)) => {
+                        error.into()
+                    }
+                })?;
+        attach(admission, message).attach(RunState::Queued).await
+    }
+}
+
+impl AgentStepRunner for RunQueue {
+    fn run(
+        &self,
+        request: AgentStepRequest,
+        scope: AgentStepScope,
+    ) -> BoxFuture<'_, Result<Box<dyn AgentStepRun>, PortError>> {
+        Box::pin(self.run_workflow_agent(request, scope, None))
     }
 
     fn reattach<'call>(

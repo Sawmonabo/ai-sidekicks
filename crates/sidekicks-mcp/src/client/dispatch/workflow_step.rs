@@ -20,6 +20,7 @@ use sidekicks_provider::spawn_environment::{
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workflow::engine::ports::PortError;
+use sidekicks_workflow::engine::ports::attached::AttachedCall;
 use sidekicks_workflow::engine::ports::tool_call::{
     StepToolCall, StepToolCallEnd, StepToolCaller, StepToolPreparation, StepToolTarget,
     ToolCommandId,
@@ -293,6 +294,9 @@ impl WorkflowTools {
         }
         let grant = Arc::new(WorkflowGrant::new(&services.inventory, approval));
         scope.workflow = Some(Arc::clone(&grant));
+        if let Some(caller) = target.caller {
+            caller.check()?;
+        }
         let connection =
             McpServerConnection::reach(scope, reach, &services.spawner, Some(&services.sign_ins))
                 .await?;
@@ -338,6 +342,7 @@ impl WorkflowTools {
         &self,
         standing: &McpStandingConnection,
         call: &StepToolCall,
+        caller: Option<&AttachedCall>,
         work: impl Future<Output = Result<T, PortError>>,
     ) -> Result<ControlFlow<StepToolCallEnd, T>, PortError> {
         tokio::select! {
@@ -345,7 +350,7 @@ impl WorkflowTools {
             () = self.caller.client.stopping.cancelled() => Ok(Break(StepToolCallEnd::Stopping)),
             () = standing.closed() => Ok(Break(StepToolCallEnd::Unknown)),
             () = call.cancel.cancelled() => Ok(Break(StepToolCallEnd::Canceled)),
-            answer = work => answer.map(Continue),
+            answer = AttachedCall::prepare(caller, work) => answer?.map(Continue),
         }
     }
 }
@@ -362,7 +367,7 @@ impl StepToolCaller for WorkflowTools {
             let _tracked = standing.track();
             let inventory = &self.services.inventory;
             let selection = self
-                .before_dispatch(&standing, call, async {
+                .before_dispatch(&standing, call, target.caller, async {
                     let mut approval = inventory.workflow_tool_approval(target, &call.tool).await?;
                     let connection = self.open(key, &standing, target, &mut approval).await?;
                     let (metadata, revision) = connection.tool(call.tool.as_str()).await?;
@@ -391,12 +396,18 @@ impl StepToolCaller for WorkflowTools {
             let dispatch = async move {
                 let _tracked = standing.track();
                 let check = inventory.hold_workflow_tool(target, &mut approval);
-                let hold = match self.before_dispatch(&standing, call, check).await? {
+                let hold = match self
+                    .before_dispatch(&standing, call, target.caller, check)
+                    .await?
+                {
                     Break(end) => return Ok(Some(end)),
                     Continue(Some(hold)) if tool.is_current(&standing) => hold,
                     // Only this path can ask the step to prepare again. No receipt exists yet.
                     Continue(_) => return Ok(None),
                 };
+                if let Some(caller) = target.caller {
+                    caller.admit()?;
+                }
                 let contact = watch::Sender::new(McpTaskContact::Reached);
                 let answer = self
                     .caller
@@ -455,7 +466,10 @@ impl StepToolCaller for WorkflowTools {
                     let mut approval = inventory.workflow_tool_approval(target, &call.tool).await?;
                     self.open(key, &feed, target, &mut approval).await
                 };
-                match self.before_dispatch(&feed, call, open).await? {
+                match self
+                    .before_dispatch(&feed, call, target.caller, open)
+                    .await?
+                {
                     Break(end) => return Ok(Some(end)),
                     // Never send the saved task id to a different address.
                     Continue(_) if feed.live(&task.endpoint).is_ok() => standing = feed,
