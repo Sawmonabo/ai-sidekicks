@@ -10,13 +10,13 @@ use std::io::Write;
 use anyhow::Context as _;
 use sidekicks_client::daemon_ending::DaemonEndingVerb;
 use sidekicks_contracts::daemon::lifecycle::WSL_UNINSTALL_MODE;
-use sidekicks_platforms::service::ScheduledService;
-use sidekicks_platforms::{ServiceOwner, SystemServiceOwner};
+use sidekicks_platforms::service::{ScheduledRegistration, ServiceSchedule};
+use sidekicks_platforms::{ServiceOwner, SystemServiceOwner, wsl};
 
 use crate::command_context::CommandContext;
 use crate::commands::daemon::ending::end_running_daemon;
 use crate::commands::daemon::install::system_service::{read_system_service_owner, write_line};
-use crate::commands::daemon::registration::{read_owner, registration_failure};
+use crate::commands::daemon::registration::{read_owner, read_schedule, registration_failure};
 use crate::commands::daemon::uninstall::system_service::{
     LoggedOutServiceUninstall, are_secrets_in_files, finish_moving_secrets_back, put_agent_back,
     uninstall_logged_out_service,
@@ -95,16 +95,19 @@ pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
     write_line(context, line)
 }
 
-/// Removes both tasks and the distribution runtimes. A retry after a failed cleanup must
+/// Removes the registration and any distribution runtimes. A retry after a failed cleanup must
 /// finish the distributions even when neither task remains.
 pub(crate) fn uninstall_scheduled<Output: Write, ErrorOutput: Write>(
-    tasks: &dyn ScheduledService,
+    schedule: ServiceSchedule,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
-    let installed = tasks
-        .read()
-        .context("could not read the background service tasks")?;
-    let program = daemon_program(None)?;
+    let installed = read_schedule(schedule)?;
+    if installed.owner == ServiceOwner::None
+        && schedule.registration == ScheduledRegistration::UserService
+    {
+        return write_line(context, "The background service is not installed.\n");
+    }
+    let program = wsl::CAN_HOST.then(|| daemon_program(None)).transpose()?;
     run_listening_for_ctrl_c(async |ctrl_c| {
         end_running_daemon(
             &context.instance,
@@ -113,15 +116,18 @@ pub(crate) fn uninstall_scheduled<Output: Write, ErrorOutput: Write>(
             ctrl_c,
         )
         .await?;
-        tasks
-            .uninstall()
+        tokio::task::spawn_blocking(move || schedule.service.uninstall())
+            .await?
             .context("could not remove the background service")?;
-        run_offline_mode::<()>(
-            &context.instance,
-            &program,
-            WSL_UNINSTALL_MODE.into_iter().map(Into::into).collect(),
-        )
-        .await
+        if let Some(program) = program {
+            run_offline_mode::<()>(
+                &context.instance,
+                &program,
+                WSL_UNINSTALL_MODE.into_iter().map(Into::into).collect(),
+            )
+            .await?;
+        }
+        Ok(())
     })?;
     let line = if installed.owner == ServiceOwner::None {
         "The background service is not installed.\n"

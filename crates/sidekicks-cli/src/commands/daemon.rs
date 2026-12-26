@@ -9,7 +9,7 @@ use std::process::Stdio;
 use clap::Subcommand;
 use sidekicks_contracts::daemon::lifecycle::DaemonDistributionStart;
 use sidekicks_contracts::place::{DistroName, WslPlace};
-use sidekicks_platforms::service::{ScheduledService, scheduled_service};
+use sidekicks_platforms::service::{ScheduledRegistration, ServiceSchedule, scheduled_service};
 use sidekicks_platforms::{ServiceRegistration, service_registration, wsl};
 
 use crate::command_context::CommandContext;
@@ -64,8 +64,8 @@ pub(crate) enum DaemonCommand {
 pub(crate) enum ServiceManager {
     /// The system's service manager owns login agents and system services.
     LoginAgent(ServiceRegistration),
-    /// The scheduler owns the login and signed-out tasks.
-    Scheduled(&'static dyn ScheduledService),
+    /// The scheduler owns the account service.
+    Scheduled(ServiceSchedule),
 }
 
 impl ServiceManager {
@@ -74,6 +74,14 @@ impl ServiceManager {
         service_registration()
             .map(Self::LoginAgent)
             .or_else(|| scheduled_service().map(Self::Scheduled))
+    }
+
+    /// Whether the install offers running after logout as an extra option.
+    pub(crate) fn offers_signed_out_install(self) -> bool {
+        match self {
+            Self::LoginAgent(_) => true,
+            Self::Scheduled(schedule) => schedule.registration == ScheduledRegistration::LoginTasks,
+        }
     }
 }
 

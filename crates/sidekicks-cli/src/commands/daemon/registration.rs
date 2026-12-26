@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
+use sidekicks_platforms::service::{
+    SERVICE_DISABLED, ScheduledRegistration, ScheduledStartup, ServiceHomeMismatch, ServiceSchedule,
+};
 use sidekicks_platforms::{
     ServiceInstall, ServiceOwner, ServiceRegistration, ServiceRegistrationError,
     SystemServiceOwner, wait_through_ctrl_c,
@@ -42,8 +45,8 @@ pub(crate) enum RootStepFailure {
 pub(crate) enum LoginStart {
     /// No registration starts it.
     NotInstalled,
-    /// The account task is installed but disabled in the scheduler.
-    TaskDisabled,
+    /// The account registration is installed but disabled in the scheduler.
+    Disabled(ScheduledRegistration),
     /// The command line's own login agent, which the person turned off in Login Items.
     TurnedOff,
     /// The command line's or the app's login agent starts it.
@@ -80,6 +83,21 @@ pub(crate) fn refuse_other_home(registration: ServiceRegistration) -> anyhow::Re
         return Err(CommandFailure::NotAccountHome.into());
     }
     Ok(())
+}
+
+/// Reads the registration before changing it, applying the same home refusal as a login agent.
+/// Fails if this account's service settings cannot be read.
+pub(super) fn read_schedule(schedule: ServiceSchedule) -> anyhow::Result<ScheduledStartup> {
+    match schedule.service.read() {
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<ServiceHomeMismatch>()) =>
+        {
+            Err(CommandFailure::NotAccountHome.into())
+        }
+        result => result.context("could not read the background service registration"),
+    }
 }
 
 /// This program's own file, and the command that runs it as the account through
@@ -231,7 +249,10 @@ impl LoginStart {
     pub(crate) const fn line(self, is_answering: bool) -> &'static str {
         match (self, is_answering) {
             (Self::NotInstalled, _) => "The background service is not installed.",
-            (Self::TaskDisabled, _) => "The background service's login task is turned off.",
+            (Self::Disabled(ScheduledRegistration::LoginTasks), _) => {
+                "The background service's login task is turned off."
+            }
+            (Self::Disabled(ScheduledRegistration::UserService), _) => SERVICE_DISABLED,
             (
                 Self::TurnedOff
                 | Self::SystemService {

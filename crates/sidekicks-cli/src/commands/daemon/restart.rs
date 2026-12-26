@@ -12,6 +12,7 @@ use std::process::Stdio;
 use clap::Args;
 use sidekicks_client::daemon_ending::DaemonEndingVerb;
 use sidekicks_client::error::ClientError;
+use sidekicks_platforms::service::scheduled_service;
 use sidekicks_platforms::{
     DaemonInstance, ServiceRegistration, SystemServiceKickstart, service_registration,
 };
@@ -23,7 +24,7 @@ use crate::commands::daemon::install::system_service::write_line;
 use crate::commands::daemon::registration::run_as_account;
 use crate::commands::daemon::start::{
     STARTED_LINE, StartArgs, has_system_service_to_start, is_daemon_answering,
-    kickstart_system_service, refuse_other_system_program, start_and_report,
+    kickstart_system_service, refuse_other_system_program, scheduled_start, start_and_report,
     wait_for_system_service,
 };
 use crate::confirmation::{ConfirmationArgs, confirm};
@@ -73,6 +74,11 @@ pub(crate) fn restart<Output: Write, ErrorOutput: Write>(
         && has_system_service_to_start(registration)?
     {
         return Err(CommandFailure::SystemServiceRestartNeedsRoot.into());
+    }
+    if instance.isolated_home().is_none()
+        && let Some(schedule) = scheduled_service()
+    {
+        let _startup = scheduled_start(schedule, args.start.daemon_path.as_deref())?;
     }
     let prompt = &mut context.stderr;
     // Its own runtime, ended before the start, which runs on a runtime of its own.

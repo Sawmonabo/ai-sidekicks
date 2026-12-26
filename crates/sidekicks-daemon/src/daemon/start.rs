@@ -282,7 +282,7 @@ fn start_and_run(start: &ServiceStart) -> Result<ExitCode, ServiceStartError> {
         .map_err(ServiceStartError::Log)?;
     install_panic_hook(&data_folder, log.file_writer());
     if let Err(error) = sidekicks_platforms::service::service_started(start.instance()) {
-        tracing::warn!(%error, "could not check the service login task");
+        tracing::warn!(%error, "could not report the service start to its manager");
     }
     let exit_code =
         run_daemon(start, home_folder, data_folder_lock, log.files()).unwrap_or_else(|error| {

@@ -21,13 +21,15 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::controls::methods::{
     ProviderTerminalSessionList, ProviderTerminalSessionListResponse,
 };
-use sidekicks_platforms::DaemonInstance;
+use sidekicks_platforms::service::scheduled_service;
+use sidekicks_platforms::{DaemonInstance, ServiceOwner};
 use sidekicks_std::number::LocalNumberFormat;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::command_context::CommandContext;
 use crate::commands::daemon::ending::end_running_daemon;
+use crate::commands::daemon::registration::read_schedule;
 use crate::commands::daemon::service_status::{
     StopRecordReader, describe_failed_stop, read_status_file_at,
 };
@@ -100,24 +102,44 @@ pub(crate) fn stop<Output: Write, ErrorOutput: Write>(
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     let instance = &context.instance;
+    let mut cancel_restart = None;
+    let mut scheduled = false;
+    if instance.isolated_home().is_none()
+        && let Some(schedule) = scheduled_service()
+        && let Some(cancel) = schedule.cancel_restart
+    {
+        let startup = read_schedule(schedule)?;
+        if startup.owner == ServiceOwner::CommandLine {
+            cancel_restart = Some(cancel);
+            scheduled = startup.process.is_active();
+        }
+    }
     let prompt = &mut context.stderr;
     let ended = run_listening_for_ctrl_c(async |ctrl_c| {
         let cancel = CancellationToken::new();
         let answer = tokio::select! {
-            asked = ask_to_stop(instance, &args.confirmation, prompt, &cancel) => asked?,
+            asked = ask_to_stop(instance, &args.confirmation, prompt, &cancel, scheduled) => asked?,
             () = cancel_on_ctrl_c(ctrl_c, &cancel) => return Err(ClientError::Canceled.into()),
         };
         match answer {
             StopAnswer::NotRunning => Ok(Some(DaemonEnd::NotRunning)),
             StopAnswer::Declined => Ok(None),
-            StopAnswer::Confirmed => end_running_daemon(
-                instance,
-                DaemonEndingVerb::Stop,
-                "could not stop the background service",
-                ctrl_c,
-            )
-            .await
-            .map(Some),
+            StopAnswer::Confirmed => {
+                let ended = end_running_daemon(
+                    instance,
+                    DaemonEndingVerb::Stop,
+                    "could not stop the background service",
+                    ctrl_c,
+                )
+                .await?;
+                if let Some(cancel) = cancel_restart {
+                    tokio::task::spawn_blocking(cancel).await??;
+                    if scheduled && ended == DaemonEnd::NotRunning {
+                        return Ok(Some(DaemonEnd::Exited));
+                    }
+                }
+                Ok(Some(ended))
+            }
         }
     })?;
     let Some(ended) = ended else {
@@ -172,6 +194,7 @@ async fn ask_to_stop(
     args: &ConfirmationArgs,
     prompt: &mut impl Write,
     cancel: &CancellationToken,
+    scheduled: bool,
 ) -> anyhow::Result<StopAnswer> {
     let endpoint = daemon_endpoint(instance)?;
     let opened = tokio::select! {
@@ -179,7 +202,12 @@ async fn ask_to_stop(
         () = cancel.cancelled() => return Err(ClientError::Canceled.into()),
     };
     let count = match opened {
-        Err(failure) if is_not_ready_yet(&failure) => return Ok(StopAnswer::NotRunning),
+        Err(failure) if is_not_ready_yet(&failure) => {
+            if !scheduled {
+                return Ok(StopAnswer::NotRunning);
+            }
+            TerminalSessionCount::Unread
+        }
         Err(failure) => return Err(failure.into()),
         // Dropped, the repairing link closes; the ending opens its own.
         Ok(OpenedConnection::Repairing(_repairing)) => TerminalSessionCount::NotRead,

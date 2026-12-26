@@ -16,9 +16,11 @@ use sidekicks_client::daemon_connection::handshake_wait::{
     HandshakeWaitEnd, is_not_ready_yet, wait_for_handshake,
 };
 use sidekicks_client::daemon_connection::{DaemonEndpoint, HANDSHAKE_DEADLINE};
-use sidekicks_client::daemon_ending::DaemonEndingVerb;
+use sidekicks_client::daemon_ending::{DaemonEndingVerb, verify_scheduled_service};
 use sidekicks_client::error::ClientError;
-use sidekicks_platforms::service::{ScheduledService, WhileSignedOut};
+use sidekicks_platforms::service::{
+    ScheduledProcess, ScheduledRegistration, ServiceSchedule, WhileSignedOut,
+};
 use sidekicks_platforms::{ServiceInstall, ServiceOwner, ServiceRegistration, SystemServiceOwner};
 
 use crate::command_context::CommandContext;
@@ -26,7 +28,9 @@ use crate::commands::daemon::ending::end_running_daemon;
 use crate::commands::daemon::install::system_service::{
     install_while_signed_out, read_system_service_owner, write_line,
 };
-use crate::commands::daemon::registration::{LoginRegistration, read_owner, registration_failure};
+use crate::commands::daemon::registration::{
+    LoginRegistration, read_owner, read_schedule, registration_failure,
+};
 use crate::commands::daemon::start::{RepairLine, registered_start_failure};
 use crate::connected_command::run_listening_for_ctrl_c;
 use crate::daemon_program::{daemon_program, is_same_program};
@@ -39,6 +43,8 @@ const APP_INSTALLED: &str = "The app already runs the background service on this
 const LOGIN_INSTALLED: &str =
     "Installed the background service. It starts at login and is running now.\n";
 const LOGIN_UNCHANGED: &str = "The background service is already installed. It starts at login.\n";
+const SIGNED_OUT_INSTALLED: &str =
+    "Installed the background service. It runs even when you are signed out.\n";
 
 /// `daemon install`'s options.
 #[derive(Debug, Args)]
@@ -47,9 +53,9 @@ pub(crate) struct InstallArgs {
     /// program.
     #[arg(long, value_name = "PATH")]
     daemon_path: Option<PathBuf>,
-    /// Keep the background service running while you are logged out (macOS and Windows).
-    #[arg(long)]
-    while_signed_out: bool,
+    /// The parser adds the signed-out option only where the service manager offers it.
+    #[arg(skip)]
+    pub(crate) while_signed_out: bool,
     /// How long to wait for the installed background service to answer, in milliseconds
     /// [default: 10000].
     #[arg(long, value_name = "MS")]
@@ -89,17 +95,17 @@ pub(crate) fn install<Output: Write, ErrorOutput: Write>(
 /// leaves the existing task and any running daemon in place.
 pub(crate) fn install_scheduled<Output: Write, ErrorOutput: Write>(
     args: &InstallArgs,
-    tasks: &dyn ScheduledService,
+    schedule: ServiceSchedule,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
-    let current = tasks
-        .read()
-        .context("could not read the background service tasks")?;
+    let tasks = schedule.service;
+    let explicit = schedule.registration == ScheduledRegistration::UserService;
+    let current = read_schedule(schedule)?;
     if !args.while_signed_out {
         if current.owner == ServiceOwner::App {
             return write_line(context, APP_INSTALLED);
         }
-        if current.while_signed_out != WhileSignedOut::Off {
+        if !explicit && current.while_signed_out != WhileSignedOut::Off {
             return write_line(
                 context,
                 "The signed-out task is already installed. See it with sidekicks daemon status.\n",
@@ -123,15 +129,25 @@ pub(crate) fn install_scheduled<Output: Write, ErrorOutput: Write>(
             daemon_program(args.daemon_path.as_deref())?,
         )
     };
-    let unchanged = match current.program.as_deref() {
+    let same_program = match current.program.as_deref() {
         Some(existing) => is_same_program(existing, &program)?,
         None => false,
     };
-    if !unchanged || args.while_signed_out {
+    let unchanged = same_program
+        && (!explicit
+            || (current.is_login_enabled && current.while_signed_out == WhileSignedOut::On));
+    if explicit || !unchanged || args.while_signed_out {
         tasks
             .install(&program, owner, args.while_signed_out)
             .context("could not register the background service")?;
-        if current.program.is_some() {
+        // A first explicit install also takes over from a detached service. A successful
+        // handshake with that process would not prove the scheduler started the new one.
+        let replace = if explicit {
+            !same_program || !matches!(current.process, ScheduledProcess::Running(_))
+        } else {
+            current.program.is_some()
+        };
+        if replace {
             run_listening_for_ctrl_c(async |ctrl_c| {
                 end_running_daemon(
                     &context.instance,
@@ -150,16 +166,32 @@ pub(crate) fn install_scheduled<Output: Write, ErrorOutput: Write>(
         .timeout
         .map_or(HANDSHAKE_DEADLINE, Duration::from_millis);
     wait_for_installed_daemon(&mut context.stderr, deadline)?;
-    let line = if args.while_signed_out {
+    let line = if explicit {
+        let installed = read_schedule(schedule)?;
+        if installed.while_signed_out != WhileSignedOut::On
+            || !is_same_program(
+                installed
+                    .program
+                    .as_deref()
+                    .context("missing service program")?,
+                &program,
+            )?
+        {
+            anyhow::bail!("The background service registration changed during installation.");
+        }
+        if unchanged {
+            "The background service is already installed. It runs even when you are signed out.\n"
+        } else {
+            SIGNED_OUT_INSTALLED
+        }
+    } else if args.while_signed_out {
         match tasks.read()?.while_signed_out {
             WhileSignedOut::PasswordOutOfDate => anyhow::bail!(
                 "{}",
                 sidekicks_contracts::daemon::status::DAEMON_PASSWORD_OUT_OF_DATE
             ),
             WhileSignedOut::Off => anyhow::bail!("the signed-out task is disabled"),
-            WhileSignedOut::On | WhileSignedOut::WslSessionsWait => {
-                "Installed the background service. It runs even when you are signed out.\n"
-            }
+            WhileSignedOut::On | WhileSignedOut::WslSessionsWait => SIGNED_OUT_INSTALLED,
         }
     } else if unchanged {
         LOGIN_UNCHANGED
@@ -240,7 +272,9 @@ pub(crate) fn wait_for_installed_daemon(
         tokio::select! {
             waited = waiting => match waited {
                 Ok(HandshakeWaitEnd::Connected(connection)) => {
+                    let verified = verify_scheduled_service(connection.client()).await;
                     connection.close().await;
+                    verified?;
                     Ok(())
                 }
                 Ok(HandshakeWaitEnd::Ended(never)) => match never {},

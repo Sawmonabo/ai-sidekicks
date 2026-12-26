@@ -22,6 +22,7 @@ use sidekicks_contracts::daemon::lifecycle::{
 use sidekicks_contracts::daemon::status::DaemonStatusRead;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::process_identity::ProcessIdentity;
+use sidekicks_platforms::service::{ScheduledRegistration, scheduled_service};
 use sidekicks_platforms::{ChildEnd, PinnedProcess, pin_identified_process};
 use sidekicks_std::file::{BlockingStepError, run_on_blocking_thread};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -255,6 +256,32 @@ async fn end_reached_daemon<C: DaemonConnector + Clone>(
     end_process(terms, process, grace)
         .await
         .map(DaemonEnd::Ended)
+}
+
+/// Checks a scheduled launch after the handshake. A competing detached process can answer on
+/// the same socket, so compare its identity with a fresh manager read before reporting success.
+/// Fails if the user service disappeared, changed, or is not the one answering.
+pub async fn verify_scheduled_service(client: &JsonRpcClient) -> io::Result<()> {
+    let Some(schedule) = scheduled_service()
+        .filter(|schedule| schedule.registration == ScheduledRegistration::UserService)
+    else {
+        return Ok(());
+    };
+    let responder = timeout(
+        crate::daemon_connection::HANDSHAKE_DEADLINE,
+        read_process_identity(client),
+    )
+    .await
+    .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
+    .map_err(io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        let startup = schedule.read_for_start()?.ok_or_else(|| {
+            io::Error::other("The background service registration was removed during startup.")
+        })?;
+        startup.process.verify(&responder)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// The process the daemon runs as, read from its status as that one member alone, so a daemon on a

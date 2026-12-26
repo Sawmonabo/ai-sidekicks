@@ -29,7 +29,11 @@ use sidekicks_contracts::daemon::status::{
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_platforms::service::{ScheduledStartup, WhileSignedOut, scheduled_service};
+use sidekicks_contracts::process_identity::ProcessIdentity;
+use sidekicks_platforms::service::{
+    SERVICE_MISMATCH, ScheduledProcess, ScheduledRegistration, ScheduledStartup, WhileSignedOut,
+    scheduled_service,
+};
 use sidekicks_platforms::{DaemonInstance, service_registration};
 use tokio_util::sync::CancellationToken;
 
@@ -83,26 +87,21 @@ pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
     };
     let login = if clock.is_some() {
         read_status_login_start(&context.instance, &mut context.stderr)?
-            .map(|login| login.line(true))
     } else {
         None
     };
-    write_status(
-        &reply,
-        clock.as_ref(),
-        login.as_deref(),
-        &mut context.stdout,
-    )
+    write_status(&reply, clock.as_ref(), login.as_ref(), &mut context.stdout)
 }
 
 // Both lines reflect the same scheduler read, even during a task update.
 struct ServiceLogin {
     start: LoginStart,
     notice: Option<&'static str>,
+    process: Option<ScheduledProcess>,
 }
 
 impl ServiceLogin {
-    fn scheduled(task: &ScheduledStartup) -> Self {
+    fn scheduled(task: ScheduledStartup, registration: ScheduledRegistration) -> Self {
         let start = if matches!(
             task.while_signed_out,
             WhileSignedOut::On | WhileSignedOut::WslSessionsWait
@@ -113,19 +112,44 @@ impl ServiceLogin {
         } else if task.is_login_enabled {
             LoginStart::Installed
         } else if task.program.is_some() {
-            LoginStart::TaskDisabled
+            LoginStart::Disabled(registration)
         } else {
             LoginStart::NotInstalled
         };
         let notice = match task.while_signed_out {
             WhileSignedOut::PasswordOutOfDate => Some(status::DAEMON_PASSWORD_OUT_OF_DATE),
             WhileSignedOut::WslSessionsWait => Some(status::DAEMON_WSL_SESSIONS_WAIT),
+            WhileSignedOut::Off
+                if registration == ScheduledRegistration::UserService && task.is_login_enabled =>
+            {
+                Some(
+                    "The background service stops at logout. Run sidekicks daemon install to keep \
+                     it running.",
+                )
+            }
             WhileSignedOut::On | WhileSignedOut::Off => None,
         };
-        Self { start, notice }
+        let process = (registration == ScheduledRegistration::UserService && task.is_login_enabled)
+            .then_some(task.process);
+        Self {
+            start,
+            notice,
+            process,
+        }
     }
 
-    fn line(&self, is_answering: bool) -> String {
+    fn line(&self, is_answering: bool, identity: Option<&ProcessIdentity>) -> String {
+        if let Some(process) = &self.process {
+            if let ScheduledProcess::Unavailable { reason, .. } = process {
+                return (*reason).to_owned();
+            }
+            if is_answering && identity.is_some_and(|id| process.verify(id).is_err()) {
+                return SERVICE_MISMATCH.to_owned();
+            }
+            if !is_answering && process.is_active() {
+                return "The registered background service is not answering.".to_owned();
+            }
+        }
         let line = self.start.line(is_answering);
         match self.notice {
             None => line.to_owned(),
@@ -144,16 +168,18 @@ fn read_status_login_start(
     if instance.isolated_home().is_some() {
         return Ok(None);
     }
-    let login = if let Some(tasks) = scheduled_service() {
-        tasks
+    let login = if let Some(schedule) = scheduled_service() {
+        schedule
+            .service
             .read()
-            .map(|task| ServiceLogin::scheduled(&task))
+            .map(|task| ServiceLogin::scheduled(task, schedule.registration))
             .map_err(anyhow::Error::new)
     } else if let Some(registration) = service_registration() {
         read_login_start(registration)
             .map(|start| ServiceLogin {
                 start,
                 notice: None,
+                process: None,
             })
             .map_err(anyhow::Error::new)
     } else {
@@ -195,16 +221,16 @@ async fn read_status(
 }
 
 /// Writes `reply` to `stdout` in one write, as JSON when `clock` is `None` and else as text on
-/// `clock` closed by `login_line` as a block of its own, and answers the exit its state names. A
+/// `clock` closed by `login` as a block of its own, and answers the exit its state names. A
 /// compatible reply is read whole and held to its contract before anything is written; fails as
 /// that read or the write does.
 fn write_status(
     reply: &StatusReply,
     clock: Option<&LocalClock>,
-    login_line: Option<&str>,
+    login: Option<&ServiceLogin>,
     stdout: &mut impl Write,
 ) -> anyhow::Result<ExitCode> {
-    let (mut text, code) = match reply {
+    let (mut text, code, identity) = match reply {
         StatusReply::Compatible(json) => {
             let response = serde_json::from_str::<DaemonStatusReadResponse>(json.get())
                 .context("the background service's status does not read")?;
@@ -215,7 +241,11 @@ fn write_status(
                 None => format!("{}\n", json.get()),
                 Some(clock) => describe_status(&response, clock),
             };
-            (text, exit_code_for_state(Some(response.process_state)))
+            (
+                text,
+                exit_code_for_state(Some(response.process_state)),
+                Some(response.process_identity),
+            )
         }
         StatusReply::Incompatible {
             json,
@@ -228,12 +258,14 @@ fn write_status(
                      speaks {CURRENT_PROTOCOL_VERSION}. Update the one that is older.\n"
                 ),
             };
-            (text, exit_code_for_state(read_process_state(json)))
+            (text, exit_code_for_state(read_process_state(json)), None)
         }
     };
-    if let Some(line) = login_line {
+    if let Some(login) = login
+        && (identity.is_some() || login.process.is_none())
+    {
         text.push('\n');
-        text.push_str(line);
+        text.push_str(&login.line(true, identity.as_ref()));
         text.push('\n');
     }
     stdout.write_all(text.as_bytes())?;
@@ -294,7 +326,7 @@ fn report_not_answering<Output: Write, ErrorOutput: Write>(
             context.stderr.flush()?;
             return Ok(ExitCode::Unavailable);
         }
-        writeln!(context.stdout, "{}", login.line(false))?;
+        writeln!(context.stdout, "{}", login.line(false, None))?;
         context.stdout.flush()?;
     }
     let file = match read_status_file(&context.instance, &mut context.stderr) {

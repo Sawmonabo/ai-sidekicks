@@ -16,7 +16,7 @@ use sidekicks_contracts::attention::{
     AttentionSubscribeRequest, NOTIFY_MOMENT_PREFIX,
 };
 use sidekicks_platforms::service::{
-    WhileSignedOut, posted_banners, scheduled_service, withdraw_banner,
+    ScheduledRegistration, WhileSignedOut, posted_banners, scheduled_service, withdraw_banner,
 };
 use sidekicks_platforms::{Spawner, restrict_library_search};
 use sidekicks_session::attention::banner_launcher::BannerLauncher;
@@ -54,8 +54,9 @@ fn login() -> io::Result<()> {
 
 fn needs_login_service() -> io::Result<bool> {
     let tasks = scheduled_service()
+        .filter(|schedule| schedule.registration == ScheduledRegistration::LoginTasks)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no login task"))?;
-    let startup = tasks.read()?;
+    let startup = tasks.service.read()?;
     Ok(startup.is_login_enabled
         && matches!(
             startup.while_signed_out,

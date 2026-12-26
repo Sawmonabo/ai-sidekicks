@@ -19,9 +19,9 @@ use crate::posix::memory::page_bytes;
 use crate::{PinnedProcess, Spawner, ToolMemoryCap, pin_child_process, prepare_child_command};
 
 // systemd's name, object and manager interface on the session bus, and the call that makes a unit.
-const SYSTEMD_SERVICE: &str = "org.freedesktop.systemd1";
-const SYSTEMD_OBJECT: &str = "/org/freedesktop/systemd1";
-const SYSTEMD_MANAGER_INTERFACE: &str = "org.freedesktop.systemd1.Manager";
+pub(super) const SYSTEMD_SERVICE: &str = "org.freedesktop.systemd1";
+pub(super) const SYSTEMD_OBJECT: &str = "/org/freedesktop/systemd1";
+pub(super) const SYSTEMD_MANAGER_INTERFACE: &str = "org.freedesktop.systemd1.Manager";
 const START_TRANSIENT_UNIT_METHOD: &str = "StartTransientUnit";
 
 // The job mode that fails the start rather than replace a job already queued for the unit.

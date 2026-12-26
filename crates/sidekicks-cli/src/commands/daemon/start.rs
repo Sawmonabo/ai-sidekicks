@@ -26,10 +26,13 @@ use sidekicks_client::daemon_connection::handshake_wait::{
 use sidekicks_client::daemon_connection::{
     DaemonConnection, DaemonEndpoint, HANDSHAKE_DEADLINE, OpenedConnection,
 };
-use sidekicks_client::daemon_ending::{DaemonEndingTerms, end_unanswered_process};
+use sidekicks_client::daemon_ending::{
+    DaemonEndingTerms, end_unanswered_process, verify_scheduled_service,
+};
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::daemon::service_status::DaemonCannotStart;
+use sidekicks_platforms::service::{ScheduledStartup, ServiceSchedule, scheduled_service};
 use sidekicks_platforms::{
     CtrlCListener, DaemonInstance, ISOLATED_SERVICE_MODE, LastingChild, LastingCommand,
     NULL_DEVICE_PATH, PinnedProcess, ServiceOwner, ServiceRegistration, SystemServiceKickstart,
@@ -200,6 +203,24 @@ pub(crate) fn start_daemon(
     })
 }
 
+/// Checks the registered program before a restart stops the daemon, and again at launch.
+/// Fails on an unreadable or disabled registration or a different requested program.
+pub(super) fn scheduled_start(
+    schedule: ServiceSchedule,
+    daemon_path: Option<&Path>,
+) -> anyhow::Result<Option<ScheduledStartup>> {
+    let startup = schedule
+        .read_for_start()
+        .context("could not read the background service registration")?;
+    if let Some(program) = startup.as_ref().and_then(|entry| entry.program.as_deref())
+        && let Some(path) = daemon_path
+        && !names_registered_program(Some(program), path)?
+    {
+        return Err(CommandFailure::AgentRunsOtherProgram.into());
+    }
+    Ok(startup)
+}
+
 /// Starts the login agent registered for this account's home where there is one and someone is
 /// at the screen, and answers how the start goes on. Blocks on the service manager. Fails with
 /// [`CommandFailure::SystemServiceStartNeedsRoot`] where this account's system service runs the
@@ -210,17 +231,12 @@ pub(crate) fn start_daemon(
 /// [`CommandFailure::AppServiceTurnedOff`] for the app's, and as [`registration_failure`] turns a
 /// failed read or start.
 fn start_registered_agent(daemon_path: Option<&Path>) -> anyhow::Result<StartRoute> {
-    if let Some(tasks) = sidekicks_platforms::service::scheduled_service() {
-        let installed = tasks
-            .read()
-            .context("could not read the background service tasks")?;
-        if let Some(program) = installed.program {
-            if let Some(path) = daemon_path
-                && !names_registered_program(Some(&program), path)?
-            {
-                return Err(CommandFailure::AgentRunsOtherProgram.into());
-            }
-        } else {
+    if let Some(schedule) = scheduled_service() {
+        let Some(installed) = scheduled_start(schedule, daemon_path)? else {
+            return Ok(StartRoute::LastingChild);
+        };
+        let tasks = schedule.service;
+        if installed.program.is_none() {
             tasks
                 .install(
                     &daemon_program(daemon_path)?,
@@ -452,7 +468,7 @@ fn refuse_app_turned_off() -> anyhow::Result<()> {
 
 /// Prefer a scheduled service's recorded failure to a timeout with no explanation.
 pub(super) fn registered_start_failure(timeout: CommandFailure) -> anyhow::Error {
-    if sidekicks_platforms::service::scheduled_service().is_some() {
+    if scheduled_service().is_some() {
         match read_cannot_start(&DaemonInstance::Account, &mut io::sink()) {
             Ok(Some(reason)) => return CommandFailure::RegisteredCannotStart { reason }.into(),
             Err(error) => return anyhow::Error::from(timeout).context(format!("{error:#}")),
@@ -492,7 +508,9 @@ async fn start_and_wait(
         .await;
         return match waited {
             Ok(HandshakeWaitEnd::Connected(connection)) => {
+                let verified = verify_scheduled_service(connection.client()).await;
                 connection.close().await;
+                verified?;
                 Ok(DaemonStart::Started {
                     scope_refused: None,
                 })

@@ -4,6 +4,7 @@
 use std::convert::Infallible;
 use std::future::pending;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
@@ -25,6 +26,7 @@ use super::{
 #[napi]
 pub struct DaemonInstance {
     instance: Result<Instance, String>,
+    scheduled_start: AtomicBool,
 }
 
 #[napi]
@@ -37,7 +39,10 @@ impl DaemonInstance {
             Some(home) => Instance::isolated(&home).map_err(|error| error.to_string()),
             None => Ok(Instance::Account),
         };
-        Self { instance }
+        Self {
+            instance,
+            scheduled_start: AtomicBool::new(false),
+        }
     }
 
     /// Connects to this instance, passing connection changes to `on_state`. An isolated
@@ -88,7 +93,16 @@ impl DaemonInstance {
         )
         .await
         {
-            Ok(HandshakeWaitEnd::Connected(connection)) => connected(connection, on_state),
+            Ok(HandshakeWaitEnd::Connected(connection)) => {
+                if self.scheduled_start.swap(false, Ordering::AcqRel)
+                    && let Err(error) =
+                        daemon_ending::verify_scheduled_service(connection.client()).await
+                {
+                    connection.close().await;
+                    return connect_refused(wire_value(&JsonRpcError::internal(error.to_string())));
+                }
+                connected(connection, on_state)
+            }
             Ok(HandshakeWaitEnd::Ended(never)) => match never {},
             Err(error) => connect_failed(&error),
         }
@@ -116,6 +130,14 @@ impl DaemonInstance {
             }
             Err(error) => Err(error),
         };
+        if ended.is_ok()
+            && verb == DaemonEndingVerb::Stop
+            && matches!(self.instance, Ok(Instance::Account))
+            && let Some(cancel) = scheduled_service().and_then(|schedule| schedule.cancel_restart)
+            && let Err(error) = blocking(cancel).await
+        {
+            return ending_outcome(Err(wire_value(&JsonRpcError::internal(error.to_string()))));
+        }
         ending_outcome(ended.map(|end| match end {
             DaemonEnd::NotRunning => DaemonEnded::NotRunning,
             DaemonEnd::StoppedWhileRepairing => DaemonEnded::StoppedWhileRepairing,
@@ -132,11 +154,14 @@ impl DaemonInstance {
         if !self.is_account()? {
             return Ok(false);
         }
-        let Some(tasks) = scheduled_service() else {
+        let Some(schedule) = scheduled_service() else {
             return Ok(false);
         };
-        blocking(move || {
-            let current = tasks.read()?;
+        let started = blocking(move || {
+            let Some(current) = schedule.read_for_start()? else {
+                return Ok(false);
+            };
+            let tasks = schedule.service;
             let program = std::path::Path::new(&program);
             if current.owner == ServiceOwner::None
                 || (current.owner == ServiceOwner::App
@@ -150,14 +175,16 @@ impl DaemonInstance {
             tasks.start(false)?;
             Ok(true)
         })
-        .await
+        .await?;
+        self.scheduled_start.store(started, Ordering::Release);
+        Ok(started)
     }
 
     /// Reads the scheduler's current signed-out setting, null for a private home or a system
     /// without this scheduler. A refusal reading the registration rejects the request.
     #[napi]
     pub async fn while_signed_out(&self) -> napi::Result<Value> {
-        if !self.is_account()? || scheduled_service().is_none() {
+        if !self.is_account()? {
             return Ok(Value::Null);
         }
         blocking(|| serde_json::to_value(while_signed_out()?).map_err(io::Error::other)).await

@@ -73,6 +73,7 @@ impl ScheduledService for Scheduler {
             let tasks = account.tasks()?;
             let registration = tasks.login.as_ref().or(tasks.signed_out.as_ref());
             Ok(ScheduledStartup {
+                process: crate::service::ScheduledProcess::LoginTask,
                 owner: registration.map_or(ServiceOwner::None, |entry| entry.owner),
                 is_login_enabled: tasks
                     .login

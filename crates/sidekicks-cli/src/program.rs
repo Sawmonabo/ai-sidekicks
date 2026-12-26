@@ -118,8 +118,21 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
 fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
     let registration = ServiceManager::local();
     let mut command = Cli::command();
-    if registration.is_some() {
+    let signed_out = "while-signed-out";
+    if let Some(manager) = registration {
         command = command.mut_subcommand("daemon", ServiceRegistrationCommand::augment_subcommands);
+        if manager.offers_signed_out_install() {
+            command = command.mut_subcommand("daemon", |daemon| {
+                daemon.mut_subcommand("install", |install| {
+                    install.arg(
+                        clap::Arg::new(signed_out)
+                            .long(signed_out)
+                            .action(clap::ArgAction::SetTrue)
+                            .help("Keep the background service running while you are logged out."),
+                    )
+                })
+            });
+        }
     }
     let mut matches = command.try_get_matches_from_mut(args)?;
     if let Some(registration) = registration
@@ -128,8 +141,14 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap
             .subcommand_name()
             .is_some_and(ServiceRegistrationCommand::has_subcommand)
     {
-        let registration_command = ServiceRegistrationCommand::from_arg_matches(daemon)
+        let mut registration_command = ServiceRegistrationCommand::from_arg_matches(daemon)
             .map_err(|refusal| refusal.format(&mut command))?;
+        if let ServiceRegistrationCommand::Install(install) = &mut registration_command
+            && registration.offers_signed_out_install()
+            && let Some(options) = daemon.subcommand_matches("install")
+        {
+            install.while_signed_out = options.get_flag(signed_out);
+        }
         return Ok(Cli {
             #[cfg(feature = "test-support")]
             isolated_home: matches.remove_one("isolated_home"),

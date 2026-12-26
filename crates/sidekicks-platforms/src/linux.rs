@@ -51,6 +51,7 @@ pub(crate) mod running_program;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod scratch_volume;
 pub(crate) mod secret_pipe;
+pub(crate) mod service;
 pub(crate) mod session_child;
 pub(crate) mod shell_start_confirmation;
 pub(crate) mod trash;
