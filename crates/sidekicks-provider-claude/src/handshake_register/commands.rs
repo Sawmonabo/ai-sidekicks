@@ -86,13 +86,22 @@ impl ClaudeCommands {
             }
             return;
         }
-        let names: HashSet<_> = commands
+        let names: HashMap<_, _> = commands
             .entries
             .iter()
-            .map(|command| &command.name)
+            .map(|command| (&command.name, command))
             .collect();
-        held.skills.retain(|name| names.contains(name));
-        held.terminal.retain(|name| names.contains(name));
+        // A project command replacing a builtin does not inherit its terminal restriction.
+        // A names-only update cannot establish that change of ownership.
+        held.skills.retain(|name| names.contains_key(name));
+        held.terminal.retain(|name| names.contains_key(name));
+        if let Some(previous) = held.rows.take() {
+            for old in previous.entries {
+                if old.builtin() && names.get(&old.name).is_some_and(|row| is_custom(row)) {
+                    held.terminal.remove(&old.name);
+                }
+            }
+        }
         held.rows = Some(commands);
     }
 
@@ -133,6 +142,28 @@ impl ClaudeCommands {
         !held.terminal.contains(name) && held.exact(name).is_some_and(ClaudeListedCommand::builtin)
     }
 
+    /// A typed name can be ordinary text. Reject only a known restriction, with an
+    /// exact command or skill taking precedence over an alias on another command.
+    pub(crate) fn typed_refusal(&self, name: &str) -> Option<&'static str> {
+        let held = lock(&self.current);
+        let restriction = |name: &str, row: Option<&ClaudeListedCommand>| {
+            if held.terminal.contains(name) {
+                Some("Run this command in the Claude Code terminal.")
+            } else if is_private_command(name, row) {
+                Some("Claude Code reserves this command for internal use.")
+            } else {
+                None
+            }
+        };
+        let exact = held.exact(name);
+        let refusal = restriction(name, exact);
+        if refusal.is_some() || exact.is_some() || held.skills.iter().any(|skill| skill == name) {
+            return refusal;
+        }
+        held.alias_targets(name)
+            .find_map(|row| restriction(&row.name, Some(row)))
+    }
+
     /// Settings can ask a local command for choices, including an unlisted
     /// advisor. Never invoke a project override, an alias, or a terminal-only
     /// command. Return whether Claude lists the eligible builtin.
@@ -149,12 +180,7 @@ impl ClaudeCommands {
             return None;
         }
         let shadowed = held.skills.iter().any(|skill| skill == name)
-            || rows
-                .entries
-                .iter()
-                .filter_map(|row| row.details.as_ref()?.aliases.as_ref())
-                .flatten()
-                .any(|alias| alias == name);
+            || held.alias_targets(name).next().is_some();
         (!shadowed).then_some(false)
     }
 
@@ -182,7 +208,7 @@ impl ClaudeCommands {
             |name| held.terminal.contains(name).then_some(&scope),
         );
         entries.extend(held.skills.iter().filter_map(|name| {
-            if is_workflow_control(name) && !held.exact(name).is_some_and(is_custom) {
+            if is_private_command(name, held.exact(name)) {
                 return None;
             }
             compose_command_entry(
@@ -205,6 +231,18 @@ impl CommandList {
             .entries
             .iter()
             .find(|row| row.name == name)
+    }
+
+    fn alias_targets<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a ClaudeListedCommand> {
+        self.rows
+            .iter()
+            .flat_map(|rows| &rows.entries)
+            .filter(move |row| {
+                row.details
+                    .as_ref()
+                    .and_then(|details| details.aliases.as_ref())
+                    .is_some_and(|aliases| aliases.iter().any(|alias| alias == name))
+            })
     }
 }
 
@@ -275,7 +313,7 @@ pub(crate) fn command_entries<'scope>(
     scope: impl Fn(&str) -> Option<&'scope FreeFormText<PROVIDER_DECLARED_TOKEN_MAX_LEN>>,
 ) -> Vec<ProviderCommandEntry> {
     rows.iter()
-        .filter(|row| !is_workflow_control(&row.name) || is_custom(row))
+        .filter(|row| !is_private_command(&row.name, Some(row)))
         .filter_map(|row| {
             let (kind, name) = match read_prompt_name(&row.name) {
                 Some((server, prompt)) => (ClaudeCommandKind::Prompt { server }, prompt),
@@ -295,8 +333,8 @@ pub(crate) fn command_entries<'scope>(
 
 // Private workflow entry points exist in Claude's builtin list. A project can use
 // the same spelling for its own command.
-fn is_workflow_control(name: &str) -> bool {
-    matches!(name, "__remote-workflow" | "workflow-launch-exec")
+fn is_private_command(name: &str, row: Option<&ClaudeListedCommand>) -> bool {
+    matches!(name, "__remote-workflow" | "workflow-launch-exec") && !row.is_some_and(is_custom)
 }
 
 // The server and prompt of a name Claude Code lists as `server:prompt (MCP)`; `None` for any other.

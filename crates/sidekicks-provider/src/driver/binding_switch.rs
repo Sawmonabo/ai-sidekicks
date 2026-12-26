@@ -252,6 +252,7 @@ mod tests {
             name: test_token(model_id),
             capabilities: Vec::new(),
             effort_levels_incomplete: false,
+            effort_toggle: None,
             effort_levels: Some(
                 effort_levels
                     .iter()

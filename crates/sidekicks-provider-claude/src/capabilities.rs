@@ -243,6 +243,7 @@ fn read_catalog_row(
         capabilities: Vec::new(),
         effort_levels,
         effort_levels_incomplete,
+        effort_toggle: None,
         output_speed_levels: DESCRIPTOR
             .static_output_speed_levels(speed_available && row.supports_fast_mode == Some(true))
             .map(|levels| {

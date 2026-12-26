@@ -14,7 +14,7 @@ use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
 
 /// The sentence a message refused as a reset carries.
-pub(crate) const CLAUDE_RESET_REFUSAL_SENTENCE: &str =
+const CLAUDE_RESET_REFUSAL_SENTENCE: &str =
     "A session is not reset in place. Start a new session instead.";
 
 /// One user message line as Claude Code's stream-json input reads it.

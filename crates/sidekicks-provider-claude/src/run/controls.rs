@@ -357,11 +357,15 @@ impl ClaudeRunControls {
                 is_hold_lost: resumed.had_lost_hold,
             });
         }
-        // A waiting message that would reset the session refuses the continue before any of them
-        // is written, so none lands ahead of the refusal.
-        for message in &params.messages {
-            ClaudeCommandCheck::read(message.content.as_str(), false).check(&live)?;
-        }
+        // Check the whole batch before reserving messages and again when the turn
+        // becomes available. The process can update its commands during either wait.
+        let commands: Vec<_> = params
+            .messages
+            .iter()
+            .map(|message| ClaudeCommandCheck::read(message.content.as_str(), false))
+            .collect();
+        let check_batch = || commands.iter().try_for_each(|command| command.check(&live));
+        check_batch()?;
         let blocks = try_join_all(params.messages.iter().map(|message| {
             compose_claude_attachment_blocks(attachments, &session_id, &message.attachments)
         }))
@@ -379,9 +383,13 @@ impl ClaudeRunControls {
         if params.is_continuation_owed || !params.messages.is_empty() {
             self.start
                 .hold_after_claude_code_opening(session_id, || {
+                    if let Err(refusal) = check_batch() {
+                        return Ok(Err(refusal));
+                    }
                     self.start
                         .routes
                         .hold_turn_again(params.run_id, ClaudeTurnOpener::Daemon)
+                        .map(Ok)
                 })
                 .await
                 .map_err(|_refused| {
@@ -390,7 +398,7 @@ impl ClaudeRunControls {
                         session_id,
                         Some(params.run_id),
                     ))
-                })?;
+                })??;
         }
         // A fork or a close that took the slot during the files' read leaves no hold here.
         self.start.refuse_unless_live(&live, params.run_id)?;
@@ -409,12 +417,10 @@ impl ClaudeRunControls {
         if params.is_continuation_owed {
             self.write_continuation_words(&live, params.run_id).await?;
         }
-        for (index, (message, attachment_blocks)) in
-            params.messages.into_iter().zip(blocks).enumerate()
-        {
+        let batch = params.messages.into_iter().zip(blocks).zip(commands);
+        for (index, ((message, attachment_blocks), command)) in batch.enumerate() {
             let dispatch = dispatches[index];
             lock(&self.start.prompts).bind_dispatch(session_id, dispatch);
-            let command = ClaudeCommandCheck::read(message.content.as_str(), false);
             let mut frame = compose_claude_user_frame(
                 &OutboundText {
                     text: message.content.into_string(),

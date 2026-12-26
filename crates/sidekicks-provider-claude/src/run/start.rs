@@ -26,7 +26,7 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingError, DaemonTurnBindingResolver, DriverRunRefusal,
 };
 use sidekicks_provider::driver::session_control::permission_level_not_offered;
-use sidekicks_provider::outbound_text::OutboundText;
+use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::{DaemonTurnHeld, RunHost};
 use sidekicks_provider::port::session_wake::SessionWaker;
@@ -290,6 +290,10 @@ impl ClaudeRunStart {
                 Some(run_id),
             )
             .into());
+        }
+        // A model change can replace the process and lose its terminal-only declarations.
+        if text.origin == OutboundTextOrigin::HumanText {
+            ClaudeCommandCheck::read(&text.text, false).check_opening(&live)?;
         }
         let live = self.prepare_opening_model(live, params).await?;
         let dispatch = self.prepare_message(session_id, opening.message_id).await?;

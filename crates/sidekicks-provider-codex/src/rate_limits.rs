@@ -26,7 +26,7 @@ use crate::app_server_protocol::{ACCOUNT_RATE_LIMITS_READ_METHOD, GetAccountRate
 use crate::auth_status::{
     CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account_state, read_codex_auth_mode,
 };
-use crate::capabilities::{LOWER_CREDIT_MODEL, read_lower_credit_model};
+use crate::capabilities::{LOWER_CREDIT_MODEL, RESERVE_MODEL, read_lower_credit_model};
 use crate::config_read::OPENAI_PROVIDER_ID;
 use crate::delivery::frames::CodexTurnMove;
 use crate::service::command::catalog::CatalogLogin;
@@ -55,7 +55,7 @@ pub(crate) fn offer_lower_credit_model(
         || record.needs_turn_repair()
         || matches!(
             record.thread_settings.model.as_str(),
-            LOWER_CREDIT_MODEL | "gpt-reserve"
+            LOWER_CREDIT_MODEL | RESERVE_MODEL
         )
     {
         return;

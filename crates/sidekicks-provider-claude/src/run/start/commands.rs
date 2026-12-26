@@ -3,22 +3,22 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
+use sidekicks_provider::driver::error_causes::actionable_refusal;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
 
 use super::{ClaudeRunStart, OpeningSource, claude_run_refusal};
+use crate::DESCRIPTOR;
 use crate::session::controls::{CLAUDE_REVIEW_SKILL_NAME, require_review_skill};
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::state::LiveClaudeSession;
-use crate::session::transport::user_message::{
-    CLAUDE_RESET_REFUSAL_SENTENCE, ClaudeContinueWrite, reset_refusal,
-};
+use crate::session::transport::user_message::{ClaudeContinueWrite, reset_refusal};
 
-/// A protected word, an explicitly requested review, or ordinary text.
-#[derive(Clone, Copy)]
+/// A typed name, a protected word, an app command, or ordinary text.
 pub(crate) enum ClaudeCommandCheck {
     /// No command check for this message.
     Ordinary,
@@ -26,6 +26,8 @@ pub(crate) enum ClaudeCommandCheck {
     Reset,
     /// Claude's reset alias can instead invoke a user-defined command.
     CustomNew,
+    /// Keep the first word for the final check, even if the process has yet to list it.
+    Typed(String),
     /// The app is invoking this provider-owned command, never a project override.
     Builtin(&'static str),
 }
@@ -36,17 +38,31 @@ impl ClaudeCommandCheck {
         if review {
             return Self::Builtin(CLAUDE_REVIEW_SKILL_NAME);
         }
-        match text.split(char::is_whitespace).next() {
-            Some("/clear" | "/reset") => Self::Reset,
-            Some("/new") => Self::CustomNew,
-            _ => Self::Ordinary,
+        match text
+            .strip_prefix('/')
+            .and_then(|text| text.split(char::is_whitespace).next())
+        {
+            Some("clear" | "reset") => Self::Reset,
+            Some("new") => Self::CustomNew,
+            None | Some("") => Self::Ordinary,
+            Some(name) => Self::Typed(name.to_owned()),
         }
     }
 
-    /// Reject a reset or missing builtin before taking a turn or reserving a message.
-    pub(crate) fn check(self, live: &LiveClaudeSession) -> Result<(), DriverError> {
+    /// Reject a reset, restricted command or missing builtin before dispatch.
+    pub(crate) fn check(&self, live: &LiveClaudeSession) -> Result<(), DriverError> {
         match self {
             Self::Builtin(CLAUDE_REVIEW_SKILL_NAME) => require_review_skill(live),
+            Self::Typed(name) => match live.commands.typed_refusal(name) {
+                None => Ok(()),
+                Some(reason) => Err(actionable_refusal(
+                    &DESCRIPTOR.provider_id(),
+                    reason,
+                    RefusalCode::ProviderUnavailable,
+                    std::io::Error::other(reason),
+                )
+                .into()),
+            },
             _ if self.allowed(live) => Ok(()),
             Self::Builtin(name) => Err(ClaudeSessionError::Unavailable {
                 reason: ClaudeSessionUnavailableReason::CommandAbsent,
@@ -59,11 +75,24 @@ impl ClaudeCommandCheck {
         }
     }
 
-    pub(super) fn allowed(self, live: &LiveClaudeSession) -> bool {
+    /// A local refusal on the opening belongs to the run's failure record.
+    pub(super) fn check_opening(&self, live: &LiveClaudeSession) -> Result<(), DriverError> {
+        self.check(live).map_err(|error| {
+            if !matches!(self, Self::Builtin(_))
+                && let DriverError::Refused(refusal) = &error
+            {
+                return claude_run_refusal(live, refusal.message.clone()).unwrap_or(error);
+            }
+            error
+        })
+    }
+
+    pub(super) fn allowed(&self, live: &LiveClaudeSession) -> bool {
         match self {
             Self::Ordinary => true,
             Self::Reset => false,
             Self::CustomNew => live.commands.custom("new"),
+            Self::Typed(name) => live.commands.typed_refusal(name).is_none(),
             Self::Builtin(name) => live.commands.builtin(name),
         }
     }
@@ -129,13 +158,7 @@ impl OpeningSource<'_> {
             Self::Daemon(..) | Self::Narration(..) => false,
         };
         let command = ClaudeCommandCheck::read(&text.text, review);
-        command.check(live).map_err(|error| {
-            if review {
-                error
-            } else {
-                claude_run_refusal(live, CLAUDE_RESET_REFUSAL_SENTENCE.to_owned()).unwrap_or(error)
-            }
-        })?;
+        command.check_opening(live)?;
         Ok(command)
     }
 }

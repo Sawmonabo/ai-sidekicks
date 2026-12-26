@@ -220,6 +220,7 @@ impl Fixture {
                     name: model,
                     capabilities: Vec::new(),
                     effort_levels_incomplete: false,
+                    effort_toggle: None,
                     effort_levels: None,
                     output_speed_levels: None,
                     unlisted_output_speed: None,

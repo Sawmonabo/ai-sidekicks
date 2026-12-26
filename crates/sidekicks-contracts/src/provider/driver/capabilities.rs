@@ -38,6 +38,15 @@ pub struct ProviderModel {
     /// This evidence stays with the service when it sends the picker its readable levels.
     #[serde(skip)]
     pub effort_levels_incomplete: bool,
+    /// A session effort command and its return choice, including when already active
+    /// on a model that no longer offers the command.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderEffortToggle")]
+    pub effort_toggle: Option<ProviderEffortToggle>,
     /// Named levels this model offers on the selected account, including the standard reset.
     #[serde(
         default,
@@ -62,6 +71,29 @@ pub struct ProviderModel {
     )]
     #[schemars(with = "SafeInt<1>")]
     pub context_window: Option<SafeInt<1>>,
+}
+
+/// A provider's session-only effort toggle. Both directions use the normal effort operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderEffortToggle {
+    /// The provider's model name for this operation. A picker id may be an alias.
+    pub model: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
+    /// The effort to select when turning the command on.
+    pub level: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
+    /// Whether the model can be offered when enabling the command.
+    pub can_enable: bool,
+    /// When this model is current, the command requires confirmed recovery of ordinary usage.
+    pub requires_ordinary_usage: bool,
+    /// Restore the previous effort for this mode if still listed. Otherwise use this
+    /// provider fallback. Keep the current selection when neither is available.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>")]
+    pub fallback: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
 }
 
 /// The catalog row a choice names, found by the model's id and whether it is the larger window;
@@ -221,6 +253,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           execution posture a run starts under.",
     definitions: &[
         Definition::read::<ProviderModel>(),
+        Definition::read::<ProviderEffortToggle>(),
         Definition::read::<ProviderMode>(),
         Definition::read::<ProviderLeg>(),
         Definition::read::<ExecutionPosture>(),

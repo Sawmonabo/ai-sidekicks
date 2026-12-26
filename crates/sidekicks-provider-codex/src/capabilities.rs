@@ -6,7 +6,9 @@ use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
+use sidekicks_contracts::provider::driver::capabilities::{
+    ProviderEffortToggle, ProviderModel, find_provider_model_row,
+};
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::provider::driver::output_speed::{
     OutputSpeedKind, ProviderOutputSpeedLevel,
@@ -46,6 +48,9 @@ const CODEX_MODEL_CATALOG_MAX_ROWS: usize = 1000;
 
 /// Codex names its lower-credit suggestion in the client, separately from automatic fallback.
 pub(crate) const LOWER_CREDIT_MODEL: &str = "gpt-6-luna";
+
+/// The Reserve model has its own eligibility rules for model changes.
+pub(crate) const RESERVE_MODEL: &str = "gpt-reserve";
 
 /// One catalog model text: an id, a name, a tier id or an effort.
 type CatalogText = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
@@ -356,6 +361,9 @@ impl CodexModelCatalogReader {
         let output_speed_levels = self.read_service_tiers(row, &id, place, diagnostics);
         let (effort_levels, effort_levels_incomplete) =
             self.read_effort_levels(row, &id, place, diagnostics);
+        let default_effort = read_catalog_text(row, "defaultReasoningEffort");
+        let model = read_catalog_text(row, "model");
+        let visible = row.get("hidden") == Some(&Value::Bool(false));
         let is_default = row.get("isDefault") == Some(&Value::Bool(true));
         let programs = crate::daybreak::Programs::read(row);
         self.has_daybreak |= programs
@@ -366,7 +374,7 @@ impl CodexModelCatalogReader {
         if self
             .selected_model
             .as_ref()
-            .is_some_and(|selected| read_non_empty_string(row, "model") == Some(selected.as_str()))
+            .is_some_and(|selected| model.as_ref() == Some(selected))
         {
             self.programs = programs;
         }
@@ -376,16 +384,24 @@ impl CodexModelCatalogReader {
             .map_or(is_default, |selected| selected == &id)
         {
             self.selected_model = Some(id.clone());
-            self.selected_effort = read_catalog_text(row, "defaultReasoningEffort");
-            self.selected_visible = row.get("hidden") == Some(&Value::Bool(false))
-                && read_non_empty_string(row, "model") == Some(id.as_str());
+            self.selected_effort = default_effort.clone();
+            self.selected_visible = visible && model.as_ref() == Some(&id);
         }
+        let effort_toggle = model.map(|model| {
+            persistent_toggle(
+                model,
+                visible,
+                effort_levels.as_deref().unwrap_or_default(),
+                default_effort,
+            )
+        });
         self.models.push(ProviderModel {
             id,
             name,
             capabilities: Vec::new(),
             effort_levels,
             effort_levels_incomplete,
+            effort_toggle,
             output_speed_levels,
             unlisted_output_speed: None,
             // A larger window is read from the catalog dump, which adds its own row for it.
@@ -603,6 +619,28 @@ const fn is_codex_flag_declared(flag: DriverCapabilityFlag) -> bool {
         | DriverCapabilityFlag::OutputSpeed
         | DriverCapabilityFlag::HelperBackground => true,
         DriverCapabilityFlag::ReasoningStream | DriverCapabilityFlag::CommandBackground => false,
+    }
+}
+
+// Codex's local app-server supports Persistent as a session effort. The native
+// command can turn it off even after a catalog change withdrew the offer.
+fn persistent_toggle(
+    model: CatalogText,
+    visible: bool,
+    levels: &[CatalogText],
+    default: Option<CatalogText>,
+) -> ProviderEffortToggle {
+    let level = CatalogText::new("persistent".to_owned()).expect("the native effort fits");
+    let reserve = model.as_str() == RESERVE_MODEL;
+    let fallback = default
+        .filter(|value| value != &level)
+        .or_else(|| levels.iter().find(|value| *value != &level).cloned());
+    ProviderEffortToggle {
+        model,
+        can_enable: visible && !reserve && levels.contains(&level),
+        requires_ordinary_usage: reserve,
+        level,
+        fallback,
     }
 }
 

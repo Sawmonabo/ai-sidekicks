@@ -46,6 +46,7 @@ fn low_effort_catalog() -> Vec<ProviderModel> {
         name: test_token(MODEL),
         capabilities: Vec::new(),
         effort_levels_incomplete: false,
+        effort_toggle: None,
         effort_levels: Some(vec![test_token("low")]),
         output_speed_levels: None,
         unlisted_output_speed: None,
