@@ -11,14 +11,18 @@ use jiff::Timestamp;
 use sidekicks_contracts::account::sign_in::AccountSignInState;
 use sidekicks_contracts::daemon::status::{
     DAEMON_STATUS_TEXT_MAX_LEN, DaemonHostedAccount, DaemonMemoryReading, DaemonProcessState,
-    DaemonProcessorReading, DaemonStatusRead, DaemonStatusReadResponse, DaemonWslDistribution,
-    DaemonWslDistributionStatus,
+    DaemonProcessorReading, DaemonStatusRead, DaemonStatusReadResponse, DaemonWorkspaceStatus,
+    DaemonWslDistribution, DaemonWslDistributionStatus,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
+use sidekicks_contracts::jsonrpc::message::JSON_RPC_ID_MAX_BYTES;
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
+use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, PlacedPath};
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::provider::account::methods::ProviderWakeHelperState;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
@@ -35,8 +39,12 @@ use sidekicks_provider::account::wake_helper::{MachineWakeHelper, wake_helper_st
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::stored_column::{place_column, unsigned_integer_column};
+use sidekicks_store::database::stored_column::{
+    place_column, text_column, unsigned_integer_column,
+};
 use sidekicks_store::machine::identity_key::MachineIdentity;
+use sidekicks_workspace::git::worktree::occupancy::standing_folders_sql;
+use sidekicks_workspace::wsl::distribution_place;
 
 use crate::agent_tools::executor::OfferedSessionTools;
 use crate::daemon::process_tree_usage::ProcessTreeUsageReader;
@@ -148,7 +156,7 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
         }
         AccountSignInState::SigningIn { .. } => DaemonHostedAccount::SignedOut { cause: None },
     };
-    Ok(DaemonStatusReadResponse {
+    let mut response = DaemonStatusReadResponse {
         process_state: (deps.read_process_state)(),
         process_identity: deps.process_identity.clone(),
         version: deps.version.clone(),
@@ -159,6 +167,7 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
         uptime_ms: SafeInt::new(uptime_ms)
             .ok_or_else(|| internal("the uptime passes the safe integers"))?,
         data_directory: deps.data_directory.clone(),
+        workspaces: None,
         processor,
         memory,
         recovery,
@@ -178,7 +187,64 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
             }),
         wake_helper: read_wake_helper(deps).await,
         hosted_account,
-    })
+    };
+    response.workspaces = match read_workspaces(&deps.reads, &response).await {
+        Ok(workspaces) => Some(workspaces),
+        Err(error) => {
+            tracing::warn!(
+                error = error.as_ref() as &(dyn std::error::Error + 'static),
+                "The workspace folders could not be read"
+            );
+            None
+        }
+    };
+    Ok(response)
+}
+
+// Keep the service's diagnostic reply available even with a large recovery block or library.
+// Count the tail in this same SQLite snapshot without holding those paths in memory.
+async fn read_workspaces(
+    reads: &DatabaseReadPool,
+    response: &DaemonStatusReadResponse,
+) -> Result<DaemonWorkspaceStatus, Box<dyn std::error::Error + Send + Sync>> {
+    // Allow for the RPC envelope, the largest echoed id, and the object around the
+    // folder array including a full-width omitted count. The other readings are final.
+    const OVERHEAD: usize = JSON_RPC_ID_MAX_BYTES + 128;
+    let available = MAX_MESSAGE_BYTES
+        .saturating_sub(json_utf8_byte_length(response)? + OVERHEAD)
+        .min(PAGE_MAX_BYTES);
+    let mut remaining = available
+        .checked_sub(2)
+        .ok_or("no room for workspace status")?;
+    reads
+        .read(ReadLength::Short, move |reader| {
+            let mut statement = reader.prepare(&standing_folders_sql())?;
+            let mut rows = statement.query([])?;
+            let mut folders = Vec::new();
+            let mut omitted = 0_u64;
+            while let Some(row) = rows.next()? {
+                if omitted > 0 {
+                    omitted += 1;
+                    continue;
+                }
+                let folder = PlacedPath {
+                    path: text_column(row, 1, FilesystemPath::new)?,
+                    place: distribution_place(place_column(row, 0)?.as_ref()).cloned(),
+                };
+                let size = json_utf8_byte_length(&folder)? + usize::from(!folders.is_empty());
+                if let Some(left) = remaining.checked_sub(size) {
+                    remaining = left;
+                    folders.push(folder);
+                } else {
+                    omitted = 1;
+                }
+            }
+            Ok(DaemonWorkspaceStatus {
+                folders: UniqueList::new(folders).expect("any number of distinct folders"),
+                omitted_count: SafeInt::new(omitted).ok_or("too many workspace folders")?,
+            })
+        })
+        .await
 }
 
 // Count kept sessions even when this process has never opened their distribution.

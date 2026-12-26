@@ -182,6 +182,7 @@ const DAEMON_STATUS: DaemonStatusReadResponse = {
   startedAt: OBSERVED_AT,
   uptimeMs: 60_000,
   dataDirectory: "/scenario/data",
+  workspaces: { folders: [], omittedCount: 0 },
   processor: null,
   memory: null,
   recovery: { overall: "healthy", sessions: [] },

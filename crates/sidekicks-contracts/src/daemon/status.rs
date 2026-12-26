@@ -10,9 +10,10 @@ use strum::{IntoStaticStr, VariantArray};
 use crate::account::sign_in::AccountSignOutCause;
 use crate::daemon::recovery::DaemonRecoveryStatus;
 use crate::free_form_string::FilesystemPath;
+use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
-use crate::place::DistroName;
+use crate::place::{DistroName, PlacedPath};
 use crate::process_identity::ProcessIdentity;
 use crate::provider::account::methods::ProviderWakeHelperState;
 use crate::release_manifest::ReleaseVersion;
@@ -259,6 +260,19 @@ impl ListKey for DaemonWslDistribution {
     }
 }
 
+/// Distinct workspace folders held by the service, in place and path order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct DaemonWorkspaceStatus {
+    /// Each live checkout or root on an attached mount, once per place.
+    #[garde(dive, custom(fits_one_page))]
+    #[schemars(extend("maxJsonBytes" = PAGE_MAX_BYTES))]
+    pub folders: UniqueList<PlacedPath, 0, { usize::MAX }>,
+    /// Additional distinct folders beyond the space in this reply.
+    pub omitted_count: SafeInt<0>,
+}
+
 /// Everything a status reader prints, in one reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -282,6 +296,11 @@ pub struct DaemonStatusReadResponse {
     pub uptime_ms: SafeInt<0>,
     /// The data directory this service holds; a second service cannot hold it.
     pub data_directory: FilesystemPath,
+    /// The service's workspace reading, empty when it holds none and `null` when unavailable.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<DaemonWorkspaceStatus>")]
+    #[garde(dive)]
+    pub workspaces: Option<DaemonWorkspaceStatus>,
     /// The processor reading, or `null` when it could not be taken at this call.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<DaemonProcessorReading>")]
@@ -733,6 +752,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DaemonMachineKeyCause>(),
         Definition::read::<DaemonMachineKey>(),
         Definition::read::<DaemonHostedAccount>(),
+        Definition::read::<DaemonWorkspaceStatus>(),
         Definition::read::<DaemonStatusReadResponse>(),
         Definition::read::<CrashModuleFileName>(),
         Definition::read::<CrashStackFrame>(),

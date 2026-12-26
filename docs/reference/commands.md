@@ -42,6 +42,15 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks open <address>` | Hands a `sidekicks://` address to the desktop app, as following the link does. | [Spec-021](../specs/021-desktop-app-and-renderer.md) |
 | `sidekicks help [command]` | Prints the help for the command line or for one command. | [Plan-005](../plans/005-local-ipc-and-daemon-control.md) |
 
+### Workspace status
+
+`sidekicks daemon status` lists each workspace folder the service holds, including the
+distribution name for a WSL folder. Shared folders appear once. `Workspaces  None` means
+there are no workspace folders. `Workspaces  Unavailable` means the service could not
+read them. Both the text and `--json` report how many more folders did not fit in the
+reply. In JSON, `workspaces` contains `folders` and `omittedCount`, or is `null` when
+unavailable. The data folder is separate.
+
 ## Saved agent requests
 
 Each `sidekicks agent` command accepts `--json` to print the full service reply. For example,

@@ -23,7 +23,8 @@ use sidekicks_contracts::daemon::service_status::ServiceStatusFile;
 use sidekicks_contracts::daemon::status::{
     self, DaemonHostedAccount, DaemonMachineKey, DaemonProcessState, DaemonRelayDevice,
     DaemonRelayStatus, DaemonSecretsFile, DaemonSecretsFileUnopened, DaemonStatusRead,
-    DaemonStatusReadResponse, DaemonWslDistribution, DaemonWslDistributionStatus,
+    DaemonStatusReadResponse, DaemonWorkspaceStatus, DaemonWslDistribution,
+    DaemonWslDistributionStatus,
 };
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::method::Method;
@@ -43,6 +44,7 @@ use crate::commands::daemon::registration::{LoginStart, read_login_start};
 use crate::commands::daemon::service_status::{
     StopRecordReader, describe_cannot_start, describe_failed_stop, read_status_file,
 };
+use crate::commands::one_line;
 use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
 use crate::local::LocalClock;
@@ -425,11 +427,35 @@ fn describe_service(response: &DaemonStatusReadResponse, clock: &LocalClock) -> 
         format!("Process  {}", response.process_identity.process_id.get()),
         format!("Listening at  {}", response.transport_endpoint.as_str()),
         format!("Data folder  {}", response.data_directory.as_str()),
-        format!("Processor  {processor}"),
-        format!("Memory  {memory}"),
     ];
+    describe_workspaces(&mut lines, response.workspaces.as_ref());
+    lines.push(format!("Processor  {processor}"));
+    lines.push(format!("Memory  {memory}"));
     lines.extend(describe_recovery(&response.recovery, clock));
     lines
+}
+
+fn describe_workspaces(lines: &mut Vec<String>, reading: Option<&DaemonWorkspaceStatus>) {
+    let Some(reading) = reading else {
+        lines.push("Workspaces  Unavailable".to_owned());
+        return;
+    };
+    let omitted = reading.omitted_count.get();
+    let folders = reading.folders.as_slice();
+    if folders.is_empty() && omitted == 0 {
+        lines.push("Workspaces  None".to_owned());
+        return;
+    }
+    for folder in folders {
+        let path = one_line(folder.path.as_str());
+        lines.push(match &folder.place {
+            Some(place) => format!("Workspace  {} · {path}", one_line(place.distro.as_str())),
+            None => format!("Workspace  {path}"),
+        });
+    }
+    if omitted > 0 {
+        lines.push(format!("Workspaces  {omitted} more"));
+    }
 }
 
 /// The recovery's line, then one line under it for each session that is not healthy.
@@ -681,6 +707,7 @@ mod tests {
             "startedAt": "2026-10-29T13:16:00.000Z",
             "uptimeMs": 1000,
             "dataDirectory": "/home/person/.ai-sidekicks",
+            "workspaces": { "folders": [], "omittedCount": 0 },
             "processor": null,
             "memory": null,
             "recovery": { "overall": "degraded", "sessions": [] },

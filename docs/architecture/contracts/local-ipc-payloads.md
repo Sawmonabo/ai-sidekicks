@@ -155,6 +155,13 @@ interface DaemonStatusReadResponse {
   // `daemon.lock` taken at start. A second daemon cannot hold it, so the status read says which
   // directory is held, not merely that something is.
   dataDirectory: string;
+  // One stored checkout or root per distinct path and place on an attached mount.
+  // Includes live session and workflow workspaces. An empty list with no omissions
+  // means none. A failed read gives null. The list is in place and path order.
+  workspaces: {
+    folders: PlacedPath[];
+    omittedCount: number; // additional distinct folders beyond the page or reply budget
+  } | null;
   // A public reason when the local tool listener or its credential could not be prepared.
   // Runtime shows this only while app tools are unavailable.
   appToolsFailure?: string;

@@ -3,10 +3,11 @@
 //! runs where a run's execution context is still unreleased. Every folder is keyed by
 //! [`folder_key`].
 //!
-//! - One read says who stands where, in three scopes: one mount's sessions, which every list and
+//! - One read says who stands where: one mount's sessions, which every list and
 //!   count reads; every mount of one repository, which the sweep out of a removed tree reads; and
 //!   every live workspace of every mount, a session's and a workflow run's alike, with every
 //!   attached mount's root, which the retired-tree cleanup reads before it deletes a folder.
+//!   Service status projects the same standing rows to distinct folders on attached mounts.
 //! - The cleanup's read and its delete are held together: the cleanup holds the folder as one it
 //!   deletes before it reads, and every write that puts a workspace or a mount in a folder holds
 //!   that folder as one written into before it reads the deletions, then waits for any deletion of
@@ -22,7 +23,7 @@ use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::git::shared::GitRefName;
-use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId, WorkspaceState};
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::database::connection::read_pool::{
@@ -52,7 +53,7 @@ pub const MOUNT_OCCUPANCY_STATEMENT_CAPACITY: usize = 4;
 pub const REPOSITORY_STANDING_STATEMENT_CAPACITY: usize = 2;
 
 // Where a run-owned workspace's run stands is its context; the workspace itself stands for no
-// session, so only the cleanup counts it.
+// session. The cleanup and service status still count the folder it occupies.
 static STANDING_ON_MOUNT_SQL: LazyLock<String> =
     LazyLock::new(|| standing_workspaces_sql("w.repo_mount_id = :repo_mount_id"));
 
@@ -63,9 +64,8 @@ static STANDING_IN_REPOSITORY_SQL: LazyLock<String> = LazyLock::new(|| {
     ))
 });
 
-static STANDING_EVERYWHERE_SQL: LazyLock<String> = LazyLock::new(|| {
-    standing_workspaces_sql("w.repo_mount_id IN (SELECT id FROM repo_mounts WHERE place IS @place)")
-});
+static STANDING_EVERYWHERE_SQL: LazyLock<String> =
+    LazyLock::new(|| standing_workspaces_sql("w.place IS @place"));
 
 static SWEEP_CHECKOUT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -144,21 +144,43 @@ pub fn repository_mounts_of(mount: &str) -> String {
     )
 }
 
+/// The distinct (place, folder) pairs held by sessions and workflow runs on attached mounts.
+/// The service reads the stored spelling without resolving paths or starting a distribution.
+pub fn standing_folders_sql() -> String {
+    format!(
+        "SELECT DISTINCT place, folder
+           FROM ({rows}) AS standing
+          WHERE standing.mount_state = '{attached}'
+          ORDER BY place, folder",
+        rows = standing_rows_sql(),
+        attached = <&'static str>::from(RepoMountState::Attached),
+    )
+}
+
 // Every live workspace with a folder among those `scope` keeps, oldest first, with its session's
 // recorded branch, the selected checkout, its mount's root and its mount.
 fn standing_workspaces_sql(scope: &str) -> String {
     format!(
-        "SELECT standing.id, standing.session_id, standing.folder, s.branch,
-       standing.tree_id, standing.is_run_owned, mount.canonical_root, standing.repo_mount_id
-  FROM (SELECT w.id, w.session_id, w.repo_mount_id, w.created_at,
-               w.workflow_run_id IS NOT NULL AS is_run_owned,
-               {folder} AS folder, {id} AS tree_id
-          FROM workspaces AS w
-         WHERE {scope} AND w.state <> '{archived}') AS standing
-  JOIN repo_mounts AS mount ON mount.id = standing.repo_mount_id
-  LEFT JOIN sessions AS s ON s.id = standing.session_id
- WHERE standing.folder IS NOT NULL
- ORDER BY standing.created_at, standing.id",
+        "SELECT w.id, w.session_id, w.folder, s.branch, w.tree_id,
+                w.is_run_owned, w.canonical_root, w.repo_mount_id
+           FROM ({rows}) AS w
+           LEFT JOIN sessions AS s ON s.id = w.session_id
+          WHERE {scope}
+          ORDER BY w.created_at, w.id",
+        rows = standing_rows_sql(),
+    )
+}
+
+// A workspace without a checkout or root stands nowhere. Archived rows are history.
+fn standing_rows_sql() -> String {
+    format!(
+        "SELECT w.id, w.session_id, w.repo_mount_id, w.created_at,
+                w.workflow_run_id IS NOT NULL AS is_run_owned,
+                {folder} AS folder, {id} AS tree_id,
+                mount.canonical_root, mount.place, mount.state AS mount_state
+           FROM workspaces AS w
+           JOIN repo_mounts AS mount ON mount.id = w.repo_mount_id
+          WHERE w.state <> '{archived}' AND {folder} IS NOT NULL",
         id = workspace_tree_id("w"),
         folder = standing_folder("w"),
         archived = <&'static str>::from(WorkspaceState::Archived),
