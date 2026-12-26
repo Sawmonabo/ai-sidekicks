@@ -19,8 +19,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::mutex_lock::lock;
-
-use super::files::DiagnosticFolder;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 
 /// A bucket's day files: `<YYYY-MM-DD>.ndjson`, the local day its lines were recorded on.
 pub(crate) struct DailyFileBucket {
@@ -30,7 +29,7 @@ pub(crate) struct DailyFileBucket {
 // The bucket's folder and the file of the day the last line was recorded on, held open for the
 // next; shared with the blocking thread each write runs on.
 struct DayFiles {
-    data: PathBuf,
+    data: RemovalRoot,
     folder: PathBuf,
     open_day: Mutex<Option<OpenDay>>,
     // Whether a write failed since the last one succeeded, so only the first loss logs at warn.
@@ -39,7 +38,7 @@ struct DayFiles {
 
 struct OpenDay {
     day: Date,
-    folder: DiagnosticFolder,
+    folder: StoredTree,
     name: PathBuf,
     // Append with the kernel's end-of-file guarantee. Windows requires a separate
     // writable handle on the same file to roll back a partial append.
@@ -58,10 +57,10 @@ struct StampedRecord<'record, Record> {
 
 impl DailyFileBucket {
     /// A bucket writing its day files into `folder`, made private at the first record.
-    pub(crate) fn new(data: &Path, folder: PathBuf) -> Self {
+    pub(crate) fn new(data: &RemovalRoot, folder: PathBuf) -> Self {
         Self {
             files: Arc::new(DayFiles {
-                data: data.to_owned(),
+                data: data.clone(),
                 folder,
                 open_day: Mutex::new(None),
                 write_failure_episode: FailureEpisode::default(),
@@ -149,14 +148,14 @@ impl DayFiles {
 }
 
 impl OpenDay {
-    fn start(data: &Path, path: &Path, day: Date) -> io::Result<Self> {
-        let folder = DiagnosticFolder::create(data, path)?;
+    fn start(data: &RemovalRoot, path: &Path, day: Date) -> io::Result<Self> {
+        let folder = data.ensure_diagnostic_folder(path)?;
         let name = PathBuf::from(day_file_name(day));
         let original = folder
-            .held
+            .held()?
             .open_log_file(path, &name, true)?
             .ok_or(io::ErrorKind::NotFound)?;
-        let writer = folder.held.open_log_append(path, &name, &original)?;
+        let writer = folder.held()?.open_log_append(path, &name, &original)?;
         Ok(Self {
             day,
             folder,
@@ -168,8 +167,8 @@ impl OpenDay {
 
     fn verify(&self) -> io::Result<()> {
         self.folder
-            .held
-            .verify_log_file(&self.folder.path, &self.name, &self.original)
+            .held()?
+            .verify_log_file(self.folder.path(), &self.name, &self.original)
     }
 }
 
@@ -190,6 +189,7 @@ mod tests {
     use std::io::{self, Write as _};
 
     use jiff::civil::date;
+    use sidekicks_store::data_folder::removal::RemovalRoot;
 
     use super::DailyFileBucket;
 
@@ -204,7 +204,8 @@ mod tests {
     #[test]
     fn a_line_whose_write_fails_halfway_leaves_none_of_itself() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
-        let bucket = DailyFileBucket::new(scratch.path(), scratch.path().join("bucket"));
+        let data = RemovalRoot::open(scratch.path()).expect("the data folder opens");
+        let bucket = DailyFileBucket::new(&data, scratch.path().join("bucket"));
         let day = date(2026, 10, 23);
         bucket
             .files

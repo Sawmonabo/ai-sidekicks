@@ -31,6 +31,7 @@ use sidekicks_std::scheduler::ScheduledJobOutcome;
 use sidekicks_std::scheduler::budget::{
     BudgetTerm, FailedAfterWork, JobBudget, JobWorkload, MeteredJobOutcome, metered_job,
 };
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::{session_storage_folder, workflow_run_folder};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -148,7 +149,7 @@ pub struct CheckpointSweepDeps {
     /// The packing every capture folder's pass goes through.
     pub packing: Arc<CapturePacking>,
     /// The daemon's data folder, which holds each owner's folder.
-    pub data_folder: PathBuf,
+    pub data_folder: RemovalRoot,
     /// The wall clock each pass reads its time from.
     pub clock: Arc<dyn WallClock>,
     /// The command windows, whose reclaim takes a session's unused shadows and their clones.
@@ -517,7 +518,7 @@ impl CheckpointSweep {
             counts.pairs_examined += 1;
             let hold = match CaptureHold::session_if_present(
                 &self.deps.reads,
-                &self.deps.data_folder,
+                self.deps.data_folder.path(),
                 pair.session_id,
             )
             .await
@@ -537,7 +538,7 @@ impl CheckpointSweep {
             };
             let run_hold = if let Some((definition, run)) = pair.workflow_run {
                 let Ok(run_hold) =
-                    CaptureHold::owner(&self.deps.data_folder, &pair.key.owner_folder)
+                    CaptureHold::owner(self.deps.data_folder.path(), &pair.key.owner_folder)
                 else {
                     lock(&self.passes).remove(&pair.key);
                     continue;
@@ -642,9 +643,9 @@ impl CheckpointSweep {
         for row in rows {
             let owner_folder = match &row.workflow_run {
                 Some((definition, run)) => {
-                    workflow_run_folder(&self.deps.data_folder, definition, run)
+                    workflow_run_folder(self.deps.data_folder.path(), definition, run)
                 }
-                None => session_storage_folder(&self.deps.data_folder, &row.session_id),
+                None => session_storage_folder(self.deps.data_folder.path(), &row.session_id),
             };
             let place = row.place.as_ref();
             if let Some(Place::Wsl(distribution)) = place

@@ -23,15 +23,14 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
-use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
-    DirectoryIdentity, EntryIdentity, HeldFolder, entry_changed_at, is_regular_write_stage,
-    open_file_identity, wsl,
+    DirectoryIdentity, EntryIdentity, HeldFolder, StageSelection, is_regular_write_stage, wsl,
 };
 use sidekicks_provider::cloud::store::BRING_BACK_SESSIONS;
-use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
+use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::DATABASE_NOW_SQL;
@@ -45,7 +44,8 @@ use crate::checkpoints::shadows::large_folder;
 use crate::checkpoints::store::copy_hashes;
 use crate::checkpoints::store::shadows::{VolumeFolder, cloned_shadow_ids, volume_folders};
 use crate::checkpoints::volume_folders::{
-    hold_registered_folder, remove_kept_file, restored_clones_folder,
+    hold_registered_folder, is_clone_name, open_kept_candidate, remove_orphan,
+    restored_clones_folder,
 };
 
 /// How long since its last change a file no row names waits before it is taken for an orphan.
@@ -155,6 +155,8 @@ enum PlaceNaming {
     Copy,
     /// A folder of clones, each named by its shadow's id.
     Clone,
+    /// A restored clone folder never hosts precision probes.
+    Restored,
     /// A clone in a registered volume folder.
     Volume,
 }
@@ -453,19 +455,32 @@ fn read_due_sessions(
 /// the store is opened through its trusted root, including restored volumes.
 fn list_session(
     session_id: SessionId,
-    data: &Path,
+    data: &RemovalRoot,
     names: &KeptNames,
     now: SystemTime,
 ) -> SessionListing {
-    let owner = session_storage_folder(data, &session_id);
-    let restored_folder = restored_clones_folder(data, &session_id);
+    let owner = session_storage_folder(data.path(), &session_id);
+    let restored_folder = restored_clones_folder(data.path(), &session_id);
     let mut listing = SessionListing::default();
     let list = |folder: &Path, place: PlaceNaming, listing: &mut SessionListing| {
-        let result = HeldFolder::open_stored(data, folder)
-            .and_then(|held| list_folder(session_id, folder, &held, place, names, now, listing));
-        if let Err(failure) = result
-            && failure.kind() != io::ErrorKind::NotFound
-        {
+        let start = listing.candidates.len();
+        let result = data.select(folder).and_then(|selected| {
+            if selected.is_present() {
+                list_folder(
+                    session_id,
+                    folder,
+                    selected.held()?,
+                    place,
+                    names,
+                    now,
+                    listing,
+                )?;
+                selected.verify()?;
+            }
+            Ok(())
+        });
+        if let Err(failure) = result {
+            listing.candidates.truncate(start);
             log_unread(session_id, folder, &failure);
             listing.should_walk_again = true;
         }
@@ -476,7 +491,7 @@ fn list_session(
     match restored_volume_folders(data, &restored_folder) {
         Ok(folders) => {
             for folder in folders {
-                list(&folder, PlaceNaming::Clone, &mut listing);
+                list(&folder, PlaceNaming::Restored, &mut listing);
             }
         }
         Err(failure) => {
@@ -537,12 +552,17 @@ pub(in crate::checkpoints) fn remove_clones(
 }
 
 // A restore can leave several folders for one volume, one per registration.
-fn restored_volume_folders(data: &Path, restored_folder: &Path) -> io::Result<Vec<PathBuf>> {
-    let Some(selected) = HeldFolder::open_stored(data, restored_folder).none_if_missing()? else {
+fn restored_volume_folders(data: &RemovalRoot, restored_folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let selected = data.select(restored_folder)?;
+    if !selected.is_present() {
         return Ok(Vec::new());
-    };
+    }
+    let parent = DirectoryIdentity::read(restored_folder)?;
+    selected.held()?.require_identity(restored_folder, parent)?;
+    let entries = HeldFolder::open_stored(data.path(), restored_folder)?;
+    entries.require_identity(restored_folder, parent)?;
     let mut folders = Vec::new();
-    for name in selected.entry_names()? {
+    for name in entries.entry_names()? {
         let name = name?;
         if name
             .to_str()
@@ -551,6 +571,7 @@ fn restored_volume_folders(data: &Path, restored_folder: &Path) -> io::Result<Ve
             folders.push(restored_folder.join(name));
         }
     }
+    selected.verify()?;
     Ok(folders)
 }
 
@@ -590,17 +611,12 @@ fn list_folder(
             continue;
         }
         let path = folder.join(&entry);
-        let opened = if place.is_stage(&entry) {
-            held.open_copy_stage(folder, Path::new(&entry))
+        let opened = if is_stage(&entry) {
+            held.open_copy_stage(folder, Path::new(&entry), place.stages())
         } else {
-            held.open_isolated_file(folder, Path::new(&entry))
+            open_kept_candidate(held, folder, Path::new(&entry), place.has_probes())
         };
-        let listed = match opened.and_then(|opened| {
-            let Some((file, facts)) = opened else {
-                return Ok(None);
-            };
-            Ok(Some((facts.identity, entry_changed_at(&file.metadata()?)?)))
-        }) {
+        let listed = match opened {
             Ok(listed) => listed,
             Err(gone) if is_gone(&gone) => None,
             Err(failure) => {
@@ -635,7 +651,7 @@ fn remove_unnamed(
     session_id: SessionId,
     candidates: Vec<OrphanCandidate>,
     names: &KeptNames,
-    data: Option<&Path>,
+    data: Option<&RemovalRoot>,
 ) -> SessionRemoval {
     let mut removal = SessionRemoval::default();
     let mut volumes: HashMap<_, _> = names
@@ -652,8 +668,13 @@ fn remove_unnamed(
         }
         let mut remove = || -> io::Result<()> {
             let parent = candidate.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-            let local;
-            let held = if let PlaceNaming::Volume = candidate.place {
+            let local = match candidate.place {
+                PlaceNaming::Volume => None,
+                _ => Some(data.ok_or(io::ErrorKind::InvalidData)?.select(parent)?),
+            };
+            let held = if let Some(selected) = &local {
+                selected.held()?
+            } else {
                 let (volume, held) = volumes.get_mut(parent).ok_or(io::ErrorKind::InvalidData)?;
                 let held = match held {
                     Some(held) => held,
@@ -663,27 +684,37 @@ fn remove_unnamed(
                     ),
                 };
                 &*held
-            } else {
-                local = HeldFolder::open_stored(data.ok_or(io::ErrorKind::InvalidData)?, parent)?;
-                &local
             };
             held.require_identity(parent, candidate.parent)?;
-            let unchanged = |file: &std::fs::File| {
-                Ok(open_file_identity(file)? == candidate.identity
-                    && entry_changed_at(&file.metadata()?)? == candidate.changed_at)
+            let unchanged = |identity, changed_at| {
+                if let Some(selected) = &local {
+                    selected.verify()?;
+                }
+                Ok(identity == candidate.identity && changed_at == candidate.changed_at)
             };
-            if candidate.place.is_stage(name) {
-                if !held.remove_idle_copy_stage(parent, Path::new(name), unchanged)? {
+            if is_stage(name) {
+                if !held.remove_idle_stage(
+                    parent,
+                    Path::new(name),
+                    candidate.place.stages(),
+                    unchanged,
+                )? {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 Ok(())
             } else {
-                remove_kept_file(held, parent, Path::new(name), unchanged)
+                remove_orphan(
+                    held,
+                    parent,
+                    Path::new(name),
+                    candidate.place.has_probes(),
+                    unchanged,
+                )
             }
         };
         match remove() {
             Ok(()) => removal.entries_removed += 1,
-            Err(gone) if is_gone(&gone) => {}
+            Err(gone) if is_gone(&gone) && data.is_none_or(|root| root.verify().is_ok()) => {}
             Err(failure) => {
                 tracing::warn!(
                     %session_id,
@@ -708,29 +739,41 @@ fn log_unread(session_id: SessionId, path: &Path, failure: &io::Error) {
     );
 }
 
+fn is_stage(name: &OsStr) -> bool {
+    name.to_str().is_some_and(is_regular_write_stage)
+}
+
 impl PlaceNaming {
-    fn is_stage(self, name: &OsStr) -> bool {
-        matches!(self, Self::Copy) && name.to_str().is_some_and(is_regular_write_stage)
+    fn has_probes(self) -> bool {
+        matches!(self, Self::Clone | Self::Volume)
+    }
+
+    fn stages(self) -> StageSelection<'static> {
+        if matches!(self, Self::Copy) {
+            StageSelection::Copies
+        } else {
+            StageSelection::Retirements
+        }
     }
 
     // Whether `names` names the file `name` of a place of this naming: `None` for a name not of
     // the store's naming, `Some(false)` for an unnamed one, a copy's temporary included.
     fn is_named(self, names: &KeptNames, name: &OsStr) -> Option<bool> {
+        // Every removal can leave a retirement. Only the copies folder
+        // also reserves ordinary write payloads for an interrupted keeper.
+        if is_stage(name) {
+            return Some(false);
+        }
         match self {
             Self::Copy => {
-                if self.is_stage(name) {
-                    return Some(false);
-                }
                 let name = name.to_str()?;
                 Sha256Hex::new(name.to_owned())
                     .is_some()
                     .then(|| names.copies.contains(name))
             }
-            Self::Clone | Self::Volume => {
+            Self::Clone | Self::Restored | Self::Volume => {
                 let name = name.to_str()?;
-                UuidTextForm::new(name)
-                    .is_ok()
-                    .then(|| names.clones.contains(name))
+                is_clone_name(name).then(|| names.clones.contains(name))
             }
         }
     }

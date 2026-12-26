@@ -49,6 +49,19 @@ impl RemovalRoot {
         })
     }
 
+    /// Resolve the original selection while it is still held. Process-wide
+    /// callbacks must not keep the directory handle open after shutdown.
+    pub fn downgrade(&self) -> impl Fn() -> Option<Self> + Send + Sync + use<> {
+        let held = Arc::downgrade(&self.held);
+        let path = self.path.clone();
+        move || {
+            held.upgrade().map(|held| Self {
+                path: path.clone(),
+                held,
+            })
+        }
+    }
+
     /// The base for the session or workflow owner's names.
     pub fn path(&self) -> &Path {
         &self.path
@@ -59,10 +72,23 @@ impl RemovalRoot {
         self.held.require_named_entry(&self.path)
     }
 
+    /// Borrow the original directory for a direct child operation.
+    /// Fail if the data folder disappeared or was replaced.
+    pub fn held(&self) -> io::Result<&HeldFolder> {
+        self.verify()?;
+        Ok(&self.held)
+    }
+
     /// Select an existing tree or its absence. Reject changed ancestors,
     /// links and mounts below the data folder.
     pub fn select(&self, path: &Path) -> io::Result<StoredTree> {
         self.bind(path, Selection::Existing)
+    }
+
+    /// Hold a diagnostic folder, making any missing components private.
+    /// Fail if the original data folder or any selected ancestor changed.
+    pub fn ensure_diagnostic_folder(&self, path: &Path) -> io::Result<StoredTree> {
+        self.bind(path, Selection::Ensure)
     }
 
     /// Create a new run folder and retain its creating handle for failed

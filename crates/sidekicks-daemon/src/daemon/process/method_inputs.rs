@@ -266,7 +266,7 @@ pub(crate) async fn register_method_inputs(
         settings_file: Arc::clone(&settings),
         background_work: Arc::clone(&providers.background_work),
         authorizer,
-        data_folder: data_folder.to_path_buf(),
+        data_folder: storage.clone(),
         working_folders: Arc::clone(&repo.folder_watch),
         git: git.clone(),
         mount_health: Arc::clone(&repo.mount_health),
@@ -463,8 +463,8 @@ pub(crate) async fn register_method_inputs(
             idle_sleep: Arc::clone(&session.idle_sleep),
             provider_sessions: Arc::clone(&session.provider_sessions),
             bun_program: bun,
-            raw_provider_messages: Arc::new(raw_message_recorder(data_folder, &configuration)),
-            tool_traces: Arc::new(tool_trace_recorder(data_folder, &configuration)),
+            raw_provider_messages: Arc::new(raw_message_recorder(storage, &configuration)),
+            tool_traces: Arc::new(tool_trace_recorder(storage, &configuration)),
             chat_versions: Arc::clone(&session.chat_versions),
         },
     )?;
@@ -737,7 +737,7 @@ pub(crate) async fn register_method_inputs(
                 find_branch_pattern_refusal: machine_pattern_refusal(Arc::clone(&projects)),
             },
             data,
-            data_folder: data_folder.to_path_buf(),
+            data_folder: storage.clone(),
             driver_methods: Arc::clone(&driver_methods),
             runs: RunMethods::new(
                 &session,

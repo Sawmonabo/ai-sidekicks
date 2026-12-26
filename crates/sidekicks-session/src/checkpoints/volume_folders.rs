@@ -6,13 +6,15 @@
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
-    HeldFolder, VolumeId, entry_identity, is_owned_by_user, is_volume_user_folder_name,
-    read_volume, real_path, volume_user_folder_name,
+    EntryIdentity, HeldFolder, StageSelection, VolumeId, entry_changed_at, entry_identity,
+    is_owned_by_user, is_regular_write_stage, is_volume_user_folder_name, read_volume, real_path,
+    volume_user_folder_name,
 };
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 use sidekicks_store::data_folder::check_clone_volume;
@@ -142,6 +144,64 @@ fn hold_clone_folder(path: &Path, volume: &VolumeId) -> io::Result<HeldFolder> {
     Ok(held)
 }
 
+/// A clone uses its minted shadow id verbatim. A differently cased spelling
+/// can still be the live clone on a case-insensitive filesystem.
+pub(super) fn is_clone_name(name: &str) -> bool {
+    UuidTextForm::new(name).is_ok_and(|id| id.version() == 7 && id.text().as_str() == name)
+}
+
+fn is_denied_probe(name: &Path, probes: bool, error: &io::Error) -> bool {
+    probes
+        && error.kind() == ErrorKind::PermissionDenied
+        && name.to_str().is_some_and(is_clone_name)
+}
+
+/// Inspect an orphan under its selected parent. Only a minted shadow name
+/// in a clone keeper's directory can be an interrupted precision probe.
+pub(super) fn open_kept_candidate(
+    held: &HeldFolder,
+    path: &Path,
+    name: &Path,
+    probes: bool,
+) -> io::Result<Option<(EntryIdentity, SystemTime)>> {
+    match held.open_isolated_file(path, name) {
+        Ok(file) => file
+            .map(|(file, facts)| Ok((facts.identity, entry_changed_at(&file.metadata()?)?)))
+            .transpose(),
+        Err(error) if is_denied_probe(name, probes, &error) => held
+            .empty_temporary(path, name, None)?
+            .map(Some)
+            .ok_or(error),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove an orphan selected by the sweep or registered volume cleanup.
+/// Keep unrelated access failures and refuse a changed or unsafe file.
+pub(super) fn remove_orphan(
+    held: &HeldFolder,
+    path: &Path,
+    name: &Path,
+    probes: bool,
+    check: impl Fn(EntryIdentity, SystemTime) -> io::Result<bool>,
+) -> io::Result<()> {
+    let selected = match held.open_isolated_file(path, name) {
+        Ok(file) => file.ok_or(ErrorKind::NotFound)?,
+        Err(error) if is_denied_probe(name, probes, &error) => {
+            return held
+                .empty_temporary(path, name, Some(&check))?
+                .map(|_| ())
+                .ok_or(error);
+        }
+        Err(error) => return Err(error),
+    };
+    let (file, facts) = selected;
+    retire_file(held, path, name, &file, || {
+        Ok(check(facts.identity, entry_changed_at(&file.metadata()?)?)?
+            && sidekicks_platforms::file_facts_of(&file)? == facts)
+    })
+}
+
 /// Remove one isolated copy or clone in the selected directory while it still qualifies.
 pub(super) fn remove_kept_file(
     held: &HeldFolder,
@@ -152,7 +212,17 @@ pub(super) fn remove_kept_file(
     let (file, _) = held
         .open_isolated_file(path, name)?
         .ok_or(ErrorKind::NotFound)?;
-    if held.remove_regular_file_while(path, name, &file, || check(&file))? {
+    retire_file(held, path, name, &file, || check(&file))
+}
+
+fn retire_file(
+    held: &HeldFolder,
+    path: &Path,
+    name: &Path,
+    file: &fs::File,
+    check: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<()> {
+    if held.remove_regular_file_while(path, name, file, check)? {
         Ok(())
     } else {
         Err(io::Error::other(
@@ -219,12 +289,18 @@ impl VolumeFolderFiles for NativeVolumeFolderFiles {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             let name = entry.file_name();
-            if entry.file_type()?.is_file()
-                && name
-                    .to_str()
-                    .is_some_and(|name| UuidTextForm::new(name).is_ok())
-            {
-                remove_kept_file(&held, path, Path::new(&name), |_| Ok(true)).none_if_missing()?;
+            if name.to_str().is_some_and(is_regular_write_stage) {
+                held.remove_idle_stage(
+                    path,
+                    Path::new(&name),
+                    StageSelection::Retirements,
+                    |_, _| Ok(true),
+                )?;
+                continue;
+            }
+            if entry.file_type()?.is_file() && name.to_str().is_some_and(is_clone_name) {
+                remove_orphan(&held, path, Path::new(&name), true, |_, _| Ok(true))
+                    .none_if_missing()?;
             }
         }
         held.remove_empty(path)

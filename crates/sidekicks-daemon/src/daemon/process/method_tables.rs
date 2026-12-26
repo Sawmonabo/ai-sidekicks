@@ -2,7 +2,6 @@
 //! its owner, then, over the frozen registry, the chain a call passes through, the handshake's gate
 //! first and the registry last.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_approval::service::ApprovalService;
@@ -40,6 +39,7 @@ use sidekicks_session::tags::SessionTagService;
 use sidekicks_session::working_folder::SessionWorkingFolders;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_workspace::clone::service::CloneService;
@@ -155,7 +155,7 @@ pub(crate) struct MethodTableServices {
     /// The data export and erase methods' inputs.
     pub(crate) data: DataMethodsDeps,
     /// The daemon's data folder, whose crash reports the crash methods read.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// The driver methods' sources.
     pub(crate) driver_methods: Arc<DriverMethodSources>,
     /// Run admission, approvals and control methods.

@@ -3,16 +3,17 @@
 
 use std::fs::{File, TryLockError};
 use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sidekicks_platforms::{DirectoryIdentity, FileFacts, HeldFolder, file_facts_of};
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 
-/// A directory selected below the app's data folder without crossing a link or mount.
-pub(crate) struct DiagnosticFolder {
-    /// The directory name to verify before use.
-    pub(crate) path: PathBuf,
-    /// The original directory through listing, selection and mutation.
-    pub(crate) held: HeldFolder,
+/// Keep the original data folder and every selected ancestor across waits.
+pub(crate) enum DiagnosticFolder {
+    /// The crash report key sits directly in the data folder.
+    Root(RemovalRoot),
+    /// A selected log, dump or report folder.
+    Tree(StoredTree),
 }
 
 /// A regular file with exactly one name when selected.
@@ -26,50 +27,39 @@ pub(crate) struct DiagnosticFile {
 }
 
 impl DiagnosticFolder {
-    /// Open an existing folder. Fail on a missing or redirected path.
-    pub(crate) fn open(data: &Path, path: &Path) -> io::Result<Self> {
-        Ok(Self {
-            held: HeldFolder::open_stored(data, path)?,
-            path: path.to_owned(),
-        })
+    /// Only an absent child is optional. Fail on a missing or redirected data folder.
+    pub(crate) fn open(data: &RemovalRoot, path: &Path) -> io::Result<Option<Self>> {
+        if path == data.path() {
+            data.verify()?;
+            return Ok(Some(Self::Root(data.clone())));
+        }
+        let tree = data.select(path)?;
+        Ok(tree.is_present().then_some(Self::Tree(tree)))
     }
 
-    /// Create the missing directories one at a time through their selected parents.
-    pub(crate) fn create(data: &Path, path: &Path) -> io::Result<Self> {
-        let relative = path
-            .strip_prefix(data)
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        let mut parent = Self::open(data, data)?;
-        for component in relative.iter() {
-            let child = parent.path.join(component);
-            let next = match Self::open(data, &child) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    match parent
-                        .held
-                        .create_held_private_child(&parent.path, component)
-                    {
-                        Ok(held) => Self { held, path: child },
-                        Err(race) if race.kind() == io::ErrorKind::AlreadyExists => {
-                            Self::open(data, &child)?
-                        }
-                        Err(failure) => return Err(failure),
-                    }
-                }
-                result => result?,
-            };
-            parent.held.require_named_entry(&parent.path)?;
-            parent = next;
+    /// The path bound to the original directory.
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Root(root) => root.path(),
+            Self::Tree(tree) => tree.path(),
         }
-        Ok(parent)
+    }
+
+    /// Borrow the selected folder. Fail if it or its ancestry changed.
+    pub(crate) fn held(&self) -> io::Result<&HeldFolder> {
+        match self {
+            Self::Root(root) => root.held(),
+            Self::Tree(tree) => tree.held(),
+        }
     }
 
     /// Visit direct children only. Non-UTF-8 names cannot belong to an app writer.
     pub(crate) fn names(&self) -> io::Result<impl Iterator<Item = io::Result<String>> + use<>> {
         // entry_names consumes its handle. Verify both handles against the same identity.
-        let identity = DirectoryIdentity::read(&self.path)?;
-        self.held.require_identity(&self.path, identity)?;
-        let listing = HeldFolder::open_stored(&self.path, &self.path)?;
-        listing.require_identity(&self.path, identity)?;
+        let identity = DirectoryIdentity::read(self.path())?;
+        let listing = HeldFolder::open_stored(self.path(), self.path())?;
+        listing.require_identity(self.path(), identity)?;
+        self.held()?.require_identity(self.path(), identity)?;
         Ok(listing
             .entry_names()?
             .filter_map(|entry| entry.map(|name| name.into_string().ok()).transpose()))
@@ -77,14 +67,15 @@ impl DiagnosticFolder {
 
     /// Refuse links, special files and shared entries. Only absence returns none.
     pub(crate) fn select(&self, name: &str) -> io::Result<Option<DiagnosticFile>> {
-        Ok(self
-            .held
-            .open_isolated_file(&self.path, Path::new(name))?
-            .map(|(file, facts)| DiagnosticFile {
-                name: name.to_owned(),
-                file,
-                facts,
-            }))
+        let selected = self
+            .held()?
+            .open_isolated_file(self.path(), Path::new(name))?;
+        self.held()?;
+        Ok(selected.map(|(file, facts)| DiagnosticFile {
+            name: name.to_owned(),
+            file,
+            facts,
+        }))
     }
 
     /// Retire the selected entry only if the original file and caller's decision still hold.
@@ -93,8 +84,8 @@ impl DiagnosticFolder {
         selected: &DiagnosticFile,
         permits: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<bool> {
-        self.held.remove_regular_file_while(
-            &self.path,
+        self.held()?.remove_regular_file_while(
+            self.path(),
             Path::new(&selected.name),
             &selected.file,
             || {
@@ -106,6 +97,7 @@ impl DiagnosticFolder {
                         "the diagnostic file changed before removal",
                     ));
                 }
+                self.held()?;
                 Ok(true)
             },
         )

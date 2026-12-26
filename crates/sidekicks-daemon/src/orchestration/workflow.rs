@@ -183,7 +183,7 @@ pub(crate) fn prepare_workflows(
             processes,
             payloads,
             step_actions: session.approvals.callbacks.clone(),
-            records: Arc::new(workflow_engine_events_bucket(data_folder.path())),
+            records: Arc::new(workflow_engine_events_bucket(&data_folder)),
         };
         let cards = Arc::new(WorkflowGateCards {
             approvals: Arc::clone(&session.approvals.service),

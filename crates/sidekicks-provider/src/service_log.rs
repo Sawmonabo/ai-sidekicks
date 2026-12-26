@@ -160,8 +160,8 @@ pub async fn open_provider_service_log(
         let writer = log
             .parent
             .open_log_append(&log.folder, &log.name, &log.file)?;
-        let failure = log.keep_tail().err();
-        let opened = log.cut().and_then(|()| {
+        let failure = log.keep_tail(|| Ok(())).err();
+        let opened = log.cut(|| Ok(())).and_then(|()| {
             log.parent
                 .verify_log_file(&log.folder, &log.name, &writer)?;
             launch
@@ -190,6 +190,7 @@ pub fn cap_provider_service_log(
     selected: &File,
     live: &[RunningServiceLog],
     cap_bytes: u64,
+    verify_folder: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
@@ -224,7 +225,7 @@ pub fn cap_provider_service_log(
         None => return Ok(()),
     };
     parent.verify_log_file(folder, name, selected)?;
-    log.cap(cap_bytes)
+    log.cap(cap_bytes, verify_folder)
 }
 
 /// Read the original launch's tail for a failure report, then cut it if over its cap.
@@ -242,7 +243,7 @@ pub async fn read_provider_service_log_tail(
         .expect("the tail's byte count fits 64 bits");
     let (start, bytes) = run_log_operation(move || {
         let tail = log.read_last_bytes(count)?;
-        log.cap(SERVICE_LOG_CAP_BYTES)?;
+        log.cap(SERVICE_LOG_CAP_BYTES, || Ok(()))?;
         Ok(tail)
     })
     .await?;
@@ -307,22 +308,24 @@ impl ServiceLog {
             .verify_log_file(&self.folder, &self.name, &self.file)
     }
 
-    fn cap(&self, cap_bytes: u64) -> io::Result<()> {
+    fn cap(&self, cap_bytes: u64, verify_folder: impl Fn() -> io::Result<()>) -> io::Result<()> {
         if self.file.metadata()?.len() > cap_bytes {
-            self.keep_tail()?;
-            self.cut()?;
+            self.keep_tail(&verify_folder)?;
+            self.cut(verify_folder)?;
         }
         Ok(())
     }
 
     // All services, including one still finishing, append at the current end.
     // A write between the tail read and the cut can be lost, but no gap is left.
-    fn cut(&self) -> io::Result<()> {
+    fn cut(&self, verify_folder: impl Fn() -> io::Result<()>) -> io::Result<()> {
         self.verify()?;
+        verify_folder()?;
         self.file.set_len(0)
     }
 
-    fn keep_tail(&self) -> io::Result<()> {
+    fn keep_tail(&self, verify_folder: impl Fn() -> io::Result<()>) -> io::Result<()> {
+        verify_folder()?;
         let (_, bytes) = self.read_last_bytes(PREVIOUS_LOG_TAIL_BYTES)?;
         if bytes.is_empty() {
             return Ok(());
@@ -336,9 +339,10 @@ impl ServiceLog {
             ConditionalWrite::Private(previous.as_ref().map(|(file, _)| file)),
             || {
                 self.verify()?;
+                verify_folder()?;
                 Ok(true)
             },
-            || true,
+            || verify_folder().is_ok(),
         )
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::other("the provider service's previous log changed"))?;
@@ -417,6 +421,7 @@ mod tests {
                     &opened.file,
                     std::slice::from_ref(&running),
                     limit,
+                    || Ok(()),
                 )
             })
         };

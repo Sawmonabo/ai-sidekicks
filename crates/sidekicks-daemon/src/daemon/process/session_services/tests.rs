@@ -256,6 +256,8 @@ async fn fixture() -> Fixture {
     let log = open_log(&database, None).await;
     let home = tempfile::tempdir().expect("the test makes a home folder");
     std::fs::create_dir(home.path().join("run")).expect("the test makes the run folder");
+    let data = home.path().join("data");
+    std::fs::create_dir(&data).expect("the test makes the data folder");
     let reads = Arc::new(DatabaseReadPool::new(
         database.path(),
         READ_STATEMENT_CAPACITY,
@@ -403,7 +405,8 @@ async fn fixture() -> Fixture {
         shell_lines: Arc::new(ShellLineReadingBound::new(1 << 20)),
         background_work: Arc::new(BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS)),
         authorizer: Arc::new(Authorizer::load_built_in().expect("the built-in rules load")),
-        data_folder: home.path().join("data"),
+        data_folder: sidekicks_store::data_folder::removal::RemovalRoot::open(&data)
+            .expect("the test holds the data folder"),
         working_folders: Arc::clone(&folder_watch),
         git,
         mount_health,

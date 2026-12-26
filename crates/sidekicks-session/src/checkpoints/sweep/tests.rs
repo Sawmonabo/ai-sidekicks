@@ -48,6 +48,7 @@ const RECLAIMS: &str = "reclaims";
 // The sweep over the fixture's store, windows and packing, and the clock its passes read.
 pub(super) fn sweep_over(fixture: &Fixture) -> (CheckpointSweep, Arc<TestWallClock>) {
     let clock = Arc::new(TestWallClock::default());
+    fs::create_dir_all(&fixture.data_folder).expect("the test makes the data folder");
     let sweep = CheckpointSweep::new(CheckpointSweepDeps {
         reads: Arc::new(DatabaseReadPool::new(
             fixture.database.path(),
@@ -55,7 +56,8 @@ pub(super) fn sweep_over(fixture: &Fixture) -> (CheckpointSweep, Arc<TestWallClo
         )),
         writer: Arc::clone(&fixture.log.writer),
         packing: Arc::clone(&fixture.packing),
-        data_folder: fixture.data_folder.clone(),
+        data_folder: sidekicks_store::data_folder::removal::RemovalRoot::open(&fixture.data_folder)
+            .expect("the sweep holds the test data folder"),
         clock: Arc::clone(&clock) as Arc<dyn sidekicks_platforms::WallClock>,
         windows: Arc::clone(&fixture.windows),
     });

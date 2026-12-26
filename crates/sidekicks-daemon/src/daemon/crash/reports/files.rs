@@ -1,14 +1,15 @@
 //! File ownership shared by the crash pass and age expiry. A monitor dump has
 //! a companion record. Crashpad owns its own metadata beside finalized dumps.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::preview::staging::PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES;
-use sidekicks_platforms::{MappedFileSnapshot, atomic_write_target_of, is_regular_write_stage};
-use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_platforms::{MappedFileSnapshot, StageSelection, atomic_write_target_of};
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use tokio_util::sync::CancellationToken;
 use uuid::{Uuid, Variant, Version};
 
@@ -119,11 +120,15 @@ impl Candidate {
 impl Dump {
     /// Use one work unit as the heap limit. Larger dumps need enough free room
     /// for two copies, and must leave the staging floor free on the data volume.
-    pub(super) fn read(&self, data: &Path, stop: &CancellationToken) -> io::Result<DumpBytes> {
+    pub(super) fn read(
+        &self,
+        data: &RemovalRoot,
+        stop: &CancellationToken,
+    ) -> io::Result<DumpBytes> {
         if self.file.facts.size <= DUMP_WORK_UNIT_BYTES as u64 {
             return self.file.read(DUMP_WORK_UNIT_BYTES).map(DumpBytes::Memory);
         }
-        let folder = DiagnosticFolder::create(data, &data.join(CRASH_REPORTS_FOLDER_NAME))?;
+        let folder = data.ensure_diagnostic_folder(&data.path().join(CRASH_REPORTS_FOLDER_NAME))?;
         // Reserve a report temporary name. The fallback unlinks it before copying any data.
         let suffix = getrandom::u32().map_err(io::Error::other)? & 0x00ff_ffff;
         let temporary = format!("{}.{suffix:06x}.tmp", self.report_name().display());
@@ -133,9 +138,9 @@ impl Dump {
             .size
             .max(PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES);
         folder
-            .held
+            .held()?
             .map_file_snapshot(
-                &folder.path,
+                folder.path(),
                 Path::new(&temporary),
                 &self.file.file,
                 self.file.facts,
@@ -185,28 +190,31 @@ pub(crate) fn is_crash_report_file(name: &str) -> bool {
 
 /// List only candidate names. Keep cleanup failures without interrupting unrelated removals.
 pub(super) fn collect(
-    data: &Path,
+    data: &RemovalRoot,
     control: &PassControl,
     failures: &mut Vec<io::Error>,
 ) -> Vec<Candidate> {
-    visit(data, data, control, failures, |folder, name| {
-        if temporary_target(&name) == Some(REPORT_KEY_FILE_NAME) {
-            remove_idle(folder, &name, control)?;
-        }
-        Ok(())
-    });
     visit(
         data,
-        &data.join(CRASH_REPORTS_FOLDER_NAME),
+        data.path(),
+        StageSelection::Record(REPORT_KEY_FILE_NAME),
         control,
         failures,
         |folder, name| {
-            if is_regular_write_stage(&name) {
-                // Only the dedicated reports directory has private report stages.
-                folder
-                    .held
-                    .remove_idle_write_stage(&folder.path, Path::new(&name))?;
-            } else if (!control.keep && is_crash_report_file(&name))
+            if temporary_target(&name) == Some(REPORT_KEY_FILE_NAME) {
+                remove_idle(folder, &name, control)?;
+            }
+            Ok(())
+        },
+    );
+    visit(
+        data,
+        &data.path().join(CRASH_REPORTS_FOLDER_NAME),
+        StageSelection::Private,
+        control,
+        failures,
+        |folder, name| {
+            if (!control.keep && is_crash_report_file(&name))
                 || temporary_target(&name).is_some_and(is_crash_report_file)
             {
                 remove_idle(folder, &name, control)?;
@@ -215,28 +223,36 @@ pub(super) fn collect(
         },
     );
     let mut dumps = Vec::new();
-    for (path, writer) in DumpWriter::locations(data) {
+    for (path, writer) in DumpWriter::locations(data.path()) {
         let mut held = HashMap::new();
-        visit(data, &path, control, failures, |folder, name| {
-            if writer.owns(&name) {
-                dumps.push(Candidate {
-                    folder: Arc::clone(folder),
-                    name,
-                    writer,
-                });
-            } else if matches!(writer, DumpWriter::Monitor) {
-                clean_monitor(folder, &name, &mut held, control)?;
-            }
-            Ok(())
-        });
+        visit(
+            data,
+            &path,
+            StageSelection::Retirements,
+            control,
+            failures,
+            |folder, name| {
+                if writer.owns(&name) {
+                    dumps.push(Candidate {
+                        folder: Arc::clone(folder),
+                        name,
+                        writer,
+                    });
+                } else if matches!(writer, DumpWriter::Monitor) {
+                    clean_monitor(folder, &name, &mut held, control)?;
+                }
+                Ok(())
+            },
+        );
     }
     dumps
 }
 
 // Report a bad folder or child beside the pass and process the remaining locations.
 fn visit(
-    data: &Path,
+    data: &RemovalRoot,
     path: &Path,
+    stages: StageSelection<'_>,
     control: &PassControl,
     failures: &mut Vec<io::Error>,
     mut process: impl FnMut(&Arc<DiagnosticFolder>, String) -> io::Result<()>,
@@ -244,8 +260,7 @@ fn visit(
     if !control.current() {
         return;
     }
-    let opened = DiagnosticFolder::open(data, path).none_if_missing();
-    let folder = match opened {
+    let folder = match DiagnosticFolder::open(data, path) {
         Ok(Some(folder)) => Arc::new(folder),
         Ok(None) => return,
         Err(error) => {
@@ -264,20 +279,53 @@ fn visit(
         if !control.current() {
             break;
         }
-        if let Err(error) = entry.and_then(|name| process(&folder, name)) {
+        if let Err(error) = entry.and_then(|name| {
+            if stages.recognizes(&name) {
+                let permission = OnceCell::new();
+                folder.held()?.remove_idle_stage(
+                    folder.path(),
+                    Path::new(&name),
+                    stages,
+                    |_, _| {
+                        folder.held()?;
+                        Ok(permission.get_or_init(|| control.permission()).is_some())
+                    },
+                )?;
+                return Ok(());
+            }
+            process(&folder, name)
+        }) {
             failures.push(error);
         }
+    }
+    if let Err(error) = folder.held() {
+        failures.push(error);
     }
 }
 
 // Tempfile writes a six-character alphanumeric suffix between target and .tmp.
 fn temporary_target(name: &str) -> Option<&str> {
+    temporary_parts(name).map(|(target, _)| target)
+}
+
+fn temporary_parts(name: &str) -> Option<(&str, &str)> {
     let target = atomic_write_target_of(name)?;
     let random = name
         .strip_prefix(target)?
         .strip_prefix('.')?
         .strip_suffix(".tmp")?;
-    (random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())).then_some(target)
+    (random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then_some((target, random))
+}
+
+// The disk-backed report snapshot requests six lowercase hex digits.
+fn is_snapshot_temporary(name: &str) -> bool {
+    temporary_parts(name).is_some_and(|(target, random)| {
+        is_report(target)
+            && random
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
 }
 
 // A lock failure preserves all the corresponding files and is reported just once.
@@ -324,8 +372,35 @@ fn clean_monitor(
 // The lock stays held until the selected name has been removed. A writer awaiting
 // that lock checks that it still owns its name before writing.
 fn remove_idle(folder: &DiagnosticFolder, name: &str, control: &PassControl) -> io::Result<bool> {
-    let Some(selected) = folder.select(name)? else {
-        return Ok(true);
+    let selected = match folder.select(name) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => return Ok(true),
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied && is_snapshot_temporary(name) =>
+        {
+            // The snapshot creator excludes this selection until it unlinks the
+            // reservation. Its mode forbids opening it for reading or locking.
+            let permission = OnceCell::new();
+            let result = folder.held()?.empty_temporary(
+                folder.path(),
+                Path::new(name),
+                Some(&|_, _| {
+                    folder.held()?;
+                    Ok(permission.get_or_init(|| control.permission()).is_some())
+                }),
+            );
+            return match result {
+                Ok(Some(_)) => Ok(true),
+                Ok(None) if matches!(permission.get(), Some(None)) => Ok(false),
+                Ok(None) => Err(error),
+                Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
+                    folder.held()?;
+                    Ok(true)
+                }
+                Err(failure) => Err(failure),
+            };
+        }
+        Err(error) => return Err(error),
     };
     if !selected.lock_if_idle()? {
         return Ok(false);

@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::port::tool_traces::{ToolTrace, ToolTraces};
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_workflow::engine::ports::EngineRecordSink;
 use tokio::sync::watch;
 
@@ -73,17 +74,20 @@ pub(crate) fn provider_messages_folder(data_folder: &Path) -> PathBuf {
 }
 
 /// The workflow engine's event record, written whatever the switches say.
-pub(crate) fn workflow_engine_events_bucket(data_folder: &Path) -> DailyFileBucket {
-    DailyFileBucket::new(data_folder, workflow_engine_events_folder(data_folder))
+pub(crate) fn workflow_engine_events_bucket(data_folder: &RemovalRoot) -> DailyFileBucket {
+    DailyFileBucket::new(
+        data_folder,
+        workflow_engine_events_folder(data_folder.path()),
+    )
 }
 
 /// The tool-trace recorder each driver is given, writing under `data_folder`.
 pub(crate) fn tool_trace_recorder(
-    data_folder: &Path,
+    data_folder: &RemovalRoot,
     configuration: &ConfigurationStore,
 ) -> ToolTraceRecorder {
     SwitchedRecorder {
-        bucket: DailyFileBucket::new(data_folder, tool_traces_folder(data_folder)),
+        bucket: DailyFileBucket::new(data_folder, tool_traces_folder(data_folder.path())),
         configuration: configuration.follow(),
         is_on: |configuration| configuration.record_traces,
         record: PhantomData,
@@ -93,11 +97,11 @@ pub(crate) fn tool_trace_recorder(
 /// The raw-message recorder each driver's transport is given, writing into
 /// [`provider_messages_folder`].
 pub(crate) fn raw_message_recorder(
-    data_folder: &Path,
+    data_folder: &RemovalRoot,
     configuration: &ConfigurationStore,
 ) -> RawMessageRecorder {
     SwitchedRecorder {
-        bucket: DailyFileBucket::new(data_folder, provider_messages_folder(data_folder)),
+        bucket: DailyFileBucket::new(data_folder, provider_messages_folder(data_folder.path())),
         configuration: configuration.follow(),
         is_on: |configuration| configuration.record_provider_messages,
         record: PhantomData,

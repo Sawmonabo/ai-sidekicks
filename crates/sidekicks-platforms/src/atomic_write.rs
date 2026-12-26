@@ -44,6 +44,9 @@ pub enum ConditionalWrite<'file> {
     /// Publish a private app record, replacing only the selected personal file
     /// or creating only if absent. Check owner-only access before writing.
     Private(Option<&'file File>),
+    /// Create a private record in a mixed directory. Include its target name
+    /// in the stage so recovery can distinguish it from other writers.
+    CreatePrivateRecord,
     /// Replace this exact file, preserving its mode and, on Windows, its owner and DACL.
     Replace(&'file File),
     /// Also require the staged owner and access to match. On Unix refuse a changed
@@ -320,6 +323,10 @@ pub fn write_file_atomically_while(
     parent.require_named_entry(folder)?;
     let selected = match publication {
         ConditionalWrite::Create(_) => None,
+        ConditionalWrite::CreatePrivateRecord => {
+            parent.verify_record_target(folder, name, None)?;
+            None
+        }
         ConditionalWrite::Private(file) => {
             parent.verify_record_target(folder, name, file)?;
             file
@@ -359,6 +366,8 @@ pub fn write_file_atomically_while(
         |mode| {
             if let ConditionalWrite::Private(file) = publication {
                 parent.verify_record_target(folder, name, file)?;
+            } else if matches!(publication, ConditionalWrite::CreatePrivateRecord) {
+                parent.verify_record_target(folder, name, None)?;
             } else if let Some(original) = &original
                 && !matches!(mode, ReplacementMode::Exact(bits) if bits == original.mode)
             {

@@ -3,28 +3,45 @@
 
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::Path;
+use std::os::fd::AsRawFd as _;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{Mode, fstatat};
-use nix::unistd::UnlinkatFlags;
+use nix::unistd::{UnlinkatFlags, unlinkat};
 
 use super::{
-    MountPolicy, StagingFolder, entry_names, open_in_folder, open_tree_folder, require_entry,
-    unlink_entry,
+    MountPolicy, StagingFolder, entry_names, open_in_folder, open_tree_folder, rename_exclusive,
+    require_entry, unlink_entry,
 };
-use crate::posix::private_folder::{verify_private_file, verify_private_parent};
-use crate::regular_write::{StageCheck, WritePermissions};
-use crate::{AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileOpen, ReplacementMode};
+use crate::posix::private_folder::{verify_owned_file, verify_private_file, verify_private_parent};
+use crate::regular_write::{StageCheck, StageSelection, WritePermissions, staging_name};
+use crate::{
+    AtomicWriteError, ConditionalWrite, EntryIdentity, FileFacts, HeldFolder, RegularFileOpen,
+    ReplacementMode,
+};
 
 pub(super) use crate::regular_write::STAGE_CONTENTS as CONTENTS;
+
+const RETIRED_PREFIX: &str = "retired-";
+
+struct Payload {
+    // Darwin cannot open a mode-000 file without read authority. For that
+    // reservation use no-follow metadata relative to the selected directory.
+    file: Option<File>,
+    facts: FileFacts,
+    changed_at: SystemTime,
+    name: PathBuf,
+}
 
 impl<'a> StagingFolder<'a> {
     pub(super) fn for_write(
         parent: &'a File,
         permissions: WritePermissions<'_>,
+        name: &Path,
     ) -> io::Result<Self> {
-        let stage = Self::create(parent)?;
+        let stage = Self::create(parent, permissions.stage_name(name)?)?;
         if permissions.is_private_stage() {
             stage.folder.try_lock()?;
             require_entry(parent, &stage.name, &stage.folder)?;
@@ -95,15 +112,82 @@ impl<'a> StagingFolder<'a> {
         use std::os::unix::fs::PermissionsExt as _;
 
         require_entry(&self.folder, CONTENTS, file)?;
-        crate::posix::private_folder::verify_owned_file(file)?;
+        verify_owned_file(file)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    }
+
+    /// Claim the name before unlinking. Fail on a changed entry or a failed
+    /// removal, attempting to restore a displaced entry to its original name.
+    pub(super) fn retire(
+        &self,
+        name: &Path,
+        file: &File,
+        facts: Option<FileFacts>,
+    ) -> io::Result<()> {
+        self.retire_checked(name, facts, |parent, entry, moved| {
+            require_entry(parent, entry, file)?;
+            if let Some(expected) = facts {
+                verify_facts(expected, crate::file_facts_of(file)?, moved)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn retire_checked(
+        &self,
+        name: &Path,
+        facts: Option<FileFacts>,
+        verify: impl Fn(&File, &Path, bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let flags = if facts.is_some() {
+            UnlinkatFlags::NoRemoveDir
+        } else {
+            UnlinkatFlags::RemoveDir
+        };
+        // Without a lock a sweeper cannot safely claim this retirement.
+        // Preserve ordinary removal on systems that lack directory locks.
+        let retirement = match facts {
+            Some(facts) if self.folder.try_lock().is_ok() => {
+                retired_name(self.parent, &self.folder, &facts)?
+            }
+            _ => "retired".to_owned(),
+        };
+        let retired = Path::new(&retirement);
+        verify_private_parent(&self.folder)?;
+        verify(self.parent, name, false)?;
+        rename_exclusive(
+            self.parent.as_raw_fd(),
+            name,
+            self.folder.as_raw_fd(),
+            retired,
+        )?;
+        let removed = verify(&self.folder, retired, true)
+            .and_then(|()| unlinkat(&self.folder, retired, flags).map_err(io::Error::from));
+        if removed.is_err()
+            && let Err(error) = rename_exclusive(
+                self.folder.as_raw_fd(),
+                retired,
+                self.parent.as_raw_fd(),
+                name,
+            )
+        {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                stage = self.name.as_str(),
+                "an entry could not be restored from its private staging directory"
+            );
+        }
+        removed
     }
 }
 
 impl WritePermissions<'_> {
     fn is_private_stage(self) -> bool {
         match self {
-            Self::Conditional(ConditionalWrite::Private(_), _) => true,
+            Self::Conditional(
+                ConditionalWrite::Private(_) | ConditionalWrite::CreatePrivateRecord,
+                _,
+            ) => true,
             #[cfg(target_os = "macos")]
             Self::Clone(_, _, crate::CopyAccess::Private { .. }) => true,
             _ => false,
@@ -118,25 +202,145 @@ impl WritePermissions<'_> {
     }
 }
 
-/// Remove a private write interrupted after creating its payload. Leave live
-/// stages and unrelated entries alone. Fail on unsafe access or I/O errors.
+impl Payload {
+    fn from_open(file: File, name: &Path) -> io::Result<Self> {
+        let facts = crate::file_facts_of(&file)?;
+        let changed_at = crate::entry_changed_at(&file.metadata()?)?;
+        Ok(Self {
+            file: Some(file),
+            name: name.to_owned(),
+            facts,
+            changed_at,
+        })
+    }
+
+    fn empty(parent: &File, name: &Path) -> io::Result<Option<Self>> {
+        let entry = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        if entry.st_mode != libc::S_IFREG
+            || entry.st_size != 0
+            || entry.st_nlink != 1
+            || entry.st_uid != nix::unistd::getuid().as_raw()
+        {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let file = File::from(super::open_through_no_link(
+                parent,
+                name,
+                OFlag::O_PATH | OFlag::O_CLOEXEC,
+                MountPolicy::StayOnMount,
+            )?);
+            verify_private_file(&file)?;
+            let held = nix::sys::stat::fstat(&file)?;
+            if held.st_dev != entry.st_dev
+                || held.st_ino != entry.st_ino
+                || held.st_mode != libc::S_IFREG
+                || held.st_size != 0
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            require_entry(parent, name, &file)?;
+            Self::from_open(file, name).map(Some)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use crate::posix::file_facts::{nanoseconds, system_time};
+
+            let directory = nix::sys::stat::fstat(parent)?;
+            if entry.st_dev != directory.st_dev {
+                return Err(io::ErrorKind::CrossesDevices.into());
+            }
+            let facts = FileFacts {
+                identity: EntryIdentity {
+                    volume: crate::open_file_identity(parent)?.volume,
+                    file: u128::from(entry.st_ino),
+                },
+                size: 0,
+                link_count: 1,
+                modified: nanoseconds(entry.st_mtime, entry.st_mtime_nsec),
+                changed: nanoseconds(entry.st_ctime, entry.st_ctime_nsec),
+            };
+            let changed_at = system_time(entry.st_mtime, entry.st_mtime_nsec)
+                .max(system_time(entry.st_ctime, entry.st_ctime_nsec));
+            Ok(Some(Self {
+                file: None,
+                facts,
+                name: name.to_owned(),
+                changed_at,
+            }))
+        }
+    }
+
+    fn verify_empty(&self, parent: &File, name: &Path, moved: bool) -> io::Result<()> {
+        let current = Self::empty(parent, name)?.ok_or(io::ErrorKind::InvalidData)?;
+        verify_facts(self.facts, current.facts, moved)
+    }
+}
+
+// Moving the selected entry into the private directory may change ctime alone.
+fn verify_facts(mut expected: FileFacts, current: FileFacts, moved: bool) -> io::Result<()> {
+    if moved {
+        expected.changed = current.changed;
+    }
+    if current != expected {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+/// List or retire an exact empty reservation, bound to its original parent.
+/// Fail if it changed before the private move or if a metadata check failed.
+pub(crate) fn empty_temporary(
+    parent: &HeldFolder,
+    root: &Path,
+    name: &Path,
+    remove: Option<StageCheck<'_>>,
+) -> io::Result<Option<(EntryIdentity, SystemTime)>> {
+    let Some(selected) = Payload::empty(&parent.folder, name)? else {
+        return Ok(None);
+    };
+    parent.verify_record_target(root, name, None)?;
+    let listed = (selected.facts.identity, selected.changed_at);
+    if let Some(check) = remove {
+        let stage = StagingFolder::create(&parent.folder, staging_name()?)?;
+        if !check(listed.0, listed.1)? {
+            return Ok(None);
+        }
+        parent.verify_record_target(root, name, None)?;
+        stage.retire_checked(name, Some(selected.facts), |folder, name, moved| {
+            selected.verify_empty(folder, name, moved)
+        })?;
+    }
+    Ok(Some(listed))
+}
+
+/// Identify the sole payload for an age check. Ignore incomplete stages
+/// and refuse displaced directories or an unsafe file.
+pub(crate) fn open_stage(
+    parent: &HeldFolder,
+    root: &Path,
+    name: &Path,
+    selection: StageSelection<'_>,
+) -> io::Result<Option<(EntryIdentity, SystemTime)>> {
+    let stage = open_tree_folder(&parent.folder, name)?;
+    let selected = select_payload(&parent.folder, &stage, selection)?;
+    parent.require_named_entry(root)?;
+    require_entry(&parent.folder, name, &stage)?;
+    Ok(selected.map(|payload| (payload.facts.identity, payload.changed_at)))
+}
+
+/// Remove only the selected private file under the stage lock. A live
+/// writer or an unrecognized entry stays. Fail on unsafe access or I/O errors.
 pub(crate) fn remove_idle_stage(
     parent: &HeldFolder,
     root: &Path,
     name: &Path,
+    selection: StageSelection<'_>,
     check: StageCheck<'_>,
 ) -> io::Result<bool> {
     let stage = open_tree_folder(&parent.folder, name)?;
-    verify_private_parent(&stage)?;
-    // An empty directory can still be between mkdir and lock. A staged child
-    // belongs to directory creation, and a retired entry may await restoration.
-    let contents = Path::new(CONTENTS);
-    let entry = fstatat(&stage, contents, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-    if entry.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Ok(false);
-    }
-    let RegularFileOpen::Opened(file) = open_in_folder(&stage, contents, MountPolicy::StayOnMount)?
-    else {
+    let Some(payload) = select_payload(&parent.folder, &stage, selection)? else {
         return Ok(false);
     };
     match stage.try_lock() {
@@ -144,28 +348,94 @@ pub(crate) fn remove_idle_stage(
         Err(TryLockError::WouldBlock) => return Ok(false),
         Err(TryLockError::Error(error)) => return Err(error),
     }
-    let mut names = entry_names(stage.try_clone()?)?;
-    if names.next().transpose()?.as_deref() != Some(contents.as_os_str())
-        || names.next().transpose()?.is_some()
+    verify_private_parent(&stage)?;
+    if sole_entry(&stage)?.as_ref() != Some(&payload.name)
+        || !check(payload.facts.identity, payload.changed_at)?
     {
         return Ok(false);
-    }
-    verify_private_parent(&stage)?;
-    // The clone has its source's mode until the first chmod. During that
-    // interval the locked, owner-only directory protects this single entry.
-    if cfg!(target_os = "macos") && check.is_some() {
-        crate::posix::private_folder::verify_owned_file(&file)?;
-    } else {
-        verify_private_file(&file)?;
     }
     parent.verify_record_target(root, name, None)?;
     require_entry(&parent.folder, name, &stage)?;
-    if let Some(check) = check
-        && !check(&file)?
-    {
-        return Ok(false);
+    if let Some(file) = &payload.file {
+        // A clone can retain its source mode until the first chmod, and
+        // retired files keep their mode. Both must be owned and isolated.
+        if payload.name != Path::new(CONTENTS)
+            || (cfg!(target_os = "macos") && matches!(selection, StageSelection::Copies))
+        {
+            verify_owned_file(file)?;
+        } else {
+            verify_private_file(file)?;
+        }
+        if crate::file_facts_of(file)? != payload.facts {
+            return Ok(false);
+        }
+        unlink_entry(&stage, &payload.name, file, UnlinkatFlags::NoRemoveDir)?;
+    } else {
+        payload.verify_empty(&stage, &payload.name, false)?;
+        unlinkat(&stage, &payload.name, UnlinkatFlags::NoRemoveDir)?;
     }
-    unlink_entry(&stage, contents, &file, UnlinkatFlags::NoRemoveDir)?;
     unlink_entry(&parent.folder, name, &stage, UnlinkatFlags::RemoveDir)?;
     Ok(true)
+}
+
+// Never claim an empty directory between mkdir and lock, a child awaiting
+// publication or an unmarked retirement that might require restoration.
+fn select_payload(
+    parent: &File,
+    stage: &File,
+    selection: StageSelection<'_>,
+) -> io::Result<Option<Payload>> {
+    verify_private_parent(stage)?;
+    let Some(name) = sole_entry(stage)? else {
+        return Ok(None);
+    };
+    let retired = name
+        .to_str()
+        .is_some_and(|name| name.starts_with(RETIRED_PREFIX));
+    if !retired && (matches!(selection, StageSelection::Retirements) || name != Path::new(CONTENTS))
+    {
+        return Ok(None);
+    }
+    let entry = fstatat(stage, &name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if entry.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Ok(None);
+    }
+    let payload = if entry.st_mode == libc::S_IFREG {
+        let Some(empty) = Payload::empty(stage, &name)? else {
+            return Ok(None);
+        };
+        empty
+    } else {
+        let RegularFileOpen::Opened(file) = open_in_folder(stage, &name, MountPolicy::StayOnMount)?
+        else {
+            return Ok(None);
+        };
+        verify_owned_file(&file)?;
+        Payload::from_open(file, &name)?
+    };
+    if retired && name != Path::new(&retired_name(parent, stage, &payload.facts)?) {
+        return Ok(None);
+    }
+    Ok(Some(payload))
+}
+
+fn sole_entry(stage: &File) -> io::Result<Option<PathBuf>> {
+    // An independent descriptor starts at the beginning for each listing.
+    let mut names = entry_names(open_tree_folder(stage, Path::new("."))?)?;
+    let first = names.next().transpose()?;
+    if names.next().transpose()?.is_some() {
+        return Ok(None);
+    }
+    Ok(first.map(PathBuf::from))
+}
+
+// Rename can change ctime. Bind the claim to the destination, the private
+// stage and the selected file's facts unaffected by the move.
+fn retired_name(parent: &File, stage: &File, file: &FileFacts) -> io::Result<String> {
+    let parent = crate::open_file_identity(parent)?;
+    let directory = crate::open_file_identity(stage)?;
+    Ok(format!(
+        "{RETIRED_PREFIX}{:x}-{:x}-{:x}-{:x}-{:x}-{:x}",
+        parent.volume, parent.file, directory.file, file.identity.file, file.size, file.modified,
+    ))
 }

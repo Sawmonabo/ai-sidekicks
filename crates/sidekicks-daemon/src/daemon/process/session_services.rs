@@ -162,8 +162,8 @@ pub(crate) struct SessionServiceStart {
     pub(crate) background_work: Arc<BackgroundWorkForms>,
     /// The workflow actions' rules.
     pub(crate) authorizer: Arc<Authorizer>,
-    /// The daemon's data folder.
-    pub(crate) data_folder: PathBuf,
+    /// The data folder selected by the daemon's lock.
+    pub(crate) data_folder: sidekicks_store::data_folder::removal::RemovalRoot,
     /// The working folders an answer marks stale.
     pub(crate) working_folders: Arc<WorkingFolderWatcher>,
     /// The daemon's git, which lists a working folder for the `@` file search and reads whether a
@@ -340,10 +340,9 @@ pub(crate) struct SessionAttachments {
     auto_titling: SessionAutoTitling,
 }
 
-/// Builds the session services from `start`: the run engine inside its own allocation, so the
-/// approval side's run holds reach it, then the services that close its cycles before any run can
-/// end. Fails when the console helper cannot be named or the highlighter cannot start. Runs inside
-/// the daemon's runtime.
+/// Build the run engine first so approval holds reach it. Close the service cycles before
+/// a run can end. Runs inside the daemon's runtime. Fails if the console helper cannot
+/// be named or the highlighter cannot start.
 pub(crate) fn build_session_services(
     start: SessionServiceStart,
 ) -> Result<SessionServices, SessionServiceStartError> {
@@ -371,7 +370,7 @@ pub(crate) fn build_session_services(
         settings_file,
         background_work,
         authorizer,
-        data_folder,
+        data_folder: storage,
         working_folders,
         git,
         mount_health,
@@ -398,6 +397,7 @@ pub(crate) fn build_session_services(
         mcp_first_observations,
         stop,
     } = start;
+    let data_folder = storage.path().to_owned();
     // The fallible steps first, so a failure leaves no follow or task begun.
     let terminals = Arc::new(Terminals::new(
         spawner.clone(),
@@ -440,7 +440,7 @@ pub(crate) fn build_session_services(
         reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),
         packing: sweep_packing,
-        data_folder: data_folder.clone(),
+        data_folder: storage,
         clock: Arc::clone(&clock),
         windows: Arc::clone(&command_windows),
     }));

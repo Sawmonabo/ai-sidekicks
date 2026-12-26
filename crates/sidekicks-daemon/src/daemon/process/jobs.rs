@@ -4,7 +4,6 @@
 //! collect that hands freed memory back once the daemon's work goes quiet.
 
 use std::error::Error;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -15,6 +14,7 @@ use sidekicks_session::checkpoints::sweep::{
 };
 use sidekicks_session::run::turn_capture::TurnCapture;
 use sidekicks_std::scheduler::{JobCadence, JobCondition, ScheduleError, Scheduler};
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::jobs::{OPTIMIZE_INTERVAL, PASSIVE_CHECKPOINT_INTERVAL};
 use tokio::sync::{Notify, watch};
@@ -44,7 +44,7 @@ pub(crate) struct JobDeps {
     /// What the diagnostic-log expiry reads.
     pub(crate) diagnostic_expiry: Arc<DiagnosticExpiryDeps>,
     /// The data folder, which holds the crash dumps and their reports.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// The settings file holding `Keep crash reports`.
     pub(crate) settings: Arc<MachineSettingsFile>,
     /// The service's backups, whose daily run is scheduled here.

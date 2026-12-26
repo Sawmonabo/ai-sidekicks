@@ -30,7 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::held_folder::FolderRemoval;
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
-use crate::regular_write::{WritePermissions, finish_regular_write, staging_name, verify_parent};
+use crate::regular_write::{WritePermissions, finish_regular_write, verify_parent};
 use crate::windows::error_codes::win32_code;
 use crate::windows::folder_security::FolderSecurity;
 use crate::windows::process_user::UserOnlyDescriptor;
@@ -215,20 +215,17 @@ pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Re
 
 impl<'a> StageAccess<'a> {
     fn select(permissions: WritePermissions<'a>) -> io::Result<Self> {
+        use ConditionalWrite::{
+            Create, CreatePrivateRecord, Private, Replace, ReplacePreservingAccess,
+        };
+        use WritePermissions::{Conditional, Regular, RunFile};
         match permissions {
-            WritePermissions::RunFile(_)
-            | WritePermissions::Conditional(ConditionalWrite::Private(_), _) => Ok(Self::RunFile),
-            WritePermissions::Conditional(
-                ConditionalWrite::Replace(file) | ConditionalWrite::ReplacePreservingAccess(file),
-                _,
-            ) => Ok(Self::Preserve(file, FolderSecurity::read(file)?)),
-            WritePermissions::Conditional(ConditionalWrite::Create(bits), _)
-                if bits & 0o077 == 0 =>
-            {
-                Ok(Self::Private)
+            RunFile(_) | Conditional(Private(_) | CreatePrivateRecord, _) => Ok(Self::RunFile),
+            Conditional(Replace(file) | ReplacePreservingAccess(file), _) => {
+                Ok(Self::Preserve(file, FolderSecurity::read(file)?))
             }
-            WritePermissions::Regular(_)
-            | WritePermissions::Conditional(ConditionalWrite::Create(_), _) => Ok(Self::Inherit),
+            Conditional(Create(bits), _) if bits & 0o077 == 0 => Ok(Self::Private),
+            Regular(_) | Conditional(Create(_), _) => Ok(Self::Inherit),
         }
     }
 
@@ -341,7 +338,8 @@ pub(crate) fn write_regular_file(
     verify_parent(selected, parent, opened)?;
     // Keep DELETE access exclusively until the temporary file takes its final name or
     // is disposed of. Neither operation reopens the temporary by name.
-    let mut file = access.create(&parent.join(staging_name()?), permissions.should_flush())?;
+    let stage = parent.join(permissions.stage_name(relative)?);
+    let mut file = access.create(&stage, permissions.should_flush())?;
     let mut original_permissions = None;
     let written = (|| -> io::Result<bool> {
         original_permissions = Some(file.metadata()?.permissions());

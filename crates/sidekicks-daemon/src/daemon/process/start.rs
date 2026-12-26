@@ -798,11 +798,11 @@ impl DaemonProcess {
             JobDeps {
                 writer,
                 diagnostic_expiry: Arc::new(DiagnosticExpiryDeps {
-                    data_folder: data_folder.clone(),
+                    data_folder: removal_root.clone(),
                     live_files: live_diagnostic_files(service_log_files, drivers),
                     configuration,
                 }),
-                data_folder,
+                data_folder: removal_root,
                 settings,
                 backups,
                 bun: (!is_isolated).then_some(bun),

@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::time::SystemTime;
 
 use crate::atomic_write::{Publishing, TEMPORARY_SUFFIX};
 use crate::held_folder::check_child_name;
@@ -20,7 +21,8 @@ pub(crate) use crate::windows::file_system::write_regular_file;
 #[cfg(target_os = "windows")]
 use crate::windows::private_folder::remove_idle_stage;
 use crate::{
-    AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileOpen, ReplacementMode, RunFile,
+    AtomicWriteError, ConditionalWrite, EntryIdentity, HeldFolder, RegularFileOpen,
+    ReplacementMode, RunFile,
 };
 
 const STAGE_PREFIX: &str = ".write-";
@@ -28,8 +30,21 @@ const STAGE_PREFIX: &str = ".write-";
 /// The single payload in a directory stage, including writes on a guest mount.
 pub(crate) const STAGE_CONTENTS: &str = "contents";
 
-/// A copy sweep rechecks the listed payload while the native owner holds it.
-pub(crate) type StageCheck<'a> = Option<&'a dyn Fn(&File) -> io::Result<bool>>;
+/// Recheck a listed payload while its native owner holds the stage.
+pub(crate) type StageCheck<'a> = &'a dyn Fn(EntryIdentity, SystemTime) -> io::Result<bool>;
+
+/// Which interrupted publications the caller owns alongside proven retirements.
+#[derive(Clone, Copy)]
+pub enum StageSelection<'a> {
+    /// No publication is reserved in this directory.
+    Retirements,
+    /// Private writes in a dedicated directory.
+    Private,
+    /// Only the named record uses target-specific staging here.
+    Record(&'a str),
+    /// The keeper excludes all writers, including guest copies.
+    Copies,
+}
 
 /// Keep the original handle for platforms where mode bits cannot represent access.
 #[derive(Clone, Copy)]
@@ -95,6 +110,20 @@ impl CopyAccess<'_> {
 }
 
 impl WritePermissions<'_> {
+    /// Derive the stage name from the target only for private records sharing
+    /// their parent with other writers. Fail on invalid text or a random error.
+    pub(crate) fn stage_name(self, name: &Path) -> io::Result<String> {
+        if matches!(
+            self,
+            Self::Conditional(ConditionalWrite::CreatePrivateRecord, _)
+        ) {
+            let target = name.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+            let random = getrandom::u64().map_err(io::Error::other)?;
+            return Ok(format!("{target}.{random:016x}{TEMPORARY_SUFFIX}"));
+        }
+        staging_name()
+    }
+
     /// Only a live stop's progress can be lost on a system crash.
     pub(crate) fn should_flush(self) -> bool {
         !matches!(self, Self::RunFile(RunFile::Stopping))
@@ -110,9 +139,10 @@ impl WritePermissions<'_> {
                 CopyAccess::Private { .. } => Ok(ReplacementMode::Create(0o600)),
                 CopyAccess::Exact { mode, .. } => Ok(ReplacementMode::Exact(mode)),
             },
-            Self::Conditional(ConditionalWrite::Private(_), _) => {
-                Ok(ReplacementMode::Create(0o600))
-            }
+            Self::Conditional(
+                ConditionalWrite::Private(_) | ConditionalWrite::CreatePrivateRecord,
+                _,
+            ) => Ok(ReplacementMode::Create(0o600)),
             Self::Conditional(_, Some(bits)) => Ok(ReplacementMode::Exact(bits)),
             Self::Conditional(ConditionalWrite::Create(bits), None) => {
                 Ok(ReplacementMode::Create(bits))
@@ -149,6 +179,36 @@ pub fn is_regular_write_stage(name: &str) -> bool {
         && bytes[..middle.start].eq_ignore_ascii_case(STAGE_PREFIX.as_bytes())
         && bytes[middle.end..].eq_ignore_ascii_case(TEMPORARY_SUFFIX.as_bytes())
         && bytes[middle].iter().all(u8::is_ascii_hexdigit)
+}
+
+impl StageSelection<'_> {
+    /// Whether the stage belongs to this owner's naming rule. Its actual
+    /// contents and idle status still need checking before removal.
+    pub fn recognizes(self, name: &str) -> bool {
+        self.for_name(Path::new(name)).is_some()
+    }
+
+    // A mixed folder never owns generic write payloads. Its named record
+    // is the only exception, with the exact suffix emitted by stage_name.
+    fn for_name(self, name: &Path) -> Option<Self> {
+        if let Self::Record(target) = self {
+            let suffix = name
+                .to_str()?
+                .strip_prefix(target)
+                .and_then(|tail| tail.strip_prefix('.'))
+                .and_then(|tail| tail.strip_suffix(TEMPORARY_SUFFIX));
+            if suffix.is_some_and(|tail| {
+                tail.len() == 16
+                    && tail
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            }) {
+                return Some(self);
+            }
+            return is_canonical_stage(name).then_some(Self::Retirements);
+        }
+        is_canonical_stage(name).then_some(self)
+    }
 }
 
 // Reserve aliases in record directories, but only select the exact spelling
@@ -346,61 +406,64 @@ impl HeldFolder {
         Ok(staged.into_inner().filter(|_| written))
     }
 
-    /// Sweep only in a dedicated app directory where every writer uses
-    /// [`ConditionalWrite::Private`] and the stage namespace is reserved.
-    /// Skip live, missing or unrecognized stages. Fail on an unsafe parent,
-    /// a displaced entry or a filesystem error.
-    pub fn remove_idle_write_stage(&self, parent: &Path, name: &Path) -> io::Result<bool> {
-        self.remove_checked_stage(parent, name, None)
-    }
-
-    /// Select an interrupted private copy for the age check. A mounted guest
-    /// can leave a directory stage alongside the host's single-file stages.
-    /// Fail if the stage is displaced, linked or unsafe to read.
+    /// Select a private copy or retirement for an age check. Fail on a
+    /// displaced, linked or unsafe stage. Ignore unrelated entries.
     pub fn open_copy_stage(
         &self,
         parent: &Path,
         name: &Path,
-    ) -> io::Result<Option<(File, crate::FileFacts)>> {
+        selection: StageSelection<'_>,
+    ) -> io::Result<Option<(EntryIdentity, SystemTime)>> {
         check_child_name(name.as_os_str())?;
-        if !is_canonical_stage(name) {
+        if !matches!(
+            selection,
+            StageSelection::Copies | StageSelection::Retirements
+        ) || !is_canonical_stage(name)
+        {
             return Ok(None);
         }
         self.verify_record_target(parent, name, None)?;
-        let path = parent.join(name);
-        if !crate::entry_identity(&path)?.is_folder {
-            return self.open_isolated_file(parent, name);
+        #[cfg(unix)]
+        {
+            crate::posix::file_system::private_stage::open_stage(self, parent, name, selection)
         }
-        let stage = HeldFolder::open_stored(parent, &path)?;
-        let opened = stage.open_isolated_file(&path, Path::new(STAGE_CONTENTS))?;
-        self.require_named_entry(parent)?;
-        Ok(opened)
+        #[cfg(target_os = "windows")]
+        {
+            if matches!(selection, StageSelection::Retirements) {
+                return Ok(None);
+            }
+            // Mounted guests can leave directory stages beside native single-file stages.
+            let path = parent.join(name);
+            let opened = if crate::entry_identity(&path)?.is_folder {
+                let stage = HeldFolder::open_stored(parent, &path)?;
+                stage.open_isolated_file(&path, Path::new(STAGE_CONTENTS))?
+            } else {
+                self.open_isolated_file(parent, name)?
+            };
+            self.require_named_entry(parent)?;
+            opened
+                .map(|(file, facts)| {
+                    Ok((facts.identity, crate::entry_changed_at(&file.metadata()?)?))
+                })
+                .transpose()
+        }
     }
 
-    /// Remove an idle private copy only if its payload still passes the listing
-    /// check. The caller excludes all keepers, including outstanding guest writes.
-    /// Return false for a missing or busy stage, and fail on unsafe storage.
-    pub fn remove_idle_copy_stage(
+    /// Remove an idle private stage only if its owner still permits the mutation.
+    /// Skip unrecognized, live or missing entries. Fail on a displaced or unsafe stage.
+    pub fn remove_idle_stage(
         &self,
         parent: &Path,
         name: &Path,
-        check: impl Fn(&File) -> io::Result<bool>,
-    ) -> io::Result<bool> {
-        self.remove_checked_stage(parent, name, Some(&check))
-    }
-
-    fn remove_checked_stage(
-        &self,
-        parent: &Path,
-        name: &Path,
-        check: StageCheck<'_>,
+        selection: StageSelection<'_>,
+        check: impl Fn(EntryIdentity, SystemTime) -> io::Result<bool>,
     ) -> io::Result<bool> {
         check_child_name(name.as_os_str())?;
-        if !is_canonical_stage(name) {
+        let Some(selection) = selection.for_name(name) else {
             return Ok(false);
-        }
+        };
         self.verify_record_target(parent, name, None)?;
-        match remove_idle_stage(self, parent, name, check) {
+        match remove_idle_stage(self, parent, name, selection, &check) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.require_named_entry(parent)?;
                 Ok(false)

@@ -17,7 +17,6 @@
 
 use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -40,17 +39,15 @@ use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::redaction::{
     DRIVE_PATH, UNC_PATH, UNIX_PATH, scrub_credentials, strip_url_queries,
 };
-use sidekicks_platforms::{
-    ConditionalWrite, LeftoverSweep, create_file_atomically, write_file_atomically_while,
-};
+use sidekicks_platforms::{ConditionalWrite, write_file_atomically_while};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::bounded_read::FileSnapshot;
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::ScheduledJobOutcome;
 use sidekicks_std::scheduler::budget::{
     BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, metered_job, run_blocking,
 };
 use sidekicks_std::text_cut::cut_to_code_points;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -64,7 +61,6 @@ pub(crate) mod files;
 /// The key the ids in reports are hashed with, in the data folder, readable by the person alone.
 pub(crate) const REPORT_KEY_FILE_NAME: &str = "crash-report.key";
 const REPORT_KEY_LENGTH: usize = 32;
-const REPORT_KEY_MODE: u32 = 0o600;
 
 // Six bounded text fields plus a module per frame. A JSON escape takes at most
 // six bytes per character. Allow 64 bytes per frame for the keys and offset,
@@ -112,7 +108,7 @@ static UUID: LazyLock<Regex> = LazyLock::new(|| {
 /// What a pass reads and writes.
 pub(crate) struct CrashReportDeps {
     /// The data folder, which holds the dumps, the reports and the key.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// The settings file holding `Keep crash reports`.
     pub(crate) settings: Arc<MachineSettingsFile>,
     /// The app's version, recorded in each report whose dump does not name its own.
@@ -368,7 +364,7 @@ async fn process_files(
 // Never remove the input on a publication conflict. Keep the latest settings
 // reading through the final rename, after the staged file has been flushed.
 fn publish_report(
-    data: &Path,
+    data: &RemovalRoot,
     dump: &files::Dump,
     report: &CrashReport,
     control: &PassControl,
@@ -377,23 +373,32 @@ fn publish_report(
         return Ok(false);
     }
     let bytes = serde_json::to_vec(report)?;
-    let folder = DiagnosticFolder::create(data, &data.join(CRASH_REPORTS_FOLDER_NAME))?;
+    let folder = data.ensure_diagnostic_folder(&data.path().join(CRASH_REPORTS_FOLDER_NAME))?;
     let name = dump.report_name();
-    let prior = folder.held.open_isolated_file(&folder.path, &name)?;
+    let prior = folder.held()?.open_isolated_file(folder.path(), &name)?;
     let mut permission = None;
+    let mut verified = Ok(());
     let published = write_file_atomically_while(
-        &folder.path.join(name),
+        &folder.path().join(name),
         &bytes,
-        &folder.held,
+        folder.held()?,
         ConditionalWrite::Private(prior.as_ref().map(|(file, _)| file)),
-        || Ok(control.current()),
         || {
+            folder.verify()?;
+            Ok(control.current())
+        },
+        || {
+            verified = folder.verify();
+            if verified.is_err() {
+                return false;
+            }
             permission = control.permission();
             permission.is_some()
         },
     )
     .map_err(io::Error::other)?;
     drop(permission);
+    verified?;
     if published.is_some() {
         Ok(true)
     } else if control.current() {
@@ -405,11 +410,9 @@ fn publish_report(
 
 /// The crash reports in the data folder `data_folder`, newest first; a report that does not read
 /// is named in the service log and passed over. Fails when the folder does not list.
-pub(crate) fn read_crash_reports(data_folder: &Path) -> io::Result<Vec<CrashReport>> {
-    let Some(folder) =
-        DiagnosticFolder::open(data_folder, &data_folder.join(CRASH_REPORTS_FOLDER_NAME))
-            .none_if_missing()?
-    else {
+pub(crate) fn read_crash_reports(data_folder: &RemovalRoot) -> io::Result<Vec<CrashReport>> {
+    let path = data_folder.path().join(CRASH_REPORTS_FOLDER_NAME);
+    let Some(folder) = DiagnosticFolder::open(data_folder, &path)? else {
         return Ok(Vec::new());
     };
     let mut reports = Vec::new();
@@ -436,6 +439,7 @@ pub(crate) fn read_crash_reports(data_folder: &Path) -> io::Result<Vec<CrashRepo
             ),
         }
     }
+    folder.held()?;
     reports.sort_by(|left, right| {
         right
             .crashed_at
@@ -483,43 +487,49 @@ async fn run_crash_report_pass(
 }
 
 // The install's key, made once with random bytes.
-fn read_or_make_key(data_folder: &Path) -> io::Result<[u8; REPORT_KEY_LENGTH]> {
-    let path = data_folder.join(REPORT_KEY_FILE_NAME);
-    let folder = DiagnosticFolder::open(data_folder, data_folder)?;
-    if let Some(snapshot) = FileSnapshot::read_isolated(&folder.held, &path, REPORT_KEY_LENGTH)? {
-        return snapshot.bytes.try_into().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the crash report key is damaged",
-            )
-        });
+fn read_or_make_key(data_folder: &RemovalRoot) -> io::Result<[u8; REPORT_KEY_LENGTH]> {
+    if let Some(key) = read_key(data_folder)? {
+        return Ok(key);
     }
     let mut key = [0_u8; REPORT_KEY_LENGTH];
     getrandom::fill(&mut key).map_err(io::Error::other)?;
     make_key(data_folder, key)
 }
 
+fn read_key(data_folder: &RemovalRoot) -> io::Result<Option<[u8; REPORT_KEY_LENGTH]>> {
+    let path = data_folder.path().join(REPORT_KEY_FILE_NAME);
+    let snapshot = FileSnapshot::read_isolated(data_folder.held()?, &path, REPORT_KEY_LENGTH)?;
+    data_folder.verify()?;
+    snapshot
+        .map(|snapshot| {
+            snapshot.bytes.try_into().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the crash report key is damaged",
+                )
+            })
+        })
+        .transpose()
+}
+
 // Makes `key` the install's key, whole or not at all, unless another pass made one first, and
 // answers the key that stands.
 fn make_key(
-    data_folder: &Path,
+    data_folder: &RemovalRoot,
     key: [u8; REPORT_KEY_LENGTH],
 ) -> io::Result<[u8; REPORT_KEY_LENGTH]> {
-    match create_file_atomically(
-        &data_folder.join(REPORT_KEY_FILE_NAME),
+    match write_file_atomically_while(
+        &data_folder.path().join(REPORT_KEY_FILE_NAME),
         &key,
-        REPORT_KEY_MODE,
-        LeftoverSweep::Swept,
-    ) {
-        Ok(()) => Ok(key),
-        // Another pass made it first.
-        Err(failure)
-            if failure.failure.kind() == io::ErrorKind::AlreadyExists
-                && failure.removal_failure.is_none() =>
-        {
-            read_or_make_key(data_folder)
-        }
-        Err(failure) => Err(io::Error::other(failure)),
+        data_folder.held()?,
+        ConditionalWrite::CreatePrivateRecord,
+        || data_folder.verify().map(|()| true),
+        || true,
+    )
+    .map_err(io::Error::other)?
+    {
+        Some(_) => Ok(key),
+        None => read_key(data_folder)?.ok_or_else(|| io::ErrorKind::NotFound.into()),
     }
 }
 

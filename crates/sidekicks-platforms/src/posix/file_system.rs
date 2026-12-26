@@ -247,8 +247,7 @@ fn open_parent<'path>(
 }
 
 impl<'a> StagingFolder<'a> {
-    fn create(parent: &'a File) -> io::Result<Self> {
-        let name = staging_name()?;
+    fn create(parent: &'a File, name: String) -> io::Result<Self> {
         mkdirat(parent, name.as_str(), Mode::S_IRWXU)?;
         let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
         let folder = File::from(openat(parent, name.as_str(), flags, Mode::empty())?);
@@ -259,36 +258,6 @@ impl<'a> StagingFolder<'a> {
             name,
             folder,
         })
-    }
-
-    // POSIX unlink takes a name. Claim it first, then check the claimed entry
-    // against the original open file before removing it in private.
-    fn retire(&self, name: &Path, file: &File, flags: UnlinkatFlags) -> io::Result<()> {
-        let retired = Path::new("retired");
-        verify_private_parent(&self.folder)?;
-        require_entry(self.parent, name, file)?;
-        rename_exclusive(
-            self.parent.as_raw_fd(),
-            name,
-            self.folder.as_raw_fd(),
-            retired,
-        )?;
-        let removed = unlink_entry(&self.folder, retired, file, flags);
-        if removed.is_err()
-            && let Err(error) = rename_exclusive(
-                self.folder.as_raw_fd(),
-                retired,
-                self.parent.as_raw_fd(),
-                name,
-            )
-        {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                stage = self.name.as_str(),
-                "an entry could not be restored from its private staging directory"
-            );
-        }
-        removed
     }
 }
 
@@ -334,7 +303,7 @@ fn unlink_entry(
 /// Open the new directory inside private staging before exposing it to other writers.
 /// A concurrent creation at the requested name wins without becoming our selection.
 pub(crate) fn create_held_child(parent: &File, name: &OsStr) -> io::Result<File> {
-    let staging = StagingFolder::create(parent)?;
+    let staging = StagingFolder::create(parent, staging_name()?)?;
     let temporary = Path::new("child");
     mkdirat(&staging.folder, temporary, Mode::S_IRWXU)?;
     let child = open_tree_folder(&staging.folder, temporary)?;
@@ -377,12 +346,12 @@ pub(crate) fn remove_held_folder(
     let root = open_tree_folder(&parent, name)?;
     require_entry(&parent, name, &root)?;
     verify_parent(Some(selected), path, &root)?;
-    let staging = StagingFolder::create(&parent)?;
+    let staging = StagingFolder::create(&parent, staging_name()?)?;
     selected.require_named_entry(path)?;
     empty_tree(&root, removal)?;
     // Keep contents at the recoverable name until only the empty directory remains.
     selected.require_named_entry(path)?;
-    staging.retire(name, &root, UnlinkatFlags::RemoveDir)
+    staging.retire(name, &root, None)
 }
 
 // Walk one entry at a time without recursing on the process stack. Directory streams
@@ -462,7 +431,7 @@ pub(crate) fn write_regular_file(
         }
         preserve = Some((parent, original));
     }
-    let staging = StagingFolder::for_write(&folder, permissions)?;
+    let staging = StagingFolder::for_write(&folder, permissions, name)?;
     let temporary = private_stage::CONTENTS;
     let mut file = staging.create_payload(permissions, mode)?;
     let written = (|| -> io::Result<bool> {
@@ -541,12 +510,14 @@ pub(crate) fn remove_selected_file(
 ) -> io::Result<bool> {
     let (folder, name) = open_parent(root, name, false)?;
     verify_parent(Some(selected), root, &folder)?;
-    let staging = StagingFolder::create(&folder)?;
+    let staging = StagingFolder::create(&folder, staging_name()?)?;
+    // A write after the caller's approval must not become the approved version.
+    let facts = crate::file_facts_of(file)?;
     if !check()? {
         return Ok(false);
     }
     selected.require_named_entry(root)?;
-    staging.retire(name, file, UnlinkatFlags::NoRemoveDir)?;
+    staging.retire(name, file, Some(facts))?;
     Ok(true)
 }
 

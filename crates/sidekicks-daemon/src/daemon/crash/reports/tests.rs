@@ -10,6 +10,7 @@ use std::time::Duration;
 use rstest::rstest;
 use sidekicks_contracts::machine::settings::MachineSettingsChange;
 use sidekicks_platforms::harness_test_name;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -104,7 +105,7 @@ async fn crashes_become_stripped_reports_and_none_while_off() {
         data_folder.join("machine-settings.json"),
     ));
     let deps = CrashReportDeps {
-        data_folder: data_folder.clone(),
+        data_folder: RemovalRoot::open(&data_folder).expect("the data folder opens"),
         settings: Arc::clone(&settings),
         app_version: "0.1.0".to_owned(),
         service_version: "0.1.0".to_owned(),
@@ -118,7 +119,7 @@ async fn crashes_become_stripped_reports_and_none_while_off() {
     assert_eq!((pass.built, pass.failed), (2, 0));
     assert!(pass.dump_bytes > 0);
     assert_eq!(fs::read_dir(&dumps).expect("the dumps list").count(), 0);
-    let reports = read_crash_reports(&data_folder).expect("the reports read");
+    let reports = read_crash_reports(&deps.data_folder).expect("the reports read");
     assert_eq!(reports.len(), 2);
     let report_text = serde_json::to_string(&reports).expect("the reports serialize");
     assert!(!report_text.contains(PLANTED_TOKEN));
@@ -185,7 +186,7 @@ async fn crashes_become_stripped_reports_and_none_while_off() {
     );
     assert_eq!(panic_records(&data_folder), Vec::<PathBuf>::new());
     assert_eq!(
-        read_crash_reports(&data_folder).expect("the reports read"),
+        read_crash_reports(&deps.data_folder).expect("the reports read"),
         Vec::new()
     );
 }
@@ -271,7 +272,7 @@ async fn a_pass_deletes_what_a_failed_dump_left(#[case] is_kept: bool) {
         .await
         .expect("the switch is set");
     let deps = CrashReportDeps {
-        data_folder,
+        data_folder: RemovalRoot::open(&data_folder).expect("the data folder opens"),
         settings,
         app_version: "0.1.0".to_owned(),
         service_version: "0.1.0".to_owned(),
@@ -330,7 +331,8 @@ fn a_key_another_pass_made_first_stands() {
     let standing = [1; REPORT_KEY_LENGTH];
     fs::write(&key_path, standing).expect("the standing key is written");
 
-    let made = make_key(data_folder.path(), [2; REPORT_KEY_LENGTH]).expect("the key reads");
+    let root = RemovalRoot::open(data_folder.path()).expect("the data folder opens");
+    let made = make_key(&root, [2; REPORT_KEY_LENGTH]).expect("the key reads");
 
     assert_eq!(made, standing);
     let names: Vec<_> = fs::read_dir(data_folder.path())
@@ -415,7 +417,8 @@ fn crash_as_the_child(crash: &str) -> ! {
         Arc::new(connect_crash_monitor(&socket, &connect_stop).expect("the monitor answers"));
     let _handler = attach_crash_handler(Arc::clone(&client)).expect("the handler attaches");
     if crash == "panic" {
-        install_panic_hook(&data_folder, None);
+        let root = RemovalRoot::open(&data_folder).expect("the data folder opens");
+        install_panic_hook(&root, None);
         send_panics_to_monitor(client);
         panic!(
             "session {SESSION_ID} failed reading {PRIVATE_FOLDER}/main.rs:12:5 with key \

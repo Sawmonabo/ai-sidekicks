@@ -5,14 +5,14 @@
 
 use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use jiff::Zoned;
-use sidekicks_platforms::is_regular_write_stage;
+use sidekicks_platforms::StageSelection;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::service_log::{
     RunningServiceLog, SERVICE_LOG_CAP_BYTES, cap_provider_service_log,
@@ -23,6 +23,7 @@ use sidekicks_std::scheduler::ScheduledJobOutcome;
 use sidekicks_std::scheduler::budget::{
     BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, metered_job, run_blocking,
 };
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::service_log_folder;
 use tokio_util::sync::CancellationToken;
 
@@ -72,11 +73,18 @@ pub(crate) type LiveDiagnosticFiles =
 /// What the expiry job reads.
 pub(crate) struct DiagnosticExpiryDeps {
     /// The data folder, holding the service's logs, the buckets and the crash files.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// The files each pass leaves alone.
     pub(crate) live_files: LiveDiagnosticFiles,
     /// The configuration holding `Keep diagnostic logs for`, read at each pass.
     pub(crate) configuration: Arc<ConfigurationStore>,
+}
+
+// The same cutoff for every folder and the scheduler's stop signal, including
+// when a blocking operation outlives the task that started it.
+struct ExpiryPass {
+    cutoff: SystemTime,
+    stop: CancellationToken,
 }
 
 // What a pass examined and deleted, in its budget's units.
@@ -94,7 +102,7 @@ pub(crate) fn diagnostic_expiry_job(
 ) -> impl FnMut(CancellationToken) -> BoxFuture<'static, ScheduledJobOutcome> + Send + 'static {
     metered_job(
         DIAGNOSTIC_EXPIRY_BUDGET,
-        Box::new(move |_stop| run_expiry(Arc::clone(&deps)).boxed()),
+        Box::new(move |stop| run_expiry(Arc::clone(&deps), stop).boxed()),
     )
 }
 
@@ -114,22 +122,28 @@ pub(crate) fn live_diagnostic_files(
 // One pass on a metered blocking thread, including the size cap for live captures.
 async fn run_expiry(
     deps: Arc<DiagnosticExpiryDeps>,
+    stop: CancellationToken,
 ) -> MeteredJobOutcome<DiagnosticExpiryWorkUnit> {
     let Some(cutoff) = cutoff(&deps.configuration) else {
         return Ok(None);
     };
     let expired = run_blocking(move || {
         let mut count = ExpiryCount::default();
+        if stop.is_cancelled() {
+            return Ok(count);
+        }
+        let pass = ExpiryPass { cutoff, stop };
         // Require a full inventory before any deletion. Recheck it at each log removal.
         let live = (deps.live_files)()?;
         let data = &deps.data_folder;
-        let logs = service_log_folder(data);
+        let logs = service_log_folder(data.path());
         expire_files(
             data,
             &logs,
-            cutoff,
+            &pass,
             &mut count,
             Some(&deps.live_files),
+            Some(StageSelection::Private),
             |name| {
                 is_provider_service_log_file_name(name)
                     || (is_service_log_file_name(name) && !is_live(&live, name))
@@ -137,22 +151,29 @@ async fn run_expiry(
         );
 
         let today = Zoned::now().date();
-        for path in diagnostic_bucket_folders(data) {
-            expire_files(data, &path, cutoff, &mut count, None, |name| {
-                is_past_day_file(name, today)
-            });
+        for path in diagnostic_bucket_folders(data.path()) {
+            expire_files(
+                data,
+                &path,
+                &pass,
+                &mut count,
+                None,
+                Some(StageSelection::Retirements),
+                |name| is_past_day_file(name, today),
+            );
         }
         expire_files(
             data,
-            &data.join(CRASH_REPORTS_FOLDER_NAME),
-            cutoff,
+            &data.path().join(CRASH_REPORTS_FOLDER_NAME),
+            &pass,
             &mut count,
+            None,
             None,
             is_crash_report_file,
         );
         // The crash pass owns partial writes and cleans up orphaned panic records.
-        for (path, writer) in DumpWriter::locations(data) {
-            expire_files(data, &path, cutoff, &mut count, None, |name| {
+        for (path, writer) in DumpWriter::locations(data.path()) {
+            expire_files(data, &path, &pass, &mut count, None, None, |name| {
                 writer.owns(name)
             });
         }
@@ -206,16 +227,23 @@ fn is_live(files: &[RunningServiceLog], name: &str) -> bool {
 
 // Pass over entries outside the writer's naming rule or whose identity cannot be verified.
 fn expire_files(
-    data: &Path,
+    data: &RemovalRoot,
     path: &Path,
-    cutoff: SystemTime,
+    pass: &ExpiryPass,
     count: &mut ExpiryCount,
     live_files: Option<&LiveDiagnosticFiles>,
+    stages: Option<StageSelection<'_>>,
     is_owned: impl Fn(&str) -> bool,
 ) {
-    let entries =
-        DiagnosticFolder::open(data, path).and_then(|folder| Ok((folder.names()?, folder)));
-    let (names, folder) = match entries.none_if_missing() {
+    if pass.stop.is_cancelled() {
+        return;
+    }
+    let entries = DiagnosticFolder::open(data, path).and_then(|folder| {
+        folder
+            .map(|folder| Ok((folder.names()?, folder)))
+            .transpose()
+    });
+    let (names, folder) = match entries {
         Ok(Some(entries)) => entries,
         Ok(None) => return,
         Err(failure) => {
@@ -228,6 +256,9 @@ fn expire_files(
         }
     };
     for name in names {
+        if pass.stop.is_cancelled() {
+            return;
+        }
         count.examined += 1;
         let name = match name {
             Ok(name) => name,
@@ -240,18 +271,38 @@ fn expire_files(
                 continue;
             }
         };
-        // Only the service log folder reserves these stages for saving a
-        // provider's previous tail. Serialize with the writer before sweeping.
-        let result = if live_files.is_some() && is_regular_write_stage(&name) {
-            with_provider_service_log(|| {
-                folder.held.remove_idle_write_stage(path, Path::new(&name))
-            })
+        // Crash folders have their own pass. Only the service log folder
+        // reserves private writes. Daily buckets own retirements alone.
+        let result = if let Some(stages) = stages.filter(|stages| stages.recognizes(&name)) {
+            let clean = || {
+                if pass.stop.is_cancelled() {
+                    return Ok(false);
+                }
+                folder
+                    .held()?
+                    .remove_idle_stage(path, Path::new(&name), stages, |_, _| {
+                        folder.held()?;
+                        Ok(!pass.stop.is_cancelled())
+                    })
+            };
+            if live_files.is_some() {
+                with_provider_service_log(clean)
+            } else {
+                clean()
+            }
         } else if is_owned(&name) {
-            expire_file(&folder, &name, cutoff, live_files)
+            expire_file(&folder, &name, pass, live_files)
         } else {
             continue;
         };
-        match result.none_if_missing() {
+        if pass.stop.is_cancelled() {
+            return;
+        }
+        // Only the child may disappear. A missing ancestor is a failure.
+        match result.none_if_missing().and_then(|removed| {
+            folder.held()?;
+            Ok(removed)
+        }) {
             Ok(Some(true)) => count.deleted += 1,
             Ok(Some(false) | None) => {}
             Err(failure) => tracing::warn!(
@@ -266,18 +317,18 @@ fn expire_files(
 fn expire_file(
     folder: &DiagnosticFolder,
     name: &str,
-    cutoff: SystemTime,
+    pass: &ExpiryPass,
     live_files: Option<&LiveDiagnosticFiles>,
 ) -> io::Result<bool> {
     let Some(selected) = folder.select(name)? else {
         return Ok(false);
     };
-    let expired = selected.file.metadata()?.modified()? < cutoff;
+    let expired = selected.file.metadata()?.modified()? < pass.cutoff;
     let Some(read_live) = live_files else {
         if !expired || !selected.lock_if_idle()? {
             return Ok(false);
         }
-        return folder.remove_while(&selected, || Ok(true));
+        return folder.remove_while(&selected, || Ok(!pass.stop.is_cancelled()));
     };
     // Provider writers reuse names. Hold the same guard as open, cut and tail
     // save from the live registry read through mutation of the original entry.
@@ -286,21 +337,34 @@ fn expire_file(
             return Ok(false);
         }
         return with_provider_service_log(|| {
+            if pass.stop.is_cancelled() {
+                return Ok(false);
+            }
             let live = read_live()?;
+            if pass.stop.is_cancelled() {
+                return Ok(false);
+            }
             if is_live(&live, name) {
                 cap_provider_service_log(
-                    &folder.held,
-                    &folder.path.join(name),
+                    folder.held()?,
+                    &folder.path().join(name),
                     &selected.file,
                     &live,
                     SERVICE_LOG_CAP_BYTES,
+                    || {
+                        folder.held()?;
+                        if pass.stop.is_cancelled() {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        Ok(())
+                    },
                 )?;
                 return Ok(false);
             }
             if !expired {
                 return Ok(false);
             }
-            folder.remove_while(&selected, || Ok(true))
+            folder.remove_while(&selected, || Ok(!pass.stop.is_cancelled()))
         });
     }
     if !expired {
@@ -308,7 +372,9 @@ fn expire_file(
     }
     // The daemon rotates to a fresh file. Check the name under its writer
     // lock at the point of removal.
-    folder.remove_while(&selected, || Ok(!is_live(&read_live()?, name)))
+    folder.remove_while(&selected, || {
+        Ok(!is_live(&read_live()?, name) && !pass.stop.is_cancelled())
+    })
 }
 
 #[cfg(test)]
@@ -322,6 +388,7 @@ mod tests {
 
     use rusqlite::types::Value;
     use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
+    use sidekicks_store::data_folder::removal::RemovalRoot;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
     use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -428,7 +495,7 @@ mod tests {
         }
 
         let mut job = diagnostic_expiry_job(Arc::new(DiagnosticExpiryDeps {
-            data_folder: data.to_path_buf(),
+            data_folder: RemovalRoot::open(data).expect("the data folder opens"),
             live_files: Arc::new(|| Ok(Vec::new())),
             configuration,
         }));
@@ -477,7 +544,7 @@ mod tests {
         }
 
         let mut job = diagnostic_expiry_job(Arc::new(DiagnosticExpiryDeps {
-            data_folder: data.to_path_buf(),
+            data_folder: RemovalRoot::open(data).expect("the data folder opens"),
             live_files: Arc::new(|| Ok(Vec::new())),
             configuration,
         }));
@@ -519,7 +586,7 @@ mod tests {
         }
 
         let mut job = diagnostic_expiry_job(Arc::new(DiagnosticExpiryDeps {
-            data_folder: data.to_path_buf(),
+            data_folder: RemovalRoot::open(data).expect("the data folder opens"),
             live_files: Arc::new(|| Err(io::Error::other("the records cannot be listed"))),
             configuration,
         }));

@@ -280,7 +280,7 @@ fn start_and_run(start: &ServiceStart) -> Result<ExitCode, ServiceStartError> {
     let log = open_service_log(&data_folder, io::stderr())
         .install()
         .map_err(ServiceStartError::Log)?;
-    install_panic_hook(&data_folder, log.file_writer());
+    install_panic_hook(data_folder_lock.root(), log.file_writer());
     if let Err(error) = sidekicks_platforms::service::service_started(start.instance()) {
         tracing::warn!(%error, "could not report the service start to its manager");
     }

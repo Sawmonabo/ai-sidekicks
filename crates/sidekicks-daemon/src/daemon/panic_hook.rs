@@ -7,7 +7,6 @@
 use std::backtrace::Backtrace;
 use std::io::Write as _;
 use std::panic::PanicHookInfo;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,10 +16,10 @@ use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
 use sidekicks_platforms::{ConditionalWrite, write_file_atomically_while};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::standard_error::write_error_line;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 
 use crate::daemon::crash::monitor::{PanicRecord, mark_crashing, send_panic_record};
 use crate::daemon::service_log::CRASH_REPORTS_FOLDER_NAME;
-use crate::observability::diagnostic_buckets::files::DiagnosticFolder;
 
 const PANIC_TIME: &str = "%Y-%m-%dT%H-%M-%S-%3fZ";
 
@@ -33,8 +32,8 @@ static CRASH_MONITOR: Mutex<Option<Arc<minidumper::Client>>> = Mutex::new(None);
 /// Installs the hook every panic runs before it unwinds: it logs the panic, its place, its thread
 /// and its backtrace, writes them to a new record in `data_folder`'s crash reports folder, flushes
 /// `log_file` and aborts the process, the one place the service ends itself.
-pub(crate) fn install_panic_hook(data_folder: &Path, log_file: Option<ArcFileLogWriter>) {
-    let data_folder = data_folder.to_owned();
+pub(crate) fn install_panic_hook(data_folder: &RemovalRoot, log_file: Option<ArcFileLogWriter>) {
+    let data_folder = data_folder.downgrade();
     std::panic::set_hook(Box::new(move |panic| {
         mark_crashing();
         let (message, place) = panic_message_and_place(panic);
@@ -56,7 +55,9 @@ pub(crate) fn install_panic_hook(data_folder: &Path, log_file: Option<ArcFileLog
                 "the panic's record could not be sent to the crash monitor"
             );
         }
-        if let Err(error) = write_crash_record(&data_folder, &report) {
+        if let Some(data_folder) = data_folder()
+            && let Err(error) = write_crash_record(&data_folder, &report)
+        {
             tracing::error!(
                 error = &error as &(dyn std::error::Error + 'static),
                 "the panic's crash record could not be written"
@@ -135,22 +136,28 @@ pub(crate) fn is_panic_record(name: &str) -> bool {
 }
 
 // Publish only into the app's own reports folder and only under a fresh name.
-fn write_crash_record(data: &Path, report: &str) -> std::io::Result<()> {
-    let folder = DiagnosticFolder::create(data, &data.join(CRASH_REPORTS_FOLDER_NAME))?;
-    let record = folder.path.join(format!(
+fn write_crash_record(data: &RemovalRoot, report: &str) -> std::io::Result<()> {
+    let folder = data.ensure_diagnostic_folder(&data.path().join(CRASH_REPORTS_FOLDER_NAME))?;
+    let record = folder.path().join(format!(
         "panic-{}-{}.txt",
         Timestamp::now().strftime(PANIC_TIME),
         CRASH_RECORD_COUNT.fetch_add(1, Ordering::Relaxed)
     ));
-    write_file_atomically_while(
+    let mut verified = Ok(());
+    let published = write_file_atomically_while(
         &record,
         report.as_bytes(),
-        &folder.held,
+        folder.held()?,
         ConditionalWrite::Private(None),
-        || Ok(true),
-        || true,
+        || folder.verify().map(|()| true),
+        || {
+            verified = folder.verify();
+            verified.is_ok()
+        },
     )
-    .map_err(std::io::Error::other)?
-    .map(drop)
-    .ok_or_else(|| std::io::ErrorKind::AlreadyExists.into())
+    .map_err(std::io::Error::other)?;
+    verified?;
+    published
+        .map(drop)
+        .ok_or_else(|| std::io::ErrorKind::AlreadyExists.into())
 }

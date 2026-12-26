@@ -87,7 +87,7 @@ pub fn entry_changed_at(metadata: &Metadata) -> io::Result<SystemTime> {
 }
 
 // A stat time's seconds and nanoseconds as a system time, before the Unix epoch included.
-fn system_time(seconds: i64, nanoseconds: i64) -> SystemTime {
+pub(super) fn system_time(seconds: i64, nanoseconds: i64) -> SystemTime {
     let whole = Duration::from_secs(seconds.unsigned_abs());
     let fraction = Duration::from_nanos(nanoseconds.unsigned_abs());
     if seconds >= 0 {
@@ -98,6 +98,6 @@ fn system_time(seconds: i64, nanoseconds: i64) -> SystemTime {
 }
 
 // A stat time's seconds and nanoseconds as nanoseconds since the Unix epoch.
-fn nanoseconds(seconds: i64, nanoseconds: i64) -> i128 {
+pub(super) fn nanoseconds(seconds: i64, nanoseconds: i64) -> i128 {
     i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds)
 }

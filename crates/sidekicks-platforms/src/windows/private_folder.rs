@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::HeldFolder;
-use crate::regular_write::StageCheck;
+use crate::regular_write::{StageCheck, StageSelection};
 use crate::windows::file_facts::file_facts_of;
 use crate::windows::folder_security::{FolderSecurity, is_admitted};
 use crate::windows::process_user::{ProcessUser, UserOnlyDescriptor, read_user_sid_text};
@@ -91,9 +91,13 @@ pub(crate) fn remove_idle_stage(
     parent: &HeldFolder,
     root: &Path,
     name: &Path,
+    selection: StageSelection<'_>,
     check: StageCheck<'_>,
 ) -> io::Result<bool> {
-    if let Some(check) = check
+    if matches!(selection, StageSelection::Retirements) {
+        return Ok(false);
+    }
+    if matches!(selection, StageSelection::Copies)
         && crate::entry_identity(&root.join(name))?.is_folder
     {
         return remove_guest_copy(parent, root, name, check);
@@ -104,7 +108,8 @@ pub(crate) fn remove_idle_stage(
     let removed = parent.remove_regular_file_while(root, name, &file, || {
         FolderSecurity::check_private_file(&file)?;
         parent.verify_record_target(root, name, Some(&file))?;
-        Ok(file_facts_of(&file)? == facts && check.map_or(Ok(true), |check| check(&file))?)
+        Ok(file_facts_of(&file)? == facts
+            && check(facts.identity, crate::entry_changed_at(&file.metadata()?)?)?)
     });
     match removed {
         Err(error) if crate::is_resource_busy(&error) => Ok(false),
@@ -119,7 +124,7 @@ fn remove_guest_copy(
     parent: &HeldFolder,
     root: &Path,
     name: &Path,
-    check: &dyn Fn(&File) -> io::Result<bool>,
+    check: StageCheck<'_>,
 ) -> io::Result<bool> {
     let path = root.join(name);
     let stage = HeldFolder::open_stored(root, &path)?;
@@ -141,7 +146,8 @@ fn remove_guest_copy(
     if !stage.remove_regular_file_while(&path, contents, &file, || {
         parent.verify_record_target(root, name, None)?;
         stage.verify_record_target(&path, contents, Some(&file))?;
-        Ok(file_facts_of(&file)? == facts && check(&file)?)
+        Ok(file_facts_of(&file)? == facts
+            && check(facts.identity, crate::entry_changed_at(&file.metadata()?)?)?)
     })? {
         return Ok(false);
     }
