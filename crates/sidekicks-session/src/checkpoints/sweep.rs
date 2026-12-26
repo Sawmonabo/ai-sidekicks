@@ -40,6 +40,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_workflow::runs::deletion::{RunRemovalReadError, retry_run_removals};
 use sidekicks_workspace::folder::canonical_path::listed_folder_key;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::plain_capture_folder;
 use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
@@ -65,8 +66,9 @@ pub const CHECKPOINT_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
 /// The statements the sweep prepares on a pooled connection: every owner's repositories, one
 /// session's window points, the owed folders, the sessions holding unused shadows, and the orphans
 /// walk's start, its sessions on a first walk, its active sessions, one marked session's check,
-/// its copy hashes, cloned shadows and volume folders, the run owner check and wave trees.
-pub const CHECKPOINT_SWEEP_STATEMENT_CAPACITY: usize = 13;
+/// its copy hashes, cloned shadows and volume folders, the run owner check, wave trees
+/// and the next page of deleted runs awaiting removal.
+pub const CHECKPOINT_SWEEP_STATEMENT_CAPACITY: usize = 14;
 
 /// A pair's row from a session run's context; the parts are read in this order, so a pair keeps
 /// its first part's spelling and place.
@@ -186,6 +188,9 @@ pub struct CheckpointSweepCounts {
 /// Why a part of a pass failed; every other part still ran.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointSweepError {
+    /// A page of deleted workflow runs awaiting removal could not be read.
+    #[error(transparent)]
+    RunRemovals(#[from] RunRemovalReadError),
     /// The read pool did not run a read.
     #[error("the read pool did not run a checkpoint sweep's read")]
     Pool(#[from] DatabaseReadError),
@@ -411,10 +416,23 @@ impl CheckpointSweep {
     ) -> (CheckpointSweepCounts, Option<CheckpointSweepError>) {
         let mut counts = CheckpointSweepCounts::default();
         let owed = self.remove_owed_folders(stop, &mut counts).await;
+        let runs = retry_run_removals(
+            &self.deps.reads,
+            &self.deps.writer,
+            &self.deps.packing,
+            &self.deps.data_folder,
+            stop,
+            &mut counts.owed_folders_examined,
+        )
+        .await
+        .map_err(CheckpointSweepError::from);
         let shadows = self.reclaim_unused_shadows(stop, &mut counts).await;
         let pairs = self.sweep_pairs(stop, &mut counts).await;
         let orphans = self.walk_orphans(stop, &mut counts).await;
-        (counts, owed.and(shadows).and(pairs).and(orphans).err())
+        (
+            counts,
+            owed.and(runs).and(shadows).and(pairs).and(orphans).err(),
+        )
     }
 
     // Removes each owed folder whose volume is back and deletes its rows in one write; a folder on

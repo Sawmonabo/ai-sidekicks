@@ -10,7 +10,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,9 +46,9 @@ use sidekicks_store::backup_mirror::{
     prepare_mirror_folder,
 };
 use sidekicks_store::data_folder::{
-    agent_memory_folder, data_folder, read_workflow_run_folders, session_storage_root,
-    workflow_run_folder,
+    agent_memory_folder, data_folder, session_storage_root, workflow_run_folder,
 };
+use sidekicks_workflow::runs::deletion::live_run_captures;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 use sidekicks_workspace::managed::service::managed_workspaces_folder;
 
@@ -67,10 +66,11 @@ struct KeptPlaceRefused {
     source: MirrorRootError,
 }
 
-/// The account and volume owners in the copied database. Both the native
+/// The account, volume and run selections in the copied database. Both the native
 /// mirror and every guest copy use this selection through the whole run.
 pub(crate) struct MirrorSources {
     mirror: PathBuf,
+    runs: Vec<(WorkflowDefinitionId, WorkflowRunId)>,
     pub(super) accounts: Vec<AccountHome>,
     pub(super) volumes: Vec<RegisteredClones>,
 }
@@ -107,6 +107,7 @@ impl MirrorSources {
         }
         Ok(Self {
             mirror: backups.join(MIRROR_FOLDER_NAME),
+            runs: live_run_captures(store).map_err(io::Error::other)?,
             accounts: backup_account_homes(data, accounts)?,
             volumes,
         })
@@ -331,6 +332,7 @@ async fn read_mirror_roots(
     .await
     .map_err(io::Error::other)??;
     let volume_home = home_folder.to_owned();
+    let workflows = Arc::clone(&sources);
     let volume_data = data_folder.clone();
     let volume_folders = run_blocking(move || {
         sources
@@ -354,10 +356,11 @@ async fn read_mirror_roots(
     roots.extend(volume_folders);
     let workflows_home = home_folder.to_path_buf();
     let workflows_data_folder = data_folder.clone();
-    let workflow_roots =
-        run_blocking(move || workflow_capture_roots(&workflows_home, &workflows_data_folder))
-            .await
-            .map_err(io::Error::other)??;
+    let workflow_roots = run_blocking(move || {
+        workflow_capture_roots(&workflows_home, &workflows_data_folder, &workflows.runs)
+    })
+    .await
+    .map_err(io::Error::other)??;
     roots.extend(workflow_roots);
     Ok(roots)
 }
@@ -365,14 +368,21 @@ async fn read_mirror_roots(
 // One root per workflow run's folder in `data_folder` that holds a captures folder, named for its
 // workflow and its run, its place that captures folder alone, since the run's folder and the
 // workflows' folder also hold the run's working files and each version's packages. Blocking.
-fn workflow_capture_roots(home: &Path, data_folder: &Path) -> io::Result<Vec<MirrorRoot>> {
+fn workflow_capture_roots(
+    home: &Path,
+    data_folder: &Path,
+    runs: &[(WorkflowDefinitionId, WorkflowRunId)],
+) -> io::Result<Vec<MirrorRoot>> {
     let mut roots = Vec::new();
-    for run in read_workflow_run_folders(data_folder)? {
-        let captures = run.folder.join(CAPTURES_SEGMENT);
-        if fs::symlink_metadata(&captures).none_if_missing()?.is_none() {
+    for (definition, run) in runs {
+        let captures = workflow_run_folder(data_folder, definition, run).join(CAPTURES_SEGMENT);
+        if HeldFolder::open_stored(data_folder, &captures)
+            .none_if_missing()?
+            .is_none()
+        {
             continue;
         }
-        let name = format!("workflow-captures-{}-{}", run.definition, run.run);
+        let name = format!("workflow-captures-{definition}-{run}");
         let root = MirrorRoot::under_home(name, home, &captures)
             .map_err(|source| refused(captures, source))?;
         roots.push(root);

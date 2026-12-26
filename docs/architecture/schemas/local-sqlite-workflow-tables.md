@@ -167,6 +167,20 @@ CREATE INDEX idx_workflow_runs_unfinished ON workflow_runs(started_at)
 CREATE INDEX idx_workflow_runs_session_unfinished ON workflow_runs(session_id, started_at, id)
   WHERE finished_at IS NULL;  -- the restart reads a session's unfinished runs alone, oldest first
 
+-- A standalone delete records the host and any distribution's original data,
+-- parent and run directory identities including their generations. Names derive
+-- from the ids. Cleanup can outlive the session. Replay never changes this row.
+-- Each disk keeps its original identities until removal is confirmed. A live
+-- run takes precedence over a stale record. Backup and restore select only
+-- live run captures. Restore retains only local removal proofs for runs absent
+-- from both the live and the incoming database.
+CREATE TABLE workflow_run_removals (
+  workflow_run_id TEXT PRIMARY KEY,
+  session_id      TEXT NOT NULL,
+  definition_id   TEXT NOT NULL,
+  storage         TEXT NOT NULL CHECK(json_valid(storage) AND json_type(storage) = 'object')
+) STRICT;
+
 -- Each artifact id a run reserves before it stores a payload under it, ahead of the write that
 -- names the payload: a start's, before its run's row, and a turn's, before the turn's write (a turn
 -- reserves a block of ids in one write at its first payload over the inline cap). A start's run

@@ -6,6 +6,8 @@ use std::str::FromStr as _;
 use rstest::rstest;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_platforms::{HeldFolder, VolumeId, read_volume, real_path};
 use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, VolumeFolderId};
 use sidekicks_session::checkpoints::volume_folders::{VolumeFolderState, restored_clone_folder};
@@ -189,7 +191,11 @@ fn the_roots_hold_each_workflow_runs_capture_folder_and_nothing_else_of_it() {
     fs::create_dir_all(&step).expect("the step's folder is made");
     fs::write(step.join("package.json"), "{}\n").expect("written");
 
-    let roots = workflow_capture_roots(home, &data_folder).expect("the roots are listed");
+    let runs = [(
+        WorkflowDefinitionId::new(definition).expect("the workflow id"),
+        WorkflowRunId::new(run).expect("the run id"),
+    )];
+    let roots = workflow_capture_roots(home, &data_folder, &runs).expect("the roots are listed");
 
     let expected = MirrorRoot::under_home(
         format!("workflow-captures-{definition}-{run}"),

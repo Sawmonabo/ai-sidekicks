@@ -31,7 +31,7 @@ use sidekicks_store::database::sql_list::{sql_list_of, sql_list_of_every};
 
 use crate::runs::record::GOING_RUN_STATUSES_SQL;
 
-/// The workflow part of the daemon's schema: the definitions, their versions, the runs, the
+/// The workflow part of the daemon's schema: the definitions, versions, runs, owed removals,
 /// payloads a start stored before its run's row, the gate answers, the form drafts, the steps, the
 /// triggers, the webhook tokens, the node state, the secrets' records and the builder drafts, in
 /// foreign-key order.
@@ -275,6 +275,15 @@ CREATE INDEX idx_workflow_runs_unfinished ON workflow_runs(started_at)
 -- The restart reads a session's unfinished runs alone, oldest first.
 CREATE INDEX idx_workflow_runs_session_unfinished ON workflow_runs(session_id, started_at, id)
   WHERE finished_at IS NULL;
+
+-- A standalone delete records both disks before removing the run. Cleanup can
+-- outlive the session. Replay never creates or changes this record.
+CREATE TABLE workflow_run_removals (
+  workflow_run_id TEXT PRIMARY KEY,
+  session_id      TEXT NOT NULL,
+  definition_id   TEXT NOT NULL,
+  storage         TEXT NOT NULL CHECK(json_valid(storage) AND json_type(storage) = 'object')
+) STRICT;
 
 -- ---------------------------------------------------------------------------
 -- A successful start records its answer in the same transaction as the run. Reconnecting

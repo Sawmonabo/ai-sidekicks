@@ -99,7 +99,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventDraftError, UnsequencedEventEnvelope,
 };
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
-use sidekicks_workflow::runs::deletion::remove_captured_run_folder;
+use sidekicks_workflow::runs::deletion::RunFolderRemoval;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::managed::service::{ManagedWorkspaceError, ManagedWorkspaceService};
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
@@ -424,6 +424,20 @@ impl SessionPurge {
             .map_err(busy)?
             .map_err(SessionPurgeError::CaptureFolders)?;
         }
+        let mut removals = Vec::with_capacity(targets.workflow_runs.len());
+        for (run_id, definition_id, place) in targets.workflow_runs {
+            let removal = RunFolderRemoval::select(
+                &deps.data_folder,
+                &deps.packing,
+                session_id,
+                definition_id,
+                run_id,
+                place.as_ref(),
+            )
+            .await
+            .map_err(SessionPurgeError::CaptureFolders)?;
+            removals.push(removal);
+        }
         deps.conversations.delete_conversations(session_id).await?;
         for folder in &targets.held_folders {
             if !folder.is_held_by_another {
@@ -434,22 +448,17 @@ impl SessionPurge {
         }
         let root = deps.data_folder.clone();
         let packing = Arc::clone(&deps.packing);
+        let writer = Arc::clone(&deps.writer);
         let (_holds, workflow_run_ids) = work
             .finish_removal(async move {
                 let holds = (captures, copies);
                 let work = packing.folder_work();
-                let mut workflow_run_ids = Vec::with_capacity(targets.workflow_runs.len());
-                for (run_id, definition_id, place) in targets.workflow_runs {
-                    remove_captured_run_folder(
-                        &packing,
-                        &root,
-                        place.as_ref(),
-                        definition_id,
-                        run_id,
-                        None,
-                    )
-                    .await
-                    .map_err(|(_, error)| SessionPurgeError::CaptureFolders(error))?;
+                let mut workflow_run_ids = Vec::with_capacity(removals.len());
+                for removal in removals {
+                    let run_id = removal
+                        .purge(&root, &packing, &writer)
+                        .await
+                        .map_err(SessionPurgeError::CaptureFolders)?;
                     workflow_run_ids.push(run_id);
                 }
                 let storage = session_storage_folder(root.path(), &session_id);

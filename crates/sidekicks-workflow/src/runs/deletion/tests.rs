@@ -331,7 +331,7 @@ async fn a_run_kept_since_its_page_was_read_is_left_and_the_rest_go() {
 /// rows a run's context points at, foreign keys on, its data folder the database's own folder, and
 /// a connection the test writes and reads rows through.
 async fn open_deletion(database: &TestDatabase) -> (WorkflowRunDeletion, Connection) {
-    let event_log = open_log(database, None).await.service;
+    let event_log = open_log(database, None).await;
     let pool = Arc::new(DatabaseReadPool::new(
         database.path(),
         WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
@@ -345,10 +345,11 @@ async fn open_deletion(database: &TestDatabase) -> (WorkflowRunDeletion, Connect
     let data_folder = data_folder(database);
     (
         WorkflowRunDeletion::new(
-            Arc::clone(&pool),
-            event_log,
+            pool,
+            event_log.writer,
+            event_log.service,
             RemovalRoot::open(&data_folder).expect("the test holds its data folder"),
-            super::test_snapshot_service(pool),
+            super::test_packing(),
             Arc::new(crate::engine::ports::RefusingPorts),
         ),
         rows,

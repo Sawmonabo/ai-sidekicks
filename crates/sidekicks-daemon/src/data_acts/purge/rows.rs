@@ -695,6 +695,23 @@ pub(super) fn session_deletion_statements(
             .iter()
             .map(|folder| held_managed_folder_guard(folder, session_id)),
     );
+    // Recovery can project a previously deleted run as live. Purging that
+    // live selection also retires its superseded standalone removal.
+    statements.push(WriteStatement {
+        sql: Cow::Borrowed(
+            "DELETE FROM workflow_run_removals WHERE session_id = ?1
+            AND workflow_run_id IN (SELECT value FROM json_each(?2))
+            AND EXISTS (SELECT 1 FROM workflow_runs AS run
+                JOIN workflow_versions AS version ON version.id = run.workflow_version_id
+                WHERE run.id = workflow_run_removals.workflow_run_id AND run.session_id = ?1
+                AND version.definition_id = workflow_run_removals.definition_id)",
+        ),
+        bindings: StatementBindings::Positional(vec![
+            Value::Text(session_id.to_string()),
+            json_list_value(&workflow_run_ids),
+        ]),
+        expected_row_count: None,
+    });
     statements.extend(workflow_run_deletion_statements(workflow_run_ids));
     statements.extend(
         RUN_KEYED_DELETES

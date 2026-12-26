@@ -141,9 +141,10 @@ pub(crate) fn prepare_workflows(
     ));
     let deletion = Arc::new(WorkflowRunDeletion::new(
         Arc::clone(&pool),
+        Arc::clone(&writer),
         Arc::clone(&event_log),
         data_folder.clone(),
-        Arc::clone(&start.repo.snapshots),
+        Arc::clone(&start.repo.packing),
         payloads.clone(),
     ));
     let run_limits = Arc::clone(&start.configuration);

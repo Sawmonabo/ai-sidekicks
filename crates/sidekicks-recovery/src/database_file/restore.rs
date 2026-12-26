@@ -541,20 +541,20 @@ fn check_backup<F: RestoreFiles>(
     let manifest = read_backup_manifest(backup_folder, manifest_reader(None))
         .map_err(|failure| missing_manifest(Some(failure)))?
         .ok_or_else(|| missing_manifest(None))?;
-    let kept = match backup_folder.parent() {
+    let mut kept = match backup_folder.parent() {
         Some(backups_folder) => {
             read_kept_places::<F>(&backups_folder.join(MIRROR_FOLDER_NAME), home)?
         }
         None => Vec::new(),
     };
-    let plans = selection::native_plans(data_folder, kept.iter().map(|item| item.place.as_path()))?;
+    let mut plans =
+        selection::native_plans(data_folder, kept.iter().map(|item| item.place.as_path()))?;
     let backup_database = backup_folder.join(BACKUP_DATABASE_FILE_NAME);
-    let staging = stage_database(&backup_database, data_folder).map_err(|source| {
-        RestoreError::BackupDatabase {
+    let staging = stage_database::<F>(&backup_database, data_folder, &mut kept, &mut plans)
+        .map_err(|source| RestoreError::BackupDatabase {
             path: backup_database,
             source,
-        }
-    })?;
+        })?;
     Ok(CheckedBackup {
         manifest,
         kept,
@@ -563,9 +563,11 @@ fn check_backup<F: RestoreFiles>(
     })
 }
 
-fn stage_database(
+fn stage_database<F: RestoreFiles>(
     backup: &Path,
     data_folder: &Path,
+    kept: &mut Vec<KeptPlace>,
+    plans: &mut BTreeMap<PathBuf, selection::Plan>,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let from = CopyRoot::parent_of(backup)?;
     let database = from.source(backup)?;
@@ -618,6 +620,7 @@ fn stage_database(
     if foreign_keys_invalid {
         return Err("SQLite foreign key check failed".into());
     }
+    selection::workflow_plans::<F>(data_folder, &connection, kept, plans)?;
     connection.close().map_err(|(_, failure)| failure)?;
     Ok(staging)
 }

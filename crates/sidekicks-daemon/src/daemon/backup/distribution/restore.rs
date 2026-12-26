@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags};
@@ -19,8 +19,10 @@ use sidekicks_recovery::database_file::restore::{
     RestoreChange, RestoreFiles, RestoreLocations, check_restore_path,
 };
 use sidekicks_store::backup_mirror::MirrorRoot;
-use sidekicks_store::data_folder::data_folder;
+use sidekicks_store::data_folder::{data_folder, workflow_run_folder};
 use sidekicks_store::database::damage::is_database_damage_error;
+use sidekicks_workflow::runs::deletion::live_run_captures;
+use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::Handle;
 
@@ -76,6 +78,16 @@ impl RestoreFiles for Restore {
 
     fn permits(home: &Path, root: &MirrorRoot) -> bool {
         permits_restore(home, root)
+    }
+
+    fn workflow_captures(data: &Path, store: &Connection) -> io::Result<HashSet<PathBuf>> {
+        Ok(live_run_captures(store)
+            .map_err(io::Error::other)?
+            .into_iter()
+            .map(|(definition, run)| {
+                workflow_run_folder(data, &definition, &run).join(CAPTURES_SEGMENT)
+            })
+            .collect())
     }
 
     fn check_contents(data: &Path, target: &Path) -> io::Result<()> {

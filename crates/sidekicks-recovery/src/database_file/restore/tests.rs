@@ -420,6 +420,13 @@ impl super::RestoreFiles for NativeLocations {
         root.name() == "agent-memory" && root.place(home) == agent_memory_folder(&data_folder(home))
     }
 
+    fn workflow_captures(
+        _: &Path,
+        _: &rusqlite::Connection,
+    ) -> std::io::Result<std::collections::HashSet<std::path::PathBuf>> {
+        Ok(Default::default())
+    }
+
     fn check_contents(data: &Path, target: &Path) -> std::io::Result<()> {
         super::check_restore_path(data, target)
     }

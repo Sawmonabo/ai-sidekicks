@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use sidekicks_platforms::HeldFolder;
+use sidekicks_platforms::{DirectoryIdentity, HeldFolder};
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -38,6 +38,16 @@ pub struct StoredTree {
     parents: Vec<(PathBuf, Arc<HeldFolder>)>,
     path: PathBuf,
     selected: Option<Arc<HeldFolder>>,
+}
+
+/// The directories selected before a run was deleted, with no paths to replay.
+/// An absent run never authorizes removing a later occupant or its parent.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunFolderIdentity {
+    data: DirectoryIdentity,
+    parents: Vec<DirectoryIdentity>,
+    run: Option<DirectoryIdentity>,
 }
 
 impl RemovalRoot {
@@ -224,6 +234,56 @@ impl StoredTree {
         self.root.verify()
     }
 
+    /// Record this run's original ancestry for a later removal. A bare file
+    /// number cannot distinguish an original directory from a reused number.
+    pub fn run_identity(&self) -> io::Result<RunFolderIdentity> {
+        fn identify(path: &Path, held: &HeldFolder) -> io::Result<DirectoryIdentity> {
+            let identity = DirectoryIdentity::read(path)?;
+            if identity.is_ambiguous() {
+                return Err(io::Error::other("the run folder generation is unavailable"));
+            }
+            held.require_identity(path, identity)?;
+            Ok(identity)
+        }
+        self.verify()?;
+        let original = RunFolderIdentity {
+            data: identify(self.root.path(), &self.root.held)?,
+            parents: self
+                .parents
+                .iter()
+                .map(|(path, held)| identify(path, held))
+                .collect::<io::Result<_>>()?,
+            run: self
+                .selected
+                .as_ref()
+                .map(|held| identify(&self.path, held))
+                .transpose()?,
+        };
+        self.verify()?;
+        Ok(original)
+    }
+
+    /// Check the original run after interruption. Return whether its original
+    /// parent can still be removed if empty. A sibling can create a new parent
+    /// after this run and the old parent have already been removed.
+    pub fn require_run(&self, original: &RunFolderIdentity) -> io::Result<bool> {
+        let current = self.run_identity()?;
+        let depth = self
+            .path
+            .strip_prefix(self.root.path())
+            .map_err(io::Error::other)?
+            .components()
+            .count();
+        let same_parent =
+            original.parents.len() + 1 == depth && current.parents == original.parents;
+        if current.data != original.data
+            || (current.run.is_some() && (current.run != original.run || !same_parent))
+        {
+            return Err(io::Error::other("the workflow run's storage changed"));
+        }
+        Ok(original.run.is_some() && same_parent)
+    }
+
     /// Remove only the selected tree. Refuse a changed entry or failed removal.
     pub fn remove(mut self) -> io::Result<()> {
         self.remove_selected()?;
@@ -232,16 +292,36 @@ impl StoredTree {
 
     /// Remove a run's tree and the original runs folder if empty. Report
     /// the folder that could not be removed and the cause.
-    pub async fn remove_run(mut self) -> Result<(), (PathBuf, io::Error)> {
+    pub async fn remove_run(self) -> Result<(), (PathBuf, io::Error)> {
+        self.remove_run_selected(None).await
+    }
+
+    /// Remove only a previously recorded run. Retry its empty parent even
+    /// if a previous removal stopped just after deleting the run itself.
+    pub async fn remove_recorded_run(
+        self,
+        original: RunFolderIdentity,
+    ) -> Result<(), (PathBuf, io::Error)> {
+        self.remove_run_selected(Some(original)).await
+    }
+
+    async fn remove_run_selected(
+        mut self,
+        original: Option<RunFolderIdentity>,
+    ) -> Result<(), (PathBuf, io::Error)> {
         let path = self.path.clone();
-        let existed = self.selected.is_some();
-        let remaining = run_on_blocking_thread(move || {
+        let (remaining, remove_parent) = run_on_blocking_thread(move || {
+            let remove_parent = if let Some(original) = original {
+                self.require_run(&original)?
+            } else {
+                self.selected.is_some()
+            };
             self.remove_selected()?;
-            Ok(self)
+            Ok((self, remove_parent))
         })
         .await
         .map_err(|error| (path.clone(), io::Error::from(error)))?;
-        if !existed {
+        if !remove_parent {
             return Ok(());
         }
         let held = RUNS

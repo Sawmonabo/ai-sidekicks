@@ -21,6 +21,7 @@ use sidekicks_recovery::database_file::restore::{
 };
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_store::data_folder::data_folder;
+use sidekicks_workflow::runs::deletion::restore_local_removals;
 
 use super::accounts::{self, GuestAccount};
 use crate::daemon::backup::run::BACKUP_FILE_MODE;
@@ -150,6 +151,10 @@ pub(super) fn restore(
     transaction.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
     changed |= rewrite(&transaction, &previous, current, None, settings.as_mut())?;
     let (accounts, guests) = accounts::prepare(&transaction, &data_folder(home), &live)?;
+    if matches!(&live, LiveDatabase::Damaged) {
+        tracing::warn!("the damaged local registry cannot supply pending workflow removals");
+    }
+    restore_local_removals(&transaction, live.reader())?;
     if let LiveDatabase::Open(reader) = live {
         reader.close().map_err(|(_, error)| error)?;
     }

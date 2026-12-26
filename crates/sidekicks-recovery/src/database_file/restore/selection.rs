@@ -12,6 +12,7 @@ use sidekicks_platforms::{
     DirectoryIdentity, EntryIdentity, HeldFolder, entry_identity, file_facts, flush_folder,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_store::data_folder::WORKFLOWS_FOLDER_NAME;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME, has_schema,
@@ -19,8 +20,8 @@ use sidekicks_store::database::connection::writer_open::{
 use sidekicks_store::database::damage::is_database_damage_error;
 use sidekicks_store::database::sibling_path;
 
-use super::RestoreError;
 use super::transaction::{check_mounts, check_restore_path};
+use super::{KeptPlace, RestoreError, RestoreFiles};
 use crate::database_file::{ROLLBACK_JOURNAL_SUFFIX, SHARED_MEMORY_SUFFIX, WRITE_AHEAD_LOG_SUFFIX};
 
 /// The destination's registrations and projects share one read transaction.
@@ -114,14 +115,19 @@ impl LiveDatabase {
     }
 }
 
-/// Select the native occupants before copying the database or any mirror.
+/// Select native occupants before copying the database. Workflow ownership
+/// comes from the checked database and is resolved before copying any files.
 pub(super) fn native_plans<'a>(
     data: &Path,
     mirrors: impl Iterator<Item = &'a Path>,
 ) -> Result<BTreeMap<PathBuf, Plan>, RestoreError> {
     let mut plans = BTreeMap::new();
     let index = data.join(SEARCH_INDEX_FOLDER_NAME);
+    let workflows = data.join(WORKFLOWS_FOLDER_NAME);
     for target in mirrors.map(Path::to_owned).chain([index]) {
+        if target.starts_with(&workflows) {
+            continue;
+        }
         let plan = Plan::read(data, &target).map_err(RestoreError::MirrorList)?;
         plans.insert(target, plan);
     }
@@ -134,6 +140,26 @@ pub(super) fn native_plans<'a>(
         plans.insert(target, plan);
     }
     Ok(plans)
+}
+
+/// A shared mirror may be newer than this database. Discard unowned roots
+/// before inspecting their destinations or assigning journal slots.
+pub(super) fn workflow_plans<F: RestoreFiles>(
+    data: &Path,
+    store: &Connection,
+    kept: &mut Vec<KeptPlace>,
+    plans: &mut BTreeMap<PathBuf, Plan>,
+) -> io::Result<()> {
+    let workflows = data.join(WORKFLOWS_FOLDER_NAME);
+    let live = F::workflow_captures(data, store)?;
+    kept.retain(|item| !item.place.starts_with(&workflows) || live.contains(&item.place));
+    for item in kept
+        .iter()
+        .filter(|item| item.place.starts_with(&workflows))
+    {
+        plans.insert(item.place.clone(), Plan::read(data, &item.place)?);
+    }
+    Ok(())
 }
 
 /// A missing destination is a selection too. Bind it to the nearest

@@ -47,14 +47,15 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::stored_column::{
     place_column, returned_text, safe_int_column, text_column,
 };
+use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextRow;
-use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::turn_snapshot::service::prune::RunContextReadError;
 use sidekicks_workspace::run_setup_gates::execution_root::context::run_workspace_delete_sql;
 
@@ -69,10 +70,15 @@ use crate::runs::record::{
 mod folders;
 pub(crate) mod keep;
 mod methods;
+mod owed;
 
-pub use self::folders::remove_captured_run_folder;
+pub use owed::{
+    RunFolderRemoval, RunRemovalReadError, live_run_captures, restore_local_removals,
+    retry_run_removals,
+};
+
 #[cfg(test)]
-pub(crate) use self::folders::test_snapshot_service;
+pub(crate) use self::folders::test_packing;
 
 /// The statements the deletion's reads run: the run a delete removes, the runs a bulk delete
 /// removes, the bulk delete's preview, and a refused run's status.
@@ -127,8 +133,8 @@ static PREVIEW_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// What a run's deleted event and its answer carry, read before its write: the run's pinned
-// version and session never change, nor does the git common folder its execution context names.
+// Select the pinned version, owner and place for the guarded deletion. Pruning
+// resolves this context again if a project move changes the common folder.
 const SELECT_RUN_TO_DELETE: &str = "SELECT run.id, run.session_id, version.definition_id,
     run.workflow_version_id, context.git_common_dir, context.released_at, mount.lineage_id,
     COALESCE(mount.place, session.place)
@@ -296,8 +302,8 @@ pub(crate) enum WorkflowRunDeletionError {
     /// A step payload lost its final reference but the store could not remove the bytes.
     #[error("a deleted run's step payload could not be reclaimed")]
     Payload(#[source] PortError),
-    /// The session or a run could not be drained. Its rows are still available for retry.
-    #[error("the workflow run's captures could not be drained")]
+    /// The captures could not be drained or the original folders could not be identified.
+    #[error("the workflow run's storage could not be secured for deletion")]
     Drain(#[from] io::Error),
     /// A deleted run's own folder, or the workflow's runs folder it left empty, could not be
     /// removed.
@@ -491,9 +497,10 @@ impl RunToDelete {
 /// daemon's read pool, appending each delete and each Keep mark through the event log and removing
 /// each deleted run's own folder from the daemon's data folder.
 pub struct WorkflowRunDeletion {
-    snapshots: Arc<TurnSnapshotService>,
+    packing: Arc<CapturePacking>,
     payloads: Arc<dyn RunPayloadCleanup>,
     pool: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
     appender: SessionEventAppender,
     data_folder: RemovalRoot,
 }
@@ -503,27 +510,30 @@ impl WorkflowRunDeletion {
     /// `event_log` and removing runs' folders from `data_folder`.
     pub fn new(
         pool: Arc<DatabaseReadPool>,
+        writer: Arc<DatabaseWriter>,
         event_log: Arc<EventLogService>,
         data_folder: RemovalRoot,
-        snapshots: Arc<TurnSnapshotService>,
+        packing: Arc<CapturePacking>,
         payloads: Arc<dyn RunPayloadCleanup>,
     ) -> Self {
         Self {
-            snapshots,
+            packing,
             payloads,
             pool,
+            writer,
             appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
             data_folder,
         }
     }
 
-    /// Deletes one run with its steps, form drafts, gate answers and execution context, and appends
-    /// its `workflow.run.deleted` in the same write, then removes its own folder. Fails with
+    /// Deletes one run with its steps, form drafts, gate answers and execution context.
+    /// The same write appends `workflow.run.deleted` and records the original folders
+    /// for removal. Unconfirmed cleanup remains due after a restart. Fails with
     /// [`WorkflowRunDeletionError::NotDeletable`] for a new, running or waiting run, a failed run
     /// parked, and a chain's first run while a later run of its chain is one of
     /// those, and with [`WorkflowRunDeletionError::NotFound`] for a run there is none of, writing
-    /// nothing either way; and with [`WorkflowRunDeletionError::Incomplete`] holding the run when
-    /// its folder could not be removed after its write.
+    /// nothing either way. [`WorkflowRunDeletionError::Incomplete`] reports failures
+    /// and includes the run only when its deletion committed.
     pub(crate) async fn delete(
         &self,
         workflow_run_id: WorkflowRunId,
@@ -638,76 +648,44 @@ impl WorkflowRunDeletion {
         })
     }
 
-    // A refused single delete reports the current status. Bulk deletion drops the
-    // refused run and tries the rest again under the same holds.
-    async fn delete_still_removable_runs(
-        &self,
-        mut runs: Vec<RunToDelete>,
-        guard: RunGuard<'_>,
-        failures: &mut RunDeletionFailures,
-    ) -> Result<Vec<WorkflowRunId>, WorkflowRunDeletionError> {
-        let drain = Arc::new(self.drain_captures(&runs).await?);
-        while let Some((last, earlier)) = runs.split_last() {
-            let error = match self.delete_runs(earlier, last, guard, failures).await {
-                Ok(()) => break,
-                Err(error) => error,
-            };
-            // The guards come first in the write, one per run in order.
-            match refused_statement_index(&error) {
-                Some(index) if index < runs.len() => {
-                    if matches!(guard, RunGuard::Deletable) {
-                        return Err(self.refusal(last.workflow_run_id).await);
-                    }
-                    runs.remove(index);
-                }
-                Some(_) | None => return Err(error),
-            }
-        }
-        let mut deleted = Vec::with_capacity(runs.len());
-        for run in runs {
-            deleted.push(run.workflow_run_id);
-            if let Err((folder, removal)) = self.remove_files(run, Arc::clone(&drain)).await {
-                failures.push(WorkflowRunDeletionError::FolderLeft { folder, removal });
-            }
-        }
-        Ok(deleted)
-    }
-
     // Runs of one session deleted as one write, `last` after `earlier`: each run's guard, which
-    // refuses the write unless it matches the run; the deletes of the runs' rows; and each run's
-    // deleted event, in the same order.
+    // refuses the write unless it matches the run, then the session guard, the original
+    // folder identities, the row deletes and each run's deleted event, in the same order.
     async fn delete_runs(
         &self,
-        earlier: &[RunToDelete],
-        last: &RunToDelete,
+        earlier: &[folders::SelectedRun],
+        last: &folders::SelectedRun,
         guard: RunGuard<'_>,
         failures: &mut RunDeletionFailures,
     ) -> Result<(), WorkflowRunDeletionError> {
         let runs = || earlier.iter().chain(iter::once(last));
         let mut transactional_prelude: Vec<WriteStatement> = runs()
-            .map(|run| guard.statement(run.workflow_run_id))
+            .map(|selected| guard.statement(selected.run.workflow_run_id))
             .collect();
         // A session purge marks its row before waiting for the capture holds.
         transactional_prelude.push(WriteStatement {
             sql: Cow::Borrowed("SELECT id FROM sessions WHERE id = ?1 AND state <> ?2"),
             bindings: StatementBindings::Positional(vec![
-                Value::Text(last.session_id.text().as_str().to_owned()),
+                Value::Text(last.run.session_id.text().as_str().to_owned()),
                 Value::Text(<&'static str>::from(SessionState::PurgeRequested).to_owned()),
             ]),
             expected_row_count: Some(1),
         });
-        let run_ids: Vec<WorkflowRunId> = runs().map(|run| run.workflow_run_id).collect();
+        transactional_prelude.extend(runs().map(|selected| selected.owed.record(&selected.run)));
+        let run_ids: Vec<WorkflowRunId> = runs()
+            .map(|selected| selected.run.workflow_run_id)
+            .collect();
         transactional_prelude.extend(workflow_run_deletion_statements(&run_ids));
         let releases = transactional_prelude.len();
         transactional_prelude.extend(self.payloads.release(&run_ids));
         let preceding_events = earlier
             .iter()
-            .map(RunToDelete::deleted_event)
+            .map(|selected| selected.run.deleted_event())
             .collect::<Result<_, _>>()?;
         let receipt = self
             .appender
             .append(
-                last.deleted_event()?,
+                last.run.deleted_event()?,
                 SessionEventLinkage {
                     transactional_prelude,
                     preceding_events,

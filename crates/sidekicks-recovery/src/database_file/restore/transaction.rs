@@ -1,11 +1,12 @@
 //! The data lock excludes readers during publication. Before the commit rename, a retry undoes
 //! every swap. After it, a retry verifies the published files and discards the originals.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::daemon::backup::BackupKeptDistributionPart;
@@ -63,6 +64,9 @@ pub trait RestoreFiles {
 
     /// Whether the name and relative location are exactly those written by the backup.
     fn permits(home: &Path, root: &MirrorRoot) -> bool;
+
+    /// The workflow capture roots still owned by the checked backup generation.
+    fn workflow_captures(data: &Path, store: &Connection) -> io::Result<HashSet<PathBuf>>;
 
     /// Reject projects and backup folders added to a live tree during staging.
     fn check_contents(data: &Path, target: &Path) -> io::Result<()>;

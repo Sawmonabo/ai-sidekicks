@@ -22,7 +22,7 @@ use sidekicks_platforms::{
     wsl::{self, Operation, WslStream},
 };
 use sidekicks_std::file::real_location::resolve_real_path;
-use sidekicks_store::data_folder::removal::RemovalRoot;
+use sidekicks_store::data_folder::removal::{RemovalRoot, RunFolderIdentity};
 use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
@@ -47,6 +47,8 @@ pub enum Request {
     ProcessPeak(u32),
     /// Resolve the local copy of a run's own folder.
     RunFolder(WorkflowDefinitionId, WorkflowRunId),
+    /// Identify the original working folder before the host commits a run deletion.
+    SelectFolder(WorkflowDefinitionId, WorkflowRunId),
     /// Remove the deleted run's files on their original disk.
     RemoveFolder(WorkflowDefinitionId, WorkflowRunId),
     /// Check a command's requested working directory.
@@ -88,7 +90,9 @@ pub async fn serve(
             .await??;
             stream.reply(&peak).await
         }
-        Request::RunFolder(definition, run) | Request::RemoveFolder(definition, run) => {
+        Request::RunFolder(definition, run)
+        | Request::SelectFolder(definition, run)
+        | Request::RemoveFolder(definition, run) => {
             let folders = wsl::guest_folders(spawner)?.clone();
             let root = &packages.data_folder;
             let folder = workflow_run_folder(root.path(), &definition, &run);
@@ -105,10 +109,27 @@ pub async fn serve(
                 })
                 .await??;
                 stream.reply(&folder).await
-            } else {
+            } else if matches!(request, Request::SelectFolder(..)) {
                 let root = root.clone();
-                let selected = tokio::task::spawn_blocking(move || root.select(&folder)).await??;
-                selected.remove_run().await.map_err(|(_, error)| error)?;
+                let identity = tokio::task::spawn_blocking(move || {
+                    let identity = root.select(&folder)?.run_identity()?;
+                    checked.verify()?;
+                    Ok::<_, io::Error>(identity)
+                })
+                .await??;
+                stream.reply(&identity).await
+            } else {
+                let original: RunFolderIdentity = stream.read_reply().await?;
+                let root = root.clone();
+                let (checked, selected) = tokio::task::spawn_blocking(move || {
+                    checked.verify()?;
+                    Ok::<_, io::Error>((checked, root.select(&folder)?))
+                })
+                .await??;
+                selected
+                    .remove_recorded_run(original)
+                    .await
+                    .map_err(|(_, error)| error)?;
                 tokio::task::spawn_blocking(move || checked.verify()).await??;
                 stream.reply(&()).await
             }
