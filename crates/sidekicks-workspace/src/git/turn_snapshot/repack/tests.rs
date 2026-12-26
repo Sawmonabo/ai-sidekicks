@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::{CaptureFolderSweep, CapturePacking, SweepPoints};
@@ -161,7 +162,7 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
     let first = packing
         .sweep_capture_folder(
             None,
-            &owner,
+            &selected_owner(&owner),
             &common,
             workspace_mount_id(),
             None,
@@ -226,7 +227,7 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
     let second = packing
         .sweep_capture_folder(
             None,
-            &owner,
+            &selected_owner(&owner),
             &common,
             workspace_mount_id(),
             Some(&pass),
@@ -282,7 +283,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
     let reached_sweep = packing
         .sweep_capture_folder(
             None,
-            &owner,
+            &selected_owner(&owner),
             &common,
             workspace_mount_id(),
             None,
@@ -335,7 +336,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
     let first = packing
         .sweep_capture_folder(
             None,
-            &owner,
+            &selected_owner(&owner),
             &common,
             workspace_mount_id(),
             None,
@@ -349,7 +350,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
     let second = packing
         .sweep_capture_folder(
             None,
-            &owner,
+            &selected_owner(&owner),
             &common,
             workspace_mount_id(),
             Some(&pass),
@@ -367,7 +368,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
     let third = packing
         .sweep_capture_folder(
             None,
-            &owner,
+            &selected_owner(&owner),
             &common,
             workspace_mount_id(),
             Some(&idle),
@@ -423,7 +424,7 @@ async fn a_sweep_of_a_deleted_repository_answers_its_absence_and_keeps_its_folde
     let swept = packing
         .sweep_capture_folder(
             None,
-            &owner,
+            &selected_owner(&owner),
             &common,
             workspace_mount_id(),
             None,
@@ -490,6 +491,14 @@ fn service_and_packing(
         Arc::clone(&packing),
     );
     (service, packing)
+}
+
+// Each test owner lives directly in its temporary data folder.
+fn selected_owner(owner: &Path) -> StoredTree {
+    RemovalRoot::open(owner.parent().expect("the owner has a parent"))
+        .expect("the data folder opens")
+        .select(owner)
+        .expect("the owner is selected")
 }
 
 // A repository with a commit under `root` and its capture folder for an owner, the folder holding

@@ -24,8 +24,12 @@ use super::capture_steps::joined;
 use super::command_capture::CommandCaptureService;
 use super::command_capture::evidence::FileEvidence;
 use super::diagnostics::TurnSnapshotRetentionSkipReason;
+use super::folder_work::OwnerFolderWork;
 use super::refs::RunSnapshotPoint;
-use super::repack::{CaptureFolderPass, CapturePacking, CapturedCommit, SweepPoints};
+use super::repack::{
+    CaptureFolderPass, CaptureFolderSweep, CapturePacking, CapturedCommit, PackingError,
+    SweepPoints,
+};
 use super::retention::RunContextKey;
 use super::service::TurnSnapshotCaptureInput;
 use super::service::prune::{TurnSnapshotPruneFailure, TurnSnapshotPruneOutcome};
@@ -35,6 +39,8 @@ use super::uncommitted_work::{RestoreTarget, TreeRunCaptures, put_back_uncommitt
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::GitRunner;
 use crate::wsl::{Request, Work, distribution_place, require_absolute};
+
+static RECORDER: OnceLock<CommandCaptureService> = OnceLock::new();
 
 /// The work done under a checkout reservation.
 #[derive(Serialize, Deserialize)]
@@ -133,10 +139,10 @@ type PruneReply = Result<Vec<String>, (TurnSnapshotRetentionSkipReason, Option<S
 
 /// The changing inputs to a sweep. Large ref tables travel in the stream body.
 #[derive(Serialize, Deserialize)]
-pub(super) struct Pass {
-    pub(super) last: Option<CaptureFolderPass>,
-    pub(super) points: SweepPoints,
-    pub(super) read_at: SystemTime,
+struct Pass {
+    last: Option<CaptureFolderPass>,
+    points: SweepPoints,
+    read_at: SystemTime,
 }
 
 /// Runs an operation with one answer on a private stream.
@@ -283,22 +289,8 @@ impl CapturePacking {
             &relative,
             &Request(Work::Snapshot(Task::Prune(location))),
             &run,
-            move |()| {
-                let owner = owner.clone();
-                let work = work.clone();
-                async move {
-                    match joined(work.run_blocking(move || owner.verify()).await) {
-                        Ok(()) => true,
-                        Err(error) => {
-                            tracing::warn!(
-                                error = &error as &(dyn Error + 'static),
-                                "could not verify the original snapshot owner for guest pruning"
-                            );
-                            false
-                        }
-                    }
-                }
-            },
+            wsl::WritePolicy::AllowBoot,
+            move |()| confirm_owner(work.clone(), owner.clone()),
         )
         .await?;
         Ok(match reply {
@@ -310,30 +302,113 @@ impl CapturePacking {
         })
     }
 
-    /// Runs a sweep on the distribution that owns the repository.
-    pub(super) async fn sweep_in(
+    /// Packs this owner's captures and recorded points on their repository's disk. A missing
+    /// capture folder or repository is left alone. An idle pass can reuse the prior count when
+    /// refs, recorded points and object folders are unchanged. Each pass clears old temporary
+    /// files, and a pending retry or reclaim always prevents a skip. Reclaim keeps the owner's
+    /// refs, recorded points and indexes. Any failure discards the pass for the next sweep.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one fact of the pass the caller holds"
+    )]
+    pub async fn sweep_capture_folder(
         &self,
-        distribution: &WslPlace,
-        owner: &Path,
-        common: &Path,
-        lineage: RepoMountId,
-        pass: Pass,
-    ) -> io::Result<super::repack::CaptureFolderSweep> {
-        let location = Location::new(self.git(), owner, common, lineage)?;
+        place: Option<&Place>,
+        owner: &StoredTree,
+        common_folder: &Path,
+        lineage_id: RepoMountId,
+        last_pass: Option<&CaptureFolderPass>,
+        recorded: SweepPoints,
+        read_at: SystemTime,
+    ) -> Result<CaptureFolderSweep, PackingError> {
+        if !owner.is_present() {
+            return Ok(CaptureFolderSweep::Absent);
+        }
+        let Some(distribution) = distribution_place(place) else {
+            return self
+                .sweep_here(
+                    place,
+                    owner,
+                    common_folder,
+                    lineage_id,
+                    last_pass,
+                    recorded,
+                    read_at,
+                    None,
+                )
+                .await;
+        };
+        let settled = self
+            .carries()
+            .settled(lineage_id, owner.path(), common_folder)
+            .await
+            .map_err(PackingError::Folder)?;
+        let location = Location::new(self.git(), owner.path(), &settled, lineage_id)
+            .map_err(PackingError::Folder)?;
+        let pass = Pass {
+            last: last_pass.filter(|_| settled == common_folder).cloned(),
+            points: recorded,
+            read_at,
+        };
         let relative = location.owner.clone();
-        wsl::write_request(
+        let work = self.folder_work().clone();
+        let owner = owner.clone();
+        wsl::write_with_checks(
             self.spawner(),
             distribution,
             &relative,
             &Request(Work::Snapshot(Task::Sweep(location))),
-            Some(&pass),
+            &pass,
             wsl::WritePolicy::RunningOnly,
+            move |()| confirm_owner(work.clone(), owner.clone()),
         )
         .await
+        .map_err(PackingError::Folder)
     }
 }
 
-static RECORDER: OnceLock<CommandCaptureService> = OnceLock::new();
+// Recheck the selection made before settling a carry and contacting the guest.
+async fn confirm_owner(work: OwnerFolderWork, owner: StoredTree) -> bool {
+    match joined(work.run_blocking(move || owner.verify()).await) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "could not verify the original snapshot owner for guest maintenance"
+            );
+            false
+        }
+    }
+}
+
+async fn guest_root(git: &GitRunner) -> io::Result<(RemovalRoot, wsl::GuestFolders)> {
+    let folders = wsl::guest_folders(git.spawner())?.clone();
+    tokio::task::spawn_blocking(move || {
+        folders.verify()?;
+        let root = RemovalRoot::open(&folders.mounted_data)?;
+        folders.verify()?;
+        Ok((root, folders))
+    })
+    .await?
+}
+
+// Both peers hold their selections when the host verifies the original owner.
+// A refusal ends the receipt before any guest mutation can begin.
+async fn host_confirmed(stream: &mut WslStream) -> io::Result<bool> {
+    let allowed = tokio::time::timeout(wsl::CALL_DEADLINE, async {
+        stream.reply(&wsl::WriteStep::<(), ()>::Check(())).await?;
+        stream.read_reply::<bool>().await
+    })
+    .await??;
+    if !allowed {
+        stream
+            .finish_write::<(), ()>(Err(io::Error::other(
+                "the host did not confirm the original snapshot owner",
+            )))
+            .await?;
+    }
+    Ok(allowed)
+}
 
 /// Runs the distribution's capture, read or maintenance request using one set of folder locks.
 pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) -> io::Result<()> {
@@ -447,30 +522,10 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
         Task::Prune(location) => {
             let run: RunContextKey = stream.read_reply().await?;
             let (owner, common, lineage) = location.folders(data)?;
-            let folders = wsl::guest_folders(git.spawner())?.clone();
-            let (root, guest) = tokio::task::spawn_blocking(move || {
-                folders.verify()?;
-                let root = RemovalRoot::open(&folders.mounted_data)?;
-                folders.verify()?;
-                Ok::<_, io::Error>((root, folders))
-            })
-            .await??;
+            let (root, guest) = guest_root(git).await?;
             let held = recorder.packing.hold_owner_folders(&root, &owner).await?;
-            // The host selected the owner before guest startup. Ask it to verify
-            // that selection while we hold ours, before any marker or ref write.
-            let allowed = tokio::time::timeout(wsl::CALL_DEADLINE, async {
-                stream
-                    .reply(&wsl::WriteStep::<(), PruneReply>::Check(()))
-                    .await?;
-                stream.read_reply::<bool>().await
-            })
-            .await??;
-            if !allowed {
-                return stream
-                    .finish_write::<(), PruneReply>(Err(io::Error::other(
-                        "the host did not confirm the original snapshot owner",
-                    )))
-                    .await;
+            if !host_confirmed(&mut stream).await? {
+                return Ok(());
             }
             let result = recorder
                 .packing
@@ -487,9 +542,20 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
         Task::Sweep(location) => {
             let (owner, common, lineage) = location.folders(data)?;
             let pass: Pass = stream.read_reply().await?;
+            let (root, guest) = guest_root(git).await?;
+            let owner = joined(
+                recorder
+                    .packing
+                    .folder_work()
+                    .run_blocking(move || root.select(&owner))
+                    .await,
+            )?;
+            if !host_confirmed(&mut stream).await? {
+                return Ok(());
+            }
             let result = recorder
                 .packing
-                .sweep_capture_folder(
+                .sweep_here(
                     None,
                     &owner,
                     &common,
@@ -497,10 +563,11 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                     pass.last.as_ref(),
                     pass.points,
                     pass.read_at,
+                    Some(guest),
                 )
                 .await
-                .map_err(io::Error::other)?;
-            stream.reply(&result).await
+                .map_err(io::Error::other);
+            stream.finish_write::<(), _>(result).await
         }
         Task::Recover {
             target,

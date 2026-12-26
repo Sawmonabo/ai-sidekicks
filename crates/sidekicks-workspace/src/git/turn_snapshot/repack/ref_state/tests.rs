@@ -75,6 +75,7 @@ async fn a_pass_reads_unchanged_only_when_no_ref_of_any_worktree_moved(
         object_folders: read_object_folder_state(&common.join("objects"))
             .expect("the object folders' facts are read"),
         counted_packs: None,
+        last_mark: None,
         read_at,
     };
     let settled_pass = || pass_at(SystemTime::now() + SETTLED_READ_DELAY);

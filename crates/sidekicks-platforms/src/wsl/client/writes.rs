@@ -238,7 +238,7 @@ pub enum WriteStep<Q, T> {
     Finished(Result<T, String>),
 }
 
-/// A foreground write with host checks on the same stream. After the call deadline
+/// A write with host checks on the same stream. After the call deadline
 /// refuse new checks and keep observing the terminal reply under the original receipt.
 pub async fn write_with_checks<T, Q, Answer>(
     spawner: &Spawner,
@@ -246,6 +246,7 @@ pub async fn write_with_checks<T, Q, Answer>(
     owner: &Path,
     operation: &impl Operation,
     payload: &(impl serde::Serialize + Sync),
+    policy: WritePolicy,
     mut check: impl FnMut(Q) -> Answer + Send + 'static,
 ) -> io::Result<T>
 where
@@ -259,7 +260,7 @@ where
         owner,
         operation,
         Some(payload),
-        WritePolicy::AllowBoot,
+        policy,
         move |stream, deadline| async move {
             let (mut reader, mut sender) = stream.split();
             loop {

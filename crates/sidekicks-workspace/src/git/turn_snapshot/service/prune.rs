@@ -195,7 +195,9 @@ impl CapturePacking {
         let owner = held.owner.clone();
         let selected = joined(
             self.folder_work()
-                .run_blocking(move || PruneTarget::select(&owner, &folder, lineage, guest))
+                .run_blocking(move || {
+                    PruneTarget::select(owner.descendant(&folder)?, lineage, guest)
+                })
                 .await,
         );
         let target = match selected {
@@ -313,22 +315,23 @@ impl CapturePacking {
     }
 }
 
-// Keep the owner, lineage and private ref roots pinned across both Git calls.
-// GIT_COMMON_DIR also prevents a newly planted commondir from redirecting Git.
-struct PruneTarget {
-    capture: StoredTree,
+/// Keep the owner, lineage and private ref roots pinned through prune or reclaim.
+pub(in crate::git::turn_snapshot) struct PruneTarget {
+    /// The original selected capture folder.
+    pub(in crate::git::turn_snapshot) capture: StoredTree,
     roots: Vec<StoredTree>,
     guest: Option<GuestFolders>,
 }
 
 impl PruneTarget {
-    fn select(
-        owner: &StoredTree,
-        folder: &Path,
+    /// Require the original capture's private objects and lineage. Keep even
+    /// absent ref roots so that a later substitution fails verification.
+    pub(in crate::git::turn_snapshot) fn select(
+        capture: StoredTree,
         lineage: RepoMountId,
         guest: Option<GuestFolders>,
     ) -> io::Result<Self> {
-        let capture = owner.descendant(folder)?;
+        let folder = capture.path();
         let mut roots = Vec::new();
         for name in [lineage_marker(lineage), OBJECTS_SEGMENT.to_owned()] {
             let required = capture.descendant(&folder.join(name))?;
@@ -347,7 +350,8 @@ impl PruneTarget {
         Ok(target)
     }
 
-    fn verify(&self) -> io::Result<()> {
+    /// Reject changes to the mounted store, the capture and its private roots.
+    pub(in crate::git::turn_snapshot) fn verify(&self) -> io::Result<()> {
         if let Some(guest) = &self.guest {
             guest.verify()?;
         }

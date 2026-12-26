@@ -47,6 +47,7 @@ use crate::git::turn_snapshot::diagnostics::CaptureDiagnostic;
 use crate::git::turn_snapshot::folder_work::OwnerFolderWork;
 use crate::git::turn_snapshot::kept_index::remove_kept_indexes;
 use crate::git::turn_snapshot::refs::SNAPSHOT_REFS_PREFIX;
+use crate::git::turn_snapshot::retention::RunContextKey;
 use answers::{ObjectCounts, read_object_counts, read_points};
 use leftovers::{
     clear_capture_folder_leftovers, clear_partial_capture_folders, remove_stale_temporary_packs,
@@ -152,10 +153,8 @@ pub struct SnapshotPoint {
     pub base: Option<GitObjectId>,
 }
 
-/// What one sweep pass found of one capture folder's repository: its refs' stat data, the stat
-/// data of the capture folder's object folders, the packs git counted there once a count found
-/// nothing loose, and when the stat data was read. Kept by the caller between passes and handed
-/// back to the next one.
+/// One sweep's observations and where to resume a full batch of reclaim marks.
+/// Retained by the caller for the next pass over this capture folder.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct CaptureFolderPass {
     /// The stat data of the repository's refs.
@@ -167,6 +166,8 @@ pub struct CaptureFolderPass {
     /// The packs the folder held as `object_folders` read, once git counted no loose object and
     /// no leftover there; `None` otherwise.
     counted_packs: Option<u64>,
+    /// Start after this run even if its mark could not be removed.
+    last_mark: Option<RunContextKey>,
     /// When the stat data was read.
     read_at: SystemTime,
 }
@@ -434,47 +435,40 @@ impl CapturePacking {
         Ok(())
     }
 
-    /// Packs this owner's captures and recorded points on their repository's disk. A missing
-    /// capture folder or repository is left alone. An idle pass can reuse the prior count when
-    /// refs, recorded points and object folders are unchanged. Each pass clears old temporary
-    /// files, and a pending retry or reclaim always prevents a skip. Reclaim keeps the owner's
-    /// refs, recorded points and indexes. Any failure discards the pass for the next sweep.
+    /// Run a pass with the owner selected on the repository's disk.
     #[expect(
         clippy::too_many_arguments,
         reason = "each is one fact of the pass the caller holds"
     )]
-    pub async fn sweep_capture_folder(
+    pub(super) async fn sweep_here(
         &self,
         place: Option<&Place>,
-        owner_folder: &Path,
+        owner: &StoredTree,
         common_folder: &Path,
         lineage_id: RepoMountId,
         last_pass: Option<&CaptureFolderPass>,
         recorded: SweepPoints,
         read_at: SystemTime,
+        guest: Option<sidekicks_platforms::wsl::GuestFolders>,
     ) -> Result<CaptureFolderSweep, PackingError> {
+        if !owner.is_present() {
+            return Ok(CaptureFolderSweep::Absent);
+        }
+        let owner_folder = owner.path();
         let settled = self
             .carries()
             .settled(lineage_id, owner_folder, common_folder)
             .await
             .map_err(PackingError::Folder)?;
-        if let Some(distribution) = crate::wsl::distribution_place(place) {
-            let pass = super::distribution::Pass {
-                last: last_pass.filter(|_| settled == common_folder).cloned(),
-                points: recorded,
-                read_at,
-            };
-            return self
-                .sweep_in(distribution, owner_folder, &settled, lineage_id, pass)
-                .await
-                .map_err(PackingError::Folder);
-        }
         // Owner-wide and before the repository is resolved, so a half-made folder of a repository
         // since deleted is cleared too.
-        let owner = owner_folder.to_path_buf();
+        let selected = owner.clone();
         joined(
             self.folder_work
-                .run_blocking(move || clear_partial_capture_folders(&owner))
+                .run_blocking(move || {
+                    selected.verify()?;
+                    clear_partial_capture_folders(selected.path())
+                })
                 .await,
         )
         .map_err(PackingError::Folder)?;
@@ -482,8 +476,16 @@ impl CapturePacking {
         let Some(capture_folder) = opening.await.map_err(PackingError::Folder)? else {
             return Ok(CaptureFolderSweep::Absent);
         };
-        // Opening can follow a move. Use the object source of the folder
-        // actually opened for ref state, reachability and packing.
+        let folder = capture_folder.folder().to_path_buf();
+        let capture = owner.clone();
+        let selected = folder.clone();
+        let capture = joined(
+            self.folder_work
+                .run_blocking(move || capture.descendant(&selected))
+                .await,
+        )
+        .map_err(PackingError::Folder)?;
+        // Opening can follow a move. Use the object source of the folder actually opened.
         let bound = capture_folder
             .binding()
             .map_or(common_folder, |(_, path)| path);
@@ -500,7 +502,6 @@ impl CapturePacking {
         let common = common_folder.to_path_buf();
         let ref_state = joined(run_blocking(move || read_ref_state(&common)).await)
             .map_err(PackingError::Folder)?;
-        let folder = capture_folder.folder().to_path_buf();
         let hold = self.folder_lock.acquire(folder.clone()).await;
         if is_folder_removed(&folder).await {
             return Ok(CaptureFolderSweep::Absent);
@@ -512,26 +513,31 @@ impl CapturePacking {
         let objects = folder.join(OBJECTS_SEGMENT);
         let object_folders = joined(run_blocking(move || read_object_folder_state(&objects)).await)
             .map_err(PackingError::Folder)?;
-        let due_marks = self.read_due_marks(place, &folder, &hold).await?;
+        let after = last_pass.and_then(|pass| pass.last_mark);
+        let due_marks = self
+            .read_due_marks(place, capture, lineage_id, guest, after, &hold)
+            .await?;
         let is_unchanged = last_pass.is_some_and(|last| last.is_unchanged_by(&ref_state));
         let is_held_back =
-            verify || !due_marks.is_empty() || lock(&self.failed_packs).contains_key(&folder);
-        // An idle folder starts no git process: its refs and its object folders read as the last
-        // count left them, so that count still holds.
-        if let Some(packs) = last_pass.and_then(|last| last.unchanged_packs(&object_folders))
+            verify || due_marks.is_some() || lock(&self.failed_packs).contains_key(&folder);
+        let mut pass = CaptureFolderPass {
+            ref_state,
+            roots,
+            object_folders,
+            counted_packs: None,
+            last_mark: due_marks.as_ref().and_then(reclaim::DueMarks::resume_after),
+            read_at,
+        };
+        // An idle folder needs no Git process when the last count still holds.
+        if let Some(packs) = last_pass.and_then(|last| last.unchanged_packs(&pass.object_folders))
             && is_unchanged
             && !is_held_back
             && !self.is_fold_due(&folder, packs)
         {
             self.clear_leftovers(&folder, false).await?;
             lock(&self.swept_folders).insert(folder.clone());
-            return Ok(CaptureFolderSweep::Skipped(CaptureFolderPass {
-                ref_state,
-                roots,
-                object_folders,
-                counted_packs: Some(packs),
-                read_at,
-            }));
+            pass.counted_packs = Some(packs);
+            return Ok(CaptureFolderSweep::Skipped(pass));
         }
         self.pack_failed_captures(place, &folder, &hold).await?;
         let counts = self.count_objects(place, &folder, &hold).await?;
@@ -541,13 +547,6 @@ impl CapturePacking {
         let stale_objects = self
             .clear_leftovers(&folder, is_object_folder_walked)
             .await?;
-        let mut pass = CaptureFolderPass {
-            ref_state,
-            roots,
-            object_folders,
-            counted_packs: None,
-            read_at,
-        };
         if is_unchanged
             && counts.loose == 0
             && !is_held_back
@@ -631,9 +630,8 @@ impl CapturePacking {
                     .await?;
             }
         }
-        if !due_marks.is_empty() {
-            self.reclaim(place, &folder, &recorded, &due_marks, &hold)
-                .await?;
+        if let Some(marks) = due_marks {
+            self.reclaim(place, &recorded, marks, &hold).await?;
         }
         self.fold_held(place, &folder, &hold).await?;
         lock(&self.swept_folders).insert(folder);

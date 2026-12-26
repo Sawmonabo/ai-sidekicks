@@ -12,7 +12,7 @@ use sidekicks_platforms::{is_superuser, make_unwritable};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
-use super::{collect_garbage, counted, service_and_packing, stage_file};
+use super::{collect_garbage, counted, selected_owner, service_and_packing, stage_file};
 use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder, test_git_runner};
 use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
@@ -122,7 +122,7 @@ async fn a_sweep_packs_again_a_capture_whose_own_pack_failed(#[case] is_restarte
     let swept = sweeping
         .sweep_capture_folder(
             None,
-            &owner,
+            &selected_owner(&owner),
             &common,
             workspace_mount_id(),
             None,
@@ -210,6 +210,7 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
         .await
         .expect("the owner's folders are held");
     let handles = packing.folder_lock.queue_handle_count(folder.clone());
+    let selected = hold.owner.clone();
     let commit = GitObjectId::new(commit).expect("the commit is an object id");
     let captured = CapturedCommit::new(capture_folder, commit.clone(), commit, None);
     let mut waiting = std::pin::pin!(async {
@@ -217,7 +218,7 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
             HeldBack::Sweep => packing
                 .sweep_capture_folder(
                     None,
-                    &owner,
+                    &selected,
                     &common,
                     workspace_mount_id(),
                     None,
@@ -455,7 +456,7 @@ async fn sweep(failed: &FailedCapture) -> Result<CaptureFolderSweep, PackingErro
         .packing
         .sweep_capture_folder(
             None,
-            &failed.owner,
+            &selected_owner(&failed.owner),
             &failed.common,
             workspace_mount_id(),
             None,

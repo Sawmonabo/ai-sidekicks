@@ -15,8 +15,20 @@ use uuid::Uuid;
 
 /// The key of one run's execution context row: an agent run's id or a workflow run's id. It
 /// writes as the UUID's lowercase hyphenated text, so it is a safe ref path component.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord,
+)]
 pub struct RunContextKey(Uuid);
+
+impl RunContextKey {
+    /// Reclaim files use only the spelling emitted for a daemon-minted run.
+    /// Other UUID spellings remain valid as input to a run lookup.
+    pub(super) fn from_mark_name(name: &str) -> Option<Self> {
+        let id = RunId::new(name).ok()?;
+        let run = Self::from(id);
+        (run.0.get_version_num() == 7 && id.text().as_str() == name).then_some(run)
+    }
+}
 
 impl fmt::Display for RunContextKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

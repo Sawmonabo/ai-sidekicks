@@ -573,6 +573,7 @@ impl CheckpointSweep {
             };
             let last = lock(&self.passes).get(&pair.key).cloned();
             let packing = Arc::clone(&self.deps.packing);
+            let root = self.deps.data_folder.clone();
             let owner = pair.key.owner_folder.clone();
             let common = pair.common_folder.clone();
             let now = self.deps.clock.now();
@@ -582,6 +583,12 @@ impl CheckpointSweep {
                 .folder_work()
                 .finish_capture(hold, async move {
                     let _run = run_hold;
+                    let owner = packing
+                        .folder_work()
+                        .run_blocking(move || root.select(&owner))
+                        .await
+                        .map_err(|error| PackingError::Folder(error.into()))?
+                        .map_err(PackingError::Folder)?;
                     packing
                         .sweep_capture_folder(
                             pair.place.as_ref(),

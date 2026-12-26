@@ -12,6 +12,7 @@ use sidekicks_store::backup_mirror::{
     CopiedIndex, CopiedIndexCheck, LiveGitFolders, MirrorError, MirrorReport, MirrorRoot,
     mirror_roots,
 };
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use sidekicks_store::data_folder::{data_folder, session_storage_root};
 use sidekicks_workspace::git::process::{GitCall, GitRunner, in_folder, test_git_runner};
 use sidekicks_workspace::git::turn_snapshot::capture::{CheckoutCaptureInput, GitFloorReports};
@@ -96,7 +97,7 @@ struct SweepDuringCopy {
     git: GitRunner,
     captures: Arc<CommandCaptureService>,
     repository: PathBuf,
-    owner: PathBuf,
+    owner: StoredTree,
     common: PathBuf,
     folder: PathBuf,
     sweep: Mutex<Option<JoinHandle<Result<CaptureFolderSweep, PackingError>>>>,
@@ -151,7 +152,7 @@ impl LiveGitFolders for SweepDuringCopy {
         let on_release = move || {
             runtime.block_on(async {
                 let input = CheckoutCaptureInput {
-                    owner_folder: self.owner.clone(),
+                    owner_folder: self.owner.path().to_owned(),
                     source: CheckoutSource::unbound_git(&self.repository),
                     lineage_id: workspace_mount_id(),
                     captured_at: jiff::Timestamp::now(),
@@ -257,7 +258,10 @@ async fn a_capture_folders_copy_holds_its_lock_and_every_object_its_copied_refs_
         git: git.clone(),
         captures: Arc::clone(&captures),
         repository: repository.clone(),
-        owner: owner.clone(),
+        owner: RemovalRoot::open(&data_folder(&home))
+            .expect("the data folder opens")
+            .select(&owner)
+            .expect("the session is selected"),
         common: first.common_folder.clone(),
         folder: folder.clone(),
         sweep: Mutex::new(None),
