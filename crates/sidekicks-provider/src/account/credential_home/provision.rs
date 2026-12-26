@@ -61,6 +61,35 @@ impl StagedFolder {
         Ok((staged, held))
     }
 
+    /// Bind an empty profile made in the restore journal to its destination parent.
+    /// The journal retains the private name and owns its move and rollback.
+    pub fn for_restore(target: &Path, stage: &Path) -> io::Result<Self> {
+        let parent = parent_of(target)?;
+        let held = HeldFolder::open(stage)?;
+        let folder = Self {
+            parent: DirectoryIdentity::read(parent)?,
+            entry: DirectoryIdentity::read(stage)?,
+            suffix: getrandom::u64().map_err(io::Error::other)?,
+        };
+        folder.check_restore(target, stage)?;
+        held.require_named_entry(stage)?;
+        Ok(folder)
+    }
+
+    /// Require the exact original parent and empty staged entry before publication
+    /// or disposal. A competing creator at the final name is never adopted.
+    pub fn check_restore(self, target: &Path, stage: &Path) -> io::Result<()> {
+        if self.is_ambiguous()
+            || DirectoryIdentity::read(parent_of(target)?)? != self.parent
+            || DirectoryIdentity::read(stage)? != self.entry
+            || fs::read_dir(stage)?.next().transpose()?.is_some()
+            || self.locate(target)?.is_some()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
     /// Both names being occupied is a conflict. Both missing means an interrupted
     /// preparation left no directory to adopt or remove.
     pub(super) fn locate(&self, target: &Path) -> io::Result<Option<PathBuf>> {

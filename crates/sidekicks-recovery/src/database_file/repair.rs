@@ -342,15 +342,6 @@ pub(crate) async fn replace_database_file(
         let replaced = database_path.to_path_buf();
         run_file_call(move || rename_replacing(&fresh_path, &replaced)).await?;
     }
-    finish_database_replacement(database_path, index_folder_path).await
-}
-
-/// Clears the old database's companions after a durable replacement. A restore retry may
-/// resume here after the ready marker itself was already removed.
-pub(super) async fn finish_database_replacement(
-    database_path: &Path,
-    index_folder_path: &Path,
-) -> Result<(), DatabaseFileRepairError> {
     // Keep the original WAL until the new file's rename is durable. The ready marker prevents
     // startup from opening the new file until its predecessor's journals and search index are gone.
     flush_store_folder(database_path).await?;

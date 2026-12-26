@@ -56,6 +56,28 @@ impl HomePlacements {
         self.0.iter().map(|entry| &entry.place)
     }
 
+    /// Record a newly selected private home. Only a matching prior selection
+    /// can be replaced, including when a restore rebuilds a missing profile.
+    pub fn set_selection(
+        &mut self,
+        place: &WslPlace,
+        prior: Option<StagedFolder>,
+        folder: StagedFolder,
+    ) -> io::Result<()> {
+        if folder.is_ambiguous() || self.selection(place) != prior {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if let Some(existing) = self.0.iter_mut().find(|entry| entry.place == *place) {
+            existing.folder = folder;
+        } else {
+            self.0.push(Placement {
+                place: place.clone(),
+                folder,
+            });
+        }
+        Ok(())
+    }
+
     /// The local profile and the account directory that originally held it.
     pub fn selection(&self, place: &WslPlace) -> Option<StagedFolder> {
         self.0
@@ -120,10 +142,7 @@ impl ProviderAccountRegistry {
             .to_str()
             .ok_or(io::ErrorKind::InvalidData)?;
         let mut next = previous.clone();
-        next.0.push(Placement {
-            place: place.clone(),
-            folder,
-        });
+        next.set_selection(place, None, folder)?;
         self.write(vec![WriteStatement {
             sql: Cow::Borrowed(
                 "UPDATE provider_accounts SET distribution_homes = @next

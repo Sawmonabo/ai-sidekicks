@@ -160,8 +160,9 @@ impl CredentialHome {
         &self.0
     }
 
-    /// The home a registered account's row names.
-    pub(super) fn from_stored(path: PathBuf, identity: Option<CredentialHomeIdentity>) -> Self {
+    /// The path and directory evidence from a registration or restore record.
+    /// Call [`Self::presence`] before acting on the folder.
+    pub fn from_stored(path: PathBuf, identity: Option<CredentialHomeIdentity>) -> Self {
         Self(path, identity)
     }
 

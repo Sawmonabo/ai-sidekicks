@@ -8,44 +8,36 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
-use sidekicks_contracts::daemon::backup::{BACKUP_DATABASE_FILE_NAME, BackupKeptDistributionPart};
+use rusqlite::{Connection, OptionalExtension as _, params};
+use sidekicks_contracts::daemon::backup::BACKUP_DATABASE_FILE_NAME;
 use sidekicks_contracts::place::{DistroName, Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
-use sidekicks_platforms::wsl::{self, WslStream};
-use sidekicks_platforms::{Spawner, check_no_nested_mounts, file_facts, real_path};
+use sidekicks_platforms::wsl;
+use sidekicks_platforms::{Spawner, file_facts};
 use sidekicks_provider::account::credential_home::StagedFolder;
-use sidekicks_recovery::database_file::restore::{
-    RestoreChange, RestoreFiles, RestoreLocations, check_restore_path,
-};
 use sidekicks_session::checkpoints::distribution::read_volume_folder_in;
 use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
 use sidekicks_session::checkpoints::volume_folders::VolumeFolderState;
 use sidekicks_std::scheduler::budget::run_blocking;
-use sidekicks_store::backup_mirror::{MirrorRoot, prepare_mirror_folder};
-use sidekicks_store::data_folder::data_folder;
+use sidekicks_store::backup_mirror::prepare_mirror_folder;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::stored_column::place_column;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncReadExt as _;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
-use super::{BackupSource, CHUNK_BYTES, Entry, Request, Root, Work, chunk_size, locations};
-use crate::daemon::backup::roots::{MirrorSources, permits_restore};
+use super::{BackupSource, CHUNK_BYTES, Entry, Request, Root, Work, chunk_size};
+use crate::daemon::backup::roots::MirrorSources;
 use crate::daemon::backup::run::BackupTrigger;
 use crate::daemon::backup::run::publication::CheckedCopy;
-use crate::daemon::machine_settings::file::machine_settings_file_path;
-use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
-use crate::daemon::wsl::offline::{OfflineRuntimes, read_installations};
 use crate::provider_table::{PROVIDERS, descriptor_of};
 
-type MirrorResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
-type Parts = UniqueList<DistroName, 1, { usize::MAX }>;
+pub(super) type MirrorResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+pub(super) type Parts = UniqueList<DistroName, 1, { usize::MAX }>;
 
-const DIRECTORY: &str = "distributions";
-const DATABASE: &str = "mirror.db";
+pub(super) const DIRECTORY: &str = "distributions";
+pub(super) const DATABASE: &str = "mirror.db";
 
 const SCHEMA: &str = "
 PRAGMA trusted_schema = OFF;
@@ -80,9 +72,9 @@ CREATE TEMP TABLE kept_entries (id INTEGER PRIMARY KEY);
 ";
 
 #[derive(Default)]
-struct Part {
+pub(super) struct Part {
     revision: blake3::Hasher,
-    sessions: u64,
+    pub(super) sessions: u64,
     roots: Vec<CopyRoot>,
     unavailable: HashSet<String>,
 }
@@ -119,7 +111,7 @@ impl Part {
 
 // The copied database defines the high-water mark. Changes made while the transfer is in
 // progress therefore still schedule a later copy. Including the ids also detects purges.
-fn session_parts(store: &Connection) -> rusqlite::Result<HashMap<WslPlace, Part>> {
+pub(super) fn session_parts(store: &Connection) -> rusqlite::Result<HashMap<WslPlace, Part>> {
     let mut parts = HashMap::<WslPlace, Part>::new();
     let mut query = store.prepare(
         "SELECT s.id, s.place, (SELECT max(sequence) FROM session_events WHERE session_id = s.id)
@@ -192,7 +184,7 @@ fn list_parts(
 }
 
 // SQLite can open journals next to the database and writes through hard links in place.
-fn check_archive_files(folder: &Path) -> MirrorResult<()> {
+pub(super) fn check_archive_files(folder: &Path) -> MirrorResult<()> {
     for file in std::fs::read_dir(folder)? {
         let file = file?;
         if !file.file_type()?.is_file() || file_facts(&file.path())?.link_count > 1 {
@@ -413,287 +405,5 @@ async fn update_root(
         "DELETE FROM entries WHERE root = ?1 AND id NOT IN kept_entries",
         [id],
     )?;
-    Ok(())
-}
-
-/// One distribution's privately staged copy. Only the guest interprets its destination.
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-pub(crate) struct StagedTree {
-    place: WslPlace,
-    root: Root,
-    id: u64,
-    // A retry only needs the guest's slot. No subsequent step reads the archive.
-    #[serde(skip)]
-    mirror_id: i64,
-}
-
-/// One offline restore reuses each distribution's channel through the commit or rollback.
-#[derive(Default)]
-pub(crate) struct Restore {
-    runtime: Option<(Spawner, Arc<OfflineRuntimes>)>,
-    archive: Option<Connection>,
-}
-
-impl Restore {
-    async fn runtime(
-        &mut self,
-        home: &Path,
-        isolated: bool,
-    ) -> io::Result<(Spawner, Arc<OfflineRuntimes>)> {
-        if let Some(runtime) = &self.runtime {
-            return Ok(runtime.clone());
-        }
-        let spawner = Spawner::new(Handle::current())?;
-        let data = data_folder(home);
-        let installed = if wsl::CAN_HOST {
-            let live = data.clone();
-            // A damaged live database must not prevent recovery from a sound backup.
-            tokio::task::spawn_blocking(move || read_installations(&live))
-                .await?
-                .unwrap_or_else(|error| {
-                    tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
-                        "could not read the current distribution installations during restore"
-                    );
-                    HashMap::new()
-                })
-        } else {
-            HashMap::new()
-        };
-        let runtimes = OfflineRuntimes::configure(&spawner, &data, isolated, installed)?;
-        self.runtime = Some((spawner.clone(), runtimes.clone()));
-        Ok((spawner, runtimes))
-    }
-}
-
-impl RestoreFiles for Restore {
-    type Guest = StagedTree;
-
-    fn permits(home: &Path, root: &MirrorRoot) -> bool {
-        permits_restore(home, root)
-    }
-
-    async fn stage(&mut self, guests: &[StagedTree]) -> io::Result<()> {
-        let Some(archive) = self.archive.take() else {
-            return Ok(());
-        };
-        let (spawner, _) = self
-            .runtime
-            .as_ref()
-            .expect("a checked distribution has a runtime");
-        let spawner = spawner.clone();
-        let guests = guests.to_vec();
-        tokio::task::spawn_blocking(move || -> MirrorResult<()> {
-            Handle::current().block_on(async {
-                for tree in guests {
-                    let request = Request(Work::Stage(tree.root, tree.id));
-                    let mut stream = wsl::open(&spawner, &tree.place, &request).await?;
-                    restore_tree(&archive, tree.mirror_id, &mut stream).await?;
-                }
-                Ok(())
-            })
-        })
-        .await?
-        .map_err(io::Error::other)
-    }
-
-    async fn change(
-        &mut self,
-        home: &Path,
-        isolated: bool,
-        guests: &[StagedTree],
-        change: RestoreChange,
-    ) -> io::Result<()> {
-        if guests.is_empty() {
-            return Ok(());
-        }
-        let (spawner, _) = self.runtime(home, isolated).await?;
-        for tree in guests {
-            let request = Request(Work::Change(tree.root.clone(), tree.id, change));
-            let mut stream = wsl::open(&spawner, &tree.place, &request).await?;
-            stream.read_reply::<()>().await?;
-        }
-        Ok(())
-    }
-
-    async fn stop(&mut self) -> io::Result<()> {
-        if let Some((spawner, _)) = self.runtime.take() {
-            wsl::stop(&spawner, DAEMON_STOP_DRAIN_BOUND).await?;
-        }
-        Ok(())
-    }
-
-    async fn prepare(
-        &mut self,
-        input: RestoreLocations<'_>,
-        guests: &mut Vec<StagedTree>,
-    ) -> io::Result<Vec<BackupKeptDistributionPart>> {
-        let data = data_folder(input.home);
-        let index =
-            data.join(sidekicks_store::database::connection::writer_open::SEARCH_INDEX_FOLDER_NAME);
-        let destinations = input
-            .kept
-            .iter()
-            .map(|root| root.place.clone())
-            .chain([index])
-            .collect();
-        tokio::task::spawn_blocking(move || {
-            crate::data_acts::erase::storage::check_restore_folders(&data, destinations)
-        })
-        .await??;
-        let (guest, runtimes) = self.runtime(input.home, input.is_isolated).await?;
-        let parts = input.manifest.distribution_parts.clone();
-        let staged = input.staged.to_owned();
-        let backup = input.backup.to_owned();
-        let home = input.home.to_owned();
-        let settings_path = machine_settings_file_path(input.home);
-        for root in &*input.kept {
-            if tokio::fs::symlink_metadata(&root.copy).await?.is_file()
-                != (root.place == settings_path)
-            {
-                return Err(io::Error::other("a mirror root has the wrong file type"));
-            }
-        }
-        let settings = input
-            .kept
-            .iter_mut()
-            .find(|root| root.place == settings_path);
-        let settings_copy = settings.as_ref().map(|root| root.copy.clone());
-        let (kept, relocated, present, archive) =
-            tokio::task::spawn_blocking(move || -> MirrorResult<_> {
-                let store =
-                    Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-                store.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON;")?;
-                let mut kept = Vec::new();
-                let mut present = Vec::new();
-                let archive = if let Some(parts) = parts {
-                    let directory = backup
-                        .parent()
-                        .ok_or("the backup has no enclosing folder")?;
-                    let folder = directory.join(DIRECTORY);
-                    let path = folder.join(DATABASE);
-                    check_restore_path(directory, &path)?;
-                    check_no_nested_mounts(&real_path(&folder)?)?;
-                    check_archive_files(&folder)?;
-                    let mirror =
-                        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                    mirror.execute_batch("PRAGMA trusted_schema = OFF; BEGIN;")?;
-                    (kept, present) =
-                        Handle::current().block_on(check_parts(&guest, &store, &mirror, &parts))?;
-                    Some(mirror)
-                } else {
-                    None
-                };
-                let relocated = locations::restore(
-                    &store,
-                    &backup,
-                    &home,
-                    runtimes.installed_runtimes(),
-                    settings_copy.as_deref(),
-                    &staged,
-                )?;
-                Ok((kept, relocated, present, archive))
-            })
-            .await?
-            .map_err(io::Error::other)?;
-        *guests = present;
-        self.archive = archive;
-        if let (Some(settings), Some(path)) = (settings, relocated) {
-            settings.copy = path;
-        }
-        Ok(kept)
-    }
-}
-
-async fn check_parts(
-    spawner: &Spawner,
-    store: &Connection,
-    mirror: &Connection,
-    parts: &Parts,
-) -> MirrorResult<(Vec<BackupKeptDistributionPart>, Vec<StagedTree>)> {
-    let sessions = session_parts(store)?;
-    let distributions = wsl::distributions(spawner).await?;
-    let mut kept = Vec::new();
-    let mut present = Vec::new();
-    for distro in parts.as_slice() {
-        let place = WslPlace {
-            distro: distro.clone(),
-        };
-        let name = distro.as_str();
-        mirror.query_row("SELECT 1 FROM parts WHERE distro = ?1", [name], |_| Ok(()))?;
-        if !distributions
-            .iter()
-            .any(|item| item.place == place && item.version == 2)
-        {
-            let count = sessions.get(&place).map_or(0, |part| part.sessions);
-            kept.push(BackupKeptDistributionPart {
-                distro: distro.clone(),
-                session_count: SafeInt::new(count).expect("session count fits a safe integer"),
-            });
-            continue;
-        }
-        let damaged: bool = mirror.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM entries e JOIN roots r ON r.id = e.root
-                 WHERE r.distro = ?1 AND (
-                     json_extract(e.metadata, '$.relative') IS NOT e.path
-                     OR coalesce(json_extract(e.metadata, '$.size'), 0) <>
-                        (SELECT coalesce(sum(length(data)), 0) FROM chunks WHERE entry = e.id)
-                 )
-             )",
-            [name],
-            |row| row.get(0),
-        )?;
-        if damaged {
-            return Err(format!("the backup contains an incomplete file in {name}").into());
-        }
-        let mut roots = mirror.prepare("SELECT id, spec FROM roots WHERE distro = ?1")?;
-        let mut rows = roots.query([name])?;
-        let mut seen = HashSet::new();
-        while let Some(row) = rows.next()? {
-            let root: Root = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            if !seen.insert(serde_json::to_string(&root)?) {
-                return Err("a distribution restore names a destination twice".into());
-            }
-            wsl::request::<()>(spawner, &place, &Request(Work::Check(root.clone()))).await?;
-            present.push(StagedTree {
-                place: place.clone(),
-                root,
-                id: getrandom::u64()?,
-                mirror_id: row.get(0)?,
-            });
-        }
-        if seen.is_empty() {
-            wsl::request::<()>(spawner, &place, &Request(Work::Check(Root::Workspaces))).await?;
-        }
-    }
-    Ok((kept, present))
-}
-
-async fn restore_tree(mirror: &Connection, root: i64, stream: &mut WslStream) -> MirrorResult<()> {
-    // A directory's path is a strict prefix of each child's, independent of insertion order.
-    let mut query =
-        mirror.prepare("SELECT id, metadata FROM entries WHERE root = ?1 ORDER BY path")?;
-    let mut rows = query.query([root])?;
-    let mut chunks = mirror.prepare("SELECT data FROM chunks WHERE entry = ?1 ORDER BY number")?;
-    while let Some(row) = rows.next()? {
-        let entry: Entry = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        let mut remaining = entry.size.unwrap_or_default();
-        stream.reply(&Some(entry)).await?;
-        let mut data = chunks.query([row.get::<_, i64>(0)?])?;
-        while let Some(chunk) = data.next()? {
-            let bytes = chunk.get_ref(0)?.as_blob()?;
-            if bytes.len() > CHUNK_BYTES || bytes.len() as u64 > remaining {
-                return Err("the backup holds an invalid distribution file chunk".into());
-            }
-            stream.write_all(bytes).await?;
-            remaining -= bytes.len() as u64;
-        }
-        if remaining > 0 {
-            return Err("a distribution file in the backup is incomplete".into());
-        }
-    }
-    stream.reply(&None::<Entry>).await?;
-    stream.read_reply::<()>().await?;
     Ok(())
 }

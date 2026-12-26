@@ -51,7 +51,7 @@ use sidekicks_store::events::log_service::{
 use sidekicks_store::events::session::appender::{SessionEventDraft, UnsequencedEventEnvelope};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::NamedTempFile;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
@@ -60,7 +60,11 @@ use crate::database_file::newest_backup::standalone_database;
 use crate::database_file::repair::{DatabaseFileRepairError, mark_staged_database_ready};
 use crate::stop_intent::{StopIntentError, StopIntentFile};
 
+mod accounts;
+mod selection;
 mod transaction;
+pub use accounts::RestoreAccount;
+pub use selection::{LiveDatabase, check_restore_destination};
 use transaction::{Journal, check_mounts, mark_staging_folder, native_copy, publish};
 pub use transaction::{
     RestoreChange, RestoreFiles, RestoreReplacement, check_restore_path, check_restore_settled,
@@ -180,12 +184,23 @@ pub struct KeptPlace {
     pub place: PathBuf,
 }
 
+struct CheckedBackup {
+    manifest: BackupManifest,
+    kept: Vec<KeptPlace>,
+    staging: PathBuf,
+    plans: BTreeMap<PathBuf, selection::Plan>,
+}
+
 /// Inputs to the daemon's restore of guest files and location records in the private copy.
 pub struct RestoreLocations<'a> {
+    /// The destination's only SQLite reader, closed before publication.
+    pub live: LiveDatabase,
     /// The staged database, before publication.
     pub staged: &'a Path,
     /// The checked native roots, for staging changes such as a new home in settings.
     pub kept: &'a mut [KeptPlace],
+    /// Verified account destinations for publication and rollback under the data lock.
+    pub accounts: &'a mut Vec<RestoreAccount>,
     /// The selected generation.
     pub backup: &'a Path,
     /// The destination account's home folder.
@@ -281,7 +296,7 @@ pub(crate) async fn restore_backup(
         settle_restore(&mut files, home, is_isolated)
             .await
             .map_err(RestoreError::Pending)?;
-        restore_locked(
+        let mut restored = restore_locked(
             home,
             backup_folder,
             schema,
@@ -289,13 +304,39 @@ pub(crate) async fn restore_backup(
             &mut files,
             expected_id,
         )
-        .await
+        .await;
+        let commit = restored.as_mut().ok().map(|(_, commit)| commit);
+        let settled = transaction::settle(&mut files, home, is_isolated, commit).await;
+        match (restored, settled) {
+            (result, Ok(())) => result.map(|(receipt, _)| receipt),
+            (Ok((receipt, commit)), Err(error)) if commit.durable => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "restore committed and its cleanup must resume at startup"
+                );
+                Ok(receipt)
+            }
+            (Ok(_), Err(error)) => Err(RestoreError::Pending(error)),
+            (Err(error), Err(rollback)) => {
+                tracing::error!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "restore failed before its journal could be settled"
+                );
+                Err(RestoreError::Pending(rollback))
+            }
+        }
     }
     .await;
     let stopped = files.stop().await;
     match (result, stopped) {
         (result, Ok(())) => result,
-        (Ok(_), Err(error)) => Err(RestoreError::Locations(error)),
+        (Ok(receipt), Err(error)) => {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "restore committed but distribution shutdown failed"
+            );
+            Ok(receipt)
+        }
         (Err(error), Err(stop)) => Err(RestoreError::Locations(io::Error::other(format!(
             "{}; distribution shutdown failed: {stop}",
             describe_error(&error)
@@ -310,17 +351,22 @@ async fn restore_locked<F: RestoreFiles>(
     is_isolated: bool,
     files: &mut F,
     expected_id: Option<&BackupId>,
-) -> Result<DaemonBackupRestoredPayload, RestoreError> {
+) -> Result<(DaemonBackupRestoredPayload, transaction::Commit), RestoreError> {
     let data_folder = data_folder(home);
     let checked_backup = backup_folder.to_path_buf();
     let checked_home = home.to_path_buf();
     let staging_parent = data_folder.clone();
-    let (manifest, kept, staging) = tokio::task::spawn_blocking(move || {
+    let CheckedBackup {
+        manifest,
+        kept,
+        staging,
+        plans,
+    } = tokio::task::spawn_blocking(move || {
         check_backup::<F>(&checked_backup, &checked_home, &staging_parent)
     })
     .await
     .map_err(interrupted("check of the backup"))??;
-    let staged = staging.path().join(STAGED_DATABASE_FILE_NAME);
+    let staged = staging.join(STAGED_DATABASE_FILE_NAME);
     if expected_id.is_some_and(|expected| expected != &manifest.backup_id) {
         return Err(RestoreError::Manifest {
             backup: backup_folder.to_path_buf(),
@@ -328,7 +374,7 @@ async fn restore_locked<F: RestoreFiles>(
         });
     }
     let store = data_folder.join(DAEMON_DATABASE_FILE_NAME);
-    check_destination(&store).await?;
+    let (live, plans) = check_destination(&store, plans).await?;
     let mut kept = check_kept_places(
         kept,
         &data_folder,
@@ -350,13 +396,16 @@ async fn restore_locked<F: RestoreFiles>(
         .collect::<Result<Vec<_>, _>>()?;
     let mut journal = Journal {
         native,
+        accounts: Vec::new(),
         guests: Vec::new(),
     };
     let parts = files
         .prepare(
             RestoreLocations {
+                live,
                 staged: &staged,
                 kept: &mut kept,
+                accounts: &mut journal.accounts,
                 backup: backup_folder,
                 home,
                 manifest: &manifest,
@@ -370,6 +419,51 @@ async fn restore_locked<F: RestoreFiles>(
         backup_id: manifest.backup_id,
         kept_distribution_parts: UniqueList::new(parts),
     };
+    let folder = staging.clone();
+    let destinations = accounts::Destination::select::<F>(&data_folder, &journal.accounts)
+        .map_err(RestoreError::MirrorList)?;
+    let native = std::mem::take(&mut journal.native);
+    let (roots, copies) = tokio::task::spawn_blocking(move || {
+        let mut copies = Vec::new();
+        let mut roots = Vec::new();
+        for destination in destinations.values() {
+            destination.preflight().map_err(RestoreError::MirrorList)?;
+        }
+        for (entry, root) in kept.into_iter().zip(native) {
+            let place = &entry.place;
+            match accounts::Destination::for_mirror(&data_folder, &destinations, place)
+                .map_err(RestoreError::MirrorList)?
+            {
+                accounts::MirrorDestination::Other => {}
+                accounts::MirrorDestination::Account(owner) => {
+                    owner.preflight().map_err(RestoreError::MirrorList)?;
+                }
+                accounts::MirrorDestination::Unrelated => continue,
+            }
+            let directory = entry_identity(&entry.copy)
+                .map_err(RestoreError::MirrorList)?
+                .is_folder;
+            check_restore_destination(&data_folder, place, directory).map_err(|source| {
+                RestoreError::Destination {
+                    path: place.clone(),
+                    source,
+                }
+            })?;
+            copies.push(entry);
+            roots.push(root);
+        }
+        Ok::<_, RestoreError>((roots, copies))
+    })
+    .await
+    .map_err(interrupted("selecting the kept files"))??;
+
+    journal.native = roots;
+    transaction::stage(files, home, &staged, &mut journal, plans)
+        .await
+        .map_err(RestoreError::Locations)?;
+    tokio::task::spawn_blocking(move || stage_mirror(&copies, &folder))
+        .await
+        .map_err(interrupted("staging the kept files"))??;
     let record = SessionEvent::DaemonBackupRestored(payload.clone());
     record_restore(&staged, schema, record)
         .await
@@ -377,7 +471,7 @@ async fn restore_locked<F: RestoreFiles>(
             path: backup_folder.join(BACKUP_DATABASE_FILE_NAME),
             source: Box::new(source),
         })?;
-    let candidate = staging.path().join(DAEMON_DATABASE_FILE_NAME);
+    let candidate = staging.join(DAEMON_DATABASE_FILE_NAME);
     StopIntentFile::new(&candidate)
         .write_whole()
         .await
@@ -385,19 +479,10 @@ async fn restore_locked<F: RestoreFiles>(
     mark_staged_database_ready(staged, &candidate)
         .await
         .map_err(RestoreError::Ready)?;
-    let folder = staging.path().to_owned();
-    tokio::task::spawn_blocking(move || stage_mirror(&kept, &folder))
+    let commit = publish(files, home, is_isolated, journal)
         .await
-        .map_err(interrupted("staging the kept files"))??;
-
-    // Never let a TempDir destructor remove originals while a failed exchange needs them.
-    let _ = staging.keep();
-    let published = publish(files, home, is_isolated, &journal).await;
-    settle_restore(files, home, is_isolated)
-        .await
-        .map_err(RestoreError::Pending)?;
-    published.map_err(RestoreError::Locations)?;
-    Ok(payload)
+        .map_err(RestoreError::Locations)?;
+    Ok((payload, commit))
 }
 
 fn restore_from_home(
@@ -435,7 +520,7 @@ fn check_backup<F: RestoreFiles>(
     backup_folder: &Path,
     home: &Path,
     data_folder: &Path,
-) -> Result<(BackupManifest, Vec<KeptPlace>, TempDir), RestoreError> {
+) -> Result<CheckedBackup, RestoreError> {
     let missing_manifest = |source| RestoreError::Manifest {
         backup: backup_folder.to_path_buf(),
         source,
@@ -448,6 +533,13 @@ fn check_backup<F: RestoreFiles>(
     let manifest = read_backup_manifest(backup_folder)
         .map_err(|failure| missing_manifest(Some(failure)))?
         .ok_or_else(|| missing_manifest(None))?;
+    let kept = match backup_folder.parent() {
+        Some(backups_folder) => {
+            read_kept_places::<F>(&backups_folder.join(MIRROR_FOLDER_NAME), home)?
+        }
+        None => Vec::new(),
+    };
+    let plans = selection::native_plans(data_folder, kept.iter().map(|item| item.place.as_path()))?;
     let backup_database = backup_folder.join(BACKUP_DATABASE_FILE_NAME);
     let staging = stage_database(&backup_database, data_folder).map_err(|source| {
         RestoreError::BackupDatabase {
@@ -455,19 +547,18 @@ fn check_backup<F: RestoreFiles>(
             source,
         }
     })?;
-    let kept = match backup_folder.parent() {
-        Some(backups_folder) => {
-            read_kept_places::<F>(&backups_folder.join(MIRROR_FOLDER_NAME), home)?
-        }
-        None => Vec::new(),
-    };
-    Ok((manifest, kept, staging))
+    Ok(CheckedBackup {
+        manifest,
+        kept,
+        staging,
+        plans,
+    })
 }
 
 fn stage_database(
     backup: &Path,
     data_folder: &Path,
-) -> Result<TempDir, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     if !standalone_database(backup)? {
         return Err("the backup must be a regular database copy without an active journal".into());
     }
@@ -489,11 +580,14 @@ fn stage_database(
         .prefix(staging_name)
         .rand_bytes(0)
         .tempdir_in(data_folder)?;
-    mark_staging_folder(staging.path())?;
-    let staged = staging.path().join(STAGED_DATABASE_FILE_NAME);
+    // From this point only a matching ownership record may authorize cleanup.
+    // An automatic temporary-folder destructor would also delete a substitute.
+    let staging = staging.keep();
+    mark_staging_folder(&staging)?;
+    let staged = staging.join(STAGED_DATABASE_FILE_NAME);
     clone_or_copy(backup, &staged)?;
     // A published store is writable even if the archive's file was read-only.
-    let writable = NamedTempFile::new_in(staging.path())?;
+    let writable = NamedTempFile::new_in(&staging)?;
     fs::set_permissions(&staged, writable.as_file().metadata()?.permissions())?;
     writable.close()?;
     // The only staging sidecars SQLite may create are private to this restore.
@@ -516,25 +610,22 @@ fn stage_database(
     Ok(staging)
 }
 
-async fn check_destination(store: &Path) -> Result<(), RestoreError> {
-    for path in super::database_files(store) {
-        let destination_error = |source| RestoreError::Destination {
-            path: path.clone(),
-            source,
-        };
-        if tokio::fs::symlink_metadata(&path)
-            .await
-            .none_if_missing()
-            .map_err(destination_error)?
-            .is_some_and(|metadata| !metadata.is_file())
-        {
-            return Err(destination_error(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                "a folder stands where a database file goes",
-            )));
+async fn check_destination(
+    store: &Path,
+    mut plans: BTreeMap<PathBuf, selection::Plan>,
+) -> Result<(LiveDatabase, BTreeMap<PathBuf, selection::Plan>), RestoreError> {
+    let store = store.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let data = super::store_folder(&store);
+        for path in super::database_files(&store) {
+            check_restore_destination(data, &path, false)
+                .map_err(|source| RestoreError::Destination { path, source })?;
         }
-    }
-    Ok(())
+        let live = LiveDatabase::open(data, &mut plans).map_err(RestoreError::Locations)?;
+        Ok((live, plans))
+    })
+    .await
+    .map_err(interrupted("checking the database destination"))?
 }
 
 // Reads the mirror's list and answers each place whose copy the mirror holds under `home`.
@@ -595,13 +686,8 @@ async fn check_kept_places(
         )));
     }
     tokio::task::spawn_blocking(move || {
-        if entry_identity(&index)
-            .none_if_missing()?
-            .is_some_and(|entry| !entry.is_folder)
-        {
-            return Err(io::Error::other("the search index is not a folder"));
-        }
-        check_mounts(&index)
+        let data = index.parent().expect("the index is inside the data folder");
+        check_restore_destination(data, &index, true)
     })
     .await
     .map_err(interrupted("checking the search index"))?
@@ -661,10 +747,6 @@ async fn check_kept_places(
     tokio::task::spawn_blocking(move || {
         for KeptPlace { place, .. } in &kept {
             check_mounts(place).map_err(RestoreError::MirrorList)?;
-            check_place_writable(place).map_err(|(path, source)| RestoreError::Place {
-                place: place.clone(),
-                source: MirrorError::Io { path, source },
-            })?;
         }
         Ok(kept)
     })
@@ -698,39 +780,6 @@ fn is_protected_store_place(data_folder: &Path, place: &Path) -> bool {
         || name
             .strip_prefix(database.as_ref())
             .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '.']))
-}
-
-// Checks that the restore can write `place`: the nearest folder that exists on its way, or the
-// folder holding it when it is a file, takes a file and lets it go. Answers the path a failure was
-// at.
-fn check_place_writable(place: &Path) -> Result<(), (PathBuf, io::Error)> {
-    let mut written_folder = None;
-    for ancestor in place.ancestors() {
-        let Some(metadata) = fs::symlink_metadata(ancestor)
-            .none_if_missing()
-            .map_err(|failure| (ancestor.to_path_buf(), failure))?
-        else {
-            continue;
-        };
-        written_folder = Some(if metadata.is_dir() {
-            ancestor
-        } else if ancestor == place {
-            place.parent().unwrap_or(place)
-        } else {
-            return Err((
-                ancestor.to_path_buf(),
-                io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    "a file stands where a folder goes",
-                ),
-            ));
-        });
-        break;
-    }
-    let folder = written_folder.unwrap_or(place);
-    let probe = NamedTempFile::new_in(folder).map_err(|failure| (folder.to_path_buf(), failure))?;
-    let path = probe.path().to_path_buf();
-    probe.close().map_err(|failure| (path, failure))
 }
 
 // A read error or a full disk cannot touch the live tree. An empty slot forces a complete copy.

@@ -91,7 +91,7 @@ pub const SERVER_MODE: &str = "wsl";
 pub const STOP_SERVER: &str = "stop";
 
 /// One installed distribution runtime whose binary completed its private handshake.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledRuntime {
     /// The release carrying this runtime.
     pub version: ReleaseVersion,

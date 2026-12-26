@@ -3,17 +3,20 @@
 
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
-use sidekicks_platforms::wsl::{self, WslStream};
+use sidekicks_platforms::wsl::{self, GuestFolders, WslStream};
 use sidekicks_platforms::{
-    RegularFileOpen, Spawner, create_new_file, create_new_private_folder, file_mode_of,
-    flush_folder, open_regular_file,
+    DirectoryIdentity, HeldFolder, RegularFileOpen, Spawner, create_new_file,
+    create_new_private_folder, file_mode_of, flush_folder, open_regular_file,
 };
-use sidekicks_provider::account::credential_home::guest_home_present;
+use sidekicks_provider::account::credential_home::marks::read_minted_homes;
+use sidekicks_provider::account::credential_home::{
+    StagedFolder, check_managed_home, guest_home_present, home_path,
+};
 use sidekicks_recovery::database_file::restore::{
-    RestoreChange, RestoreReplacement, check_restore_path,
+    RestoreChange, RestoreFiles, RestoreReplacement, check_restore_destination, check_restore_path,
 };
 use sidekicks_session::checkpoints::volume_folders::{VolumeFolderState, read_volume_folder_state};
 use sidekicks_std::file::atomic_write::write_and_flush;
@@ -24,7 +27,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::runtime::Handle;
 use walkdir::WalkDir;
 
-use super::{BackupSource, CHUNK_BYTES, Entry, Request, Root, Work, chunk_size};
+use super::{
+    BackupSource, CHUNK_BYTES, Checked, Entry, Request, Restore, Root, Target, Work, chunk_size,
+};
 use crate::daemon::backup::roots::account_folder;
 
 /// Serves a single mirrored root over its own flow-controlled stream.
@@ -89,48 +94,79 @@ pub(crate) async fn serve(
                     }
                     Ok(())
                 }
-                Work::Check(root) => {
-                    let destination = root.resolve(&folders)?;
-                    check_restore_path(root.storage(&folders), &destination)?;
-                    check_location(&destination).await?;
-                    crate::data_acts::erase::storage::check_folder_contents(
-                        root.storage(&folders),
-                        vec![destination.clone()],
-                    )?;
-                    let mut ancestor = destination.as_path();
-                    while fs::symlink_metadata(ancestor).none_if_missing()?.is_none() {
-                        ancestor = ancestor.parent().ok_or_else(|| {
-                            io::Error::other("a distribution backup folder has no writable parent")
-                        })?;
-                    }
-                    tempfile::NamedTempFile::new_in(ancestor)?.close()?;
-                    stream.reply(&()).await
-                }
-                Work::Stage(root, id) => {
+                Work::Check(root, owner) => {
                     let data = root.storage(&folders);
                     let destination = root.resolve(&folders)?;
+                    let storage = DirectoryIdentity::read(data)?;
+                    if storage.is_ambiguous() {
+                        return Err(io::ErrorKind::Unsupported.into());
+                    }
+                    let missing_profile = check_owner(&root, &folders, owner)?;
                     check_restore_path(data, &destination)?;
+                    check_location(&destination).await?;
+                    Restore::check_contents(data, &destination)?;
+                    check_restore_destination(data, &destination, true)?;
+                    if DirectoryIdentity::read(data)? != storage
+                        || check_owner(&root, &folders, owner)? != missing_profile
+                    {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    stream
+                        .reply(&Checked {
+                            storage,
+                            missing_profile,
+                        })
+                        .await
+                }
+                Work::Stage(target, id) => {
+                    let data = target.storage(&folders)?;
+                    let destination = target.destination(&folders)?;
+                    check_restore_path(data, &destination)?;
+                    if check_owner(&target.root, &folders, target.owner)? != target.missing_profile
+                    {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    check_restore_destination(data, &destination, true)?;
                     let stage = data.join(format!(".restore-{id:016x}"));
                     create_new_private_folder(&stage)?;
-                    let replacement = RestoreReplacement::tree(data, destination, &stage);
+                    let replacement = RestoreReplacement::tree(data, destination.clone(), &stage);
                     replacement.mark_staging_folder()?;
                     let lock = fs::File::create_new(stage.join("lock"))?;
                     lock.try_lock().map_err(io::Error::other)?;
-                    create_new_private_folder(replacement.staged_tree())?;
-                    receive_tree(replacement.staged_tree(), &mut stream).await?;
+                    let pending_profile = if target.missing_profile && !target.profile {
+                        Some(target.owner.ok_or(io::ErrorKind::InvalidData)?.identity())
+                    } else {
+                        None
+                    };
+                    replacement.plan(pending_profile)?;
+                    let next = replacement.staged_tree();
+                    create_new_private_folder(next)?;
+                    let selected = if target.profile {
+                        check_restore_destination(data, &destination, true)?;
+                        flush_folder(next)?;
+                        Some(StagedFolder::for_restore(&destination, next)?)
+                    } else {
+                        receive_tree(next, &mut stream).await?;
+                        None
+                    };
                     flush_folder(&stage)?;
                     flush_folder(data)?;
                     drop(lock);
-                    stream.reply(&()).await
+                    match selected {
+                        Some(folder) => stream.reply(&folder).await,
+                        None => stream.reply(&()).await,
+                    }
                 }
-                Work::Change(root, id, change) => {
-                    let data = root.storage(&folders);
-                    let destination = root.resolve(&folders)?;
+                Work::Change(target, id, change) => {
+                    let data = target.storage(&folders)?;
                     let stage = data.join(format!(".restore-{id:016x}"));
-                    let replacement = RestoreReplacement::tree(data, destination.clone(), &stage);
-                    if matches!(change, RestoreChange::Discard) && !replacement.needs_discard()? {
+                    if matches!(change, RestoreChange::Discard)
+                        && !RestoreReplacement::needs_discard(data, &stage)?
+                    {
                         return stream.reply(&()).await;
                     }
+                    let destination = target.destination(&folders)?;
+                    let replacement = RestoreReplacement::tree(data, destination.clone(), &stage);
                     // A disconnected request may still be finishing a rename in this guest.
                     // Never race it with a rollback on a replacement channel.
                     let lock_file = stage.join("lock");
@@ -152,15 +188,27 @@ pub(crate) async fn serve(
                         RestoreChange::Publish if canceled.try_exists()? => {
                             return Err(io::Error::other("the restore has been rolled back"));
                         }
-                        RestoreChange::Publish | RestoreChange::Discard => {}
+                        RestoreChange::Publish | RestoreChange::Verify | RestoreChange::Discard => {
+                        }
                     }
+                    let held = target.hold(
+                        &folders,
+                        &replacement,
+                        &destination,
+                        change,
+                        canceled.try_exists()?,
+                    )?;
                     if matches!(change, RestoreChange::Publish) {
-                        crate::data_acts::erase::storage::check_folder_contents(
-                            data,
-                            vec![destination.clone()],
-                        )?;
+                        Restore::check_contents(data, &destination)?;
                     }
                     replacement.change(change)?;
+                    if let Some((held, path)) = held {
+                        if target.profile && matches!(change, RestoreChange::Rollback) {
+                            held.require_named_entry(replacement.staged_tree())?;
+                        } else {
+                            held.require_named_entry(&path)?;
+                        }
+                    }
                     drop(lock);
                     stream.reply(&()).await
                 }
@@ -168,6 +216,128 @@ pub(crate) async fn serve(
         })
     })
     .await?
+}
+
+// A conversation child may use only a previously registered guest home. The
+// mounted native account and the guest profile are checked independently.
+fn check_owner(
+    root: &Root,
+    folders: &GuestFolders,
+    owner: Option<StagedFolder>,
+) -> io::Result<bool> {
+    let Root::Conversations {
+        provider,
+        account: Some(account),
+        ..
+    } = root
+    else {
+        return Ok(false);
+    };
+    let descriptor =
+        crate::provider_table::descriptor_of(provider).ok_or(io::ErrorKind::InvalidData)?;
+    let mounted = &folders.mounted_data;
+    check_managed_home(
+        mounted,
+        account,
+        &home_path(mounted, account),
+        Some(descriptor),
+    )?;
+    let data = &folders.data;
+    if let Some(owner) = owner
+        && guest_home_present(data, account, owner)?
+    {
+        return Ok(false);
+    }
+    if check_managed_home(data, account, &home_path(data, account), None)?
+        || read_minted_homes(data)?
+            .iter()
+            .any(|mark| mark.account_id == *account)
+    {
+        return Err(io::Error::other(
+            "the distribution profile has no matching owner",
+        ));
+    }
+    Ok(true)
+}
+
+impl Target {
+    fn storage<'a>(&self, folders: &'a GuestFolders) -> io::Result<&'a Path> {
+        let data = self.root.storage(folders);
+        if folders.data != Path::new(&wsl::data_path(&self.runtime.home))
+            || self.storage.is_ambiguous()
+            || DirectoryIdentity::read(data)? != self.storage
+        {
+            return Err(io::Error::other(
+                "the distribution storage changed during restore",
+            ));
+        }
+        Ok(data)
+    }
+
+    fn destination(&self, folders: &GuestFolders) -> io::Result<PathBuf> {
+        let child = self.root.resolve(folders)?;
+        if self.profile {
+            let id = self.account().ok_or(io::ErrorKind::InvalidData)?;
+            if !self.missing_profile {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return Ok(home_path(&folders.data, id));
+        }
+        Ok(child)
+    }
+
+    fn hold(
+        &self,
+        folders: &GuestFolders,
+        replacement: &RestoreReplacement,
+        destination: &Path,
+        change: RestoreChange,
+        canceled: bool,
+    ) -> io::Result<Option<(HeldFolder, PathBuf)>> {
+        if matches!(change, RestoreChange::Discard) && replacement.discarding()? {
+            return Ok(None);
+        }
+        if matches!(change, RestoreChange::Discard | RestoreChange::Rollback)
+            && !replacement.started()?
+        {
+            return Ok(None);
+        }
+        check_restore_path(self.storage(folders)?, destination)?;
+        let Some(id) = self.account() else {
+            return Ok(None);
+        };
+        let next = replacement.staged_tree();
+        let owner = self.owner.ok_or(io::ErrorKind::InvalidData)?;
+        if self.profile && next.try_exists()? {
+            owner.check_restore(destination, next)?;
+            if matches!(change, RestoreChange::Publish) {
+                return Ok(Some((HeldFolder::open(next)?, destination.to_owned())));
+            }
+            return Ok(None);
+        }
+        if self.missing_profile
+            && !self.profile
+            && (matches!(change, RestoreChange::Rollback) || canceled)
+            && next.try_exists()?
+            && !replacement.has_previous()?
+        {
+            // A repeated rollback may find its parent already back in staging.
+            return Ok(None);
+        }
+        let path = home_path(&folders.data, id);
+        let held = HeldFolder::open(&path)?;
+        if check_owner(&self.root, folders, Some(owner))? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if self.profile
+            && matches!(change, RestoreChange::Rollback)
+            && fs::read_dir(&path)?.next().transpose()?.is_some()
+        {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        }
+        held.require_named_entry(&path)?;
+        Ok(Some((held, path)))
+    }
 }
 
 async fn check_location(path: &Path) -> io::Result<()> {

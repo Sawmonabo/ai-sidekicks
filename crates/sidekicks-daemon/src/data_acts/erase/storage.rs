@@ -1,10 +1,12 @@
 //! The service owns specific entries. Projects, worktrees, backups and any other contents
 //! of the data folder survive an erase, as does the lock that protects it across restarts.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rusqlite::Connection;
 use sidekicks_agent::definition::file::ours::own_agent_folder;
 use sidekicks_agent::skill::OWN_ROOT;
 use sidekicks_agent::tools::listener::port_file_path;
@@ -13,8 +15,9 @@ use sidekicks_contracts::daemon::data::{
 };
 use sidekicks_contracts::daemon::secrets_place::SECRETS_PLACE_RECORD_FILE_NAME;
 use sidekicks_contracts::machine::settings::MACHINE_SETTINGS_FILE_PATH_SEGMENTS;
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::wsl::{DistributionPath, InstalledRuntime};
 use sidekicks_platforms::{
     PathRules, check_no_nested_mounts, entry_identity, real_path, remove_atomic_write_leftovers,
     remove_tree,
@@ -38,9 +41,8 @@ use sidekicks_store::data_folder::{
     WORKFLOWS_FOLDER_NAME, agent_memory_folder, program_link_folder, service_log_folder,
     session_packs_folder, session_storage_root, tools_folder,
 };
-use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::{
-    DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME, has_schema,
+    DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME,
 };
 use sidekicks_store::database::stored_column::place_column;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
@@ -59,8 +61,9 @@ use crate::daemon::machine_settings::file::{
 };
 use crate::daemon::process::providers::pricing::PRICE_LIST_FOLDER_NAME;
 use crate::daemon::service_log::CRASH_REPORTS_FOLDER_NAME;
-use crate::daemon::wsl::offline::read_installations;
+use crate::daemon::wsl::offline::{query_installations, read_installations};
 use crate::data_acts::export::RUNNING_EXPORT_RECORD_FILE_NAME;
+use crate::data_acts::provider_accounts::open_account_database;
 use crate::observability::diagnostic_buckets::recorders::DIAGNOSTICS_FOLDER_NAME;
 use crate::provider_table::PROVIDERS;
 
@@ -153,7 +156,11 @@ pub(crate) fn check_backup_folder(data: &Path, folder: &Path) -> io::Result<()> 
     names.push(entry_name(&restore_staging_folder(data)));
     names.extend(file_paths(data).iter().map(|path| entry_name(path)));
     let destination = real_location(folder)?;
-    if overlaps_guest_storage(data, &destination, &names)?
+    let guest_storage = match sidekicks_platforms::distribution_of(&destination) {
+        Some(guest) => overlaps_guest_storage(&read_installations(data)?, &guest, &names),
+        None => false,
+    };
+    if guest_storage
         || overlaps_storage(data, folder, &names)
         || overlaps_storage(&real_location(data)?, &destination, &names)
     {
@@ -165,14 +172,15 @@ pub(crate) fn check_backup_folder(data: &Path, folder: &Path) -> io::Result<()> 
     Ok(())
 }
 
-fn overlaps_guest_storage(data: &Path, folder: &Path, names: &[String]) -> io::Result<bool> {
-    let Some(guest) = sidekicks_platforms::distribution_of(folder) else {
-        return Ok(false);
-    };
-    Ok(read_installations(data)?.iter().any(|(place, runtime)| {
+fn overlaps_guest_storage(
+    installations: &HashMap<WslPlace, InstalledRuntime>,
+    guest: &DistributionPath,
+    names: &[String],
+) -> bool {
+    installations.iter().any(|(place, runtime)| {
         place.distro.as_str().eq_ignore_ascii_case(&guest.distro)
             && in_guest_storage(&runtime.home, &guest.linux_path, names)
-    }))
+    })
 }
 
 fn in_guest_storage(home: &str, path: &str, names: &[String]) -> bool {
@@ -232,12 +240,25 @@ fn check_storage(data: &Path, folders: &[String]) -> io::Result<()> {
     }
     crate::data_acts::provider_accounts::validate_account_homes(data)?;
     let real = real_path(data)?;
-    check_backup_settings(data, &real, folders)?;
-    check_project_folders(data, &real, folders)?;
+    let reader = open_account_database(data)?;
+    let installations = reader
+        .as_ref()
+        .map(query_installations)
+        .transpose()?
+        .unwrap_or_default();
+    check_backup_settings(data, &real, folders, &installations)?;
+    if let Some(connection) = &reader {
+        check_project_folders(data, &real, folders, connection, &installations)?;
+    }
     check_folder_contents(data, managed_paths(data, folders))
 }
 
-fn check_backup_settings(data: &Path, real: &Path, folders: &[String]) -> io::Result<()> {
+fn check_backup_settings(
+    data: &Path,
+    real: &Path,
+    folders: &[String],
+    installations: &HashMap<WslPlace, InstalledRuntime>,
+) -> io::Result<()> {
     let settings = data.join(MACHINE_SETTINGS_FILE_PATH_SEGMENTS[1]);
     for copy in [
         &settings,
@@ -257,7 +278,9 @@ fn check_backup_settings(data: &Path, real: &Path, folders: &[String]) -> io::Re
                     let folder = Path::new(backup.as_str());
                     if overlaps_storage(data, folder, folders)
                         || overlaps_storage(real, folder, folders)
-                        || overlaps_guest_storage(data, folder, folders)?
+                        || sidekicks_platforms::distribution_of(folder).is_some_and(|guest| {
+                            overlaps_guest_storage(installations, &guest, folders)
+                        })
                     {
                         return Err(io::Error::other(
                             "move the backup destination out of service storage first",
@@ -277,7 +300,12 @@ fn check_backup_settings(data: &Path, real: &Path, folders: &[String]) -> io::Re
 
 /// Checks the managed roots about to be replaced. A corrupt active database must still be
 /// recoverable, so the on-disk checks also run when its project registry cannot be read.
-pub(crate) fn check_restore_folders(data: &Path, destinations: Vec<PathBuf>) -> io::Result<()> {
+pub(crate) fn check_restore_folders(
+    data: &Path,
+    destinations: Vec<PathBuf>,
+    reader: Option<&Connection>,
+    installations: &HashMap<WslPlace, InstalledRuntime>,
+) -> io::Result<()> {
     let real = real_path(data)?;
     let mut folders = Vec::new();
     for path in &destinations {
@@ -291,8 +319,10 @@ pub(crate) fn check_restore_folders(data: &Path, destinations: Vec<PathBuf>) -> 
             folders.push(name);
         }
     }
-    check_backup_settings(data, &real, &folders)?;
-    if let Err(error) = check_project_folders(data, &real, &folders) {
+    check_backup_settings(data, &real, &folders, installations)?;
+    if let Some(connection) = reader
+        && let Err(error) = check_project_folders(data, &real, &folders, connection, installations)
+    {
         let damaged = error.get_ref().is_some_and(|cause| {
             sidekicks_store::database::damage::is_database_damage_error(cause)
         });
@@ -357,16 +387,13 @@ pub(crate) fn check_folder_contents(data: &Path, paths: Vec<PathBuf>) -> io::Res
     Ok(())
 }
 
-fn check_project_folders(data: &Path, real: &Path, folders: &[String]) -> io::Result<()> {
-    let database = data.join(DAEMON_DATABASE_FILE_NAME);
-    if !database.try_exists()? {
-        return Ok(());
-    }
-    let connection = open_database_reader(&database, 0).map_err(io::Error::other)?;
-    if !has_schema(&connection).map_err(io::Error::other)? {
-        return Ok(());
-    }
-    let installations = read_installations(data)?;
+fn check_project_folders(
+    data: &Path,
+    real: &Path,
+    folders: &[String],
+    connection: &Connection,
+    installations: &HashMap<WslPlace, InstalledRuntime>,
+) -> io::Result<()> {
     let mut query = connection
         .prepare(
             "SELECT place, folder_path FROM projects

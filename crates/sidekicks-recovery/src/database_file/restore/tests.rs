@@ -165,7 +165,8 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
     let next = super::native_copy(&stage, 0);
     fs::create_dir_all(&next).expect("the candidate folder is made");
     fs::write(next.join("notes.md"), b"candidate").expect("the candidate is written");
-    let journal = super::Journal {
+    let mut journal = super::Journal {
+        accounts: Vec::new(),
         native: vec![
             MirrorRoot::under_home("agent-memory".to_owned(), &home, &memory)
                 .expect("the memory folder is managed"),
@@ -173,8 +174,18 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
         guests: Vec::new(),
     };
     let held = DataFolderLock::take(&data_folder).expect("the test holds the data folder");
+    super::transaction::stage(
+        &mut NativeLocations,
+        &home,
+        &stage.join(super::STAGED_DATABASE_FILE_NAME),
+        &mut journal,
+        super::selection::native_plans(&data_folder, std::iter::once(memory.as_path()))
+            .expect("the native destinations are selected"),
+    )
+    .await
+    .expect("the destinations are recorded");
     assert!(
-        super::publish(&mut NativeLocations, &home, false, &journal)
+        super::publish(&mut NativeLocations, &home, false, journal)
             .await
             .is_err()
     );
@@ -392,8 +403,15 @@ struct NativeLocations;
 impl super::RestoreFiles for NativeLocations {
     type Guest = ();
 
+    const PROVIDERS: &'static [&'static sidekicks_provider::driver::ProviderDescriptor] =
+        sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
+
     fn permits(home: &Path, root: &MirrorRoot) -> bool {
         root.name() == "agent-memory" && root.place(home) == agent_memory_folder(&data_folder(home))
+    }
+
+    fn check_contents(data: &Path, target: &Path) -> std::io::Result<()> {
+        super::check_restore_path(data, target)
     }
 
     async fn prepare(
@@ -405,7 +423,7 @@ impl super::RestoreFiles for NativeLocations {
         Ok(Vec::new())
     }
 
-    async fn stage(&mut self, guests: &[()]) -> std::io::Result<()> {
+    async fn stage(&mut self, _: &Path, guests: &mut [()]) -> std::io::Result<()> {
         assert!(guests.is_empty());
         Ok(())
     }

@@ -7,21 +7,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension as _};
-use sidekicks_contracts::daemon::backup::BACKUP_HOME_FILE_NAME;
+use sidekicks_contracts::daemon::backup::{BACKUP_HOME_FILE_NAME, BackupKeptDistributionPart};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::settings::{
     MachineSettings, ProviderCommandPathValues, ProviderCommandPaths,
 };
 use sidekicks_contracts::place::{Place, WslPlace};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::{self, InstalledRuntime};
-use sidekicks_provider::account::homes::query_account_homes;
-use sidekicks_recovery::database_file::restore::check_restore_path;
+use sidekicks_recovery::database_file::restore::{
+    LiveDatabase, RestoreAccount, check_restore_path,
+};
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_store::data_folder::data_folder;
 
-use crate::daemon::backup::roots::account_folder;
+use super::accounts::{self, GuestAccount};
 use crate::daemon::backup::run::BACKUP_FILE_MODE;
 
 const PLACE: &str = "json_extract(nullif(place, ''), '$.distro')";
@@ -29,6 +29,13 @@ const SESSION: &str = "(SELECT json_extract(s.place, '$.distro') FROM sessions s
                        WHERE s.id = session_id)";
 const MOUNT: &str = "(SELECT json_extract(m.place, '$.distro') FROM repo_mounts m
                      WHERE m.id = repo_mount_id)";
+const BINDING: &str = "(SELECT json_extract(s.place, '$.distro') FROM sessions s
+                       WHERE s.id = COALESCE(
+                         (SELECT r.session_id FROM runs r WHERE r.run_id = runtime_bindings.run_id),
+                         (SELECT c.session_id FROM run_execution_contexts c
+                           WHERE c.run_id = runtime_bindings.run_id),
+                         (SELECT e.session_id FROM session_events e
+                           WHERE e.run_id = runtime_bindings.run_id LIMIT 1)))";
 const CHECKPOINT: &str = "(SELECT json_extract(s.place, '$.distro') FROM session_checkpoints c
                            JOIN sessions s ON s.id = c.session_id WHERE c.checkpoint_id = ";
 
@@ -44,7 +51,13 @@ const PATHS: &[(&str, &[&str], &str)] = &[
     ("worktrees", &["fs_root"], MOUNT),
     (
         "removed_worktrees",
-        &["original_path", "kept_path", "record_folder"],
+        &[
+            "original_path",
+            "kept_path",
+            "record_folder",
+            "restoring_to",
+            "restoring_record",
+        ],
         "(SELECT json_extract(m.place, '$.distro') FROM repo_mounts m WHERE m.id = mount_id)",
     ),
     (
@@ -88,15 +101,31 @@ const PATHS: &[(&str, &[&str], &str)] = &[
     ),
 ];
 
+/// The locally selected targets for a single generation.
+pub(super) struct Locations {
+    pub(super) settings: Option<PathBuf>,
+    pub(super) accounts: Vec<RestoreAccount>,
+    pub(super) kept: Vec<BackupKeptDistributionPart>,
+}
+
+/// A locally recorded installation may no longer be available for restoration.
+pub(super) struct GuestLocations {
+    pub(super) installed: HashMap<WslPlace, InstalledRuntime>,
+    pub(super) kept: Vec<BackupKeptDistributionPart>,
+}
+
 /// Rewrites the staged database only. A missing distribution keeps its original paths.
 pub(super) fn restore(
     store: &Connection,
+    live: LiveDatabase,
     backup: &Path,
     home: &Path,
-    installed: HashMap<WslPlace, InstalledRuntime>,
+    inspect: impl FnOnce(
+        &HashMap<String, GuestAccount>,
+    ) -> Result<GuestLocations, Box<dyn Error + Send + Sync>>,
     settings_copy: Option<&Path>,
     staged: &Path,
-) -> Result<Option<PathBuf>, Box<dyn Error + Send + Sync>> {
+) -> Result<Locations, Box<dyn Error + Send + Sync>> {
     let origin = backup.join(BACKUP_HOME_FILE_NAME);
     check_restore_path(backup, &origin)?;
     let previous: String = serde_json::from_slice(&fs::read(origin)?)?;
@@ -114,7 +143,16 @@ pub(super) fn restore(
     let transaction = store.unchecked_transaction()?;
     transaction.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
     changed |= rewrite(&transaction, &previous, current, None, settings.as_mut())?;
+    let (accounts, guests) = accounts::prepare(&transaction, &data_folder(home), &live)?;
+    if let LiveDatabase::Open(reader) = live {
+        reader.close().map_err(|(_, error)| error)?;
+    }
+    // A distribution's first verified launch can establish a new local installation.
+    let GuestLocations { installed, kept } = inspect(&guests)?;
     for (place, runtime) in &installed {
+        if kept.iter().any(|part| part.distro == place.distro) {
+            continue;
+        }
         let name = place.distro.as_str();
         let previous: Option<String> = transaction
             .query_row(
@@ -145,16 +183,6 @@ pub(super) fn restore(
             )?;
         }
     }
-    // A restored row can later direct account sign-out and removal. Require the same
-    // destination the local account registry would have assigned to that id.
-    let data = data_folder(home);
-    for account in query_account_homes(&transaction)? {
-        let id = ProviderAccountId::new(account.account_id).ok_or("an account id is missing")?;
-        if account_folder(&data, &id).as_ref() != Some(&account.home) {
-            return Err("an account in the backup has an unmanaged credential home".into());
-        }
-        check_restore_path(&data, &account.home)?;
-    }
     // Preserve installations on the destination even if no restored session uses them.
     // Never import the source computer's runtime ownership records.
     transaction.execute("DELETE FROM wsl_runtimes", [])?;
@@ -170,16 +198,22 @@ pub(super) fn restore(
         )?;
     }
     transaction.commit()?;
-    if changed && let Some(settings) = settings {
+    let settings = if changed && let Some(settings) = settings {
         let path = staged.with_extension("settings");
         write_and_flush(
             &path,
             &serde_json::to_vec_pretty(&settings)?,
             BACKUP_FILE_MODE,
         )?;
-        return Ok(Some(path));
-    }
-    Ok(None)
+        Some(path)
+    } else {
+        None
+    };
+    Ok(Locations {
+        settings,
+        accounts,
+        kept,
+    })
 }
 
 fn rewrite(
@@ -224,13 +258,35 @@ fn rewrite(
             )?;
         }
     }
-    for field in ["boundRoot", "checkoutRoot"] {
-        let value = format!("json_extract(metadata, '$.{field}')");
+    for (table, column, field, owner) in [
+        ("repo_mounts", "metadata", "commonDir", PLACE),
+        ("workspaces", "metadata", "boundRoot", MOUNT),
+        ("workspaces", "metadata", "checkoutRoot", MOUNT),
+        (
+            "left_conversations",
+            "runtime_metadata",
+            "conversationHome",
+            SESSION,
+        ),
+        (
+            "runtime_bindings",
+            "runtime_metadata",
+            "conversationHome",
+            BINDING,
+        ),
+        (
+            "runtime_bindings",
+            "spawn_config",
+            "resolvedExecutablePath",
+            BINDING,
+        ),
+    ] {
+        let value = format!("json_extract({column}, '$.{field}')");
         store.execute(
             &format!(
-                "UPDATE workspaces SET metadata = json_set(metadata, '$.{field}',
+                "UPDATE {table} SET {column} = json_set({column}, '$.{field}',
                  ?2 || substr({value}, length(?1) + 1))
-             WHERE {MOUNT} IS ?3 AND substr({value}, 1, length(?1)) = ?1
+             WHERE {owner} IS ?3 AND substr({value}, 1, length(?1)) = ?1
                AND substr({value}, length(?1) + 1, 1) IN ('', '/', ?4)"
             ),
             parameters.clone(),

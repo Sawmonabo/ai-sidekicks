@@ -96,15 +96,24 @@ fn load_homes_to_erase(data: &Path) -> io::Result<Vec<HomeToErase>> {
 }
 
 fn load_account_homes(data: &Path) -> io::Result<Vec<AccountHome>> {
-    let Some(folder) = entry_identity(data).none_if_missing()? else {
+    let Some(connection) = open_account_database(data)? else {
         return Ok(Vec::new());
+    };
+    query_account_homes(&connection).map_err(io::Error::other)
+}
+
+/// Read the current registrations under the data lock, including unfinished removals.
+/// A database that was never created has no registrations.
+pub(crate) fn open_account_database(data: &Path) -> io::Result<Option<rusqlite::Connection>> {
+    let Some(folder) = entry_identity(data).none_if_missing()? else {
+        return Ok(None);
     };
     if !folder.is_folder {
         return Err(io::ErrorKind::NotADirectory.into());
     }
     let database = data.join(DAEMON_DATABASE_FILE_NAME);
     let Some(entry) = entry_identity(&database).none_if_missing()? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if !entry.metadata.is_file() {
         return Err(io::Error::other(
@@ -114,9 +123,9 @@ fn load_account_homes(data: &Path) -> io::Result<Vec<AccountHome>> {
     let connection =
         open_database_reader(&database, ACCOUNT_HOMES_STATEMENTS).map_err(io::Error::other)?;
     if !has_schema(&connection).map_err(io::Error::other)? {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    query_account_homes(&connection).map_err(io::Error::other)
+    Ok(Some(connection))
 }
 
 /// What the providers' helper-mode legs read: a spawner of their own on the mode's runtime, the

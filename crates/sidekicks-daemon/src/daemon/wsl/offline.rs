@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
+use rusqlite::Connection;
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::place::{DistroName, WslPlace};
 use sidekicks_platforms::Spawner;
@@ -158,6 +159,14 @@ pub(crate) fn read_installations(data: &Path) -> io::Result<HashMap<WslPlace, In
     if !has_schema(&connection).map_err(io::Error::other)? {
         return Ok(HashMap::new());
     }
+    query_installations(&connection)
+}
+
+/// Read the installations in an already selected local database. An invalid
+/// installation or failed query must not be mistaken for an empty inventory.
+pub(crate) fn query_installations(
+    connection: &Connection,
+) -> io::Result<HashMap<WslPlace, InstalledRuntime>> {
     let mut query = connection
         .prepare("SELECT version, digest, home, distro FROM wsl_runtimes")
         .map_err(io::Error::other)?;

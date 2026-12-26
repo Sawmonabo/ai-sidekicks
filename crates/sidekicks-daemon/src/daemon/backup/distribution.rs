@@ -8,8 +8,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::VolumeId;
-use sidekicks_platforms::wsl::{GuestFolders, Operation};
+use sidekicks_platforms::wsl::{GuestFolders, InstalledRuntime, Operation};
+use sidekicks_platforms::{DirectoryIdentity, VolumeId};
 use sidekicks_provider::account::credential_home::StagedFolder;
 use sidekicks_recovery::database_file::restore::RestoreChange;
 use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
@@ -19,13 +19,15 @@ use sidekicks_workspace::managed::service::managed_workspaces_folder;
 use super::roots::account_folder;
 use crate::provider_table::descriptor_of;
 
+mod accounts;
 mod guest;
 mod locations;
 mod mirror;
+mod restore;
 
 pub(crate) use guest::serve;
-pub(crate) use mirror::Restore;
 pub(super) use mirror::backup;
+pub(crate) use restore::Restore;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -48,9 +50,36 @@ enum Work {
         volume: Option<VolumeFolder>,
         owner: Option<StagedFolder>,
     },
-    Check(Root),
-    Stage(Root, u64),
-    Change(Root, u64, RestoreChange),
+    Check(Root, Option<StagedFolder>),
+    Stage(Target, u64),
+    Change(Target, u64, RestoreChange),
+}
+
+// The host constructs this only after a guest preflight. The archive cannot
+// supply the profile flag, a directory identity or a private slot.
+#[derive(Clone, Serialize, Deserialize)]
+struct Target {
+    root: Root,
+    storage: DirectoryIdentity,
+    runtime: InstalledRuntime,
+    owner: Option<StagedFolder>,
+    profile: bool,
+    missing_profile: bool,
+}
+
+impl Target {
+    fn account(&self) -> Option<&ProviderAccountId> {
+        match &self.root {
+            Root::Conversations { account, .. } => account.as_ref(),
+            Root::Workspaces | Root::Clones(..) => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Checked {
+    storage: DirectoryIdentity,
+    missing_profile: bool,
 }
 
 // An absent conversation tree under a known account can be pruned. A

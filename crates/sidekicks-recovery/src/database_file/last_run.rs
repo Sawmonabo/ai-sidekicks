@@ -101,11 +101,20 @@ pub async fn record_run_start(database_path: &Path) -> Result<(), LastRunError> 
 /// them. Called only once every connection to the file has closed, never after the writer ended
 /// itself, whose file a start must check. Fails when a fact cannot be read or the record written.
 pub async fn record_clean_stop(database_path: &Path) -> Result<(), LastRunError> {
+    write_clean_stop(database_path, &sibling_path(database_path, LAST_RUN_SUFFIX)).await
+}
+
+/// Describe the file at its final name. A restore writes the record into its private
+/// journal first so it can exchange both files without overwriting a later occupant.
+pub(super) async fn write_clean_stop(
+    database_path: &Path,
+    record: &Path,
+) -> Result<(), LastRunError> {
     let description = describe_database_file(database_path)
         .await?
         .unwrap_or_else(|| describe(None, 0));
     write_file_atomically(
-        &sibling_path(database_path, LAST_RUN_SUFFIX),
+        record,
         format!("{CLEAN_PREFIX}{description}"),
         LAST_RUN_RECORD_MODE,
     )
