@@ -98,7 +98,7 @@ where
     let profile = timeout(bound, prepare(target, &source, previous_home)).await??;
     let mount = format!("{}/{MOUNT_FOLDER}", data_path(&profile.home));
     let action = if profile.mounted { "verify" } else { "mount" };
-    let marker = Arc::new(mount_private(target, &source, &profile, &mount, action).await?);
+    let marker = Arc::new(mount_private(target, &source, &profile, &mount, action, "").await?);
     // Digest folders are immutable. Keep the last working record through every failed step,
     // including cancellation while the distribution starts.
     let archive = archive(&profile.library).await;
@@ -394,6 +394,7 @@ async fn mount_private(
     profile: &Profile,
     mount: &str,
     action: &str,
+    removal_key: &str,
 ) -> io::Result<MountChallenge> {
     let data = PathBuf::from(&source.path);
     let parents = Arc::clone(&source.parents);
@@ -425,7 +426,16 @@ async fn mount_private(
         run_script(
             target,
             MOUNT,
-            &[&source.path, mount, &uid, &gid, name, action, &source.owner],
+            &[
+                &source.path,
+                mount,
+                &uid,
+                &gid,
+                name,
+                action,
+                &source.owner,
+                removal_key,
+            ],
             action != "verify",
         ),
     )
@@ -438,6 +448,7 @@ pub(in crate::wsl) async fn remove_storage(
     place: &WslPlace,
     home: &str,
     data: &Path,
+    held: &HeldFolder,
     is_isolated: bool,
     action: StorageRemoval<'_>,
 ) -> io::Result<()> {
@@ -454,6 +465,8 @@ pub(in crate::wsl) async fn remove_storage(
         purpose: Purpose::Cleanup,
     };
     let source = private_source(data, is_isolated).await?;
+    // The Windows path is now pinned through the end of the guest operation.
+    held.require_named_entry(data)?;
     let args = [
         source.isolated.as_str(),
         DAEMON_DATA_FOLDER_NAME,
@@ -468,22 +481,8 @@ pub(in crate::wsl) async fn remove_storage(
         BACKUP_DEFAULT_FOLDER_NAME,
         GUEST_HOME_SUFFIX,
     ];
-    let output = timeout(COLD_DEADLINE, script(target, REMOVE, &args)).await??;
-    if output == "absent" {
-        return Ok(());
-    }
-    let profile = parse_profile(&output, &source.isolated)?;
-    if profile.home != home {
-        return Err(invalid_data("the WSL installation changed owners"));
-    }
-    if profile.mounted {
-        let mount = format!("{}/{MOUNT_FOLDER}", data_path(home));
-        mount_private(target, &source, &profile, &mount, "unmount")
-            .await?
-            .close()?;
-    }
     let mut removal = args.to_vec();
-    removal.push("remove");
+    removal.push("select");
     if let StorageRemoval::Erase {
         folders,
         backup_lock,
@@ -495,8 +494,35 @@ pub(in crate::wsl) async fn remove_storage(
         removal.extend(folders.iter().map(String::as_str));
         removal.push("private");
     }
+    let output = timeout(COLD_DEADLINE, script(target, REMOVE, &removal)).await??;
+    held.require_named_entry(data)?;
+    if output == "absent" {
+        return Ok(());
+    }
+    let (key, profile) = output
+        .split_once('\0')
+        .filter(|(key, _)| {
+            !key.is_empty()
+                && key.len() <= 4096
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b':' | b','))
+        })
+        .ok_or_else(|| invalid_data("invalid WSL storage identity"))?;
+    let profile = parse_profile(profile, &source.isolated)?;
+    if profile.home != home {
+        return Err(invalid_data("the WSL installation changed owners"));
+    }
+    if profile.mounted {
+        let mount = format!("{}/{MOUNT_FOLDER}", data_path(home));
+        mount_private(target, &source, &profile, &mount, "unmount", key)
+            .await?
+            .close()?;
+    }
+    removal[args.len()] = key;
+    held.require_named_entry(data)?;
     timeout(COLD_DEADLINE, script(target, REMOVE, &removal)).await??;
-    Ok(())
+    held.require_named_entry(data)
 }
 
 async fn archive(library: &str) -> io::Result<Archive> {

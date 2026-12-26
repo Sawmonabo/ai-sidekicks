@@ -311,7 +311,12 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
     let end_process = process.accept_stop();
     let erase = Arc::new(DataErase::new(DataEraseDeps {
         spawner: process.spawner.clone(),
-        data_folder: home.data_folder(),
+        data_folder: process
+            .data_folder_lock
+            .as_ref()
+            .expect("the daemon holds its folder")
+            .root()
+            .clone(),
         secret_items: SecretItems::new(SecretItemsStart {
             data_folder: process
                 .data_folder_lock

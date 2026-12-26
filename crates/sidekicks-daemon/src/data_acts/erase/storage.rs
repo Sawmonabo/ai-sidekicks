@@ -19,8 +19,8 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::wsl::{DistributionPath, InstalledRuntime};
 use sidekicks_platforms::{
-    PathRules, check_no_nested_mounts, entry_identity, real_path, remove_atomic_write_leftovers,
-    remove_tree,
+    FileFacts, PathRules, RegularFileChange, ReplacementMode, check_no_nested_mounts,
+    entry_identity, file_facts_of, real_path,
 };
 use sidekicks_provider::account::credential_home::ACCOUNT_HOMES_FOLDER_NAME;
 use sidekicks_provider::account::credential_home::marks::{
@@ -33,10 +33,11 @@ use sidekicks_recovery::database_file::aside_copy::ASIDE_FOLDER_NAME;
 use sidekicks_recovery::database_file::{database_files, restore::restore_staging_folder};
 use sidekicks_session::checkpoints::volume_folders::RESTORED_CLONES_SEGMENT;
 use sidekicks_shell::orphan::ORPHAN_REGISTRY_FILE_NAME;
-use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::file::real_location::real_location;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::credential_store::ITEMS_FILE_NAME;
+use sidekicks_store::data_folder::lock::DataFolderLock;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use sidekicks_store::data_folder::{
     WORKFLOWS_FOLDER_NAME, agent_memory_folder, program_link_folder, project_memory_folder,
     service_log_folder, session_packs_folder, session_storage_root, tools_folder,
@@ -61,7 +62,7 @@ use crate::daemon::machine_settings::file::{
 };
 use crate::daemon::process::providers::pricing::PRICE_LIST_FOLDER_NAME;
 use crate::daemon::service_log::CRASH_REPORTS_FOLDER_NAME;
-use crate::daemon::wsl::offline::{query_installations, read_installations};
+use crate::daemon::wsl::offline::{OfflineRuntimes, query_installations, read_installations};
 use crate::data_acts::export::RUNNING_EXPORT_RECORD_FILE_NAME;
 use crate::data_acts::provider_accounts::open_account_database;
 use crate::observability::diagnostic_buckets::recorders::DIAGNOSTICS_FOLDER_NAME;
@@ -121,6 +122,8 @@ fn folder_names() -> Vec<String> {
                 .map(str::to_owned),
         );
     }
+    folders.sort_unstable();
+    folders.dedup();
     folders
 }
 
@@ -217,41 +220,141 @@ fn in_storage(data: &Path, folder: &Path, names: &[String]) -> bool {
 }
 
 /// Check ownership before sign-out. Only the desktop can acknowledge a previous erase.
-pub(super) async fn prepare(data: &Path) -> io::Result<()> {
-    let folder = data.to_owned();
-    tokio::task::spawn_blocking(move || check_storage(&folder, &folder_names())).await?
-}
-
-/// Checks storage again after the service's last write, before removing anything in a guest.
-pub(super) async fn after_stop(data: &Path) -> io::Result<Vec<String>> {
-    let data = data.to_owned();
+pub(super) async fn prepare(root: &RemovalRoot) -> io::Result<()> {
+    let root = root.clone();
     tokio::task::spawn_blocking(move || {
         let folders = folder_names();
-        check_storage(&data, &folders)?;
-        Ok(folders)
+        check_storage(&root, &folders, HashMap::new())?;
+        root.verify()
     })
     .await?
 }
 
-fn check_storage(data: &Path, folders: &[String]) -> io::Result<()> {
-    if !entry_identity(data)?.is_folder {
-        return Err(io::Error::other(
-            "the service data folder is a link or a file",
-        ));
+/// Hold the exact inventory and the data lock while the guest releases its mount.
+pub(super) struct EraseStorage {
+    /// The same lock passed from the running service or offline command.
+    pub(super) lock: DataFolderLock,
+    /// The names shared with guest cleanup.
+    pub(super) folders: Vec<String>,
+    /// The checked inventory including any offline launches.
+    pub(super) installations: HashMap<WslPlace, InstalledRuntime>,
+    trees: Vec<StoredTree>,
+    files: Vec<SelectedFile>,
+}
+
+struct SelectedFile {
+    path: PathBuf,
+    original: Option<(fs::File, FileFacts)>,
+}
+
+/// Select the last state after all service writers have closed. The worker owns the lock
+/// even when its waiter leaves. Never rediscover a guest from a later database.
+pub(super) async fn after_stop(
+    lock: DataFolderLock,
+    offline: Option<&OfflineRuntimes>,
+) -> io::Result<EraseStorage> {
+    let launched = offline
+        .map(OfflineRuntimes::installed_runtimes)
+        .unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let root = lock.root();
+        let folders = folder_names();
+        // Bind the database and settings before consulting them. SQLite can create
+        // companion files during a read, so select those after the reader closes.
+        let database = root.path().join(DAEMON_DATABASE_FILE_NAME);
+        let settings = root.path().join(MACHINE_SETTINGS_FILE_PATH_SEGMENTS[1]);
+        let mut inputs = [
+            database,
+            settings.with_added_extension(LAST_GOOD_COPY_EXTENSION),
+            settings,
+        ]
+        .into_iter()
+        .map(|path| SelectedFile::select(root, path))
+        .collect::<io::Result<Vec<_>>>()?;
+        let (trees, installations) = check_storage(root, &folders, launched)?;
+        let mut files = Vec::new();
+        for path in file_paths(root.path()) {
+            let file = if let Some(index) = inputs.iter().position(|file| file.path == path) {
+                let file = inputs.swap_remove(index);
+                file.verify(root)?;
+                file
+            } else {
+                SelectedFile::select(root, path)?
+            };
+            files.push(file);
+        }
+        root.verify()?;
+        Ok(EraseStorage {
+            lock,
+            folders,
+            installations,
+            trees,
+            files,
+        })
+    })
+    .await?
+}
+
+fn check_storage(
+    root: &RemovalRoot,
+    folders: &[String],
+    mut installations: HashMap<WslPlace, InstalledRuntime>,
+) -> io::Result<(Vec<StoredTree>, HashMap<WslPlace, InstalledRuntime>)> {
+    root.verify()?;
+    let data = root.path();
+    let mut trees = Vec::new();
+    for path in managed_paths(data, folders) {
+        let tree = if path.starts_with(data) {
+            root.select(&path)?
+        } else {
+            // A per-login scratch directory can live outside the data folder.
+            let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            let Some(runtime) = RemovalRoot::open(parent).none_if_missing()? else {
+                continue;
+            };
+            runtime.select(&path)?
+        };
+        trees.push(tree);
     }
+    root.verify()?;
     crate::data_acts::provider_accounts::validate_account_homes(data)?;
     let real = real_path(data)?;
     let reader = open_account_database(data)?;
-    let installations = reader
-        .as_ref()
-        .map(query_installations)
-        .transpose()?
-        .unwrap_or_default();
+    if let Some(connection) = &reader {
+        for (place, installed) in query_installations(connection)? {
+            if let Some(launched) = installations.get(&place) {
+                if launched.home != installed.home {
+                    return Err(io::Error::other(
+                        "the distribution's storage changed during erase",
+                    ));
+                }
+            } else {
+                installations.insert(place, installed);
+            }
+        }
+    }
     check_backup_settings(data, &real, folders, &installations)?;
     if let Some(connection) = &reader {
         check_project_folders(data, &real, folders, connection, &installations)?;
     }
-    check_folder_contents(data, managed_paths(data, folders))
+    drop(reader);
+    check_selected(root, &trees)?;
+    Ok((trees, installations))
+}
+
+fn check_selected(root: &RemovalRoot, trees: &[StoredTree]) -> io::Result<()> {
+    root.verify()?;
+    for tree in trees {
+        tree.verify()?;
+    }
+    check_folder_contents(
+        root.path(),
+        trees.iter().map(|tree| tree.path().to_owned()).collect(),
+    )?;
+    for tree in trees {
+        tree.verify()?;
+    }
+    root.verify()
 }
 
 fn check_backup_settings(
@@ -437,34 +540,124 @@ fn managed_paths(data: &Path, folders: &[String]) -> Vec<PathBuf> {
     paths
 }
 
-/// Deletes only owned entries. The desktop clears its own data on seeing the notice.
-pub(super) fn delete(data: &Path, folders: &[String]) -> Result<(), DataFolderLeft> {
-    let mut entries = Vec::new();
-    for path in managed_paths(data, folders) {
-        if let Err(source) = remove_tree(&path) {
-            entries.push(DataFolderEntryLeft { path, source });
-        }
+impl SelectedFile {
+    fn select(root: &RemovalRoot, path: PathBuf) -> io::Result<Self> {
+        let name = path.strip_prefix(root.path()).map_err(io::Error::other)?;
+        let original = root.held()?.open_isolated_file(root.path(), name)?;
+        Ok(Self { path, original })
     }
-    let files = file_paths(data);
-    for source in remove_atomic_write_leftovers(data, |target| files.contains(&data.join(target))) {
+
+    fn verify(&self, root: &RemovalRoot) -> io::Result<()> {
+        let name = self
+            .path
+            .strip_prefix(root.path())
+            .map_err(io::Error::other)?;
+        let current = root.held()?.open_isolated_file(root.path(), name)?;
+        if self.original.as_ref().map(|(_, facts)| *facts) != current.map(|(_, facts)| facts) {
+            return Err(io::Error::other("a service file changed during erase"));
+        }
+        Ok(())
+    }
+
+    fn remove(&self, root: &RemovalRoot) -> io::Result<()> {
+        self.verify(root)?;
+        let Some((file, facts)) = &self.original else {
+            return Ok(());
+        };
+        let name = self
+            .path
+            .strip_prefix(root.path())
+            .map_err(io::Error::other)?;
+        let removed = root
+            .held()?
+            .remove_regular_file_while(root.path(), name, file, || {
+                root.verify()?;
+                Ok(file_facts_of(file)? == *facts)
+            })?;
+        if !removed {
+            return Err(io::Error::other("a service file changed before removal"));
+        }
+        Ok(())
+    }
+}
+
+// A previous notice can still await desktop acknowledgment. Never replace another
+// kind of entry or publish the notice in a new directory at the old path.
+fn notify_desktop(root: &RemovalRoot) -> io::Result<()> {
+    let data = root.path();
+    let name = Path::new(DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME);
+    let held = root.held()?;
+    let published = held.write_regular_file_while(
+        data,
+        name,
+        ReplacementMode::Exact(0o600),
+        |_| Ok(()),
+        || {
+            root.verify()?;
+            match held.open_isolated_file(data, name)? {
+                None => Ok(RegularFileChange::Create),
+                Some((_, existing)) if existing.size == 0 => Ok(RegularFileChange::Replace),
+                Some(_) => Err(io::ErrorKind::InvalidData.into()),
+            }
+        },
+    )?;
+    if !published {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    held.flush(data)
+}
+
+/// Delete only the selected service entries. Keep the database for a retry if a
+/// guest wait exposed changed storage. The desktop clears its data on seeing the notice.
+pub(super) fn delete(selection: EraseStorage) -> Result<(), DataFolderLeft> {
+    let root = selection.lock.root();
+    let data = root.path();
+    let mut entries = Vec::new();
+    let cleanup = || -> io::Result<()> {
+        check_selected(root, &selection.trees)?;
+        for file in &selection.files {
+            file.verify(root)?;
+        }
+        for tree in selection.trees {
+            root.verify()?;
+            let path = tree.path().to_owned();
+            if let Err(source) = tree.remove() {
+                entries.push(DataFolderEntryLeft { path, source });
+            }
+        }
+        for source in root.held()?.remove_atomic_write_leftovers(data, |target| {
+            selection
+                .files
+                .iter()
+                .any(|file| file.path == data.join(target))
+        }) {
+            entries.push(DataFolderEntryLeft {
+                path: data.to_owned(),
+                source,
+            });
+        }
+        for file in selection.files {
+            if !entries.is_empty() {
+                break;
+            }
+            root.verify()?;
+            if let Err(source) = file.remove(root) {
+                entries.push(DataFolderEntryLeft {
+                    path: file.path,
+                    source,
+                });
+            }
+        }
+        if entries.is_empty() {
+            notify_desktop(root)?;
+        }
+        root.verify()
+    };
+    if let Err(source) = cleanup() {
         entries.push(DataFolderEntryLeft {
             path: data.to_owned(),
             source,
         });
-    }
-    for path in files {
-        if let Err(source) = fs::remove_file(&path).none_if_missing() {
-            entries.push(DataFolderEntryLeft { path, source });
-        }
-    }
-    if entries.is_empty() {
-        let path = data.join(DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME);
-        if let Err(error) = write_and_flush(&path, b"", 0o600) {
-            entries.push(DataFolderEntryLeft {
-                path,
-                source: io::Error::other(error),
-            });
-        }
     }
     if entries.is_empty() {
         Ok(())

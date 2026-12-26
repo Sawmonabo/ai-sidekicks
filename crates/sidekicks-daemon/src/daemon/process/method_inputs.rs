@@ -673,7 +673,7 @@ pub(crate) async fn register_method_inputs(
         reads: &reads,
         read_damaged_from_sequence: &read_damaged_from_sequence,
         payloads: &artifacts.payloads,
-        data_folder,
+        data_folder: storage,
         providers: &registry,
         find_descriptor: &providers.find_descriptor,
         accounts: &accounts.methods,

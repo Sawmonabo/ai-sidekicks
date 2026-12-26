@@ -135,11 +135,12 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
     let sign_out_started = Arc::clone(&sign_out_signal);
     // The sign-outs end only once the gate opens, so a second erase arrives while the first runs.
     let (gate, gate_open) = watch::channel(false);
+    let root = data_lock.root().clone();
     let data_lock = Mutex::new(Some(data_lock));
     let erase = Arc::new(DataErase::new(DataEraseDeps {
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("spawner"),
-        data_folder: data.clone(),
+        data_folder: root,
         secret_items,
         providers,
         stop_work: Arc::new(move || {
@@ -323,7 +324,6 @@ async fn a_refused_item_keeps_the_data_folder_and_is_answered_as_kept() {
 
     let outcome = erase_data(
         &secret_items,
-        &data,
         data_lock,
         &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current()).expect("spawner"),
         None,
@@ -353,7 +353,7 @@ async fn an_erase_that_ends_before_it_answers_fails_and_admits_the_next() {
     let erase = Arc::new(DataErase::new(DataEraseDeps {
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("spawner"),
-        data_folder: data,
+        data_folder: data_lock.root().clone(),
         secret_items,
         providers: Arc::new(registry_of_first_provider(Arc::new(
             MockProviderDriver::new(),
@@ -456,11 +456,12 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
     let end_signal = Arc::clone(&ended);
     let data_lock = DataFolderLock::take(&data).expect("the service holds the folder");
     let secret_items = empty_secret_items(&data_lock);
+    let root = data_lock.root().clone();
     let data_lock = Mutex::new(Some(data_lock));
     let erase = Arc::new(DataErase::new(DataEraseDeps {
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("spawner"),
-        data_folder: data,
+        data_folder: root,
         secret_items,
         providers: Arc::new(registry_of_first_provider(Arc::new(driver))),
         revoke_hosted_account: Arc::new(|| Box::pin(async {})),

@@ -34,5 +34,8 @@ esac
 if [ "$6" = unmount ]; then
     cd -P ..
     [ "$(pwd -P)" = "${target%/*}" ] || refuse
+    root_key=$(stat -c '%d:%i' .)
+    owner_key=$(stat -c '%d:%i:%Z' .windows-owner)
+    [ "$root_key:$owner_key" = "${8%%,*}" ] || refuse
     umount "./${target##*/}"
 fi

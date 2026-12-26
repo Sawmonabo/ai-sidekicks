@@ -1,7 +1,6 @@
 //! The stored data's methods the start builds: the export, and the erase, which ends the sign-ins
 //! under way, signs every account home out and ends the process once its reply is written.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -11,6 +10,7 @@ use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::data_folder::lock::DataFolderLock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
@@ -34,7 +34,7 @@ pub(super) struct DataMethodsStart<'start> {
     /// The artifact store's payloads, which the export copies each session's files from.
     pub(super) payloads: &'start Arc<PayloadStore>,
     /// The daemon's data folder.
-    pub(super) data_folder: &'start Path,
+    pub(super) data_folder: &'start RemovalRoot,
     /// The registered drivers.
     pub(super) providers: &'start Arc<ProviderRegistry>,
     /// Finds the descriptor of a registered provider by its id, which names each home's folders.
@@ -71,7 +71,7 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
     } = start;
     let (erase_reads, erase_data_folder, erase_find_descriptor, erase_legs, erase_sign_ins) = (
         Arc::clone(reads),
-        data_folder.to_path_buf(),
+        data_folder.path().to_path_buf(),
         Arc::clone(find_descriptor),
         accounts.account_legs.clone(),
         Arc::clone(&accounts.sign_in),
@@ -81,11 +81,11 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
             reads: Arc::clone(reads),
             read_damaged_from_sequence: Arc::clone(read_damaged_from_sequence),
             payloads: Arc::clone(payloads),
-            data_folder: data_folder.to_path_buf(),
+            data_folder: data_folder.path().to_path_buf(),
         })),
         erase: Arc::new(DataErase::new(DataEraseDeps {
             spawner,
-            data_folder: data_folder.to_path_buf(),
+            data_folder: data_folder.clone(),
             secret_items,
             providers: Arc::clone(providers),
             stop_work,

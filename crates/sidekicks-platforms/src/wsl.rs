@@ -226,17 +226,19 @@ pub async fn remove_storage(
     place: &WslPlace,
     home: &str,
     data: &Path,
+    held: &crate::HeldFolder,
     is_isolated: bool,
     action: StorageRemoval<'_>,
 ) -> io::Result<()> {
     #[cfg(windows)]
     {
+        held.require_named_entry(data)?;
         client::check_storage_removal(spawner, data, is_isolated)?;
-        windows::remove_storage(spawner, place, home, data, is_isolated, action).await
+        windows::remove_storage(spawner, place, home, data, held, is_isolated, action).await
     }
     #[cfg(not(windows))]
     {
-        let _ = (spawner, place, home, data, is_isolated, action);
+        let _ = (spawner, place, home, data, held, is_isolated, action);
         Err(io::ErrorKind::Unsupported.into())
     }
 }
@@ -606,24 +608,33 @@ mod tests {
         fs::create_dir(&folder)?;
         fs::write(Path::new(&folder).join("daemon.token"), "Windows")?;
         let erase = |owner: &str| {
-            run(
-                include_str!("wsl/windows/remove.sh"),
-                &[
-                    "",
-                    DAEMON_DATA_FOLDER_NAME,
-                    MOUNT_FOLDER,
-                    owner,
-                    home,
-                    "erase",
-                    BACKUP_DATABASE_FILE_NAME,
-                    BACKUP_DEFAULT_FOLDER_NAME,
-                    GUEST_HOME_SUFFIX,
-                    "remove",
-                    "backup.lock",
-                    "workspaces",
-                    "run",
-                ],
-            )
+            let remove = |phase: &str| {
+                run(
+                    include_str!("wsl/windows/remove.sh"),
+                    &[
+                        "",
+                        DAEMON_DATA_FOLDER_NAME,
+                        MOUNT_FOLDER,
+                        owner,
+                        home,
+                        "erase",
+                        BACKUP_DATABASE_FILE_NAME,
+                        BACKUP_DEFAULT_FOLDER_NAME,
+                        GUEST_HOME_SUFFIX,
+                        phase,
+                        "backup.lock",
+                        "workspaces",
+                        "run",
+                    ],
+                )
+            };
+            let selected = remove("select")?;
+            if !selected.status.success() {
+                return Ok::<_, std::io::Error>(selected);
+            }
+            let text = String::from_utf8_lossy(&selected.stdout);
+            let (key, _) = text.split_once('\0').expect("guest storage identity");
+            remove(key)
         };
         assert!(!erase("unrelated")?.status.success());
         assert!(guest.exists());

@@ -35,9 +35,10 @@ use sidekicks_std::error_description::describe_error;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::credential_store::os::PlainItemsFile;
 use sidekicks_store::data_folder::lock::DataFolderLock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 
 use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
-use crate::daemon::wsl::offline::{OfflineRuntimes, read_installations};
+use crate::daemon::wsl::offline::{OfflineRuntimes, locked_installations};
 use crate::data_acts::erase::{
     DataEraseOutcome, erase_data, remove_every_volume_folder, stop_every_recorded_service,
 };
@@ -74,11 +75,9 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
         Err(error) => return not_started("could not start the erase's spawner", &error),
     };
     let installed = if wsl::CAN_HOST {
-        let folder = folders.data_folder.clone();
-        match tokio::task::spawn_blocking(move || read_installations(&folder)).await {
-            Ok(Ok(installed)) => installed,
-            Ok(Err(error)) => return not_started("could not read the WSL installations", &error),
-            Err(error) => return not_started("the WSL installation read was interrupted", &error),
+        match locked_installations(lock.root()).await {
+            Ok(installed) => installed,
+            Err(error) => return not_started("could not read the WSL installations", &error),
         }
     } else {
         HashMap::new()
@@ -96,25 +95,16 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
             Ok(secret_items) => secret_items,
             Err(outcome) => return outcome,
         };
-        if let Err(error) = super::storage::prepare(&folders.data_folder).await {
+        if let Err(error) = super::storage::prepare(lock.root()).await {
             return not_started("service storage could not be erased safely", &error);
         }
-        return finish_erase(
-            &folders.data_folder,
-            lock,
-            &secret_items,
-            &spawner,
-            &runtimes,
-            Vec::new(),
-        )
-        .await;
+        return finish_erase(lock, &secret_items, &spawner, &runtimes, Vec::new()).await;
     }
     let secret_items = match login_session_secret_items(&lock) {
         Ok(secret_items) => secret_items,
         Err(outcome) => return outcome,
     };
     erase_held_data_folder(
-        &folders.data_folder,
         lock,
         &secret_items,
         &spawner,
@@ -128,7 +118,6 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
 // only when an account is registered, then ends what a stopped service left, removes the sessions'
 // folders on other volumes and erases, answering every failure and every folder left.
 async fn erase_held_data_folder(
-    data_folder: &Path,
     lock: DataFolderLock,
     secret_items: &Arc<SecretItems>,
     spawner: &Spawner,
@@ -139,6 +128,7 @@ async fn erase_held_data_folder(
         return store_unavailable(refusal);
     }
 
+    let data_folder = lock.root();
     if let Err(error) = super::storage::prepare(data_folder).await {
         return not_started("service storage could not be erased safely", &error);
     }
@@ -150,15 +140,19 @@ async fn erase_held_data_folder(
         )
     };
     // Report any children the sweep could not find or end before erasing the registry.
-    match sweep_left_orphans(data_folder).await {
+    if let Err(error) = data_folder.verify() {
+        return not_started("the data folder changed before stopping children", &error);
+    }
+    match sweep_left_orphans(data_folder.path()).await {
         Ok(sweep) => failures.extend(describe_sweep_failures(sweep)),
         Err(failure) => failures.push(not_ended(&failure)),
     }
     let recorded_stops = PROVIDER_REGISTRATIONS
         .iter()
         .filter_map(|registration| registration.recorded_services.map(|services| services.stop));
-    for failure in stop_every_recorded_service(recorded_stops, data_folder).await {
-        failures.push(not_ended(&failure));
+    match stop_every_recorded_service(recorded_stops, data_folder).await {
+        Ok(stops) => failures.extend(stops.iter().map(|failure| not_ended(failure))),
+        Err(error) => return not_started("the data folder changed before cleanup", &error),
     }
     // No row names a session's folder on another volume once the store is gone.
     match remove_every_volume_folder(spawner, data_folder).await {
@@ -179,18 +173,22 @@ async fn erase_held_data_folder(
         )),
     }
 
-    finish_erase(data_folder, lock, secret_items, spawner, runtimes, failures).await
+    finish_erase(lock, secret_items, spawner, runtimes, failures).await
 }
 
 // The offline erase holds the lock exclusively. It needs one read, never a database writer.
-async fn revoke_offline(data_folder: &Path, secret_items: &Arc<SecretItems>) {
+async fn revoke_offline(
+    data_folder: &RemovalRoot,
+    secret_items: &Arc<SecretItems>,
+) -> std::io::Result<()> {
     use sidekicks_platforms::{WallClock, WallClockTimer};
     use sidekicks_store::credential_store::service::KeychainService;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
     use sidekicks_store::machine::hosted_account::read_hosted_account;
 
-    let database = data_folder.join(DAEMON_DATABASE_FILE_NAME);
+    data_folder.verify()?;
+    let database = data_folder.path().join(DAEMON_DATABASE_FILE_NAME);
     let origin = if tokio::fs::try_exists(&database)
         .await
         .unwrap_or_else(|error| {
@@ -228,16 +226,17 @@ async fn revoke_offline(data_folder: &Path, secret_items: &Arc<SecretItems>) {
                 error = &error as &dyn std::error::Error,
                 "the account revoke clock could not start at erase"
             );
-            return;
+            return Ok(());
         }
     };
+    data_folder.verify()?;
     let keychain = secret_items.keychain(KeychainService::HostedAccount);
     crate::hosted_account::revoke_before_erase(&keychain, &clock, origin, None).await;
+    data_folder.verify()
 }
 
 // Keeps the data lock through the final removal and reports anything the erase left.
 async fn finish_erase(
-    data_folder: &Path,
     lock: DataFolderLock,
     secret_items: &Arc<SecretItems>,
     spawner: &Spawner,
@@ -248,15 +247,13 @@ async fn finish_erase(
         failures.push(format!("could not stop the distribution servers: {error}"));
         return DaemonModeOutcome::failed(failures.join("; "));
     }
-    revoke_offline(data_folder, secret_items).await;
-    match erase_data(
-        secret_items,
-        data_folder,
-        lock,
-        spawner,
-        Some(runtimes),
-        || async { Ok(()) }.boxed(),
-    )
+    if let Err(error) = revoke_offline(lock.root(), secret_items).await {
+        failures.push(format!("the data folder changed before cleanup: {error}"));
+        return DaemonModeOutcome::failed(failures.join("; "));
+    }
+    match erase_data(secret_items, lock, spawner, Some(runtimes), || {
+        async { Ok(()) }.boxed()
+    })
     .await
     {
         DataEraseOutcome::Erased => {}
@@ -271,7 +268,7 @@ async fn finish_erase(
                 .map(|entry| describe_error(entry))
                 .collect();
             failures.push(format!(
-                "the erase deleted the secrets but not all of the data folder: {}",
+                "the erase could not remove all service storage: {}",
                 entries.join(", ")
             ));
         }
@@ -287,7 +284,7 @@ async fn finish_erase(
 // reports each failure with the provider's receipt. An unreadable account does not prevent
 // the rest from signing out. Starts nothing when there is no home to sign out.
 async fn sign_out_account_homes(
-    data_folder: &Path,
+    data_folder: &RemovalRoot,
     account_services: impl Future<Output = Result<HelperModeServices, ModeAccountsError>>,
 ) -> Vec<String> {
     let unreached = |failure: &ModeAccountsError| {
@@ -296,15 +293,25 @@ async fn sign_out_account_homes(
             describe_error(failure)
         )]
     };
-    let homes = match read_homes_to_erase(data_folder).await {
+    let homes = match read_homes_to_erase(data_folder.path()).await {
         Ok(homes) if homes.is_empty() => return Vec::new(),
         Ok(homes) => homes,
         Err(failure) => return unreached(&failure),
     };
+    if let Err(error) = data_folder.verify() {
+        return vec![format!(
+            "the data folder changed before signing out: {error}"
+        )];
+    }
     let services = match account_services.await {
         Ok(services) => services,
         Err(failure) => return unreached(&failure),
     };
+    if let Err(error) = data_folder.verify() {
+        return vec![format!(
+            "the data folder changed before signing out: {error}"
+        )];
+    }
     let legs: HashMap<&str, Arc<dyn HelperModeAccountLegs>> = PROVIDER_REGISTRATIONS
         .iter()
         .map(|registration| {
@@ -560,7 +567,6 @@ mod tests {
         .expect("the system gives random bytes");
 
         let outcome = erase_held_data_folder(
-            &data,
             lock,
             &secret_items,
             &services.spawner.clone(),

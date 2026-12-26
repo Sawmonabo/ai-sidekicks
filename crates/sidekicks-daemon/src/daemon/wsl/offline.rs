@@ -14,6 +14,7 @@ use sidekicks_contracts::place::{DistroName, WslPlace};
 use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, InstalledRuntime, RuntimeStore, StorageRemoval};
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::{DAEMON_DATABASE_FILE_NAME, has_schema};
 use sidekicks_store::database::stored_column::text_column;
@@ -81,7 +82,7 @@ impl RuntimeStore for OfflineRuntimes {
 /// Removes the guest runtimes under the data lock after the host service has stopped.
 pub(crate) fn uninstall() -> ExitCode {
     run_data_folder_mode("uninstall", None, |folders| async move {
-        let _lock = match hold_data_folder(&folders.data_folder).await {
+        let lock = match hold_data_folder(&folders.data_folder).await {
             Ok(lock) => lock,
             Err(outcome) => return outcome,
         };
@@ -89,13 +90,12 @@ pub(crate) fn uninstall() -> ExitCode {
             Ok(spawner) => spawner,
             Err(error) => return not_started("could not start the distribution cleanup", &error),
         };
-        match remove_installations(
-            &spawner,
-            &folders.data_folder,
-            None,
-            StorageRemoval::Uninstall,
-        )
-        .await
+        let installed = match locked_installations(lock.root()).await {
+            Ok(installed) => installed,
+            Err(error) => return not_started("could not read the WSL installations", &error),
+        };
+        match remove_installations(&spawner, lock.root(), &installed, StorageRemoval::Uninstall)
+            .await
         {
             Ok(()) => DaemonModeOutcome::Result(()),
             Err(error) => not_started("could not remove the distribution installations", &error),
@@ -107,16 +107,11 @@ pub(crate) fn uninstall() -> ExitCode {
 /// folder and its runtime records for a retry. Removed distributions no longer have a disk.
 pub(crate) async fn remove_installations(
     spawner: &Spawner,
-    data: &Path,
-    offline: Option<&OfflineRuntimes>,
+    root: &RemovalRoot,
+    installations: &HashMap<WslPlace, InstalledRuntime>,
     action: StorageRemoval<'_>,
 ) -> io::Result<()> {
-    let installations = if let Some(offline) = offline {
-        offline.installed_runtimes()
-    } else {
-        let folder = data.to_owned();
-        tokio::task::spawn_blocking(move || read_installations(&folder)).await??
-    };
+    root.verify()?;
     if installations.is_empty() {
         return Ok(());
     }
@@ -130,7 +125,8 @@ pub(crate) async fn remove_installations(
                 &cleanup,
                 place,
                 &runtime.home,
-                data,
+                root.path(),
+                root.held()?,
                 wsl::is_isolated_host(spawner),
                 action,
             )
@@ -139,6 +135,7 @@ pub(crate) async fn remove_installations(
             failures.push(format!("{}: {error}", place.distro.as_str()));
         }
     }
+    root.verify()?;
     if failures.is_empty() {
         Ok(())
     } else {
@@ -149,7 +146,21 @@ pub(crate) async fn remove_installations(
     }
 }
 
-/// Reads the live computer's installations under the data lock, without opening a writer.
+/// Select the offline installation inventory before any guest operation.
+pub(crate) async fn locked_installations(
+    root: &RemovalRoot,
+) -> io::Result<HashMap<WslPlace, InstalledRuntime>> {
+    let selected = root.clone();
+    tokio::task::spawn_blocking(move || {
+        selected.verify()?;
+        let installed = read_installations(selected.path())?;
+        selected.verify()?;
+        Ok(installed)
+    })
+    .await?
+}
+
+/// Read installations for backup destination validation without opening a writer.
 pub(crate) fn read_installations(data: &Path) -> io::Result<HashMap<WslPlace, InstalledRuntime>> {
     let database = data.join(DAEMON_DATABASE_FILE_NAME);
     if !database.try_exists()? {

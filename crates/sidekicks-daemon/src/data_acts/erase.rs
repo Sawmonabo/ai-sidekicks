@@ -41,6 +41,7 @@ use sidekicks_std::keyed_lock::read_write::KeyWriteHold;
 use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::data_folder::lock::DataFolderLock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
 use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
@@ -72,7 +73,7 @@ pub(crate) struct DataEraseDeps {
     /// The running daemon's distribution channels.
     pub(crate) spawner: Spawner,
     /// The data folder.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// The daemon's secrets, whose items the erase checks and deletes.
     pub(crate) secret_items: Arc<SecretItems>,
     /// The registered drivers, each of whose services ends.
@@ -137,7 +138,7 @@ pub(crate) enum DataEraseOutcome {
     Erased,
     /// The keychain refused an item, so the data folder stays whole and the erase can run again.
     SecretsKept(KeychainRefusal),
-    /// The secrets are gone, but these entries of the data folder are not.
+    /// The erase could not safely finish removing these entries.
     FolderNotDeletedWhole(DataFolderLeft),
 }
 
@@ -218,6 +219,10 @@ impl DataErase {
             return Err(DataEraseRefusal::Running.into());
         }
         self.deps
+            .data_folder
+            .verify()
+            .map_err(DataEraseFailure::Storage)?;
+        self.deps
             .secret_items
             .check_for_erase()
             .await
@@ -248,14 +253,33 @@ impl DataErase {
                 DataEraseFailure::CapturesBusy(io::Error::new(io::ErrorKind::TimedOut, elapsed))
             })?
             .map_err(DataEraseFailure::CapturesBusy)?;
-        CaptureHold::if_idle(data, spawner, drop).map_err(DataEraseFailure::CapturesBusy)?;
+        data.verify().map_err(DataEraseFailure::Storage)?;
+        CaptureHold::if_idle(data.path(), spawner, drop).map_err(DataEraseFailure::CapturesBusy)?;
         let resume = (self.deps.end_sign_ins)()
             .await
             .ok_or(DataEraseFailure::AccountsBusy)?;
-        CaptureHold::if_idle(data, spawner, std::convert::identity).map_err(|error| {
+        if let Err(error) = data.verify() {
+            resume();
+            return Err(DataEraseFailure::Storage(error));
+        }
+        CaptureHold::if_idle(data.path(), spawner, std::convert::identity).map_err(|error| {
             resume();
             DataEraseFailure::CapturesBusy(error)
         })
+    }
+
+    fn refuse(
+        &self,
+        answer: oneshot::Sender<Result<DaemonDataEraseResponse, DataEraseFailure>>,
+        failure: DataEraseFailure,
+    ) {
+        self.is_running.store(false, Ordering::Release);
+        if let Err(Err(failure)) = answer.send(Err(failure)) {
+            tracing::warn!(
+                error = &failure as &dyn Error,
+                "the caller left before the erase was refused"
+            );
+        }
     }
 
     // Check ownership before sign-out. Once the reply names the accounts and folders left,
@@ -265,29 +289,16 @@ impl DataErase {
         answer: oneshot::Sender<Result<DaemonDataEraseResponse, DataEraseFailure>>,
     ) {
         if let Err(error) = storage::prepare(&self.deps.data_folder).await {
-            self.is_running.store(false, Ordering::Release);
-            if let Err(Err(failure)) = answer.send(Err(DataEraseFailure::Storage(error))) {
-                tracing::warn!(
-                    error = &failure as &dyn Error,
-                    "the caller left before the erase was refused"
-                );
-            }
-            return;
+            return self.refuse(answer, DataEraseFailure::Storage(error));
         }
         let captures = match self.close_admission().await {
             Ok(captures) => captures,
-            Err(error) => {
-                self.is_running.store(false, Ordering::Release);
-                if let Err(Err(failure)) = answer.send(Err(error)) {
-                    tracing::warn!(
-                        error = &failure as &dyn Error,
-                        "the caller left before the erase could report outstanding work"
-                    );
-                }
-                return;
-            }
+            Err(error) => return self.refuse(answer, error),
         };
         let mut response = self.sign_out_accounts().await;
+        if let Err(error) = self.deps.data_folder.verify() {
+            return self.refuse(answer, DataEraseFailure::Storage(error));
+        }
         (self.deps.revoke_hosted_account)().await;
         match remove_every_volume_folder(&self.deps.spawner, &self.deps.data_folder).await {
             Ok(left) => {
@@ -315,6 +326,9 @@ impl DataErase {
                 response.is_volume_folder_list_unread = true;
             }
         }
+        if let Err(error) = self.deps.data_folder.verify() {
+            return self.refuse(answer, DataEraseFailure::Storage(error));
+        }
         self.captures.get_or_init(|| captures);
         if answer.send(Ok(response)).is_err() {
             tracing::info!("the erase's caller left before its answer; the erase goes on");
@@ -336,15 +350,42 @@ impl DataErase {
         }
         // A draining service outlives its driver's stop, so its record ends it.
         let recorded_stops = self.deps.providers.recorded_service_stops();
-        for failure in stop_every_recorded_service(recorded_stops, &self.deps.data_folder).await {
-            tracing::warn!(
-                error = &failure as &(dyn Error + 'static),
-                "a provider's recorded service did not end before the erase"
-            );
+        let stopped = async {
+            let original = self.deps.data_folder.held()?;
+            if original.identity()? != lock.root().held()?.identity()? {
+                return Err(io::Error::other(
+                    "the service handed over a different data folder",
+                ));
+            }
+            stop_every_recorded_service(recorded_stops, lock.root()).await
+        }
+        .await;
+        match stopped {
+            Ok(failures) => {
+                for failure in failures {
+                    tracing::warn!(
+                        error = &failure as &(dyn Error + 'static),
+                        "a provider's recorded service did not end before the erase"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::error!(
+                    error = &error as &dyn Error,
+                    "the data folder changed before cleanup"
+                );
+                if let Err(error) = (self.deps.close_data_folder)().await {
+                    tracing::warn!(
+                        error = &error as &dyn Error,
+                        "the service could not close its files"
+                    );
+                }
+                (self.deps.end_process)();
+                return;
+            }
         }
         let erased = erase_data(
             &self.deps.secret_items,
-            &self.deps.data_folder,
             lock,
             &self.deps.spawner,
             None,
@@ -418,15 +459,17 @@ impl DataErase {
 /// one provider after another, and answers every failure met; an empty list when all ended.
 pub(crate) async fn stop_every_recorded_service(
     stops: impl IntoIterator<Item = RecordedServicesStop>,
-    data_folder: &Path,
-) -> Vec<DriverError> {
+    data_folder: &RemovalRoot,
+) -> io::Result<Vec<DriverError>> {
     let mut failures = Vec::new();
     for stop in stops {
-        if let Err(stopped) = stop(data_folder).await {
+        data_folder.verify()?;
+        if let Err(stopped) = stop(data_folder.path()).await {
             failures.extend(stopped.failures);
         }
     }
-    failures
+    data_folder.verify()?;
+    Ok(failures)
 }
 
 /// Removes every session's own folder on another volume that the database in `data_folder` names,
@@ -436,15 +479,23 @@ pub(crate) async fn stop_every_recorded_service(
 /// cannot be read, removing none.
 pub(crate) async fn remove_every_volume_folder(
     spawner: &Spawner,
-    data_folder: &Path,
+    data_folder: &RemovalRoot,
 ) -> Result<Vec<VolumeFolderLeft>, VolumeFoldersReadError> {
-    let data_folder = data_folder.to_path_buf();
-    let folders = tokio::task::spawn_blocking(move || read_volume_folders(&data_folder))
-        .await
-        .map_err(VolumeFoldersReadError::Ended)?
-        .map_err(VolumeFoldersReadError::Read)?;
+    let selected = data_folder.clone();
+    let folders = tokio::task::spawn_blocking(move || {
+        selected.verify()?;
+        let folders = read_volume_folders(selected.path())?;
+        selected.verify()?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(folders)
+    })
+    .await
+    .map_err(VolumeFoldersReadError::Ended)?
+    .map_err(VolumeFoldersReadError::Read)?;
     let mut left = Vec::new();
     for folder in folders {
+        data_folder
+            .verify()
+            .map_err(|error| VolumeFoldersReadError::Read(Box::new(error)))?;
         let removal_failure = match remove_volume_folder_in(spawner, &folder).await {
             Ok(VolumeFolderRemoval::Removed) => continue,
             Ok(VolumeFolderRemoval::VolumeAbsent) => None,
@@ -482,12 +533,27 @@ pub(super) fn read_volume_folders(
 /// Reports any item the erase had to leave behind.
 pub(crate) async fn erase_data(
     secret_items: &SecretItems,
-    data_folder: &Path,
     lock: DataFolderLock,
     spawner: &Spawner,
     offline: Option<&OfflineRuntimes>,
     close_data_folder: impl FnOnce() -> BoxFuture<'static, io::Result<()>>,
 ) -> DataEraseOutcome {
+    let data_folder = lock.root().path().to_owned();
+    let left = |source| DataFolderLeft {
+        entries: vec![DataFolderEntryLeft {
+            path: data_folder.clone(),
+            source,
+        }],
+    };
+    if let Err(error) = lock.root().verify() {
+        if let Err(close) = close_data_folder().await {
+            tracing::warn!(
+                error = &close as &dyn Error,
+                "the service could not close its files"
+            );
+        }
+        return DataEraseOutcome::FolderNotDeletedWhole(left(error));
+    }
     let secrets = secret_items.erase_all().await;
     let closed = close_data_folder().await;
     if let Err(refusal) = secrets {
@@ -502,14 +568,14 @@ pub(crate) async fn erase_data(
     // Keep the installation records and the host mount's target until every guest lets go.
     let prepared = async {
         closed?;
-        let folders = storage::after_stop(data_folder).await?;
+        let selection = storage::after_stop(lock, offline).await?;
         if wsl::is_host(spawner) {
             remove_installations(
                 spawner,
-                data_folder,
-                offline,
+                selection.lock.root(),
+                &selection.installations,
                 StorageRemoval::Erase {
-                    folders: &folders,
+                    folders: &selection.folders,
                     backup_lock: crate::daemon::backup::run::BACKUP_LOCK_FILE_NAME,
                     workspaces:
                         sidekicks_workspace::managed::service::MANAGED_WORKSPACES_FOLDER_NAME,
@@ -517,35 +583,17 @@ pub(crate) async fn erase_data(
             )
             .await?;
         }
-        Ok(folders)
+        Ok::<_, io::Error>(selection)
     }
     .await;
-    let folders = match prepared {
-        Ok(folders) => folders,
-        Err(source) => {
-            return DataEraseOutcome::FolderNotDeletedWhole(DataFolderLeft {
-                entries: vec![DataFolderEntryLeft {
-                    path: data_folder.to_owned(),
-                    source,
-                }],
-            });
-        }
+    let selection = match prepared {
+        Ok(selection) => selection,
+        Err(source) => return DataEraseOutcome::FolderNotDeletedWhole(left(source)),
     };
-    let folder = data_folder.to_path_buf();
-    let deleted = tokio::task::spawn_blocking(move || {
-        // A canceled waiter does not stop blocking work. The worker must own the lock.
-        let _lock = lock;
-        storage::delete(&folder, &folders)
-    })
-    .await
-    .unwrap_or_else(|ended| {
-        Err(DataFolderLeft {
-            entries: vec![DataFolderEntryLeft {
-                path: data_folder.to_path_buf(),
-                source: io::Error::other(ended),
-            }],
-        })
-    });
+    // The worker owns the original lock even when its waiter is canceled.
+    let deleted = tokio::task::spawn_blocking(move || storage::delete(selection))
+        .await
+        .unwrap_or_else(|ended| Err(left(io::Error::other(ended))));
     match deleted {
         Ok(()) => DataEraseOutcome::Erased,
         Err(left) => DataEraseOutcome::FolderNotDeletedWhole(left),
