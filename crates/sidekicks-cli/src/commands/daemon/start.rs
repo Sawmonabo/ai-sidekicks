@@ -240,8 +240,14 @@ fn start_registered_agent(daemon_path: Option<&Path>) -> anyhow::Result<StartRou
             Some(program) => program.clone(),
             None => daemon_program(daemon_path)?,
         };
-        let selected = schedule
-            .start(&installed, ServiceOwner::CommandLine, &program)
+        let mut selected = None;
+        schedule
+            .start(
+                &installed,
+                ServiceOwner::CommandLine,
+                &program,
+                &mut selected,
+            )
             .context("could not start the background service")?;
         return Ok(StartRoute::Agent(selected));
     }

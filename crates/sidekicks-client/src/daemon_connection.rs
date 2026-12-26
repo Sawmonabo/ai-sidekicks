@@ -14,8 +14,9 @@
 
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use sidekicks_contracts::daemon::lifecycle::{
@@ -29,19 +30,26 @@ use sidekicks_contracts::jsonrpc::negotiation::{
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::{KEYED_CALL_RESEND_WINDOW, Method};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::wire::list::BoundedVec;
+use sidekicks_platforms::service::{SelectedService, scheduled_service};
 use sidekicks_platforms::{
-    DaemonInstance, DaemonRunFolder, RunFolderRefused, check_private_run_folder, daemon_run_folder,
+    DaemonInstance, DaemonRunFolder, RunFolderRefused, ServiceOwner, check_private_run_folder,
+    daemon_run_folder,
 };
 use sidekicks_std::file::bounded_read::FileSnapshot;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
+use tokio_util::sync::CancellationToken;
 
-use crate::error::{ClientError, LinkFault};
+use crate::daemon_ending::verify_scheduled_service_on;
+use crate::error::{ClientError, LinkFault, RemoteError};
+use crate::transport::json_rpc::calls::ClientShared;
 use crate::transport::json_rpc::{HandshakeAnswer, JsonRpcClient};
 use crate::transport::link::Link;
 use crate::transport::local_socket::{LocalSocketStream, connect_local_socket};
@@ -83,6 +91,20 @@ pub struct DaemonEndpoint {
     isolated: Option<DaemonInstance>,
     /// Whether the handshake presents the token file's token.
     presents_token: bool,
+    scheduled_start: Option<ScheduledStart>,
+}
+
+/// One app instance's launch, shared with its initial handshake and every reconnect.
+#[derive(Clone, Debug, Default)]
+pub struct ScheduledStart {
+    selected: Arc<Mutex<Option<SelectedService>>>,
+    link: Arc<std::sync::Mutex<AppLink>>,
+}
+
+#[derive(Debug, Default)]
+struct AppLink {
+    cancel: CancellationToken,
+    active: Weak<ClientShared>,
 }
 
 /// How a client reaches the daemon: a stream to it, checked as the daemon's own before any byte is
@@ -100,6 +122,11 @@ pub trait DaemonConnector: Send + Sync + 'static {
     fn read_token(
         &self,
     ) -> impl Future<Output = Result<Option<NegotiationText>, ClientError>> + Send;
+
+    /// The app launch to verify before releasing held calls, absent for independent clients.
+    fn scheduled_start(&self) -> Option<&ScheduledStart> {
+        None
+    }
 }
 
 /// How the connection to the daemon stands, as the supervisor reports it.
@@ -130,6 +157,13 @@ pub struct ConnectionStatus {
     pub state: ConnectionState,
     /// Replaced only when a new socket opens, never when a quiet socket answers a ping.
     pub initialize_response: Arc<ConnectionInitializeResponse>,
+    /// The process verified during this handshake, absent on ordinary attachments.
+    pub verified_process: Option<ProcessIdentity>,
+}
+
+enum OpenedLink {
+    Open(ConnectionStatus, Link),
+    Repairing(RemoteError, Link),
 }
 
 /// An open daemon connection: the client past its handshake, the daemon's answer to the
@@ -164,6 +198,7 @@ impl DaemonEndpoint {
             run_folder,
             isolated: None,
             presents_token: true,
+            scheduled_start: None,
         }
     }
 
@@ -171,10 +206,18 @@ impl DaemonEndpoint {
     /// Fails when the instance's run folder is unavailable or unsafe.
     pub fn for_instance(instance: &DaemonInstance) -> io::Result<Self> {
         Ok(Self {
-            run_folder: instance.run_folder()?,
             isolated: instance.isolated_home().map(|_| instance.clone()),
-            presents_token: true,
+            ..Self::new(instance.run_folder()?)
         })
+    }
+
+    /// Shares the app's scheduled launch across the account connection's dial attempts.
+    #[must_use]
+    pub fn with_scheduled_start(mut self, start: &ScheduledStart) -> Self {
+        if self.isolated.is_none() {
+            self.scheduled_start = Some(start.clone());
+        }
+        self
     }
 
     /// Only an account daemon may admit a signed app without a token.
@@ -222,6 +265,63 @@ impl DaemonEndpoint {
     }
 }
 
+impl ScheduledStart {
+    /// Ends this app link and its outstanding waits. Only the next link may
+    /// verify a still pending launch.
+    pub fn close_link(&mut self) {
+        lock(&self.link).cancel.cancel();
+        self.link = Arc::default();
+    }
+
+    /// The lifetime shared by one link's handshake, repair wait and reconnects.
+    pub fn cancellation(&self) -> CancellationToken {
+        lock(&self.link).cancel.clone()
+    }
+
+    /// Starts the app's account service unless its link already reopened. Returns false
+    /// for a detached launch and fails if the scheduler refuses the registration or start.
+    pub async fn start_if_disconnected(&self, program: PathBuf) -> io::Result<bool> {
+        let Some(schedule) = scheduled_service() else {
+            return Ok(false);
+        };
+        let mut selected = Arc::clone(&self.selected).lock_owned().await;
+        // A reconnect can finish while main's replacement request is on its way.
+        let (active, cancel) = {
+            let link = lock(&self.link);
+            if link.cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            (link.active.upgrade(), link.cancel.clone())
+        };
+        if active
+            .as_ref()
+            .is_some_and(|client| client.open_link().is_some())
+        {
+            return Ok(true);
+        }
+        let reconnecting = active.is_some_and(|client| client.is_waiting());
+        run_blocking(move || {
+            let current = schedule.service.read()?;
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // Only a fresh start after the previous client ended can select again.
+            // A refusal before dispatch leaves even the previous selection intact.
+            let previous = selected.take_if(|_| !reconnecting);
+            if let Err(error) = schedule.start(&current, ServiceOwner::App, &program, &mut selected)
+            {
+                if selected.is_none() {
+                    *selected = previous;
+                }
+                return Err(error);
+            }
+            Ok(selected.is_some())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
 impl DaemonConnection {
     /// Connects to the daemon through `connector` and completes `connection.initialize`. Fails
     /// as the connector does, with `ClientError::Unavailable` when the handshake passes
@@ -229,13 +329,8 @@ impl DaemonConnection {
     /// the token and the connector still reads the one presented.
     pub async fn connect<C: DaemonConnector>(connector: C) -> Result<Self, ClientError> {
         let client = JsonRpcClient::new();
-        let (initialize_response, link) = open_link(&client, &connector).await?;
-        Ok(Self::supervised(
-            client,
-            connector,
-            initialize_response,
-            link,
-        ))
+        let (status, link) = open_link(&client, &connector).await?;
+        Ok(Self::supervised(client, connector, status, link))
     }
 
     /// `connect`, except that a daemon repairing its database file answers the link it refused
@@ -246,15 +341,10 @@ impl DaemonConnection {
     ) -> Result<OpenedConnection, ClientError> {
         let client = JsonRpcClient::new();
         match open_link_answering_repair(&client, &connector).await? {
-            (HandshakeAnswer::Initialized(initialize_response), link) => {
-                Ok(OpenedConnection::Open(Self::supervised(
-                    client,
-                    connector,
-                    initialize_response,
-                    link,
-                )))
-            }
-            (HandshakeAnswer::Repairing(refusal), link) => {
+            OpenedLink::Open(status, link) => Ok(OpenedConnection::Open(Self::supervised(
+                client, connector, status, link,
+            ))),
+            OpenedLink::Repairing(refusal, link) => {
                 // A fresh client holds no call, so installing the link sends nothing on it.
                 client.install(&link)?;
                 Ok(OpenedConnection::Repairing(RepairingConnection {
@@ -270,13 +360,10 @@ impl DaemonConnection {
     fn supervised<C: DaemonConnector>(
         client: JsonRpcClient,
         connector: C,
-        initialize_response: ConnectionInitializeResponse,
+        status: ConnectionStatus,
         link: Link,
     ) -> Self {
-        let state = Arc::new(watch::Sender::new(ConnectionStatus {
-            state: ConnectionState::Open,
-            initialize_response: Arc::new(initialize_response),
-        }));
+        let state = Arc::new(watch::Sender::new(status));
         let retry = Arc::new(Notify::new());
         let supervisor = tokio::spawn(supervise(
             client.clone(),
@@ -392,6 +479,10 @@ impl RepairingConnection {
 impl DaemonConnector for DaemonEndpoint {
     type Stream = LocalSocketStream;
 
+    fn scheduled_start(&self) -> Option<&ScheduledStart> {
+        self.scheduled_start.as_ref()
+    }
+
     async fn open_stream(&self) -> Result<LocalSocketStream, ClientError> {
         if self.isolated.is_some() {
             self.read_run_folder(|endpoint| {
@@ -493,7 +584,7 @@ async fn supervise<C: DaemonConnector>(
                 was_silent: matches!(fault, LinkFault::Silent),
             };
         });
-        let (initialize_response, reopened) = loop {
+        let (status, reopened) = loop {
             match reopen_on_schedule(&client, &connector, &fault).await {
                 Ok(opened) => break opened,
                 Err(LinkFault::DeviceChanged) => {
@@ -509,10 +600,7 @@ async fn supervise<C: DaemonConnector>(
             }
         };
         link = reopened;
-        state.send_replace(ConnectionStatus {
-            state: ConnectionState::Open,
-            initialize_response: Arc::new(initialize_response),
-        });
+        state.send_replace(status);
     }
 }
 
@@ -523,7 +611,7 @@ async fn reopen_on_schedule<C: DaemonConnector>(
     client: &JsonRpcClient,
     connector: &C,
     fault: &LinkFault,
-) -> Result<(ConnectionInitializeResponse, Link), LinkFault> {
+) -> Result<(ConnectionStatus, Link), LinkFault> {
     let gives_up_at = Instant::now() + LINK_REOPEN_WINDOW;
     let mut waits = LINK_REOPEN_BACKOFF_MS.iter().copied();
     let last_wait = LINK_REOPEN_BACKOFF_MS[LINK_REOPEN_BACKOFF_MS.len() - 1];
@@ -606,12 +694,10 @@ async fn watch_link(
 async fn open_link<C: DaemonConnector>(
     client: &JsonRpcClient,
     connector: &C,
-) -> Result<(ConnectionInitializeResponse, Link), ClientError> {
+) -> Result<(ConnectionStatus, Link), ClientError> {
     match open_link_answering_repair(client, connector).await? {
-        (HandshakeAnswer::Initialized(initialize_response), link) => {
-            Ok((initialize_response, link))
-        }
-        (HandshakeAnswer::Repairing(refusal), link) => {
+        OpenedLink::Open(status, link) => Ok((status, link)),
+        OpenedLink::Repairing(refusal, link) => {
             link.close(LinkFault::Closed);
             Err(ClientError::Remote(refusal))
         }
@@ -626,7 +712,7 @@ async fn open_link<C: DaemonConnector>(
 async fn open_link_answering_repair<C: DaemonConnector>(
     client: &JsonRpcClient,
     connector: &C,
-) -> Result<(HandshakeAnswer, Link), ClientError> {
+) -> Result<OpenedLink, ClientError> {
     let (presented_token, outcome) = open_link_with_token(client, connector, None).await;
     match outcome {
         Err(ClientError::Remote(refusal)) if refusal.is_refusal(RefusalCode::AuthTokenInvalid) => {
@@ -665,10 +751,7 @@ async fn open_link_with_token<C: DaemonConnector>(
     client: &JsonRpcClient,
     connector: &C,
     token: Option<NegotiationText>,
-) -> (
-    Option<NegotiationText>,
-    Result<(HandshakeAnswer, Link), ClientError>,
-) {
+) -> (Option<NegotiationText>, Result<OpenedLink, ClientError>) {
     let stream = match connector.open_stream().await {
         Ok(stream) => stream,
         Err(error) => return (None, Err(error)),
@@ -681,7 +764,53 @@ async fn open_link_with_token<C: DaemonConnector>(
         },
     };
     let request = initialize_request(token.as_ref());
-    let handshake = client.open_link(stream, &request);
+    let handshake = async {
+        let (answer, opening) = client.initialize_link(stream, &request).await?;
+        // Serialize launch with installation, including replay. Refusals, cancellation
+        // and lost links leave the selection for the next attempt.
+        let mut verified_process = None;
+        let launch = if let HandshakeAnswer::Initialized(response) = &answer
+            && let Some(start) = connector.scheduled_start()
+        {
+            let pending = start.selected.lock().await;
+            if start.cancellation().is_cancelled() {
+                return Err(ClientError::Canceled);
+            }
+            if let Some(selected) = pending.as_ref() {
+                let link = opening.for_verification(response)?;
+                verified_process = Some(
+                    verify_scheduled_service_on(client, selected.clone(), link)
+                        .await
+                        .map_err(ClientError::ScheduledService)?,
+                );
+            }
+            // Close may have overtaken the status read. Hold the lifetime lock only
+            // over the synchronous install and consumption of this link's proof.
+            let current = lock(&start.link);
+            if current.cancel.is_cancelled() {
+                return Err(ClientError::Canceled);
+            }
+            Some((pending, current))
+        } else {
+            None
+        };
+        let (answer, link) = opening.accept(answer)?;
+        match answer {
+            HandshakeAnswer::Initialized(response) => {
+                if let Some((mut pending, mut current)) = launch {
+                    current.active = client.downgrade();
+                    *pending = None;
+                }
+                let status = ConnectionStatus {
+                    state: ConnectionState::Open,
+                    initialize_response: Arc::new(response),
+                    verified_process,
+                };
+                Ok(OpenedLink::Open(status, link))
+            }
+            HandshakeAnswer::Repairing(refusal) => Ok(OpenedLink::Repairing(refusal, link)),
+        }
+    };
     let outcome = match timeout(HANDSHAKE_DEADLINE, handshake).await {
         Ok(outcome) => outcome,
         // The handshake's link ends as its future is dropped.

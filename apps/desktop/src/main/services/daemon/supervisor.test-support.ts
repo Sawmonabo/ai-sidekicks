@@ -182,7 +182,9 @@ export class ScriptedService {
 
   /** A new socket answers its own handshake on the same client. */
   public reopenLink(isCompatible = true): void {
-    this.#listener?.linkStateChanged({ reopened: initializeResponseOf(isCompatible) });
+    this.#listener?.linkStateChanged({
+      reopened: { initializeResponse: initializeResponseOf(isCompatible), verifiedProcess: null },
+    });
   }
 
   /** The client helper exits. */
@@ -260,6 +262,7 @@ export class ScriptedService {
         this.#current = current;
         return Promise.resolve({
           initializeResponse: initializeResponseOf(answer.isCompatible ?? true, answer.deviceId),
+          verifiedProcess: null,
         });
       }
     }

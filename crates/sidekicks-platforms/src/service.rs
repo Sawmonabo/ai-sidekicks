@@ -214,31 +214,26 @@ impl ServiceSchedule {
         Ok(Some(startup))
     }
 
-    /// Starts the selected registration, installing a missing login task or refreshing the
-    /// app's own login program. Returns none for a detached launch. Fails on a disabled,
-    /// conflicting or unreadable registration, or if the scheduler refuses the operation.
+    /// Records the selection in `pending` before installation or launch, leaving it empty
+    /// for a detached start. Refuses a changed selection, a disabled or conflicting
+    /// registration or a scheduler failure, which may follow a partial start.
     pub fn start(
         self,
         startup: &ScheduledStartup,
         owner: ServiceOwner,
         program: &Path,
-    ) -> io::Result<Option<SelectedService>> {
+        pending: &mut Option<SelectedService>,
+    ) -> io::Result<()> {
         if self.detached(startup) {
-            return Ok(None);
+            if pending.is_some() {
+                return Err(io::Error::other(REGISTRATION_CHANGED));
+            }
+            return Ok(());
         }
         let installing = startup.owner == ServiceOwner::None
             || (owner == ServiceOwner::App && startup.owner == owner && startup.is_login_enabled);
         let selected = if installing {
-            let selected = SelectedService::for_install(owner, program)?;
-            if startup.program.as_ref() != Some(&selected.program) {
-                if startup.while_signed_out != WhileSignedOut::Off {
-                    return Err(io::Error::other(
-                        "The signed-out task uses a different program. Reinstall the service.",
-                    ));
-                }
-                self.service.install(&selected, false)?;
-            }
-            selected
+            SelectedService::for_install(owner, program)?
         } else {
             startup.require_startable()?;
             SelectedService {
@@ -247,8 +242,21 @@ impl ServiceSchedule {
                 requested: None,
             }
         };
-        self.service.start(&selected, false)?;
-        Ok(Some(selected))
+        let needs_install = installing && startup.program.as_ref() != Some(&selected.program);
+        if needs_install && startup.while_signed_out != WhileSignedOut::Off {
+            return Err(io::Error::other(
+                "The signed-out task uses a different program. Reinstall the service.",
+            ));
+        }
+        if let Some(previous) = pending {
+            previous.check_program(selected.owner, Some(&selected.program))?;
+        }
+        // A task can run even if registering or starting its companion then fails.
+        let selected = pending.get_or_insert(selected);
+        if needs_install {
+            self.service.install(selected, false)?;
+        }
+        self.service.start(selected, false)
     }
 
     fn detached(self, startup: &ScheduledStartup) -> bool {

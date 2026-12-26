@@ -82,6 +82,7 @@ pub fn wire_error(error: &ClientError) -> JsonRpcError {
         ClientError::Canceled => JsonRpcError::request_canceled(),
         ClientError::Reply { .. }
         | ClientError::Request { .. }
+        | ClientError::ScheduledService(_)
         | ClientError::RunFolder(_)
         | ClientError::Token { .. } => JsonRpcError::internal(error_text(error)),
     }

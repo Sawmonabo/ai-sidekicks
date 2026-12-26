@@ -91,6 +91,8 @@ pub struct ConnectOutcome {
     /// The daemon's `ConnectionInitializeResponse`, when the handshake completed; a connection
     /// whose answer is not `compatible` serves reads alone.
     pub initialize_response: Option<Value>,
+    /// The answering process when this handshake verified a scheduled launch.
+    pub verified_process: Option<Value>,
     /// The error, when it failed.
     pub error: Option<Value>,
     /// Only the local client's socket lookup can establish that no listener exists.
@@ -589,6 +591,9 @@ fn connected(
     let initial = states.borrow_and_update().clone();
     let initialize_response = serde_json::to_value(initial.initialize_response.as_ref())
         .expect("a handshake's answer writes as JSON");
+    let verified_process = initial
+        .verified_process
+        .map(|identity| serde_json::json!(identity));
     if initial.state != ConnectionState::Open {
         states.mark_changed();
     }
@@ -603,7 +608,10 @@ fn connected(
                     if !Arc::ptr_eq(&last, &status.initialize_response) =>
                 {
                     last = status.initialize_response;
-                    serde_json::json!({ "reopened": last.as_ref() })
+                    serde_json::json!({ "reopened": {
+                        "initializeResponse": last.as_ref(),
+                        "verifiedProcess": status.verified_process,
+                    } })
                 }
                 ConnectionState::Open => Value::from("open"),
                 ConnectionState::Quiet => Value::from("quiet"),
@@ -627,6 +635,7 @@ fn connected(
             next_stream_id: AtomicU32::new(0),
         }),
         initialize_response: Some(initialize_response),
+        verified_process,
         error: None,
         is_not_listening: false,
         cannot_start: None,
@@ -638,6 +647,7 @@ fn connect_refused(error: Value) -> ConnectOutcome {
     ConnectOutcome {
         client: None,
         initialize_response: None,
+        verified_process: None,
         error: Some(error),
         is_not_listening: false,
         cannot_start: None,

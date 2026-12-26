@@ -13,7 +13,6 @@ import type { ServiceStatusFile } from "@ai-sidekicks/contracts/daemon/service-s
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import { describeFailure } from "#shared/failure-message.js";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
-import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import type { FilePathRefOwner } from "#main/bridge/file-path/refs.js";
@@ -32,6 +31,7 @@ import type {
   PageHostAsk,
   PageHostAnswer,
   ClientHelperFacts,
+  ClientHelperHandshake,
   ClientHelperLinkState,
   ClientHelperServiceAsk,
   ClientHelperToMainMessage,
@@ -151,8 +151,11 @@ export interface ClientHelperListener {
  * when the failure says, why the service cannot start.
  */
 export type ClientHelperConnectOutcome =
-  | { readonly initializeResponse: ConnectionInitializeResponse }
-  | Omit<Extract<ClientHelperToMainMessage, { readonly kind: "link.connectFailed" }>, "kind">;
+  | ClientHelperHandshake
+  | Omit<
+      Extract<ClientHelperToMainMessage, { readonly kind: "link.connectFailed" }>,
+      "kind" | "generation"
+    >;
 
 /** What the helper's side in main is built over. */
 export interface ClientHelperProcessOptions {
@@ -191,6 +194,7 @@ export class ClientHelperProcess implements MainDaemonClient {
   #helper: ClientHelperUtilityProcess | undefined;
   #listener: ClientHelperListener | undefined;
   #pendingConnect: PromiseWithResolvers<ClientHelperConnectOutcome> | undefined;
+  #linkGeneration = 0;
   readonly #calls = new Map<number, PendingCall>();
   readonly #streams = new Map<number, OpenStream>();
   readonly #scheduledStarts = new Map<number, PromiseWithResolvers<boolean>>();
@@ -353,9 +357,11 @@ export class ClientHelperProcess implements MainDaemonClient {
     if (helper === undefined) {
       return Promise.reject(new Error(HELPER_ENDED_MESSAGE));
     }
-    this.#pendingConnect ??= Promise.withResolvers<ClientHelperConnectOutcome>();
+    if (this.#pendingConnect !== undefined) return this.#pendingConnect.promise;
+    this.#pendingConnect = Promise.withResolvers<ClientHelperConnectOutcome>();
     helper.postMessage({
       kind: "link.connect",
+      generation: ++this.#linkGeneration,
       presentsToken: this.#options.presentsToken,
       waitsForStart,
     });
@@ -367,6 +373,7 @@ export class ClientHelperProcess implements MainDaemonClient {
    * unsettled, and the helper keeps running.
    */
   public closeLink(): void {
+    this.#linkGeneration += 1;
     this.#pendingConnect = undefined;
     this.#helper?.postMessage({ kind: "link.close" });
   }
@@ -513,6 +520,8 @@ export class ClientHelperProcess implements MainDaemonClient {
   }
 
   #receive(helper: ClientHelperUtilityProcess, message: ClientHelperToMainMessage): void {
+    // A message already in the port can outlive the attempt main closed.
+    if ("generation" in message && message.generation !== this.#linkGeneration) return;
     switch (message.kind) {
       case "page.requested":
         void this.#answerPage(helper, message);
@@ -538,7 +547,7 @@ export class ClientHelperProcess implements MainDaemonClient {
         return;
       }
       case "link.connected":
-        this.#settleConnect({ initializeResponse: message.initializeResponse });
+        this.#settleConnect(message.handshake);
         return;
       case "link.connectFailed":
         this.#settleConnect(message);

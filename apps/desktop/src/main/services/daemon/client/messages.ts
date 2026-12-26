@@ -19,6 +19,12 @@ import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import type { ClientHelperAnswer, ClientHelperRequest } from "#shared/daemon/port-message.js";
 
+/** The handshake and any scheduled process verified on that same socket. */
+export interface ClientHelperHandshake {
+  readonly initializeResponse: ConnectionInitializeResponse;
+  readonly verifiedProcess: ProcessIdentity | null;
+}
+
 /**
  * A new socket carries its handshake. An existing socket that answered a ping simply says
  * `open`. A changed device requires a new client before any more work can leave.
@@ -30,7 +36,7 @@ export type ClientHelperLinkState =
   | "silent"
   | "down"
   | "deviceChanged"
-  | { readonly reopened: ConnectionInitializeResponse };
+  | { readonly reopened: ClientHelperHandshake };
 
 /** The daemon client's fixed bounds, reported once at start. */
 export interface ClientHelperFacts {
@@ -123,6 +129,7 @@ export type MainToClientHelperMessage =
   | {
       /** Connect, or connect again once the last connect failed or the link was closed. */
       readonly kind: "link.connect";
+      readonly generation: number;
       /** Whether the handshake presents the token file's token. */
       readonly presentsToken: boolean;
       /** Whether to wait for a daemon that is starting rather than try once. */
@@ -161,18 +168,31 @@ export type ClientHelperToMainMessage =
   | { readonly kind: "helper.loadFailed"; readonly detail: string }
   | ClientHelperAnswer
   | ClientHelperServiceAnswer
-  | { readonly kind: "link.connected"; readonly initializeResponse: ConnectionInitializeResponse }
+  | {
+      readonly kind: "link.connected";
+      readonly generation: number;
+      readonly handshake: ClientHelperHandshake;
+    }
   | {
       readonly kind: "link.connectFailed";
+      readonly generation: number;
       /** Set only by the local client. A remote refusal cannot authorize a launch. */
       readonly isNotListening: boolean;
       readonly error: JsonRpcError;
       /** Why the service cannot start, when the connect's failure says. */
       readonly cannotStart?: DaemonCannotStart;
     }
-  | { readonly kind: "link.state"; readonly state: ClientHelperLinkState }
+  | {
+      readonly kind: "link.state";
+      readonly generation: number;
+      readonly state: ClientHelperLinkState;
+    }
   /** A starting daemon answered that it is repairing its database file. */
-  | { readonly kind: "link.repairing"; readonly details: DaemonRepairingDetails }
+  | {
+      readonly kind: "link.repairing";
+      readonly generation: number;
+      readonly details: DaemonRepairingDetails;
+    }
   | {
       readonly kind: "filePaths.swap";
       readonly askId: number;

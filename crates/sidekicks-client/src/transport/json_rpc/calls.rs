@@ -133,6 +133,15 @@ fn deliver<T>(sender: oneshot::Sender<Result<T, ClientError>>, answer: Result<T,
 }
 
 impl ClientState {
+    fn check_device(&self, device_id: Option<&DeviceId>) -> Result<(), ClientError> {
+        if let Some(known) = &self.device_id
+            && Some(known) != device_id
+        {
+            return Err(ClientError::not_connected(LinkFault::DeviceChanged));
+        }
+        Ok(())
+    }
+
     /// Sends the call `key` on `link`, encoding it again under a new id when it is a resend.
     fn send(&mut self, ids: &AtomicU64, key: CallKey, link: &Arc<LinkShared>) {
         let call = self
@@ -363,10 +372,17 @@ impl ClientShared {
         let call = {
             let mut guard = self.lock();
             let state = &mut *guard;
-            let Some(key) = number.and_then(|number| state.answers.remove(&number)) else {
-                tracing::debug!("An answer under an id no call is waiting on was dropped");
+            let phase = Phase::InFlight {
+                generation: link.generation(),
+            };
+            let Some((number, key)) = number
+                .and_then(|number| state.answers.get(&number).map(|&key| (number, key)))
+                .filter(|(_, key)| state.calls.get(key).is_some_and(|call| call.phase == phase))
+            else {
+                tracing::debug!("An answer to no call on this link was dropped");
                 return;
             };
+            state.answers.remove(&number);
             let call = state
                 .calls
                 .remove(&key)
@@ -447,21 +463,28 @@ impl ClientShared {
     /// link, every other call on it settles `ClientError::link_down(fault)`, and the client waits
     /// for a link again. A link already ended is left as it is.
     pub(crate) fn end_link(&self, link: &Arc<LinkShared>, fault: LinkFault) {
-        let Some(fault) = link.end(fault) else {
+        // An install or abandon must see the old generation's held calls as soon
+        // as it can observe the closed socket.
+        let mut state = self.lock();
+        let Some(notify) = link.end(fault.clone()) else {
             return;
         };
         let generation = link.generation();
-        let failed = {
-            let mut state = self.lock();
-            if matches!(&state.link, LinkStatus::Open(open) if open.generation() == generation) {
-                state.link = LinkStatus::Waiting;
-                state.slots_in_use = 0;
-            }
-            state.take_link_calls(generation)
-        };
+        if matches!(&state.link, LinkStatus::Open(open) if open.generation() == generation) {
+            state.link = LinkStatus::Waiting;
+            state.slots_in_use = 0;
+        }
+        let failed = state.take_link_calls(generation);
+        drop(state);
+        notify();
         for call in failed {
             call.answer.fail(ClientError::link_down(fault.clone()));
         }
+    }
+
+    /// Rejects a different device before any verification call reaches the candidate link.
+    pub(crate) fn check_device(&self, device_id: &DeviceId) -> Result<(), ClientError> {
+        self.lock().check_device(Some(device_id))
     }
 
     /// Makes `link` the client's, closing any link open before it, then sends the held calls, a
@@ -479,11 +502,8 @@ impl ClientShared {
         if let Some(fault) = link.fault() {
             return Err(ClientError::not_connected(fault));
         }
-        if let Some(known) = &state.device_id {
-            if Some(known) != device_id {
-                return Err(ClientError::not_connected(LinkFault::DeviceChanged));
-            }
-        } else {
+        state.check_device(device_id)?;
+        if state.device_id.is_none() {
             state.device_id = device_id.cloned();
         }
         state.link = LinkStatus::Open(Arc::clone(link));
@@ -524,6 +544,11 @@ impl ClientShared {
         }
     }
 
+    /// Whether this client still holds calls for the next socket after a disconnection.
+    pub(crate) fn is_waiting(&self) -> bool {
+        matches!(self.lock().link, LinkStatus::Waiting)
+    }
+
     /// The open link, if there is one.
     pub(crate) fn open_link(&self) -> Option<Arc<LinkShared>> {
         match &self.lock().link {
@@ -540,8 +565,10 @@ impl ClientShared {
 impl Drop for ClientShared {
     fn drop(&mut self) {
         let state = get_mut(&mut self.state);
-        if let LinkStatus::Open(link) = &state.link {
-            link.end(LinkFault::Closed);
+        if let LinkStatus::Open(link) = &state.link
+            && let Some(notify) = link.end(LinkFault::Closed)
+        {
+            notify();
         }
     }
 }

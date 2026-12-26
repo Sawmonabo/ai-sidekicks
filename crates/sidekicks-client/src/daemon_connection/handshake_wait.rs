@@ -87,6 +87,7 @@ pub fn is_not_ready_yet(failure: &ClientError) -> bool {
         ClientError::Reply { .. }
         | ClientError::Request { .. }
         | ClientError::Canceled
+        | ClientError::ScheduledService(_)
         | ClientError::RunFolder(_) => false,
     }
 }

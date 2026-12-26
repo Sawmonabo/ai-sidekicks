@@ -283,26 +283,27 @@ impl LinkShared {
         self.lock().released.remove(&subscription_id);
     }
 
-    /// Ends the link for `fault`, ending every subscription it carries with it; answers the fault
-    /// when this call ended it, `None` when it had ended already.
-    pub(crate) fn end(&self, fault: LinkFault) -> Option<LinkFault> {
-        let (fault, subscriptions) = {
+    /// Marks the socket closed and returns the notifications to deliver after moving its
+    /// calls out of flight and releasing the client lock. Only the first close has work.
+    pub(crate) fn end(&self, fault: LinkFault) -> Option<impl FnOnce() + '_> {
+        let subscriptions = {
             let mut state = self.lock();
             if state.fault.is_some() {
                 return None;
             }
-            let fault = state.fault.insert(fault).clone();
+            state.fault = Some(fault.clone());
             state.control_lane.clear();
             state.owed.clear();
             state.lanes.clear();
             state.released.clear();
-            (fault, std::mem::take(&mut state.subscriptions))
+            std::mem::take(&mut state.subscriptions)
         };
-        self.ended.cancel();
-        for subscription in subscriptions.into_values() {
-            subscription.finish(Some(ClientError::link_down(fault.clone())));
-        }
-        Some(fault)
+        Some(move || {
+            self.ended.cancel();
+            for subscription in subscriptions.into_values() {
+                subscription.finish(Some(ClientError::link_down(fault.clone())));
+            }
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, LinkState> {
@@ -322,7 +323,9 @@ fn end_link(client: &Weak<ClientShared>, link: &Arc<LinkShared>, fault: LinkFaul
     match client.upgrade() {
         Some(client) => client.end_link(link, fault),
         None => {
-            link.end(fault);
+            if let Some(notify) = link.end(fault) {
+                notify();
+            }
         }
     }
 }
@@ -511,12 +514,21 @@ fn route_control(
         JsonRpcMessage::Request {
             id, method, params, ..
         } => {
-            if let Some(client) = client.upgrade() {
+            // The previous link's handlers outlive a disconnect. A socket still
+            // proving its identity cannot invoke them.
+            if let Some(client) = client.upgrade()
+                && client
+                    .open_link()
+                    .is_some_and(|open| Arc::ptr_eq(&open, link))
+                && link.fault().is_none()
+            {
                 let request = DaemonRequest {
                     params,
                     attachments,
                 };
                 client.daemon_requests.answer(link, id, &method, request);
+            } else {
+                end_link(client, link, LinkFault::Closed);
             }
             return;
         }

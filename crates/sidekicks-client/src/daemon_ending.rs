@@ -34,6 +34,7 @@ use crate::daemon_connection::{
 use crate::error::ClientError;
 use crate::service_status::remove_stale_stopping;
 use crate::transport::json_rpc::{JsonRpcClient, typed_request};
+use crate::transport::link::LinkShared;
 use crate::{DAEMON_FLUSH_WAIT, DAEMON_KILL_GRACE};
 
 /// Ends a pinned process: asks it to stop, then kills it once the grace passes without its exit.
@@ -191,7 +192,7 @@ async fn end_reached_daemon<C: DaemonConnector + Clone>(
         Err(error) => return Err(error.into()),
     };
     let client = connection.client().clone();
-    let identity = read_process_identity(&client).await?;
+    let identity = read_process_identity(&client, None).await?;
     // Pinned before the flush, so a daemon that ends meanwhile is still followed and a process
     // given its id afterwards is never signaled.
     let process = pin_identified_process(&identity).map_err(DaemonEndingError::Pin)?;
@@ -266,18 +267,41 @@ pub async fn verify_scheduled_service(
     client: &JsonRpcClient,
     selected: SelectedService,
 ) -> io::Result<()> {
-    let schedule = scheduled_service().ok_or(io::ErrorKind::Unsupported)?;
     let responder = timeout(
         crate::daemon_connection::HANDSHAKE_DEADLINE,
-        read_process_identity(client),
+        read_process_identity(client, None),
     )
     .await
     .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
     .map_err(io::Error::other)?;
+    verify_scheduled_responder(selected, responder)
+        .await
+        .map(drop)
+}
+
+/// Checks the selected registration and answering process. During a reconnect the status
+/// request must use the candidate link alone, before any queued calls can reach it.
+pub(crate) async fn verify_scheduled_service_on(
+    client: &JsonRpcClient,
+    selected: SelectedService,
+    link: &Arc<LinkShared>,
+) -> io::Result<ProcessIdentity> {
+    let responder = read_process_identity(client, Some(link))
+        .await
+        .map_err(io::Error::other)?;
+    verify_scheduled_responder(selected, responder).await
+}
+
+async fn verify_scheduled_responder(
+    selected: SelectedService,
+    responder: ProcessIdentity,
+) -> io::Result<ProcessIdentity> {
+    let schedule = scheduled_service().ok_or(io::ErrorKind::Unsupported)?;
     tokio::task::spawn_blocking(move || {
         let startup = schedule.service.read()?;
         selected.check(&startup)?;
-        startup.process.verify(&responder)
+        startup.process.verify(&responder)?;
+        Ok(responder)
     })
     .await
     .map_err(io::Error::other)?
@@ -287,6 +311,7 @@ pub async fn verify_scheduled_service(
 /// protocol this client cannot speak, whose other members may not read here, still names it.
 async fn read_process_identity(
     client: &JsonRpcClient,
+    link: Option<&Arc<LinkShared>>,
 ) -> Result<ProcessIdentity, DaemonEndingError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -295,7 +320,10 @@ async fn read_process_identity(
     }
 
     let request = typed_request::<DaemonStatusRead>(&EmptyPayload {})?;
-    let reply = client.call_raw(request, &CancellationToken::new()).await?;
+    let reply = match link {
+        Some(link) => client.call_raw_on(request, link).await?,
+        None => client.call_raw(request, &CancellationToken::new()).await?,
+    };
     let status = serde_json::from_str::<StatusProcess>(reply.json.get())
         .map_err(DaemonEndingError::Identity)?;
     Ok(status.process_identity)

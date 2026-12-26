@@ -16,12 +16,14 @@ import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import type { MainProcessNegotiation } from "#shared/daemon/status-topic.js";
 import { describeFailure } from "#shared/failure-message.js";
+import type { ClientHelperHandshake, ClientHelperLinkState } from "../client/messages.js";
 import {
   DaemonRefusal,
   type ClientHelperConnectOutcome,
   type ClientHelperProcess,
 } from "../client/process.js";
 import { describeExit, type StartedService } from "../service/start.js";
+import { NOT_CONNECTED_MESSAGE } from "./status.js";
 
 /** A call failed to connect or lost the link before receiving its reply. */
 export function isConnectionUnavailable(refusal: JsonRpcError): boolean {
@@ -68,31 +70,103 @@ export async function isLinkedProcessRunning(
   );
 }
 
-/** Read the process behind this socket. Only a child of this launch can be ended on timeout. */
-export async function readLinkedIdentity(
-  helper: Pick<ClientHelperProcess, "facts" | "call" | "readProcessIdentity">,
-  logWarning: (message: string) => void,
-  started?: StartedService,
-  onTimeout?: () => void,
-): Promise<ProcessIdentity | undefined> {
-  const { handshakeDeadlineMs } = await helper.facts();
-  try {
-    const linked = await settleWithin(helper.call("daemon.status.read", {}), handshakeDeadlineMs);
-    if (!linked.isSettled) {
-      if (started !== undefined) onTimeout?.();
-      throw new Error(
-        `The background service did not answer daemon.status.read within ` +
-          `${String(handshakeDeadlineMs / 1000)} seconds`,
-      );
+/** One socket's negotiation and the identity of its responder when available. */
+export interface LinkedService {
+  readonly handshake: ClientHelperHandshake;
+  readonly identity: ProcessIdentity | undefined;
+}
+
+/** The latest socket during one start. A lost socket needs a new handshake before use. */
+export class OpeningLink {
+  #current: ClientHelperHandshake | "reconnecting" | "ended" | undefined;
+  #changed = Promise.withResolvers<undefined>();
+
+  public update(state: ClientHelperLinkState): void {
+    if (state === "quiet" || state === "open") return;
+    this.#current =
+      typeof state === "object" ? state.reopened : state === "reconnecting" ? state : "ended";
+    this.#changed.resolve(undefined);
+    this.#changed = Promise.withResolvers<undefined>();
+  }
+
+  public isCurrent(linked: LinkedService): boolean {
+    return this.#current === linked.handshake;
+  }
+
+  /** Use the scheduled identity already verified before replay. Each replacement
+   * socket during startup shares the original identity deadline. */
+  public async readIdentity(
+    initial: ClientHelperHandshake,
+    helper: Pick<ClientHelperProcess, "facts" | "call" | "readProcessIdentity">,
+    logWarning: (message: string) => void,
+    started?: StartedService,
+    onTimeout?: () => void,
+  ): Promise<LinkedService> {
+    this.#current ??= initial;
+    const first = this.#latest();
+    if (first !== "reconnecting" && first.verifiedProcess !== null) {
+      return { handshake: first, identity: first.verifiedProcess };
     }
-    return linked.value.processIdentity;
-  } catch (failure) {
-    if (!(failure instanceof DaemonRefusal) || isConnectionUnavailable(failure.refusal))
-      throw failure;
-    logWarning("The background service did not name its process: " + describeFailure(failure));
-    if (started === undefined || started.hasExited()) return;
-    const identity = await helper.readProcessIdentity(started.processId);
-    return started.hasExited() ? undefined : identity;
+    const { handshakeDeadlineMs } = await helper.facts();
+    const timeout = new Error(
+      `The background service did not answer daemon.status.read within ` +
+        `${String(handshakeDeadlineMs / 1000)} seconds`,
+    );
+    const deadline = Promise.withResolvers<never>();
+    const timer = setTimeout(() => deadline.reject(timeout), handshakeDeadlineMs);
+    try {
+      for (;;) {
+        const handshake = this.#latest();
+        const changed = this.#changed.promise;
+        if (handshake === "reconnecting") {
+          await Promise.race([changed, deadline.promise]);
+          continue;
+        }
+        if (handshake.verifiedProcess !== null) {
+          return { handshake, identity: handshake.verifiedProcess };
+        }
+        try {
+          const status = await Promise.race([
+            helper.call("daemon.status.read", {}),
+            changed,
+            deadline.promise,
+          ]);
+          if (status !== undefined && handshake === this.#current) {
+            return { handshake, identity: status.processIdentity };
+          }
+        } catch (failure) {
+          if (failure === timeout) {
+            if (handshake === this.#current && started !== undefined) onTimeout?.();
+            throw failure;
+          }
+          if (handshake !== this.#current) continue;
+          if (!(failure instanceof DaemonRefusal) || isConnectionUnavailable(failure.refusal))
+            throw failure;
+          logWarning(
+            "The background service did not name its process: " + describeFailure(failure),
+          );
+          if (started === undefined || started.hasExited())
+            return { handshake, identity: undefined };
+          const identity = await Promise.race([
+            helper.readProcessIdentity(started.processId),
+            changed,
+            deadline.promise,
+          ]);
+          if (handshake === this.#current) {
+            return { handshake, identity: started.hasExited() ? undefined : identity };
+          }
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #latest(): ClientHelperHandshake | "reconnecting" {
+    if (this.#current === undefined || this.#current === "ended") {
+      throw new Error(NOT_CONNECTED_MESSAGE);
+    }
+    return this.#current;
   }
 }
 
@@ -113,28 +187,4 @@ export function negotiationOf(response: ConnectionInitializeResponse): MainProce
           ? "service"
           : undefined,
   };
-}
-
-/**
- * Settles with `promise`'s value, or as unsettled once `waitMs` has passed; rejects with its
- * failure when that comes first. A failure after the wait is left to the caller's own handling.
- */
-async function settleWithin<T>(
-  promise: Promise<T>,
-  waitMs: number,
-): Promise<{ readonly isSettled: true; readonly value: T } | { readonly isSettled: false }> {
-  let waitTimer: ReturnType<typeof setTimeout> | undefined;
-  const waitEnded = new Promise<{ readonly isSettled: false }>((resolve) => {
-    waitTimer = setTimeout(() => {
-      resolve({ isSettled: false });
-    }, waitMs);
-  });
-  try {
-    return await Promise.race([
-      promise.then((value) => ({ isSettled: true, value }) as const),
-      waitEnded,
-    ]);
-  } finally {
-    clearTimeout(waitTimer);
-  }
 }

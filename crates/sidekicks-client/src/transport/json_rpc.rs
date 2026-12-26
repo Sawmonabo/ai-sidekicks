@@ -4,7 +4,7 @@
 //! flight is sent once more on the next link, and settles if that one drops too.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -70,9 +70,9 @@ pub struct JsonRpcClient {
 }
 
 /// A link `open_link` is opening; dropped before it opened, it ends the link.
-struct OpeningLink<'a> {
-    client: &'a ClientShared,
-    link: &'a Arc<LinkShared>,
+pub(crate) struct OpeningLink<'a> {
+    client: &'a Arc<ClientShared>,
+    link: Arc<LinkShared>,
     is_open: bool,
 }
 
@@ -91,6 +91,11 @@ impl JsonRpcClient {
     /// The handle over `shared`.
     pub(crate) fn from_shared(shared: Arc<ClientShared>) -> Self {
         Self { shared }
+    }
+
+    /// Tracks this client's reconnect lifetime without keeping its calls or socket alive.
+    pub(crate) fn downgrade(&self) -> Weak<ClientShared> {
+        Arc::downgrade(&self.shared)
     }
 
     /// The shells' write queues every clone of this client shares.
@@ -115,21 +120,35 @@ impl JsonRpcClient {
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
+        let (answer, opening) = self.initialize_link(stream, initialize).await?;
+        opening.accept(answer)
+    }
+
+    /// Runs the handshake without releasing held calls. A failed handshake or dropped
+    /// attempt closes the socket before any calls can be replayed on it.
+    pub(crate) async fn initialize_link<S>(
+        &self,
+        stream: S,
+        initialize: &ConnectionInitializeRequest,
+    ) -> Result<(HandshakeAnswer, OpeningLink<'_>), ClientError>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
         let link = link::start(
             Arc::downgrade(&self.shared),
             self.shared.next_generation(),
             stream,
         );
-        let mut opening = OpeningLink {
+        let opening = OpeningLink {
             client: &self.shared,
-            link: &link,
+            link,
             is_open: false,
         };
         let answer = self.issue(
             typed_request::<DaemonHandshake>(initialize),
             Answer::Call,
             None,
-            Some(&link),
+            Some(&opening.link),
         );
         let answer = match answer.await {
             Ok(reply) => HandshakeAnswer::Initialized(read_reply::<ConnectionInitializeResponse>(
@@ -146,14 +165,7 @@ impl JsonRpcClient {
             }
             Err(error) => return Err(error),
         };
-        if let HandshakeAnswer::Initialized(response) = &answer {
-            self.shared.install(&link, Some(&response.device_id))?;
-        }
-        opening.is_open = true;
-        Ok((
-            answer,
-            Link::new(Arc::clone(&link), Arc::clone(&self.shared)),
-        ))
+        Ok((answer, opening))
     }
 
     /// Makes `link`, opened on this client with a `daemon.repairing` answer, the client's, so
@@ -206,6 +218,15 @@ impl JsonRpcClient {
         cancel: &CancellationToken,
     ) -> impl Future<Output = Result<RawReply, ClientError>> + Send + 'static + use<> {
         self.issue(Ok(request), Answer::Call, Some(cancel.clone()), None)
+    }
+
+    /// Sends a call on this link alone, bypassing held calls. A lost link fails the call.
+    pub(crate) fn call_raw_on(
+        &self,
+        request: RawRequest,
+        link: &Arc<LinkShared>,
+    ) -> impl Future<Output = Result<RawReply, ClientError>> + Send + 'static + use<> {
+        self.issue(Ok(request), Answer::Call, None, Some(link))
     }
 
     /// Opens a subscription, registered now, and answers once its acknowledgment arrives, with
@@ -372,19 +393,46 @@ impl Drop for PendingCall {
     }
 }
 
-/// A call's answer; a call settled without one was dropped with its client.
-fn received<T>(
-    answer: Result<Result<T, ClientError>, oneshot::error::RecvError>,
-) -> Result<T, ClientError> {
-    answer.unwrap_or_else(|_closed| Err(ClientError::link_down(LinkFault::Closed)))
+impl OpeningLink<'_> {
+    /// Returns the socket for pre-installation checks unless a different device answered.
+    pub(crate) fn for_verification(
+        &self,
+        response: &ConnectionInitializeResponse,
+    ) -> Result<&Arc<LinkShared>, ClientError> {
+        self.client.check_device(&response.device_id)?;
+        Ok(&self.link)
+    }
+
+    /// Installs a successful handshake or hands the caller its repair link. A changed
+    /// device or lost socket fails before any held call goes out.
+    pub(crate) fn accept(
+        mut self,
+        answer: HandshakeAnswer,
+    ) -> Result<(HandshakeAnswer, Link), ClientError> {
+        if let HandshakeAnswer::Initialized(response) = &answer {
+            self.client.install(&self.link, Some(&response.device_id))?;
+        }
+        self.is_open = true;
+        Ok((
+            answer,
+            Link::new(Arc::clone(&self.link), Arc::clone(self.client)),
+        ))
+    }
 }
 
 impl Drop for OpeningLink<'_> {
     fn drop(&mut self) {
         if !self.is_open {
-            self.client.end_link(self.link, LinkFault::Closed);
+            self.client.end_link(&self.link, LinkFault::Closed);
         }
     }
+}
+
+/// A call's answer; a call settled without one was dropped with its client.
+fn received<T>(
+    answer: Result<Result<T, ClientError>, oneshot::error::RecvError>,
+) -> Result<T, ClientError> {
+    answer.unwrap_or_else(|_closed| Err(ClientError::link_down(LinkFault::Closed)))
 }
 
 /// `M`'s request for `params`, written with its attachments; fails as `ClientError::Request` where

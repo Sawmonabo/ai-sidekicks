@@ -432,6 +432,7 @@ fn exit_code_for_client_error(error: &ClientError) -> Result<ProcessEnding, Unma
         ClientError::Canceled => return Ok(ProcessEnding::CtrlC),
         ClientError::Reply { .. }
         | ClientError::Request { .. }
+        | ClientError::ScheduledService(_)
         | ClientError::RunFolder(_)
         | ClientError::Token { .. } => return Ok(ProcessEnding::Exit(ExitCode::Software)),
     };

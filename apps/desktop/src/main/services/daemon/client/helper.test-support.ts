@@ -12,6 +12,7 @@ export function scriptedAddon(
   return {
     instance: {
       ...answers,
+      cancelLink: () => undefined,
       endDaemon: () => Promise.reject(new Error(NO_ENDING)),
       startScheduledService: () => Promise.resolve(false),
       whileSignedOut: () => Promise.resolve(null),

@@ -118,9 +118,7 @@ class ClientHelper {
   /** The connect requests wait on while none has settled since main last asked for one. */
   readonly #pendingLink = new Set<(outcome: LinkOutcome) => void>();
   #linkOutcome: LinkOutcome | undefined;
-  #isConnecting = false;
-  /** Counts connects and closes, so a state the addon reports for a closed link is not told. */
-  #linkGeneration = 0;
+  #linkGeneration: number | undefined;
   #deviceId: ConnectionInitializeResponse["deviceId"] | undefined;
   readonly #asks = new Map<number, (answer: FilePathAnswer | undefined) => void>();
   readonly #pageRequests = new PageRequests((request) => {
@@ -154,7 +152,7 @@ class ClientHelper {
         this.#pageRequests.settle(message);
         return;
       case "link.connect":
-        this.#startConnect(message.presentsToken, message.waitsForStart);
+        void this.#connect(message);
         return;
       case "link.close":
         void this.#closeLink();
@@ -189,19 +187,16 @@ class ClientHelper {
     }
   }
 
-  #startConnect(presentsToken: boolean, waitsForStart: boolean): void {
-    if (this.#isConnecting || (this.#linkOutcome !== undefined && "client" in this.#linkOutcome)) {
-      return;
-    }
+  async #connect({
+    generation,
+    presentsToken,
+    waitsForStart,
+  }: Extract<MainToClientHelperMessage, { kind: "link.connect" }>): Promise<void> {
+    if (this.#linkGeneration !== undefined) return;
+    this.#linkGeneration = generation;
     this.#linkOutcome = undefined;
-    this.#isConnecting = true;
     this.#shells.forgetConnection();
     this.#shellInputs.forgetClient();
-    void this.#connect(presentsToken, waitsForStart);
-  }
-
-  async #connect(presentsToken: boolean, waitsForStart: boolean): Promise<void> {
-    const generation = ++this.#linkGeneration;
     const isCurrent = (): boolean => generation === this.#linkGeneration;
     let isReconnecting = false;
     const onState = (state: ClientHelperLinkState): void => {
@@ -218,14 +213,14 @@ class ClientHelper {
           this.#shells.tellUntold();
         }
       }
-      this.#parentPort.postMessage({ kind: "link.state", state });
+      this.#parentPort.postMessage({ kind: "link.state", generation, state });
     };
     let connected: ClientHelperConnectAnswer | undefined;
     try {
       connected = await (waitsForStart
         ? this.#addon.instance.waitForDaemon(presentsToken, onState, (details) => {
             if (isCurrent()) {
-              this.#parentPort.postMessage({ kind: "link.repairing", details });
+              this.#parentPort.postMessage({ kind: "link.repairing", generation, details });
             }
           })
         : this.#addon.instance.connect(presentsToken, onState));
@@ -234,11 +229,16 @@ class ClientHelper {
       }
     } catch (failure) {
       if (!isCurrent()) return;
-      this.#linkGeneration += 1;
-      this.#isConnecting = false;
+      this.#linkGeneration = undefined;
+      this.#addon.instance.cancelLink();
       this.#pageRequests.close();
       const error = { code: JsonRpcErrorCode.InternalError, message: describeFailure(failure) };
-      this.#parentPort.postMessage({ kind: "link.connectFailed", error, isNotListening: false });
+      this.#parentPort.postMessage({
+        kind: "link.connectFailed",
+        generation,
+        error,
+        isNotListening: false,
+      });
       this.#settleLink({ error });
       await connected?.client?.close();
       return;
@@ -248,11 +248,12 @@ class ClientHelper {
       await connected.client?.close();
       return;
     }
-    this.#isConnecting = false;
     if (connected.client === undefined) {
+      this.#linkGeneration = undefined;
       const error = wireErrorOf(connected.error);
       this.#parentPort.postMessage({
         kind: "link.connectFailed",
+        generation,
         isNotListening: connected.isNotListening,
         error,
         ...(connected.cannotStart === undefined ? {} : { cannotStart: connected.cannotStart }),
@@ -265,7 +266,11 @@ class ClientHelper {
       this.#shells.forgetDevice();
     }
     this.#deviceId = initializeResponse.deviceId;
-    this.#parentPort.postMessage({ kind: "link.connected", initializeResponse });
+    this.#parentPort.postMessage({
+      kind: "link.connected",
+      generation,
+      handshake: { initializeResponse, verifiedProcess: connected.verifiedProcess ?? null },
+    });
     this.#settleLink({ client: connected.client });
     this.#shells.tellUntold();
   }
@@ -313,8 +318,8 @@ class ClientHelper {
   async #closeLink(): Promise<void> {
     this.#pageRequests.close();
     const outcome = this.#linkOutcome;
-    this.#isConnecting = false;
-    this.#linkGeneration += 1;
+    this.#linkGeneration = undefined;
+    this.#addon.instance.cancelLink();
     this.#settleLink(CLOSED_LINK);
     for (const settle of this.#asks.values()) settle(undefined);
     this.#asks.clear();

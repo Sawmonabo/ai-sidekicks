@@ -85,7 +85,7 @@ function servedHelper() {
   const sendFromMain = (data: MainToClientHelperMessage, ports: ClientHelperWindowPort[] = []) => {
     fromMain!({ data, ports });
   };
-  sendFromMain({ kind: "link.connect", presentsToken: true, waitsForStart: false });
+  sendFromMain({ kind: "link.connect", generation: 1, presentsToken: true, waitsForStart: false });
 
   /** Hands the helper one more window's port, answering what that window is told and sends. */
   const openWindow = (windowId: number) => {
@@ -391,7 +391,7 @@ describe("the client helper", () => {
       }),
     );
     fromMain!({
-      data: { kind: "link.connect", presentsToken: true, waitsForStart: true },
+      data: { kind: "link.connect", generation: 1, presentsToken: true, waitsForStart: true },
       ports: [],
     });
     fromMain!({ data: { kind: "link.close" }, ports: [] });

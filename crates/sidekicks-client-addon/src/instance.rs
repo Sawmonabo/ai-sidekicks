@@ -1,24 +1,26 @@
 //! The service selected by the desktop helper. All lifecycle operations recheck the same
 //! private folder identity before opening a file or connecting to a socket.
 
-use std::convert::Infallible;
-use std::future::pending;
 use std::io;
+use std::sync::Mutex;
 
+use napi::Env;
+use napi::bindgen_prelude::{AsyncBlock, AsyncBlockBuilder};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use serde_json::Value;
 use sidekicks_client::daemon_connection::handshake_wait::{HandshakeWaitEnd, wait_for_handshake};
-use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint, HANDSHAKE_DEADLINE};
+use sidekicks_client::daemon_connection::{
+    DaemonConnection, DaemonEndpoint, HANDSHAKE_DEADLINE, ScheduledStart,
+};
 use sidekicks_client::daemon_ending::{self, DaemonEnd, DaemonEndingTerms, DaemonEndingVerb};
+use sidekicks_client::error::ClientError;
 use sidekicks_client::service_status::read_service_status;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
-use sidekicks_platforms::service::{
-    SelectedService, scheduled_service, while_signed_out, withdraw_banner,
-};
-use sidekicks_platforms::{DaemonInstance as Instance, ServiceOwner};
-use tokio::sync::Mutex;
+use sidekicks_platforms::DaemonInstance as Instance;
+use sidekicks_platforms::service::{scheduled_service, while_signed_out, withdraw_banner};
+use sidekicks_std::mutex_lock::lock;
 
 use super::{
     ConnectOutcome, DaemonEnded, DaemonEndingOutcome, DaemonEndingRequest, child_ended,
@@ -29,7 +31,7 @@ use super::{
 #[napi]
 pub struct DaemonInstance {
     instance: Result<Instance, String>,
-    scheduled_start: Mutex<Option<SelectedService>>,
+    scheduled_start: Mutex<ScheduledStart>,
 }
 
 #[napi]
@@ -44,82 +46,92 @@ impl DaemonInstance {
         };
         Self {
             instance,
-            scheduled_start: Mutex::new(None),
+            scheduled_start: Mutex::default(),
         }
     }
 
     /// Connects to this instance, passing connection changes to `on_state`. An isolated
     /// instance always presents its token, even on systems that admit signed apps without one.
-    #[napi]
-    pub async fn connect(
+    #[napi(catch_unwind)]
+    pub fn connect(
         &self,
+        env: Env,
         presents_token: bool,
         on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
-    ) -> ConnectOutcome {
-        let endpoint = match self.endpoint(presents_token) {
-            Ok(endpoint) => endpoint,
-            Err(error) => return connect_refused(error),
-        };
-        match DaemonConnection::connect(endpoint).await {
-            Ok(connection) => self.accept(connection, on_state).await,
-            Err(error) => connect_failed(&error),
-        }
+    ) -> napi::Result<AsyncBlock<ConnectOutcome>> {
+        self.open(&env, presents_token, on_state, None)
     }
 
     /// Waits for a starting daemon's handshake, doubling pauses from 50 ms to 1 s while no
     /// socket answers or no token is written. Each repair answer sends `DaemonRepairingDetails`
     /// to `on_repairing` and extends the deadline. Both this wait and [`Self::connect`] verify
     /// the responder until a scheduled start succeeds.
-    #[napi]
-    pub async fn wait_for_daemon(
+    #[napi(catch_unwind)]
+    pub fn wait_for_daemon(
         &self,
+        env: Env,
         presents_token: bool,
         on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
         on_repairing: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
-    ) -> ConnectOutcome {
-        let endpoint = match self.endpoint(presents_token) {
-            Ok(endpoint) => endpoint,
-            Err(error) => return connect_refused(error),
-        };
-        let repairing = move |details: DaemonRepairingDetails| {
-            let details = serde_json::to_value(details).expect("a repair's count writes as JSON");
-            // A count the helper no longer takes has no one left to tell; the wait goes on for the
-            // connect's own answer.
-            let _status = on_repairing.call(details, ThreadsafeFunctionCallMode::NonBlocking);
-        };
-        match wait_for_handshake(
-            endpoint,
-            HANDSHAKE_DEADLINE,
-            repairing,
-            pending::<Infallible>(),
-        )
-        .await
-        {
-            Ok(HandshakeWaitEnd::Connected(connection)) => self.accept(connection, on_state).await,
-            Ok(HandshakeWaitEnd::Ended(never)) => match never {},
-            Err(error) => connect_failed(&error),
-        }
+    ) -> napi::Result<AsyncBlock<ConnectOutcome>> {
+        self.open(&env, presents_token, on_state, Some(on_repairing))
     }
 
-    async fn accept(
+    /// Invalidates a pending handshake and prevents stale retries from claiming a later start.
+    #[napi(catch_unwind)]
+    pub fn cancel_link(&self) {
+        lock(&self.scheduled_start).close_link();
+    }
+
+    fn open(
         &self,
-        connection: DaemonConnection,
+        env: &Env,
+        presents_token: bool,
         on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
-    ) -> ConnectOutcome {
-        // A later start cannot lose its verification to an earlier handshake.
-        let mut pending_start = self.scheduled_start.lock().await;
-        if let Some(selected) = pending_start.as_ref() {
-            if let Err(error) =
-                daemon_ending::verify_scheduled_service(connection.client(), selected.clone()).await
-            {
-                drop(pending_start);
-                connection.close().await;
-                return connect_refused(wire_value(&JsonRpcError::internal(error.to_string())));
-            }
-            *pending_start = None;
-        }
-        drop(pending_start);
-        connected(connection, on_state)
+        on_repairing: Option<ThreadsafeFunction<Value, (), Value, napi::Status, false>>,
+    ) -> napi::Result<AsyncBlock<ConnectOutcome>> {
+        // Capture the lifetime on the helper's thread. Its close can precede the
+        // first poll of this operation on the runtime.
+        let start = lock(&self.scheduled_start).clone();
+        let instance = self.instance.clone();
+        AsyncBlockBuilder::new(async move {
+            let cancel = start.cancellation();
+            let endpoint = match Self::endpoint(&instance, presents_token) {
+                Ok(endpoint) => endpoint.with_scheduled_start(&start),
+                Err(error) => return Ok(connect_refused(error)),
+            };
+            let result = if let Some(on_repairing) = on_repairing {
+                let repairing = move |details: DaemonRepairingDetails| {
+                    let details =
+                        serde_json::to_value(details).expect("a repair's count writes as JSON");
+                    let _status =
+                        on_repairing.call(details, ThreadsafeFunctionCallMode::NonBlocking);
+                };
+                match wait_for_handshake(
+                    endpoint,
+                    HANDSHAKE_DEADLINE,
+                    repairing,
+                    cancel.cancelled(),
+                )
+                .await
+                {
+                    Ok(HandshakeWaitEnd::Connected(connection)) => Ok(connection),
+                    Ok(HandshakeWaitEnd::Ended(())) => Err(ClientError::Canceled),
+                    Err(error) => Err(error),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(ClientError::Canceled),
+                    outcome = DaemonConnection::connect(endpoint) => outcome,
+                }
+            };
+            Ok(match result {
+                Ok(connection) => connected(connection, on_state),
+                Err(error) => connect_failed(&error),
+            })
+        })
+        .build(env)
     }
 
     /// Ends the daemon through the shared client. It flushes, sends `request`, waits for the
@@ -135,7 +147,7 @@ impl DaemonInstance {
             DaemonEndingRequest::Stop => DaemonEndingVerb::Stop,
             DaemonEndingRequest::Restart => DaemonEndingVerb::Restart,
         };
-        let ended = match self.endpoint(presents_token) {
+        let ended = match Self::endpoint(&self.instance, presents_token) {
             Ok(endpoint) => {
                 daemon_ending::end_daemon(endpoint, verb, &DaemonEndingTerms::default())
                     .await
@@ -160,24 +172,26 @@ impl DaemonInstance {
         }))
     }
 
-    /// Starts the account daemon through the system's scheduler. Answers false where the
-    /// desktop owns a detached launch, including every isolated instance.
-    #[napi]
-    pub async fn start_scheduled_service(&self, program: String) -> napi::Result<bool> {
-        if !self.is_account()? {
-            return Ok(false);
-        }
-        let Some(schedule) = scheduled_service() else {
-            return Ok(false);
-        };
-        let mut pending_start = self.scheduled_start.lock().await;
-        let started = blocking(move || {
-            let current = schedule.service.read()?;
-            schedule.start(&current, ServiceOwner::App, std::path::Path::new(&program))
+    /// Starts the account daemon unless its connection already returned. Answers false
+    /// where the desktop owns a detached launch, including every isolated instance.
+    #[napi(catch_unwind)]
+    pub fn start_scheduled_service(
+        &self,
+        env: Env,
+        program: String,
+    ) -> napi::Result<AsyncBlock<bool>> {
+        let account = self.is_account()?;
+        let start = lock(&self.scheduled_start).clone();
+        AsyncBlockBuilder::new(async move {
+            if !account {
+                return Ok(false);
+            }
+            start
+                .start_if_disconnected(program.into())
+                .await
+                .map_err(|error| napi::Error::from_reason(error.to_string()))
         })
-        .await?;
-        *pending_start = started;
-        Ok(pending_start.is_some())
+        .build(&env)
     }
 
     /// Reads the scheduler's current signed-out setting, null for a private home or a system
@@ -219,8 +233,13 @@ impl DaemonInstance {
         .await
     }
 
-    fn endpoint(&self, presents_token: bool) -> Result<DaemonEndpoint, Value> {
-        self.instance()
+    fn endpoint(
+        instance: &Result<Instance, String>,
+        presents_token: bool,
+    ) -> Result<DaemonEndpoint, Value> {
+        instance
+            .as_ref()
+            .map_err(|reason| io::Error::other(reason.clone()))
             .and_then(DaemonEndpoint::for_instance)
             .map(|endpoint| endpoint.presenting_token(presents_token))
             .map_err(|error| {
@@ -228,12 +247,6 @@ impl DaemonInstance {
                     "This system has no run folder for the service: {error}"
                 )))
             })
-    }
-
-    fn instance(&self) -> io::Result<&Instance> {
-        self.instance
-            .as_ref()
-            .map_err(|reason| io::Error::other(reason.clone()))
     }
 }
 

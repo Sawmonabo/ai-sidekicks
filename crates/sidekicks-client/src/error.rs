@@ -143,6 +143,9 @@ pub enum ClientError {
     /// The run folder is not this account's alone, so its socket and token prove nothing.
     #[error(transparent)]
     RunFolder(#[from] RunFolderRefused),
+    /// A scheduled start has not been confirmed by the service answering this handshake.
+    #[error("The scheduled background service could not be verified")]
+    ScheduledService(#[source] io::Error),
     /// The daemon's session token file could not be read; `NotFound` while a daemon that has bound
     /// its socket has not yet written its token.
     #[error("The background service's token file {} could not be read", path.display())]

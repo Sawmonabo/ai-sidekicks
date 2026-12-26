@@ -10,8 +10,7 @@ import type {
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
 import type { DaemonCannotStart } from "@ai-sidekicks/contracts/daemon/service-status";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
-import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
-import type { ClientHelperLinkState } from "./messages.js";
+import type { ClientHelperHandshake, ClientHelperLinkState } from "./messages.js";
 
 /** What the helper uses of the daemon client the addon connects. */
 export type ClientHelperDaemonClient = Pick<
@@ -29,11 +28,10 @@ export type ClientHelperDaemonClient = Pick<
  * A connect's answer from the addon: the client and the daemon's handshake answer, or the error
  * and, when the failure says, why the service cannot start.
  */
-export interface ClientHelperConnectAnswer {
+export interface ClientHelperConnectAnswer extends Partial<ClientHelperHandshake> {
   /** The native client found no listener on the local socket. */
   readonly isNotListening: boolean;
   readonly client?: ClientHelperDaemonClient;
-  readonly initializeResponse?: ConnectionInitializeResponse;
   readonly error?: JsonRpcError;
   readonly cannotStart?: DaemonCannotStart;
 }
@@ -54,6 +52,8 @@ export interface ClientHelperAddon {
       onState: (state: ClientHelperLinkState) => void,
       onRepairing: (details: DaemonRepairingDetails) => void,
     ): Promise<ClientHelperConnectAnswer>;
+    /** Invalidate this lifetime synchronously, including any pending native wait. */
+    cancelLink(): void;
     endDaemon(request: DaemonEndingRequest, presentsToken: boolean): Promise<DaemonEndingOutcome>;
     startScheduledService(program: string): Promise<boolean>;
     whileSignedOut(): Promise<unknown>;
