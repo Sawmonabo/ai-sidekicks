@@ -17,7 +17,6 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, bound_diagnostic_token, emit_driver_diagnostic,
 };
 use sidekicks_provider::port::plan::{PlanIntake, ProviderPlan, ProviderPlanHoldEnd, mint_plan_id};
-use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
@@ -32,7 +31,7 @@ use super::{
 use crate::DESCRIPTOR;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::inbound::ClaudeInboundRequestId;
+use crate::session::transport::inbound::{ClaudeInboundRequestId, ClaudePlanInput};
 
 mod verdict;
 
@@ -76,7 +75,7 @@ impl ClaudeInboundRequests {
         request_id: ClaudeInboundRequestId,
         run: &ClaudeBoundRun,
         tool_call_id: Option<&str>,
-        input: Map<String, Value>,
+        input: ClaudePlanInput,
     ) {
         let session_id = session.stream.session_id();
         let account_id = session.stream.provider_account_id().clone();
@@ -107,12 +106,10 @@ impl ClaudeInboundRequests {
             Err(AdmitRefusal::LetGo) => return,
         };
         let request_id = request_id.wire;
-        let text = input
-            .get("plan")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty());
+        let text = input.plan.filter(|text| !text.trim().is_empty());
+        let is_missing_text = text.is_none();
         let (Some(text), Some(port)) = (text, self.dependencies.plans.port().cloned()) else {
-            let cause = if text.is_none() {
+            let cause = if is_missing_text {
                 "the request carried no plan text"
             } else {
                 "no plan record is registered"
@@ -137,9 +134,10 @@ impl ClaudeInboundRequests {
             plan_id,
             session_id,
             run_id: run.run_id,
-            text: text.to_owned(),
-            plan_file_path: read_non_empty_string(&input, "planFilePath")
-                .and_then(|path| FilesystemPath::new(path.to_owned()).ok()),
+            text,
+            plan_file_path: input
+                .plan_file_path
+                .and_then(|path| FilesystemPath::new(path).ok()),
             request_withdrawn: Some(withdrawn),
         };
         let (tables, channel) = (Arc::clone(&self.tables), Arc::clone(&session.channel));

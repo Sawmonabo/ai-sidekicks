@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
+use crate::event_normalizer::CLAUDE_PLAN_EXIT_TOOL_NAME;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::transport::control::ClaudePermissionMode;
 
@@ -102,9 +103,12 @@ pub(crate) struct ClaudeToolUseAsk {
     /// The original MCP server when this ask names one.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) mcp_server: Option<ClaudeAskServer>,
-    /// The call's input, relayed as sent.
+    /// The call's input, relayed as sent unless it is a plan.
     #[serde(default)]
     pub(crate) input: Option<Box<RawValue>>,
+    /// A plan's input, read once for replay detection and delivery.
+    #[serde(skip)]
+    pub(crate) plan: Option<Box<ClaudePlanInput>>,
     /// The call's id.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) tool_use_id: Option<String>,
@@ -126,6 +130,17 @@ pub(crate) struct ClaudeToolUseAsk {
     /// What raised the ask, in Claude Code's word: `rule` for one of its ask rules.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) decision_reason_type: Option<String>,
+}
+
+/// The fields Claude Code adds to a request to leave plan mode.
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub(crate) struct ClaudePlanInput {
+    /// The proposed markdown.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) plan: Option<String>,
+    /// The provider's path beside the plan.
+    #[serde(default, rename = "planFilePath", deserialize_with = "read_lenient")]
+    pub(crate) plan_file_path: Option<String>,
 }
 
 /// The members of a `hook_callback` request the daemon's hooks read.
@@ -279,6 +294,7 @@ struct PendingRequest {
 lenient_object!(
     ClaudeAskServer,
     ClaudeToolUseAsk,
+    ClaudePlanInput,
     ClaudeHookCallback,
     ClaudeUserDialog,
     ClaudeMcpMessage,
@@ -326,7 +342,17 @@ impl ClaudeControlFrameReader {
         };
         let diagnostic_subtype = bound_diagnostic_token(&subtype);
         let body = match subtype.as_str() {
-            "can_use_tool" => read_body(&request, ClaudeInboundRequestBody::CanUseTool),
+            "can_use_tool" => read_body(&request, |mut ask: ClaudeToolUseAsk| {
+                if ask.tool_name.as_deref() == Some(CLAUDE_PLAN_EXIT_TOOL_NAME) {
+                    let plan = ask
+                        .input
+                        .take()
+                        .and_then(|input| read_object::<ClaudePlanInput>(input.get()))
+                        .unwrap_or_default();
+                    ask.plan = Some(Box::new(plan));
+                }
+                ClaudeInboundRequestBody::CanUseTool(ask)
+            }),
             "hook_callback" => read_body(&request, ClaudeInboundRequestBody::HookCallback),
             "request_user_dialog" => {
                 read_body(&request, ClaudeInboundRequestBody::RequestUserDialog)

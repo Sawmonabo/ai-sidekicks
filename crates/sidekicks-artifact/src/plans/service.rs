@@ -24,6 +24,7 @@ use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventLinkage,
@@ -120,7 +121,12 @@ impl PlansService {
     // First polled once the session's earlier proposals and wire answers have finished.
     async fn write_plan(&self, plan: ProviderPlan) -> Result<Vec<PlanId>, ArtifactError> {
         let withdrawn = plan.request_withdrawn.clone();
-        check_request(withdrawn.as_ref())?;
+        if withdrawn
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(ArtifactError::PlanWithdrawn);
+        }
         let metadata = match &plan.plan_file_path {
             Some(path) => file_name_metadata(path.as_str()),
             None => JsonRecord::default(),
@@ -178,19 +184,21 @@ impl PlansService {
                         preceding_events.push(ended);
                     }
                     preceding_events.push(published.clone());
-                    let draft = event.clone();
                     let linkage = SessionEventLinkage {
+                        // A withdrawal during staging or event composition cancels the
+                        // entire proposal until the writer takes it, including on retry.
+                        cancel_before_queue: withdrawn.clone(),
                         occurred_at: Some(created_at.clone()),
                         transactional_prelude,
                         preceding_events,
                         ..SessionEventLinkage::default()
                     };
-                    // Staging and waiting for the append lock can outlive the request.
-                    // Once issued, finish the write and let the driver end a lost hold.
-                    check_request(withdrawn.as_ref())?;
-                    let appended = appender.append_held(&hold, draft, linkage).await;
+                    let appended = appender.append_held(&hold, event.clone(), linkage).await;
                     match appended {
                         Ok(_receipt) => return Ok::<_, ArtifactError>(older),
+                        Err(SessionEventAppendError::Append(EventAppendError::Canceled)) => {
+                            return Err(ArtifactError::PlanWithdrawn);
+                        }
                         // A write queued before the lock settled an older plan after the read; it
                         // committed before this one, so the read again sees it.
                         Err(failure)
@@ -294,13 +302,6 @@ impl PlanPort for PlansService {
             .map(|ended| ended.map_err(Into::into))
             .boxed()
     }
-}
-
-fn check_request(withdrawn: Option<&CancellationToken>) -> Result<(), ArtifactError> {
-    if withdrawn.is_some_and(CancellationToken::is_cancelled) {
-        return Err(ArtifactError::PlanWithdrawn);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

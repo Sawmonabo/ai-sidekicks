@@ -20,7 +20,7 @@ use super::{
     attribute_claude_request, read_input, record_hand_off_failure, record_unattributed,
 };
 use crate::delivery::ask_action::read_claude_ask_action;
-use crate::event_normalizer::{CLAUDE_PLAN_EXIT_TOOL_NAME, CLAUDE_QUESTION_TOOL_NAME};
+use crate::event_normalizer::CLAUDE_QUESTION_TOOL_NAME;
 use crate::session::transport::inbound::{ClaudeInboundRequestId, ClaudeToolUseAsk};
 use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
 
@@ -46,16 +46,16 @@ impl ClaudeInboundRequests {
             record_unattributed(session, "can_use_tool", &request_id.wire);
             return;
         };
-        let input = read_input(ask.input.as_deref());
         let tool_call_id = ask.tool_use_id.filter(|id| !id.is_empty());
-        if tool_name == CLAUDE_QUESTION_TOOL_NAME {
-            self.ask_question(session, request_id, &run, ClaudeQuestionRoute::Ask, input)
+        // A plan is held for its verdict, never put to the approval pipeline.
+        if let Some(plan) = ask.plan {
+            self.hold_plan(session, request_id, &run, tool_call_id.as_deref(), *plan)
                 .await;
             return;
         }
-        // A plan is held for its verdict, never put to the approval pipeline.
-        if tool_name == CLAUDE_PLAN_EXIT_TOOL_NAME {
-            self.hold_plan(session, request_id, &run, tool_call_id.as_deref(), input)
+        let input = read_input(ask.input.as_deref());
+        if tool_name == CLAUDE_QUESTION_TOOL_NAME {
+            self.ask_question(session, request_id, &run, ClaudeQuestionRoute::Ask, input)
                 .await;
             return;
         }

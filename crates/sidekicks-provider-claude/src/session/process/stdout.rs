@@ -1,7 +1,7 @@
 //! The one reader of a Claude Code process's output. It frames the output into lines under a
 //! ceiling, settles each control answer at once on the reader, never behind the frames, drops
-//! Claude Code's echo of each answer the daemon wrote to one of its requests, and hands every
-//! request and stream frame to the session's listener in the order read. An answer that
+//! Claude Code's echo of each answer and replays of open plan requests, and hands new requests
+//! and stream frames to the session's listener in the order read. An answer that
 //! acknowledges an account switch also queues the move behind the frames read before it. A lead
 //! `result` that ends the turn releases the turn's hold here, a command's only at that command's
 //! own `result`, before the frame is handed on, so a run start waiting for the turn never waits on
@@ -53,10 +53,17 @@ pub(crate) struct ClaudeStreamFrame {
 /// from growing one line until the daemon runs out of memory.
 pub(crate) const CLAUDE_OUTPUT_LINE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
-// A repeated initialize can replay an open dialog under the same wire id.
+// A repeated initialize can replay an open request under the same wire id.
 struct OpenRequest {
     withdrawn: CancellationToken,
-    is_dialog: bool,
+    kind: RequestKind,
+}
+
+#[derive(PartialEq, Eq)]
+enum RequestKind {
+    Dialog,
+    Plan(blake3::Hash),
+    Other,
 }
 
 /// What one process's output reader holds while it reads.
@@ -209,7 +216,7 @@ impl ClaudeOutputReader {
         }
         let output = self.listener.output();
         // Invalidate old answers before either raw recording or ordered delivery can wait.
-        let mut request = match (
+        let request = match (
             frame.as_ref().map(ClaudeStreamFrameRead::frame_type),
             output,
         ) {
@@ -224,10 +231,8 @@ impl ClaudeOutputReader {
                 self.control_frames.read_cancel(&text)
             }
             _ => None,
-        };
-        if let Some(event) = &mut request {
-            self.track_request(event);
         }
+        .and_then(|event| self.track_request(event));
         // Kept as read, a line's carriage return with it.
         record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), line).await;
         let Some(frame) = frame else {
@@ -285,24 +290,33 @@ impl ClaudeOutputReader {
         ControlFlow::Continue(())
     }
 
-    fn track_request(&mut self, event: &mut ClaudeInboundRequestEvent) {
-        let previous = match event {
+    fn track_request(
+        &mut self,
+        mut event: ClaudeInboundRequestEvent,
+    ) -> Option<ClaudeInboundRequestEvent> {
+        let previous = match &mut event {
             ClaudeInboundRequestEvent::Request(request) => {
                 let wire = &request.request_id.wire;
-                let is_dialog =
-                    matches!(request.body, ClaudeInboundRequestBody::RequestUserDialog(_));
-                // Dialogs are deduplicated by wire id. Keep the original choice answerable.
-                if is_dialog
-                    && let Some(active) = self.asked_ids.get(wire).filter(|active| active.is_dialog)
+                let kind = RequestKind::of(&request.body);
+                if let Some(active) = self.asked_ids.get(wire)
+                    && active.kind == kind
                 {
-                    request.request_id.withdrawn = active.withdrawn.clone();
-                    return;
+                    match kind {
+                        // The dialog owner takes replays under the original token.
+                        RequestKind::Dialog => {
+                            request.request_id.withdrawn = active.withdrawn.clone();
+                            return Some(event);
+                        }
+                        // Sending a replay to the listener would retire the original hold.
+                        RequestKind::Plan(_) if !active.withdrawn.is_cancelled() => return None,
+                        RequestKind::Plan(_) | RequestKind::Other => {}
+                    }
                 }
                 self.asked_ids.insert(
                     wire.clone(),
                     OpenRequest {
                         withdrawn: request.request_id.withdrawn.clone(),
-                        is_dialog,
+                        kind,
                     },
                 )
             }
@@ -311,6 +325,7 @@ impl ClaudeOutputReader {
         if let Some(previous) = previous {
             previous.withdrawn.cancel();
         }
+        Some(event)
     }
 
     fn settle_answer(&mut self, text: &str) {
@@ -369,6 +384,25 @@ impl ClaudeOutputReader {
             disposition_reason: disposition_reason.to_owned(),
             details,
         }
+    }
+}
+
+impl RequestKind {
+    fn of(body: &ClaudeInboundRequestBody) -> Self {
+        if matches!(body, ClaudeInboundRequestBody::RequestUserDialog(_)) {
+            return Self::Dialog;
+        }
+        if let ClaudeInboundRequestBody::CanUseTool(ask) = body
+            && let Some(plan) = &ask.plan
+        {
+            // Keep a fixed-size identity for the call, its agent and the proposal. Formatting
+            // and unrelated permission fields can change when the same request is replayed.
+            let mut hash = blake3::Hasher::new();
+            serde_json::to_writer(&mut hash, &(&ask.tool_use_id, &ask.agent_id, plan))
+                .expect("the plan and request identifiers serialize into a hash");
+            return Self::Plan(hash.finalize());
+        }
+        Self::Other
     }
 }
 
