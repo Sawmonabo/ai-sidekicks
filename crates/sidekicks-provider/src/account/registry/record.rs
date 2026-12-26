@@ -31,30 +31,44 @@ use crate::account::credential_home::marks::{MarkedHome, clear_minted_mark, pend
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::driver::contract::account::ObservedAccountIdentity;
 
+/// A pending replacement keeps the previous reading for rollback, but it cannot
+/// establish the health of the item now in the keychain.
+pub(in crate::account) const ACCOUNT_HEALTH_SQL: &str =
+    "CASE WHEN token_replacement_pending = 0 THEN health_state END";
+
 // An account whose removal has begun is no longer read as registered.
-const ACCOUNT_COLUMNS_SQL: &str = "
-  SELECT account_id, provider, credential_home_path, credential_generation, billing_mode,
-         is_default, health_state, health_observed_at, probe_enabled, window_start_enabled,
+static ACCOUNT_COLUMNS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT account_id, provider, credential_home_path, credential_generation, billing_mode,
+         is_default, {ACCOUNT_HEALTH_SQL},
+         CASE WHEN token_replacement_pending = 0 THEN health_observed_at END,
+         probe_enabled, window_start_enabled,
          wake_for_window_start_enabled, observed_auth_mode, display_label,
          observed_account_email, observed_account_plan, observed_account_org_id,
          observed_account_org_name, logged_in_at, last_refresh_observed_at,
          memory_import_outcome, memory_import_count, memory_imported_at, distribution_homes,
          sign_in_needed_at_estimate, credential_home_identity
     FROM provider_accounts
-   WHERE removal_intent = 0";
+   WHERE removal_intent = 0"
+    )
+});
 
 /// The order the registry lists accounts in, oldest first, which also picks the account a removed
 /// current account's mark passes to.
 pub(super) const ACCOUNT_ORDER_SQL: &str = "ORDER BY created_at, account_id";
 
 static SELECT_ACCOUNTS_SQL: LazyLock<String> =
-    LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} {ACCOUNT_ORDER_SQL}"));
+    LazyLock::new(|| format!("{} {ACCOUNT_ORDER_SQL}", *ACCOUNT_COLUMNS_SQL));
 
-static SELECT_PROVIDER_ACCOUNTS_SQL: LazyLock<String> =
-    LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} AND provider = ? {ACCOUNT_ORDER_SQL}"));
+static SELECT_PROVIDER_ACCOUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} AND provider = ? {ACCOUNT_ORDER_SQL}",
+        *ACCOUNT_COLUMNS_SQL
+    )
+});
 
 static SELECT_ACCOUNT_SQL: LazyLock<String> =
-    LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} AND account_id = ?"));
+    LazyLock::new(|| format!("{} AND account_id = ?", *ACCOUNT_COLUMNS_SQL));
 
 impl ProviderAccountRegistry {
     /// Finish a pending replacement before another account change takes the row.

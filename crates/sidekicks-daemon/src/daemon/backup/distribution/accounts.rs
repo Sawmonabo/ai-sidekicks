@@ -173,7 +173,7 @@ pub(super) fn prepare(
 // Only these registration columns cross from the live read-only connection.
 // No backup identifier becomes SQL and no writer can reach the live database.
 const COLUMNS: &str = "provider, display_label, display_label_folded, credential_home_path,
-    credential_home_identity, distribution_homes, billing_mode,
+    credential_home_identity, distribution_homes, token_replacement_pending, billing_mode,
     is_default, health_state, health_observed_at, known_health_state, observed_auth_mode,
     last_refresh_observed_at, logged_in_at, sign_in_needed_at_estimate, observed_account_email,
     observed_account_plan, observed_account_org_id, observed_account_org_name,
@@ -219,11 +219,14 @@ fn merge_registration(
     Ok(())
 }
 
-// Only merged local rows carry authority over guest homes or an active observer hold.
+// Only a merged local row can authorize its keychain item, guest homes and observer hold.
+// A backup-only account keeps its pasted credential kind for re-supply under the same id.
 fn refresh(store: &Connection, id: &ProviderAccountId, keep: bool, admitted: bool) -> Result<()> {
     let generation = store.query_row(
         "UPDATE provider_accounts SET credential_generation = credential_generation + 1,
             distribution_homes = CASE WHEN ?2 THEN distribution_homes ELSE '[]' END,
+            token_replacement_pending = CASE WHEN ?2 THEN token_replacement_pending
+                                             ELSE display_label IS NOT NULL END,
             limits_read_at = NULL, reset_credits_available = NULL,
             read_hold_rung = CASE WHEN ?2 THEN read_hold_rung ELSE 0 END,
             read_held_until = CASE WHEN ?2 THEN read_held_until END

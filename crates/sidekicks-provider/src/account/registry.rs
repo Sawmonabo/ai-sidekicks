@@ -45,6 +45,7 @@ use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 pub use self::distribution::HomePlacements;
 use self::record::{query_accounts, query_registered_account};
+use self::tokens::SealedTokens;
 use crate::account::credential_home::marks::{ACCOUNT_ID_BYTES, MarkedHome, clear_minted_mark};
 use crate::account::credential_home::{
     ACCOUNT_SIGN_OUT_BOUND, CredentialHome, create_credential_home, remove_unadmitted_home,
@@ -63,12 +64,13 @@ mod health;
 pub(crate) mod read_hold;
 pub mod record;
 pub mod removal;
+pub(super) mod tokens;
 
 /// The statements the account plane prepares on a read connection: every account, a provider's
 /// accounts, one account, every account id with its removal intent, the workflow runs waiting on
 /// an account, the stored quota readings, one account's read hold, and the window start's two, an
-/// account's window resets and its last window-start turn.
-pub const PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY: usize = 9;
+/// account's window resets and its last window-start turn, plus sealed token authorization.
+pub const PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY: usize = 10;
 
 // The provider's first account becomes its current one; a later one leaves the mark where it is.
 static INSERT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -107,26 +109,6 @@ static SET_CURRENT_SQL: LazyLock<String> = LazyLock::new(|| {
 // The state a reading leaves as the last one that told: its own, unless it could not tell.
 const KNOWN_HEALTH_STATE_SQL: &str =
     "CASE WHEN @health_state IS @indeterminate THEN NULL ELSE @health_state END";
-
-// A replaced token is a new credential for the same account, so its generation rises once here
-// and the status read that admitted it is stored with it, never crossing the probe's rule again.
-static RECORD_TOKEN_REPLACEMENT_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE provider_accounts
-     SET credential_generation = credential_generation + 1,
-         health_state = @health_state,
-         health_observed_at = @health_observed_at,
-         known_health_state = COALESCE({KNOWN_HEALTH_STATE_SQL}, known_health_state),
-         observed_auth_mode = @observed_auth_mode,
-         logged_in_at = NULL,
-         sign_in_needed_at_estimate = NULL,
-         last_refresh_observed_at = NULL,
-         limits_read_at = NULL,
-         reset_credits_available = NULL,
-         updated_at = {DATABASE_NOW_SQL}
-   WHERE account_id = @account_id AND removal_intent = 0"
-    )
-});
 
 static RECORD_RESET_CREDITS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -275,6 +257,7 @@ pub struct ProviderAccountRegistry {
     writer: Arc<DatabaseWriter>,
     data_folder: PathBuf,
     observed_auth_modes: Arc<ObservedAuthModes>,
+    pub(super) sealed_tokens: Arc<SealedTokens>,
     pub(super) find_descriptor: ProviderDescriptorLookup,
     publisher: Option<Arc<dyn ProviderAccountNotificationPublisher>>,
 }
@@ -295,6 +278,7 @@ impl ProviderAccountRegistry {
         find_descriptor: ProviderDescriptorLookup,
     ) -> Self {
         Self {
+            sealed_tokens: Arc::new(SealedTokens::new(Arc::clone(&reads))),
             reads,
             writer,
             data_folder,
@@ -558,38 +542,6 @@ impl ProviderAccountRegistry {
         self.read(account_id).await
     }
 
-    /// Stores a replaced token's admission on `account_id`: its generation raised by one, with
-    /// `health` and `observed_auth_mode` from the status read that admitted the token, in one
-    /// write. Fails with [`ProviderAccountRegistryError::NotFound`] for an account not registered
-    /// or being removed, keeping nothing.
-    pub(super) async fn record_token_replacement(
-        &self,
-        account_id: &ProviderAccountId,
-        health: &HealthObservation,
-        observed_auth_mode: ProviderAuthMode,
-    ) -> Result<(), ProviderAccountRegistryError> {
-        let statements = vec![WriteStatement {
-            sql: Cow::Borrowed(RECORD_TOKEN_REPLACEMENT_SQL.as_str()),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@account_id", account_id.as_str()),
-                text_binding("@health_state", health.state.into()),
-                text_binding("@health_observed_at", health.observed_at.as_str()),
-                text_binding("@observed_auth_mode", observed_auth_mode.into()),
-                text_binding(
-                    "@indeterminate",
-                    ProviderAccountHealthState::Indeterminate.into(),
-                ),
-            ]),
-            expected_row_count: Some(1),
-        }];
-        // The caller rolls back the keychain on write failure. Keep a read after commit separate.
-        self.observed_auth_modes
-            .write_and_forget(&self.writer, account_id, statements)
-            .await
-            .map(drop)
-            .map_err(refusal_or_failure)
-    }
-
     /// Store the available reset count, or none if the provider omitted it.
     /// A removed account or a replaced generation returns `NotFound`.
     pub async fn record_reset_credits(
@@ -678,28 +630,8 @@ impl ProviderAccountRegistry {
         account_id: ProviderAccountId,
         change: AccountSettingsChange,
     ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
-        let display_label = change.display_label.as_ref().map(DisplayLabel::as_str);
-        let display_label_folded = display_label.map(fold_name);
         self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(CHANGE_SETTINGS_SQL.as_str()),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@account_id", account_id.as_str()),
-                    nullable_text_binding("@display_label", display_label),
-                    nullable_text_binding("@display_label_folded", display_label_folded.as_deref()),
-                    nullable_text_binding(
-                        "@billing_mode",
-                        change.billing_mode.map(<&'static str>::from),
-                    ),
-                    switch_binding("@probe_enabled", change.probe_enabled),
-                    switch_binding("@window_start_enabled", change.window_start_enabled),
-                    switch_binding(
-                        "@wake_for_window_start_enabled",
-                        change.wake_for_window_start_enabled,
-                    ),
-                ]),
-                expected_row_count: Some(1),
-            }])
+            .write(vec![settings_statement(&account_id, &change)])
             .await
             .map_err(label_refusal_or_failure)?;
         self.read(account_id).await
@@ -802,6 +734,33 @@ fn is_constraint_failure(error: &WriteError) -> bool {
     error.failed_statement().is_some_and(|(_, failure)| {
         failure.sqlite_error_code() == Some(ErrorCode::ConstraintViolation)
     })
+}
+
+fn settings_statement(
+    account_id: &ProviderAccountId,
+    change: &AccountSettingsChange,
+) -> WriteStatement {
+    let display_label = change.display_label.as_ref().map(DisplayLabel::as_str);
+    let display_label_folded = display_label.map(fold_name);
+    WriteStatement {
+        sql: Cow::Borrowed(CHANGE_SETTINGS_SQL.as_str()),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@account_id", account_id.as_str()),
+            nullable_text_binding("@display_label", display_label),
+            nullable_text_binding("@display_label_folded", display_label_folded.as_deref()),
+            nullable_text_binding(
+                "@billing_mode",
+                change.billing_mode.map(<&'static str>::from),
+            ),
+            switch_binding("@probe_enabled", change.probe_enabled),
+            switch_binding("@window_start_enabled", change.window_start_enabled),
+            switch_binding(
+                "@wake_for_window_start_enabled",
+                change.wake_for_window_start_enabled,
+            ),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 fn switch_binding(name: &'static str, switch: Option<bool>) -> (Cow<'static, str>, Value) {

@@ -11,8 +11,7 @@
 //! - A new account's id and home are minted here, and none once the sign-in broker has stopped,
 //!   as before an erase; a registration that does not end in a row has the home it minted signed
 //!   out, where its provider ran there, and removed.
-//! - A re-supply replaces the account's token before its name and billing, so a token its
-//!   provider or the keychain refuses leaves the account as it was.
+//! - A re-supply commits the token's generation, name and billing together before handoff.
 //! - An account made current here goes through the same switch as the switch method, which moves
 //!   the provider's running sessions onto it.
 //! - The first account whose wake switch turns on installs the machine's wake helper, one that did
@@ -32,6 +31,7 @@ use sidekicks_contracts::provider::account::methods::{
     ProviderAccountRegister, ProviderAccountUpdate, ProviderAccountUpdateRequest,
     ProviderAccountUpdateResponse, ProviderWakeHelperState,
 };
+use sidekicks_contracts::provider::account::record::DisplayLabel;
 use sidekicks_contracts::provider::account::sign_in::{
     ProviderAccountRegisterRequest, ProviderAccountRegisterResponse, TokenResupply,
 };
@@ -314,9 +314,8 @@ async fn keep_or_abandon<Failure: Into<HandlerError>>(
     Err(failure.into())
 }
 
-// Replaces the sealed token of the account `resupply` names, in its home made again where a token
-// account's went missing, then writes any new name and billing; a rename refused, or to a name
-// another account holds, leaves the token as it was.
+// Check known name conflicts before asking the provider. The registry also enforces
+// uniqueness at commit, while custody can still roll back the replacement.
 async fn resupply_token(
     sources: &ProviderAccountMethodSources,
     resupply: TokenResupply,
@@ -341,14 +340,8 @@ async fn resupply_token(
         )
         .into());
     }
-    let change = AccountSettingsChange {
-        display_label: resupply.display_label,
-        billing_mode: Some(resupply.billing_mode),
-        ..AccountSettingsChange::default()
-    };
-    // Both refusals before the token is replaced, so a refused change leaves the old token.
-    refuse_unnamed_rename(&account, &change)?;
-    if let Some(display_label) = &change.display_label {
+    refuse_unnamed_rename(&account, resupply.display_label.as_ref())?;
+    if let Some(display_label) = &resupply.display_label {
         sources
             .accounts
             .check_display_label_free(
@@ -359,25 +352,35 @@ async fn resupply_token(
             .await?;
     }
     let token: SecretString = resupply.non_interactive_token.into_secret();
-    // A handoff or settings error can arrive after the new credential is already usable.
-    let replaced = match sources.token_custody.replace(&hold, &token).await {
-        Ok(account) => account,
-        Err(error @ TokenCustodyError::Handing(_)) => {
-            let account = sources.accounts.read(account.account_id).await?;
-            sources.observer.watch_signed_in(&account);
-            sources.publish_change(method, device, &account);
-            return Err(error.into());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    Ok(sources
-        .accounts
-        .change_settings(replaced.account_id.clone(), change)
+    match sources
+        .token_custody
+        .replace(&hold, resupply.display_label, resupply.billing_mode, &token)
         .await
-        .inspect_err(|_| {
-            sources.observer.watch_signed_in(&replaced);
-            sources.publish_change(method, device, &replaced);
-        })?)
+    {
+        Ok(account) => Ok(account),
+        Err(
+            error @ (TokenCustodyError::Sealing(_)
+            | TokenCustodyError::Registry(_)
+            | TokenCustodyError::Handing(_)),
+        ) => {
+            // Another window may have read the pending state. Publish the actual row
+            // after a rollback, an unresolved write or a commit with a failed handoff.
+            match sources.accounts.read(account.account_id).await {
+                Ok(current) => {
+                    if current.credential_generation != account.credential_generation {
+                        sources.observer.watch_signed_in(&current);
+                    }
+                    sources.publish_change(method, device, &current);
+                }
+                Err(failure) => tracing::warn!(
+                    error = &failure as &(dyn Error + 'static),
+                    "the provider account could not be read after a failed credential replacement"
+                ),
+            }
+            Err(error.into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 // Writes `request`'s settings, the wake switch on only once the helper is installed, and has the
@@ -476,19 +479,19 @@ async fn change_settings(
     account: &RegisteredAccount,
     change: AccountSettingsChange,
 ) -> Result<RegisteredAccount, HandlerError> {
-    refuse_unnamed_rename(account, &change)?;
+    refuse_unnamed_rename(account, change.display_label.as_ref())?;
     Ok(sources
         .accounts
         .change_settings(account.account_id.clone(), change)
         .await?)
 }
 
-// Refuses `change` where it renames `account`, which the person did not name.
+// Only pasted credentials have a name the person can change.
 fn refuse_unnamed_rename(
     account: &RegisteredAccount,
-    change: &AccountSettingsChange,
+    display_label: Option<&DisplayLabel>,
 ) -> Result<(), HandlerError> {
-    if change.display_label.is_some() && account.display_label.is_none() {
+    if display_label.is_some() && account.display_label.is_none() {
         return Err(DomainError::new(
             "Only an account added from a pasted token or API key can be renamed",
             RefusalCode::ProviderAccountRenameRefused,

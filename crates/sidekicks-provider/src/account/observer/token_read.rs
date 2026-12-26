@@ -39,6 +39,9 @@ impl ObserverShared {
     ) -> Result<Option<ProviderObservation>, ProviderAccountObserverError> {
         let token = match self.token_custody.read_token(&account.account_id).await {
             Ok(token) => token,
+            Err(TokenCustodyError::ReplacementPending) => {
+                return Ok(Some(ProviderObservation::OutOfScope));
+            }
             Err(TokenCustodyError::NotSealed) => {
                 return Ok(Some(ProviderObservation::SignInGone { reason: None }));
             }

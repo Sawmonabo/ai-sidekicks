@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -34,20 +34,24 @@ use crate::account::credential_home::CredentialHome;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observed_auth_modes::{ObservedAuthModeRead, ObservedAuthModes};
 use crate::account::registry::ProviderAccountRegistry;
-use crate::account::registry::record::query_registered_account;
-use crate::account::token_custody::read_sealed_token;
+use crate::account::registry::record::{ACCOUNT_HEALTH_SQL, query_registered_account};
+use crate::account::registry::tokens::SealedTokens;
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader,
     ProviderDescriptor, ProviderDescriptorLookup,
 };
 
 /// The statements the accounts reader prepares on a read connection: the current account and one
-/// registered account.
-pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize = 2;
+/// registered account, plus the authorization to read a sealed token.
+pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize = 3;
 
 // The removal's marking write clears the mark, so a row marked for removal is never current.
-const SELECT_CURRENT_ACCOUNT_SQL: &str = "SELECT account_id, health_state FROM provider_accounts
-  WHERE provider = @provider AND is_default = 1";
+static SELECT_CURRENT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT account_id, {ACCOUNT_HEALTH_SQL} FROM provider_accounts
+  WHERE provider = @provider AND is_default = 1"
+    )
+});
 
 // Holds only while the account the lead was resolved to is still its provider's current one.
 const CURRENT_ACCOUNT_GUARD_SQL: &str = "SELECT 1 FROM provider_accounts
@@ -62,6 +66,7 @@ pub struct ProviderAccounts {
     reads: Arc<DatabaseReadPool>,
     provider_tokens: Arc<dyn SecretKeychain>,
     observed_auth_modes: Arc<ObservedAuthModes>,
+    sealed_tokens: Arc<SealedTokens>,
     find_descriptor: ProviderDescriptorLookup,
     data: PathBuf,
 }
@@ -77,6 +82,7 @@ impl ProviderAccounts {
             reads: Arc::clone(&registry.reads),
             provider_tokens,
             observed_auth_modes: registry.observed_auth_modes(),
+            sealed_tokens: Arc::clone(&registry.sealed_tokens),
             find_descriptor: Arc::clone(&registry.find_descriptor),
             data: registry.data_folder().to_path_buf(),
         }
@@ -97,14 +103,14 @@ pub fn select_current_account(
     )
 }
 
-/// The default account and its last observed health from the same row. Absence of a reading
+/// The default account and its settled health from the same row. Absence of a reading
 /// does not imply a lost sign-in.
 pub fn select_current_account_with_health(
     reader: &Connection,
     provider: &ProviderId,
 ) -> rusqlite::Result<Option<(ProviderAccountId, Option<ProviderAccountHealthState>)>> {
     reader
-        .prepare_cached(SELECT_CURRENT_ACCOUNT_SQL)?
+        .prepare_cached(&SELECT_CURRENT_ACCOUNT_SQL)?
         .query_row(named_params! { "@provider": provider.as_str() }, |row| {
             Ok((
                 text_column(row, 0, closed_word::<ProviderAccountId>)?,
@@ -276,7 +282,10 @@ impl ProviderAccountReader for ProviderAccounts {
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<Option<SecretString>, Box<dyn Error + Send + Sync>>> {
         async move {
-            Ok(read_sealed_token(self.provider_tokens.as_ref(), &provider_account_id).await?)
+            Ok(self
+                .sealed_tokens
+                .read(self.provider_tokens.as_ref(), &provider_account_id)
+                .await?)
         }
         .boxed()
     }
@@ -307,7 +316,8 @@ mod tests {
     use crate::account::errors::is_account_not_found;
     use crate::account::registry::tests::{create_workflow_steps_table, register};
     use crate::account::registry::{
-        HealthObservation, HealthObserver, ProviderAccountRegistry, open_test_registry,
+        AccountSettingsChange, HealthObservation, HealthObserver, ProviderAccountRegistry,
+        open_test_registry,
     };
     use crate::driver::contract::account::ProviderSignInObservation;
     use crate::driver::schema::schema_parts;
@@ -538,7 +548,16 @@ mod tests {
             observed_at: WireInstant::now(),
         };
         registry
-            .record_token_replacement(&account_id, &observation, ProviderAuthMode::OauthToken)
+            .begin_token_replacement(account_id)
+            .await
+            .expect("the replacement is pending");
+        registry
+            .record_token_replacement(
+                account_id,
+                &AccountSettingsChange::default(),
+                &observation,
+                ProviderAuthMode::OauthToken,
+            )
             .await
             .expect("the replaced token is stored");
         assert_eq!(

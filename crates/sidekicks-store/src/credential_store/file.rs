@@ -136,18 +136,16 @@ struct ItemsTextWritten<'items> {
     items: BTreeMap<&'items str, BTreeMap<&'items str, &'items str>>,
 }
 
-/// The daemon's one `secrets.json` in its data folder: its path, the lock every call on it holds,
-/// whichever service's keychain makes the call and in whichever form, and the hold each write keeps
-/// on its item. One per data folder, every keychain on the file holding a handle to it; each
-/// keychain and each pass names the form it keeps the file in.
+/// The daemon's one `secrets.json` in its data folder. Every keychain on the file shares
+/// its path, file lock and per-item locks, whichever form it keeps the file in.
 pub(crate) struct SecretItemsFile {
     /// The file's full path.
     file_path: PathBuf,
     /// Held by each call for its whole read and write; `true` once the leftovers of a write cut
     /// short have been removed.
     calls: Mutex<bool>,
-    /// Held by each write and removal on an item, by service and account, from its seal through
-    /// its file write.
+    /// Writes and removals hold the item from sealing through the file write. A read holds
+    /// the same item until it has the stored value, so it sees even a write that landed late.
     items: Arc<KeyedLock<(String, String)>>,
 }
 
@@ -637,6 +635,11 @@ impl SecretKeychain for FileSecretKeychain {
     ) -> BoxFuture<'call, Result<Option<SecretString>, KeychainRefusal>> {
         Box::pin(async move {
             let stored = {
+                let _item = self
+                    .items_file
+                    .items
+                    .acquire((self.service.clone(), account.to_owned()))
+                    .await;
                 let _held = self.items_file.hold().await?;
                 let mut items = self.items_file.read_items(self.form()).await?;
                 items

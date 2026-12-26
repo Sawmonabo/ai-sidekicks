@@ -82,8 +82,8 @@ mod token_read;
 mod window_start;
 pub mod window_store;
 
-// How long a read may take before it counts as one with no answer; the legs set no bound.
-const READ_BOUND: Duration = Duration::from_mins(1);
+/// The deadline for an account status or limits read, including a window-start turn.
+pub(super) const READ_BOUND: Duration = Duration::from_mins(1);
 
 // How old the last read may be for `Check now` to answer it rather than read again.
 const CHECK_NOW_FLOOR: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);

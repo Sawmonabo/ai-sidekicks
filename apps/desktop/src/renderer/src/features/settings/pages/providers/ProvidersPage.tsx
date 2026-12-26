@@ -244,11 +244,17 @@ export function ProvidersPage(props: {
       move.kind === "refused" && move.accountId === accountId
         ? readCarriedLoginRemedy(move.refusal)
         : undefined;
+    const pasted = hasPastedCredential(account);
     let remedy = refusedRemedy?.kind;
     if (readinessRemedy === "signIn" || readinessRemedy === "pasteToken") {
       remedy = readinessRemedy;
-    } else if (isRequested || healthState === "reauthRequired" || healthState === "homeMissing") {
-      remedy ??= hasPastedCredential(account) ? "pasteToken" : "signIn";
+    } else if (
+      isRequested ||
+      healthState === "reauthRequired" ||
+      healthState === "homeMissing" ||
+      (pasted && healthState === "indeterminate")
+    ) {
+      remedy ??= pasted ? "pasteToken" : "signIn";
     }
     return (
       <>

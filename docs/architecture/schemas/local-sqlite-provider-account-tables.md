@@ -2,7 +2,11 @@
 
 The provider account tables of the daemon's one SQLite schema. The [Local SQLite Schema](local-sqlite-schema.md) holds its pragmas, its conventions and every other area.
 
-Machine-local registry of the provider accounts this machine may execute against, for [Spec-025](../../specs/025-provider-accounts-and-credential-homes.md). One row per registered account. The table stores **no credential material of any kind** — no token, no refresh token, no cookie, no keychain payload. Credentials live inside the per-account credential home, owned and written by the provider's own tooling; the daemon brokers refresh without ever holding the values, so there is no credential column here to leak, log, or delete. What is stored is the identity of an account, where its home lives, and how it bills.
+Machine-local registry of the provider accounts this machine may execute against, for [Spec-025](../../specs/025-provider-accounts-and-credential-homes.md). One row per registered account. The table stores **no credential material of any kind** — no token, no refresh token, no cookie, no keychain payload. Providers manage interactive logins in the account's credential home. The daemon stores pasted tokens and API keys in the keychain under the account id.
+
+Before replacing a pasted credential, the daemon commits `token_replacement_pending` on its row. While that mark stands, readers report the credential as unavailable, including after restart. The registry retains the previous health reading for rollback and reports `indeterminate` with no observation time. The account stays registered and the startup sweep keeps its item. Accepting the replacement clears the mark in the same transaction that advances the generation and records the status, name and billing mode. A verified rollback restores the previous mark. A confirmed deletion clears it with the sign-out record. An interrupted or unverified replacement leaves the mark for a fresh replacement or sign-out.
+
+A restore keeps the destination registry's mark. A pasted account found only in the backup starts with access blocked. The person can supply a fresh token or key under the restored account id.
 
 `account_id` is daemon-minted, opaque, and immutable. It is deliberately **not** derived from credential material, an email address, or any provider-side subject identifier: those rotate, and an identity that rotates cannot key historical spend. `credential_generation` is a monotonic integer bumped at every credential-home lifecycle transition (initial authentication, re-authentication, revocation, home rebuild). The pair `(account_id, credential_generation)` is the account-scoped reading key — a quota reading or usage-limit signal taken under one generation must not be read as current after a re-authentication, which is exactly what the generation makes detectable.
 
@@ -26,6 +30,7 @@ CREATE TABLE provider_accounts (
   distribution_homes    TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(distribution_homes)),
   credential_generation INTEGER NOT NULL DEFAULT 1
                         CHECK(credential_generation >= 1),  -- monotonic, starts at 1; bumped at every credential-home lifecycle transition (I-023-2). The CHECK makes the floor enforced rather than asserted: a zero or negative generation sorts BEFORE a freshly registered account, so a reading stamped with one would read as newer than the account it describes and invert the staleness comparison the stamp exists for. A fractional generation never reaches the column: a `STRICT` INTEGER column stores `2.0` and `'3'` as integers and refuses `1.5`, so a monotonic counter cannot become divisible.
+  token_replacement_pending INTEGER NOT NULL DEFAULT 0 CHECK(token_replacement_pending IN (0, 1)),
   billing_mode          TEXT NOT NULL
                         CHECK(billing_mode IN ('subscription', 'metered', 'unknown')),  -- how this account is charged; `unknown` is the honest-absence arm, never a synonym for metered; drives cost labeling, never cost derivation (Spec-025 §Billing mode)
   is_default            INTEGER NOT NULL DEFAULT 0

@@ -19,16 +19,18 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::keyed_lock::KeyHold;
-use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
+use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain, holds_value};
 
 use crate::account::credential_home::marks::is_minted_id;
 use crate::account::credential_home::{
     ACCOUNT_SIGN_OUT_BOUND, complete_sign_out, make_missing_credential_home,
 };
 use crate::account::errors::ProviderAccountRegistryError;
+use crate::account::observer::READ_BOUND;
 use crate::account::registry::removal::ProviderAccountRemovalError;
 use crate::account::registry::{
-    AccountAdmission, HealthObservation, MintedAccount, ProviderAccountRegistry, RegisteredAccount,
+    AccountAdmission, AccountSettingsChange, HealthObservation, MintedAccount,
+    ProviderAccountRegistry, RegisteredAccount,
 };
 use crate::account::resolver::credential_home_folders;
 use crate::driver::ProviderAccountFolders;
@@ -71,7 +73,7 @@ pub struct TokenAccountRegistration {
 /// Why a token's custody failed. A refusal names no token and no credential home.
 #[derive(Debug, thiserror::Error)]
 pub enum TokenCustodyError {
-    /// The keychain could not seal the token, so it is stored nowhere.
+    /// The keychain could not confirm a write or its rollback.
     #[error("the token could not be sealed")]
     Sealing(#[source] KeychainRefusal),
     /// The provider's status read reported no signed-in mode for the token.
@@ -92,6 +94,9 @@ pub enum TokenCustodyError {
     /// The keychain could not read the account's sealed token.
     #[error("the sealed token could not be read")]
     Unsealing(#[source] KeychainRefusal),
+    /// An interrupted replacement has no confirmed credential for this generation.
+    #[error("the pasted credential is unavailable until replacement or sign-out")]
+    ReplacementPending,
     /// The keychain holds no token for the account.
     #[error("no token is sealed for the account")]
     NotSealed,
@@ -116,15 +121,6 @@ pub struct ProviderTokenCustody {
     registry: Arc<ProviderAccountRegistry>,
     keychain: Arc<dyn SecretKeychain>,
     status_legs: HashMap<ProviderId, Arc<dyn ProviderTokenStatusLegs>>,
-}
-
-/// The token `keychain`, the daemon's service for provider tokens, holds for `account_id`; `None`
-/// where none is sealed. Fails when the keychain refuses the read.
-pub async fn read_sealed_token(
-    keychain: &dyn SecretKeychain,
-    account_id: &ProviderAccountId,
-) -> Result<Option<SecretString>, KeychainRefusal> {
-    keychain.read(account_id.as_str()).await
 }
 
 impl ProviderTokenCustody {
@@ -191,11 +187,13 @@ impl ProviderTokenCustody {
         admitted
     }
 
-    /// Replaces a pasted credential under the same lock as sign-out and removal, restoring a
-    /// missing home first. A failed handoff leaves the accepted credential sealed for retry.
+    /// Replace a pasted credential, name and billing under the same lock as sign-out and
+    /// removal. A failed handoff leaves the accepted credential sealed for retry.
     pub async fn replace(
         &self,
         hold: &KeyHold<'_, ProviderAccountId>,
+        display_label: Option<DisplayLabel>,
+        billing_mode: BillingMode,
         token: &SecretString,
     ) -> Result<RegisteredAccount, TokenCustodyError> {
         let account = self.registry.read(hold.key().clone()).await?;
@@ -209,13 +207,23 @@ impl ProviderTokenCustody {
         let (health, observed_auth_mode) =
             read_token_status(status_legs, &account.account_id, &folders, token).await?;
         let account_id = &account.account_id;
-        let previous = read_sealed_token(self.keychain.as_ref(), account_id)
+        let sealed = &self.registry.sealed_tokens;
+        let replacing = sealed.access.write(account_id.clone()).await;
+        let previous = self
+            .keychain
+            .read(account_id.as_str())
             .await
             .map_err(TokenCustodyError::Sealing)?;
         folders
             .verify()
             .await
             .map_err(ProviderAccountRegistryError::from)?;
+        let change = AccountSettingsChange {
+            display_label,
+            billing_mode: Some(billing_mode),
+            ..AccountSettingsChange::default()
+        };
+        let was_settled = self.registry.begin_token_replacement(account_id).await?;
         let committed = async {
             self.keychain
                 .write_verified(account_id.as_str(), token)
@@ -226,7 +234,7 @@ impl ProviderTokenCustody {
                 .await
                 .map_err(ProviderAccountRegistryError::from)?;
             self.registry
-                .record_token_replacement(account_id, &health, observed_auth_mode)
+                .record_token_replacement(account_id, &change, &health, observed_auth_mode)
                 .await
                 .map_err(TokenCustodyError::Registry)
         }
@@ -234,24 +242,21 @@ impl ProviderTokenCustody {
         if let Err(failure) = committed {
             // Verification can fail after a write. Restore the item under the same account
             // lock, including the absence of an item after an explicit sign-out.
-            let restored = match previous {
-                Some(previous) => {
-                    self.keychain
-                        .write_verified(account_id.as_str(), &previous)
-                        .await
-                }
-                None => self.keychain.remove(account_id.as_str()).await.map(drop),
-            };
-            if let Err(refusal) = restored {
+            if let Err(refusal) = self.restore_token(account_id, previous.as_ref()).await {
                 tracing::warn!(
                     error = &failure as &(dyn Error + 'static),
                     "the credential replacement failed and the keychain refused to undo it"
                 );
                 return Err(TokenCustodyError::Sealing(refusal));
             }
+            if was_settled {
+                self.registry.restore_token_access(account_id).await?;
+            }
             return Err(failure);
         }
         drop(previous);
+        // A provider can re-read the item while applying it to live services.
+        drop(replacing);
         status_legs
             .hand_resupplied_token(account_id, &folders, token)
             .await
@@ -259,25 +264,56 @@ impl ProviderTokenCustody {
         Ok(self.registry.read(account.account_id).await?)
     }
 
-    /// The token sealed for `account_id`, which only the provider's own child is handed. Fails
-    /// with [`TokenCustodyError::NotSealed`] when none is sealed, and with
-    /// [`TokenCustodyError::Unsealing`] when the keychain refuses the read.
-    pub async fn read_token(
+    // Even a refused write may have changed the item. Conversely the store can refuse
+    // both writes without touching it. Confirm the previous state before restoring access.
+    async fn restore_token(
+        &self,
+        account: &ProviderAccountId,
+        previous: Option<&SecretString>,
+    ) -> Result<(), KeychainRefusal> {
+        let result = match previous {
+            Some(value) => self.keychain.write_verified(account.as_str(), value).await,
+            None => self.keychain.remove(account.as_str()).await.map(drop),
+        };
+        let Err(failure) = result else {
+            return Ok(());
+        };
+        let kept = self.keychain.read(account.as_str()).await?;
+        let restored = match previous {
+            Some(value) => holds_value(kept.as_ref(), value),
+            None => kept.is_none(),
+        };
+        if !restored {
+            return Err(failure);
+        }
+        tracing::warn!(
+            error = &failure as &(dyn Error + 'static),
+            "the keychain refused rollback but still holds the previous credential state"
+        );
+        Ok(())
+    }
+
+    /// A settled token, or `NotSealed` for confirmed absence. An interrupted replacement
+    /// or a failed read cannot establish that the account is signed out.
+    pub(super) async fn read_token(
         &self,
         account_id: &ProviderAccountId,
     ) -> Result<SecretString, TokenCustodyError> {
-        read_sealed_token(self.keychain.as_ref(), account_id)
-            .await
-            .map_err(TokenCustodyError::Unsealing)?
+        self.registry
+            .sealed_tokens
+            .read(self.keychain.as_ref(), account_id)
+            .await?
             .ok_or(TokenCustodyError::NotSealed)
     }
 
     /// Deletes a pasted credential for sign-out or removal. An absent item is already gone,
     /// and a keychain refusal is reported as [`TokenCustodyError::Destroying`].
-    pub async fn destroy_token(
+    pub(super) async fn destroy_token(
         &self,
         account_id: &ProviderAccountId,
     ) -> Result<(), TokenCustodyError> {
+        let sealed = &self.registry.sealed_tokens;
+        let _change = sealed.access.write(account_id.clone()).await;
         self.keychain
             .remove(account_id.as_str())
             .await
@@ -371,7 +407,9 @@ impl ProviderTokenCustody {
                 .health
                 .as_ref()
                 .is_some_and(|health| health.state == ProviderAccountHealthState::ReauthRequired)
-            || read_sealed_token(self.keychain.as_ref(), &account.account_id)
+            || self
+                .keychain
+                .read(account.account_id.as_str())
                 .await
                 .map_err(TokenCustodyError::Unsealing)?
                 .is_some()
@@ -442,6 +480,7 @@ impl From<TokenCustodyError> for HandlerError {
             error @ (TokenCustodyError::NoStatusRead
             | TokenCustodyError::Sweep(_)
             | TokenCustodyError::Unsealing(_)
+            | TokenCustodyError::ReplacementPending
             | TokenCustodyError::NotSealed
             | TokenCustodyError::Handing(_)) => Self::Internal(Box::new(error)),
         }
@@ -456,9 +495,10 @@ async fn read_token_status(
     folders: &ProviderAccountFolders,
     token: &SecretString,
 ) -> Result<(HealthObservation, ProviderAuthMode), TokenCustodyError> {
-    let observed = status_legs
-        .read_token_status(account_id, folders, token)
+    let read = status_legs.read_token_status(account_id, folders, token);
+    let observed = tokio::time::timeout(READ_BOUND, read)
         .await
+        .unwrap_or_else(|error| Err(DriverError::Internal(Box::new(error))))
         .map_err(TokenCustodyError::StatusRead)?;
     let health = HealthObservation {
         state: ProviderAccountHealthState::Authenticated,

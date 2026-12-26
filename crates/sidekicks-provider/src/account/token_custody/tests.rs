@@ -20,7 +20,7 @@ use sidekicks_store::credential_store::test_keychain::{CountingKeychain, test_ke
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tokio::sync::Notify;
 
-use super::{ProviderTokenCustody, TokenAccountRegistration, TokenCustodyError, read_sealed_token};
+use super::{ProviderTokenCustody, TokenAccountRegistration, TokenCustodyError};
 use crate::account::credential_home::reset_credential_home;
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::tests::create_workflow_steps_table;
@@ -209,7 +209,8 @@ async fn sealed_value(
     keychain: &dyn SecretKeychain,
     account_id: &ProviderAccountId,
 ) -> Option<String> {
-    read_sealed_token(keychain, account_id)
+    keychain
+        .read(account_id.as_str())
         .await
         .expect("the sealed token reads")
         .map(|value| value.expose_secret().to_owned())
@@ -422,7 +423,7 @@ async fn a_resupply_of_an_account_that_signs_in_another_way_is_refused() {
     let hold = home_lock.hold(signed_in.account_id.clone()).await;
     let refused = fixture
         .custody
-        .replace(&hold, &secret("pasted"))
+        .replace(&hold, None, BillingMode::Subscription, &secret("pasted"))
         .await
         .expect_err("a pasted token never replaces a sign-in");
 
@@ -518,7 +519,7 @@ async fn signing_out_destroys_the_pasted_credential_and_allows_resupply(
         .expect("the registry write is made to fail");
     let refused = fixture
         .custody
-        .replace(&hold, &secret("refused"))
+        .replace(&hold, None, BillingMode::Subscription, &secret("refused"))
         .await
         .expect_err("a replacement has to commit its generation");
     assert!(matches!(refused, TokenCustodyError::Registry(_)));
@@ -534,7 +535,7 @@ async fn signing_out_destroys_the_pasted_credential_and_allows_resupply(
         .expect("registry writes can resume");
     let replaced = fixture
         .custody
-        .replace(&hold, &secret("again"))
+        .replace(&hold, None, BillingMode::Subscription, &secret("again"))
         .await
         .expect("the signed-out account takes another token");
     assert_eq!(
@@ -580,7 +581,7 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
     fixture.answer(StatusAnswer::Refuses);
     let refused = fixture
         .custody
-        .replace(&hold, &secret("refused"))
+        .replace(&hold, None, BillingMode::Subscription, &secret("refused"))
         .await
         .expect_err("a token the provider refuses replaces nothing");
     assert!(matches!(refused, TokenCustodyError::NotAccepted));
@@ -595,7 +596,7 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
     fixture.answer(StatusAnswer::Accepts(ProviderAuthMode::OauthToken));
     fixture
         .custody
-        .replace(&hold, &secret("second"))
+        .replace(&hold, None, BillingMode::Subscription, &secret("second"))
         .await
         .expect("the token is replaced and handed");
     assert_eq!(
@@ -611,7 +612,7 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
     *lock(&fixture.status_legs.is_hand_failing) = true;
     let failed = fixture
         .custody
-        .replace(&hold, &secret("third"))
+        .replace(&hold, None, BillingMode::Subscription, &secret("third"))
         .await
         .expect_err("a hand that fails answers its failure");
 

@@ -1,8 +1,8 @@
 //! The provider accounts' part of the daemon's schema: the registry of the accounts this machine
 //! may run against, truth no event rebuilds; the newest quota reading per account and limit, a
 //! cache each read replaces; and one row per turn an account paid for, projected from the session
-//! log's usage events. No column holds credential material: credentials live in each account's
-//! credential home, written by the provider's own tooling.
+//! log's usage events. Provider logins live in credential homes and pasted credentials in the
+//! keychain. No column holds credential material.
 
 use sidekicks_contracts::provider::account::record::{
     BillingMode, MemoryImportOutcomeKind, ProviderAccountHealthState,
@@ -50,6 +50,8 @@ CREATE TABLE provider_accounts (
   -- Starts at 1 and is bumped at every credential-home transition; below 1 a reading would sort
   -- before the account it describes.
   credential_generation     INTEGER NOT NULL DEFAULT 1 CHECK(credential_generation >= 1),
+  -- A replacement blocks keychain reads until accepted, rolled back or confirmed deleted.
+  token_replacement_pending INTEGER NOT NULL DEFAULT 0 CHECK(token_replacement_pending IN (0, 1)),
   -- How the account is charged; unknown is honest absence, never metered.
   billing_mode              TEXT NOT NULL CHECK(billing_mode IN ({billing_modes})),
   -- The provider's current account, the one a new run starts on; one per provider.

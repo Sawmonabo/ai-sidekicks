@@ -251,9 +251,10 @@ impl KeychainRefusal {
         (self.cause, self.failure)
     }
 }
+
 /// Whether `kept`, a value read back, is `value`, compared in constant time so the check leaks
 /// nothing about either through timing.
-pub(crate) fn holds_value(kept: Option<&SecretString>, value: &SecretString) -> bool {
+pub fn holds_value(kept: Option<&SecretString>, value: &SecretString) -> bool {
     kept.is_some_and(|kept| {
         bool::from(
             kept.expose_secret()

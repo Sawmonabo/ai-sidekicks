@@ -541,6 +541,14 @@ pub(super) async fn complete_sign_out(
     let cleanup = tokio::time::timeout_at(deadline, withdrawal)
         .await
         .unwrap_or_else(|error| Err(DriverError::Internal(Box::new(error))));
+    // A late deletion receipt settles the same pending replacement as an immediate one.
+    // Acquire after withdrawal so a retiring service can finish any credential read.
+    let _settling = if account.has_pasted_credential() {
+        let access = &registry.sealed_tokens.access;
+        Some(access.write(account.account_id.clone()).await)
+    } else {
+        None
+    };
     let generation = registry
         .record_home_reset(&account.account_id, &WireInstant::now())
         .await?;

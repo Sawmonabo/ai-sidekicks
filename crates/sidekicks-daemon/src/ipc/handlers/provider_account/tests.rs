@@ -57,7 +57,7 @@ use sidekicks_provider::account::resolver::ProviderAccounts;
 use sidekicks_provider::account::sign_in::{
     AccountsInFlight, ProviderSignInBroker, SignedInAccountWatcher,
 };
-use sidekicks_provider::account::token_custody::{ProviderTokenCustody, read_sealed_token};
+use sidekicks_provider::account::token_custody::ProviderTokenCustody;
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, ScriptedWakeHelper};
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::MockProviderDriver;
@@ -343,7 +343,10 @@ async fn a_refused_token_resupply_leaves_the_label_and_token() {
             stored.display_label.as_ref().map(FreeFormText::as_str),
             Some("Home")
         );
-        let token = read_sealed_token(inputs.keychain.inner(), account_id)
+        let token = inputs
+            .keychain
+            .inner()
+            .read(account_id.as_str())
             .await
             .expect("the keychain reads")
             .expect("the account keeps its token");

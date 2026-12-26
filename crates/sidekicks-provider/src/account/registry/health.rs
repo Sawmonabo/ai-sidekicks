@@ -70,6 +70,7 @@ static RECORD_HOME_RESET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET credential_generation = credential_generation + 1,
+         token_replacement_pending = 0,
          health_state = @health_state,
          health_observed_at = @health_observed_at,
          known_health_state = @health_state,
