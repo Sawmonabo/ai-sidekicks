@@ -6,12 +6,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, run_until};
+use sidekicks_provider::wsl::hang_up_child;
 use tokio::sync::{OwnedMutexGuard, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 
 use super::{
     KILL_REAP_SHARE, Parked, RunnerInput, SERVICE_STOP_GRACE, ServiceRunner, stop_grace_by,
 };
+use crate::service::home::CodexHomeKind;
+use crate::service::process::{CodexListener, ManagedCodexService};
 use crate::service::socket_link::clear_ended_socket_link;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::drain::drain_lasting_service;
@@ -296,13 +299,16 @@ impl Stop {
             (Some(process), end) => {
                 // A failed first publication cannot leave an orphan, even on Restart.
                 let drain = end == LastingServiceEnd::Drain
-                    && matches!(
-                        process,
-                        CodexServiceProcess::Lasting {
-                            unpublished: None,
-                            ..
+                    && match &process {
+                        CodexServiceProcess::Lasting { unpublished, .. } => unpublished.is_none(),
+                        CodexServiceProcess::Managed(_) => {
+                            // A guest terminal starts accepting clients on the fixed
+                            // socket as soon as it confirms its own launch.
+                            service.home.kind == CodexHomeKind::PersonalFolder
+                                && service.dependencies.guest.is_some()
+                                && self.physical_socket.is_some()
                         }
-                    );
+                    };
                 *held = Some(PendingStop {
                     ticket: self.ticket,
                     process,
@@ -326,33 +332,14 @@ impl PendingStop {
     pub(super) async fn retry(
         held: &mut Option<Self>,
         service: &CodexService,
-        mut deadline: StopDeadline,
+        deadline: StopDeadline,
     ) -> Result<(), CodexError> {
         let Some(prior) = held.as_ref() else {
             return Ok(());
         };
         match &prior.process {
             CodexServiceProcess::Managed(managed) => {
-                let now = Instant::now();
-                let mut limit = now + SERVICE_STOP_GRACE + KILL_REAP_SHARE;
-                loop {
-                    if let Some(end) = *deadline.borrow_and_update() {
-                        limit = limit.min(end);
-                    }
-                    let until = limit - KILL_REAP_SHARE;
-                    tokio::select! {
-                        biased;
-                        Ok(()) = deadline.changed() => continue,
-                        result = managed.stop_until(until) => {
-                            match result {
-                                Some(exit) => exit.map_err(stop_error)?,
-                                None => timeout_at(limit, managed.exited()).await
-                                    .map_err(stop_error)?.map_err(stop_error)?,
-                            };
-                            break;
-                        }
-                    }
-                }
+                stop_managed(service, managed, prior.drain, deadline.clone()).await?;
             }
             CodexServiceProcess::Lasting {
                 service: lasting,
@@ -408,6 +395,52 @@ impl PendingStop {
             earlier.restore(service);
         }
         Ok(())
+    }
+}
+
+// A terminal client can submit a turn after the last empty listing. Only Codex
+// can close admission and wait for all admitted work without killing that turn.
+async fn stop_managed(
+    service: &CodexService,
+    managed: &ManagedCodexService,
+    drain: bool,
+    mut deadline: StopDeadline,
+) -> Result<(), CodexError> {
+    if drain && deadline.borrow_and_update().is_none() {
+        let (Some(guest), CodexListener::Guest(key)) =
+            (&service.dependencies.guest, managed.listener())
+        else {
+            return Err(stop_error(io::Error::other("Missing Codex guest launch.")));
+        };
+        // A successful signal leaves the exit wait armed. Only an explicit daemon
+        // shutdown can turn this wait into a bounded stop of the child tree.
+        tokio::select! {
+            biased;
+            exit = managed.exited() => return exit.map(drop).map_err(stop_error),
+            changed = deadline.changed() => changed.map_err(stop_error)?,
+            Err(error) = hang_up_child(&service.dependencies.spawner, guest, key) => {
+                return Err(stop_error(error));
+            }
+        }
+    }
+    let mut limit = Instant::now() + SERVICE_STOP_GRACE + KILL_REAP_SHARE;
+    loop {
+        if let Some(end) = *deadline.borrow_and_update() {
+            limit = limit.min(end);
+        }
+        let until = limit - KILL_REAP_SHARE;
+        tokio::select! {
+            biased;
+            Ok(()) = deadline.changed() => continue,
+            result = managed.stop_until(until) => {
+                match result {
+                    Some(exit) => exit.map_err(stop_error)?,
+                    None => timeout_at(limit, managed.exited()).await
+                        .map_err(stop_error)?.map_err(stop_error)?,
+                };
+                return Ok(());
+            }
+        }
     }
 }
 

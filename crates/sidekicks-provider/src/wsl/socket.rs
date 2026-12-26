@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 
 use sidekicks_platforms::Spawner;
-use sidekicks_platforms::wsl::WslStream;
+use sidekicks_platforms::wsl::{self, WslStream};
 
 use crate::start_lock::{is_listening, take_start_lock};
 
@@ -33,7 +33,9 @@ pub(super) async fn inspect(
     };
     stream.reply(&listening).await?;
     if !listening && let Some(held) = held {
-        // The command can arrive only on the same stream, while this guard is still held.
+        // Local terminal clients can keep the child busy after the host's last dial closes.
+        let _serving = wsl::hold_guest_request();
+        // Only this stream can use the socket reservation to launch the child.
         return super::process::serve(spawner, stream, true, Some((socket.to_owned(), held))).await;
     }
     Ok(())

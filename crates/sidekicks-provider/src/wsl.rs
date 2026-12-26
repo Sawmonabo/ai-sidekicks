@@ -141,6 +141,13 @@ pub enum Request {
         /// The provider's chosen distribution roots. Absent for a standalone tool.
         roots: Option<GuestRoots>,
     },
+    /// Ask one live child to drain through its registered process pin.
+    HangUpChild {
+        /// The storage selected for this launch.
+        roots: GuestRoots,
+        /// The key issued on the original child stream.
+        key: uuid::Uuid,
+    },
     /// Measure a provider against its own test endpoint in the guest.
     Calibration {
         /// The driver supplying the endpoint.
@@ -331,6 +338,18 @@ pub async fn serve(
             }
             process::serve(spawner, stream, is_provider, None).await
         }
+        Request::HangUpChild { roots, key } => {
+            roots.checked(spawner).await?;
+            match guest_child_process(key) {
+                Ok(child) => {
+                    child.hang_up()?;
+                }
+                // Reaping removes the pin before the original stream sends the exit receipt.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            stream.reply(&()).await
+        }
         Request::Calibration { provider } => {
             let serve = descriptor(&provider)?
                 .guest_calibration
@@ -409,6 +428,24 @@ pub async fn inspect_socket(
         None
     };
     Ok((listening, vacancy))
+}
+
+/// Send a hang-up only through an already running guest. The original child
+/// stream remains responsible for the exit receipt, even if the signal raced exit.
+pub async fn hang_up_child(
+    spawner: &Spawner,
+    guest: &GuestHome,
+    key: uuid::Uuid,
+) -> io::Result<()> {
+    GuestTarget::Running(&guest.place)
+        .request(
+            spawner,
+            &Request::HangUpChild {
+                roots: guest.roots(),
+                key,
+            },
+        )
+        .await
 }
 
 /// Dials a Linux provider service through its local Unix socket. No TCP port is exposed.
