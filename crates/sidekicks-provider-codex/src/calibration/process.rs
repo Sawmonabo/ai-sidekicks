@@ -13,7 +13,9 @@ use tokio::io::AsyncRead;
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::service::command::catalog::CatalogSelection;
 use crate::service::command::child::{ScratchFolder, stop_codex_child_tree};
+use crate::service::home::CodexServiceKind;
 use crate::service::process::{CodexListener, CodexProcessLaunch, LaunchFolders};
 use crate::service::supervisor::CodexService;
 
@@ -31,19 +33,21 @@ impl CalibrationChild {
     /// Starts Codex with no input or standard output to wait for.
     pub(super) async fn start(
         service: &CodexService,
+        selection: &CatalogSelection,
         mut launch: CodexProcessLaunch,
         folder: ReadFolderSelection,
         deadline: Instant,
         run: &mut ScratchFolder,
     ) -> io::Result<(Self, Box<dyn AsyncRead + Send + Unpin>)> {
         let dependencies = service.dependencies();
-        match (&dependencies.guest, &launch.distribution) {
-            (None, None) => {}
-            (Some(owner), Some(target)) if owner.shares_storage(target) => {}
-            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        if !selection.can_measure(service) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
         launch.working_folder = folder.path().to_owned();
-        launch.check = Some(service.launch_check_for(LaunchFolders::Read(folder)));
+        let mut check = service.launch_check_for(LaunchFolders::Read(folder));
+        selection.bind(&mut check, service.kind() != CodexServiceKind::Transient);
+        launch.check = Some(check);
+        launch.cancel = Some(selection.login.payment.clone());
         if let Some(guest) = launch.distribution.clone() {
             let child = launch
                 .launch_guest(&dependencies.spawner, &guest, None)

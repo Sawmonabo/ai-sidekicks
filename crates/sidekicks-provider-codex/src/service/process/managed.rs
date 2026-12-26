@@ -29,7 +29,7 @@ pub(in crate::service) async fn start_managed_codex_service(
     launch: CodexProcessLaunch,
     socket: Arc<PrivateSocket>,
 ) -> Result<ManagedCodexService, ChildLaunchFailure> {
-    let (mut command, check) = launch.into_command();
+    let (mut command, check) = launch.into_command(spawner);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -238,6 +238,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         home.to_string_lossy().into_owned(),
     ));
     let executable = ResolvedProviderExecutable {
+        selection: None,
         guest: None,
         requested_command: "claude".to_owned(),
         resolved_executable_path: program.clone(),

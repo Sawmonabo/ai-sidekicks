@@ -180,7 +180,7 @@ impl CodexExecutor {
         spawner: &Spawner,
         launch: CodexProcessLaunch,
     ) -> Result<Arc<Self>, CodexError> {
-        let (mut command, check) = launch.into_command();
+        let (mut command, check) = launch.into_command(spawner);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

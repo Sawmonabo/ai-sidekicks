@@ -427,6 +427,7 @@ impl CodexProgramResolver for ProgramPerHome {
             ),
         ]);
         let resolved = ResolvedProviderExecutable {
+            selection: None,
             guest: None,
             requested_command: "codex".to_owned(),
             resolved_executable_path: self.program.program.clone(),

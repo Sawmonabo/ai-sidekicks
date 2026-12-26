@@ -50,13 +50,13 @@ enum PackageManager {
 
 /// The native Codex program a start runs, and what Codex's npm launcher would set on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CodexNativeProgram {
+struct CodexNativeProgram {
     /// The native program, every link resolved.
-    pub(crate) program: PathBuf,
+    program: PathBuf,
     /// The variables the launcher sets on the program it spawns, which tell Codex how it was
     /// installed: `CODEX_MANAGED_PACKAGE_ROOT` and the one `CODEX_MANAGED_BY_*` of the package
     /// manager; empty for a start that runs the native program already.
-    pub(crate) launcher_environment: Vec<(String, String)>,
+    launcher_environment: Vec<(String, String)>,
 }
 
 /// The native Codex program a service runs, with the arguments its start puts before any of the
@@ -72,20 +72,15 @@ pub(crate) struct CodexNativeCommand {
 }
 
 impl CodexNativeCommand {
-    /// The command that runs `program`, the native program resolved from `start`.
-    pub(crate) fn of(program: PathBuf, start: &ProgramStart) -> Self {
-        let leading_arguments = if program == start.program {
-            start
+    /// Keep the resolved start intact for both the service and its sandboxed calls.
+    pub(crate) fn of(start: &ProgramStart) -> Self {
+        Self {
+            program: start.program.clone(),
+            leading_arguments: start
                 .leading_arguments
                 .iter()
                 .map(|argument| argument.to_string_lossy().into_owned())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Self {
-            program,
-            leading_arguments,
+                .collect(),
         }
     }
 }
@@ -93,7 +88,7 @@ impl CodexNativeCommand {
 impl CodexNativeProgram {
     /// Replaces the previous package root and package manager with the launcher's
     /// settings. A direct native launch keeps its original environment.
-    pub(crate) fn set_launcher_environment(&self, environment: &mut Vec<(String, String)>) {
+    fn set_launcher_environment(&self, environment: &mut Vec<(String, String)>) {
         if self.launcher_environment.is_empty() {
             return;
         }
@@ -120,7 +115,7 @@ impl CodexNativeProgram {
 /// already. Reads the file system, so it runs on the daemon's spawner thread or in
 /// `spawn_blocking`. Fails with the resolve's error, `NotFound` when the native program is
 /// missing, and `InvalidData` for a launcher package folder that is not text.
-pub(crate) fn resolve_codex_native_program(
+fn resolve_codex_native_program(
     start: &ProgramStart,
     environment: &[(String, String)],
 ) -> io::Result<CodexNativeProgram> {

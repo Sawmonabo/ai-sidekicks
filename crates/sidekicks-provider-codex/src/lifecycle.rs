@@ -145,7 +145,6 @@ pub(crate) struct CodexDriver {
     pub(super) session_servers: Arc<CodexSessionServerSwitch>,
     /// The project rule files the daemon edits, with the person's home folder.
     pub(super) project_rules: Arc<CodexProjectRuleFiles>,
-    compaction_limits: Arc<CodexCompactionLimits>,
     /// Each home's model windows, with the calibration their catalogs are handed to.
     pub(super) model_windows: Arc<CodexModelWindowCache>,
     // The services whose rate limits were read since they first started.
@@ -240,8 +239,6 @@ pub(crate) struct CodexDriverParts {
     pub(crate) rate_limits: CodexRateLimitFiling,
     /// Tracks the work the sessions run off their tasks.
     pub(crate) tasks: TaskTracker,
-    /// The compaction limit each Codex version, model and window was measured at.
-    pub(crate) compaction_limits: Arc<CodexCompactionLimits>,
     /// Each home's model windows as its catalog last gave them.
     pub(crate) model_windows: Arc<CodexModelWindowCache>,
     /// The binding store, which keeps each binding's recovery data.
@@ -391,7 +388,7 @@ impl CodexDriver {
             Arc::clone(&services.ports.database_writer),
             tasks.clone(),
         ));
-        let model_windows = Arc::new(CodexModelWindowCache::new(Arc::clone(&compaction_limits)));
+        let model_windows = Arc::new(CodexModelWindowCache::new(compaction_limits));
         let dependencies = Arc::new(CodexServiceDependencies {
             pool: Arc::clone(&services.pool),
             command_search: Arc::clone(&services.command_search),
@@ -490,7 +487,6 @@ impl CodexDriver {
                 config_forks: Arc::clone(&sessions.config_forks),
             }),
             model_windows,
-            compaction_limits,
             rate_limits_read: Mutex::default(),
             rate_limits,
             account_legs,
@@ -705,7 +701,6 @@ impl CodexDriver {
             stopped_helpers: Arc::clone(&sessions.stopped_helpers),
             peer_delivery,
             peer_messages,
-            compaction_limits: Arc::clone(&self.compaction_limits),
             model_windows: Arc::clone(&self.model_windows),
             runtime_bindings: Arc::clone(&self.runtime_bindings),
             ask_intake: CodexAskIntake {

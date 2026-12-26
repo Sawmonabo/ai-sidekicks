@@ -16,6 +16,7 @@ use super::CodexDriver;
 use crate::capabilities::read_codex_lead_model;
 use crate::compaction::bound::{CodexCompactionSettings, CodexWindowConfig};
 use crate::config_read::read_codex_config;
+use crate::service::command::catalog::CatalogLogin;
 use crate::session::starting_level::{
     compose_starting_level, read_allowed_levels, read_codex_session_config, settle_refusal,
 };
@@ -87,15 +88,21 @@ impl CodexDriver {
             ),
             None => (params.model_id, None, CodexWindowConfig::default()),
         };
-        self.registry
-            .read_on_account_home(
-                &params.provider_account_id,
-                guest.as_ref(),
-                |service| async move {
+        let account = &params.provider_account_id;
+        let (login, response) =
+            self.registry
+                .read_on_account_home(account, guest.as_ref(), |service| async move {
                     let connection = service.connection()?;
-                    let (model_id, effort) =
-                        read_codex_lead_model(&connection, model, effort).await?;
-                    let windows = self.model_windows.read(&service).await;
+                    let (login, (model_id, effort)) =
+                        CatalogLogin::read(&service, &connection, account, async move |requests| {
+                            read_codex_lead_model(requests, model, effort).await
+                        })
+                        .await?;
+                    let selection = login.selection(&service, &connection);
+                    let windows = self
+                        .model_windows
+                        .read(&service, selection.as_ref(), None)
+                        .await;
                     let larger_window = if selected {
                         params.larger_window
                     } else {
@@ -133,42 +140,63 @@ impl CodexDriver {
                     let measured = self
                         .model_windows
                         .read_measured_limit(
-                            &service,
+                            selection.as_ref(),
                             &windows,
                             model_id.as_str(),
                             requested_window,
                         )
                         .await;
+                    let sandbox_unavailable_reason = service.sandbox_unavailable_reason().await?;
+                    login.verify(&service)?;
+                    let (larger_window, requested_window, measured, model_window) = if selection
+                        .as_ref()
+                        .is_some_and(|current| current.is_current(&service))
+                    {
+                        (
+                            larger_window,
+                            requested_window,
+                            measured,
+                            windows.get(model_id.as_str()),
+                        )
+                    } else {
+                        let picked = selected.then_some(params.larger_window).flatten();
+                        (
+                            picked,
+                            account_window.requested_window(picked.map(SafeInt::get)),
+                            None,
+                            None,
+                        )
+                    };
                     let compaction = CodexCompactionSettings {
                         config: account_window,
                         percent: params.auto_compact_percent.map(CompactionSetting::Provider),
                         ..CodexCompactionSettings::default()
                     }
-                    .bound(
-                        windows.get(model_id.as_str()),
-                        requested_window,
-                        measured,
-                    );
-                    let sandbox_unavailable_reason = service.sandbox_unavailable_reason().await?;
-                    Ok(ProviderLeadReadResponse {
-                        model_id,
-                        larger_window,
-                        effort,
-                        permission_level: StartingLevel::nearest_available(
-                            requested,
-                            &modes,
-                            sandbox_unavailable_reason.is_none(),
-                        ),
-                        provider_warning: refused.and_then(|fallback| fallback.provider_warning),
-                        session_mode: SessionMode::Build,
-                        modes,
-                        compaction: compaction.map(|bound| bound.reading),
-                        additional_writable_folders,
-                        sandbox_unavailable_on_windows: sandbox_unavailable_reason.is_some(),
-                        sandbox_unavailable_reason,
-                    })
-                },
-            )
-            .await
+                    .bound(model_window, requested_window, measured);
+                    Ok::<_, DriverError>((
+                        login,
+                        ProviderLeadReadResponse {
+                            model_id,
+                            larger_window,
+                            effort,
+                            permission_level: StartingLevel::nearest_available(
+                                requested,
+                                &modes,
+                                sandbox_unavailable_reason.is_none(),
+                            ),
+                            provider_warning: refused
+                                .and_then(|fallback| fallback.provider_warning),
+                            session_mode: SessionMode::Build,
+                            modes,
+                            compaction: compaction.map(|bound| bound.reading),
+                            additional_writable_folders,
+                            sandbox_unavailable_on_windows: sandbox_unavailable_reason.is_some(),
+                            sandbox_unavailable_reason,
+                        },
+                    ))
+                })
+                .await?;
+        login.verify_credential()?;
+        Ok(response)
     }
 }

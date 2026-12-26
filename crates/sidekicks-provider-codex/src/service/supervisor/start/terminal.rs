@@ -269,6 +269,8 @@ async fn join_listener(
     socket: &Path,
 ) -> Result<StartedService, StartFailure> {
     Ok(StartedService {
+        credential: None,
+        target: None,
         kind: CodexServiceKind::Joined,
         process: None,
         version: SpawnedProviderVersionReading::new(&executable.resolved_executable_path, report),
@@ -353,6 +355,11 @@ pub(super) async fn launch_terminal_service(
     let earlier_record_file = Some(Box::new(earlier_record_file));
     match trusted {
         Ok((version, terminal)) => Ok(StartedService {
+            credential: None,
+            target: executable
+                .selection
+                .as_ref()
+                .map(|selected| Arc::clone(&selected.target)),
             kind: CodexServiceKind::Terminal,
             process: Some(process),
             connection,

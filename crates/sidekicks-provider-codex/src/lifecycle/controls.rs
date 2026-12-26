@@ -56,6 +56,7 @@ use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
 use crate::rules::read_codex_rule_folders;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
+use crate::service::command::catalog::CatalogLogin;
 use crate::service::home::CodexServiceKind;
 use crate::service::registry::personal_folder::TerminalCommand;
 use crate::service::supervisor::CodexService;
@@ -363,9 +364,22 @@ impl CodexDriver {
             None => self.registry.preferred_guest(Some(account)).await?,
         };
         let read = |service: Arc<CodexService>| async move {
-            let models = read_service_models(&service).await?;
-            let windows = self.model_windows.refresh(&service, Some(&models)).await;
-            Ok::<_, DriverError>((models, windows))
+            service
+                .ensure_started(service.dependencies().startup_timeout)
+                .await?;
+            let connection = service.connection()?;
+            let (login, models) =
+                CatalogLogin::read(&service, &connection, account, async |requests| {
+                    read_codex_service_model_catalog(requests).await
+                })
+                .await?;
+            let selection = login.selection(&service, &connection);
+            let windows = self
+                .model_windows
+                .read(&service, selection.as_ref(), Some(&models))
+                .await;
+            login.verify(&service)?;
+            Ok::<_, DriverError>((models, windows, login))
         };
         let first = |service: Arc<CodexService>| async move {
             match read(Arc::clone(&service)).await {
@@ -390,7 +404,7 @@ impl CodexDriver {
             |service| Box::pin(first(service)),
         ))
         .await?;
-        let (models, windows) = match outcome {
+        let (models, windows, login) = match outcome {
             ControlFlow::Continue(catalog) => catalog,
             ControlFlow::Break(service) => {
                 // Replacement needs the first read's enrollment released before it can finish.
@@ -403,6 +417,7 @@ impl CodexDriver {
             }
         };
         self.pricing.mark_in_use(&CODEX_REVIEWER_MODELS).await;
+        login.verify_credential()?;
         Ok(join_codex_model_windows(models, &windows))
     }
 
@@ -590,15 +605,6 @@ impl ProviderSettings for CodexDriver {
         }
         .boxed()
     }
-}
-
-// The service's catalog, the service started first.
-async fn read_service_models(service: &CodexService) -> Result<Vec<ProviderModel>, DriverError> {
-    service
-        .ensure_started(service.dependencies().startup_timeout)
-        .await?;
-    let connection = service.connection()?;
-    read_codex_service_model_catalog(&connection).await
 }
 
 fn terminal_reach_row_id() -> ProviderDeclarationId {

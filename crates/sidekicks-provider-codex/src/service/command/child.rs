@@ -124,7 +124,7 @@ pub(super) async fn start_codex_child_tree(
     start: CodexChildStart<'_>,
 ) -> io::Result<ChildTree> {
     let cancel = launch.cancel.clone();
-    let (mut command, check) = launch.into_command();
+    let (mut command, check) = launch.into_command(spawner);
     command.stdin(stdin).stdout(stdout).stderr(Stdio::piped());
     let daemon_pid = std::process::id();
     let (dispatch, mut pending, deadline, refusal, window) = match start {

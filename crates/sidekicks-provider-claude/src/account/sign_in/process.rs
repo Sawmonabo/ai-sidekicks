@@ -70,13 +70,13 @@ impl SignInProcess {
             let mut environment = executable.environment.clone();
             environment.retain(|(key, _)| key != BROWSER_VARIABLE);
             environment.push((BROWSER_VARIABLE.to_owned(), guest.no_browser_opener.clone()));
-            let command = GuestCommand {
-                program: executable.start.program.clone(),
-                environment,
+            let command = GuestCommand::provider(
+                &executable.start,
                 arguments,
-                working_folder: working_folder.to_owned(),
-                files: Vec::new(),
-            };
+                environment,
+                working_folder.to_owned(),
+                Vec::new(),
+            );
             let cancellation = start.cancellation.clone();
             let mut progress = |step| start.guest_dispatch(step);
             let mut check = selection.guest_check();

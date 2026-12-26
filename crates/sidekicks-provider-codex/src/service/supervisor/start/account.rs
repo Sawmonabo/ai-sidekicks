@@ -296,6 +296,11 @@ async fn start_account_home_service(
     )
     .await?;
     Ok(StartedService {
+        credential: None,
+        target: executable
+            .selection
+            .as_ref()
+            .map(|selected| Arc::clone(&selected.target)),
         kind: CodexServiceKind::Account,
         process: Some(process),
         connection,

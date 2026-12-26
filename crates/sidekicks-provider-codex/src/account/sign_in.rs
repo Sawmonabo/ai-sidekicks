@@ -221,6 +221,7 @@ pub(super) async fn start_codex_sign_in(
         Ok(()) => {
             // The broker still holds the home and blocks new renewals. An older
             // answer may be waiting to write on another service's connection.
+            held.service().signing_in(&provider_account_id);
             if let Some(renewer) = legs.dependencies.switching.token_renewer() {
                 renewer.supersede_for_sign_in(&provider_account_id);
             }

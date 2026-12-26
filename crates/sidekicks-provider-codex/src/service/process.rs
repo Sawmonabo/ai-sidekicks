@@ -65,19 +65,19 @@ const OUTPUT_DRAIN: Duration = Duration::from_millis(250);
 /// What one Codex process runs: a service start or a short command. Its debug form names each
 /// environment variable but never its value, which may be a token.
 pub(crate) struct CodexProcessLaunch {
+    /// Recheck the service's selected program on the native spawner after queueing.
+    pub(crate) selection: Option<sidekicks_provider::spawned_version::LaunchSelection>,
     /// The distribution that resolved the executable. None runs on the daemon's machine.
     pub(crate) distribution: Option<Arc<GuestHome>>,
     /// A supervised account launch keeps its original selection through dispatch.
     pub(crate) check: Option<ServiceLaunchCheck>,
     /// The supervisor's pending start, even when no account folders are selected.
     pub(crate) cancel: Option<CancellationToken>,
-    /// The native Codex program, absolute, never the npm launcher, which would leave its native
-    /// child unpinned: `resolve_codex_native_program` gives it.
+    /// The absolute program selected by command discovery, including any native vendor binary.
     pub(crate) program: PathBuf,
     /// The arguments after the program.
     pub(crate) arguments: Vec<String>,
-    /// The whole environment, the launcher's variables set over it by
-    /// `CodexNativeProgram::set_launcher_environment`; nothing is inherited from the daemon.
+    /// The whole environment including the launcher's settings. Nothing is inherited.
     pub(crate) environment: Vec<(String, String)>,
     /// The folder the process starts in.
     pub(crate) working_folder: PathBuf,
@@ -277,15 +277,25 @@ impl CodexProcessLaunch {
     }
 
     /// The native command and the check to run on the spawner immediately before dispatch.
-    pub(crate) fn into_command(self) -> (Command, impl FnOnce() -> io::Result<()>) {
-        let mut command = Command::new(self.program);
+    pub(crate) fn into_command(
+        self,
+        spawner: &Spawner,
+    ) -> (Command, impl FnOnce() -> io::Result<()> + use<>) {
+        let worker = spawner.clone();
+        let mut command = Command::new(&self.program);
         command
             .args(self.arguments)
             .env_clear()
             .envs(self.environment)
             .current_dir(self.working_folder);
         (command, move || {
-            verify_native_launch(self.check.as_ref(), self.cancel.as_ref())
+            verify_native_launch(
+                &worker,
+                self.selection.as_ref(),
+                &self.program,
+                self.check.as_ref(),
+                self.cancel.as_ref(),
+            )
         })
     }
 }
@@ -298,9 +308,15 @@ async fn cancelled_by(signal: Option<&CancellationToken>) {
 }
 
 fn verify_native_launch(
+    spawner: &Spawner,
+    selection: Option<&sidekicks_provider::spawned_version::LaunchSelection>,
+    program: &Path,
     check: Option<&ServiceLaunchCheck>,
     cancel: Option<&CancellationToken>,
 ) -> io::Result<()> {
+    if let Some(selection) = selection {
+        selection.verify_native(spawner, &crate::DESCRIPTOR, program)?;
+    }
     if let Some(check) = check {
         check.folders.verify_entry()?;
     }
@@ -626,9 +642,16 @@ pub(crate) async fn start_lasting_codex_service(
     // After dispatch the caller must take ownership even if cancellation wins
     // during the OS spawn. A queued job can still stand down without launching.
     let cancel = cancel.clone();
+    let worker = spawner.clone();
     let started = spawner
         .run(move || {
-            verify_native_launch(launch.check.as_ref(), Some(&cancel))?;
+            verify_native_launch(
+                &worker,
+                launch.selection.as_ref(),
+                &command.program,
+                launch.check.as_ref(),
+                Some(&cancel),
+            )?;
             spawn_lasting_child(command)
         })
         .await

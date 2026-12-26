@@ -697,6 +697,7 @@ impl CodexProgramResolver for TestCodexProgram {
             ));
         }
         let resolved = ResolvedProviderExecutable {
+            selection: None,
             guest: None,
             requested_command: "codex".to_owned(),
             resolved_executable_path: self.program.clone(),
@@ -779,6 +780,7 @@ pub(crate) async fn keep_former_service(
     let kept = start_lasting_codex_service(
         &service.dependencies().spawner,
         CodexProcessLaunch {
+            selection: None,
             check: None,
             cancel: None,
             distribution: None,

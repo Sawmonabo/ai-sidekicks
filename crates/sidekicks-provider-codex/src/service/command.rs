@@ -2,12 +2,10 @@
 //! it fails, Codex's words for why.
 
 use std::io;
-use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_platforms::{
@@ -34,6 +32,7 @@ use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::supervisor::{CodexProgramResolver, CodexService, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 
+pub(crate) mod catalog;
 pub(crate) mod child;
 
 /// The most a short command may print; the catalog dump, the largest, measured near 660 KB.
@@ -46,47 +45,6 @@ const CODEX_CATALOG_READ_DEADLINE: Duration = Duration::from_millis(5_120);
 /// How long a short command stopped past its deadline or its cap has to end before its tree is
 /// killed: it holds nothing to save, so the wait only lets it end what it started.
 const CODEX_COMMAND_STOP_GRACE: Duration = Duration::from_millis(500);
-
-/// Whose model catalog a dump is: the account the service runs on, else the home it ran on.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum CodexCatalogOwner {
-    /// The account whose sign-in the dump ran under.
-    Account(ProviderAccountId, Option<WslPlace>),
-    /// A home that runs on no account, the person's own Codex folder among them.
-    Home(PathBuf),
-}
-
-impl CodexCatalogOwner {
-    /// Whose catalog `service` reads now: the account it runs on, else its home.
-    pub(crate) fn of(service: &CodexService) -> Self {
-        service.provider_account_id().map_or_else(
-            || Self::Home(service.home().codex_home.clone()),
-            |id| {
-                Self::Account(
-                    id,
-                    service
-                        .dependencies()
-                        .guest
-                        .as_ref()
-                        .map(|guest| guest.place.clone()),
-                )
-            },
-        )
-    }
-
-    /// Whether a removed account owns this reading, in any place.
-    pub(crate) fn belongs_to(&self, account: &ProviderAccountId) -> bool {
-        matches!(self,Self::Account(owner,_) if owner==account)
-    }
-}
-
-/// One `codex debug models` dump and whose catalog it is.
-pub(crate) struct CodexCatalogDump {
-    /// Whose catalog the dump is.
-    pub(crate) owner: CodexCatalogOwner,
-    /// The dump, as Codex printed it.
-    pub(crate) text: String,
-}
 
 /// Why a short Codex command gave no output.
 #[derive(Debug, thiserror::Error)]
@@ -527,67 +485,6 @@ fn with_error_output(
             exit: Box::new(exit),
         }
     }
-}
-
-/// The model catalog `service`'s account sees, as `codex debug models` prints it, run by the
-/// Codex command resolved now for the home [`resolve_command_home`] gives, with that home's own
-/// switches. Fails as that resolve fails, with the resolve's driver error, as the launch's
-/// composition fails, and with `CodexError::Transport` carrying the command's failure.
-pub(crate) async fn read_codex_model_catalog_dump(
-    service: &CodexService,
-) -> Result<CodexCatalogDump, CodexError> {
-    let dependencies = service.dependencies();
-    let owner = CodexCatalogOwner::of(service);
-    let provider_account_id = match &owner {
-        CodexCatalogOwner::Account(provider_account_id, _) => Some(provider_account_id),
-        CodexCatalogOwner::Home(_) => None,
-    };
-    // A catalog miss may renew the account. The Linux command uses its only credential
-    // store through the mount, under the same hold as a refresh, and runs no turn.
-    let payment = if service.home().kind == CodexHomeKind::Switching {
-        let account = provider_account_id.ok_or_else(changed_command_home)?;
-        Some(
-            dependencies
-                .switching
-                .current_payment(account)
-                .ok_or_else(changed_command_home)?,
-        )
-    } else {
-        None
-    };
-    let mounted = dependencies.guest.as_deref().zip(provider_account_id);
-    let _hold = if let Some((_, account)) = mounted {
-        let homes = dependencies
-            .account_home_lock
-            .require_port()
-            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
-        Some(
-            homes
-                .hold_after_sign_in(account)
-                .await
-                .map_err(|_| changed_command_home())?,
-        )
-    } else {
-        None
-    };
-    let home = resolve_command_home(service, provider_account_id).await?;
-    let executable = home
-        .executable(dependencies, dependencies.guest.as_ref())
-        .await
-        .map_err(CodexError::Driver)?;
-    let result = read_home_model_catalog(dependencies, &executable, &home, payment.as_ref()).await;
-    if let Some(database) = home.database {
-        database.remove().await;
-    }
-    if payment.is_some_and(|payment| payment.is_cancelled())
-        || CodexCatalogOwner::of(service) != owner
-    {
-        return Err(changed_command_home());
-    }
-    Ok(CodexCatalogDump {
-        owner,
-        text: result?,
-    })
 }
 
 /// Runs the model dump on the same selection that supplied the executable.

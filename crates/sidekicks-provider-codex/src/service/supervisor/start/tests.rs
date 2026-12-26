@@ -85,6 +85,7 @@ async fn a_former_service_its_record_no_longer_pins_leaves_no_tree_running() {
         return;
     };
     let launch = CodexProcessLaunch {
+        selection: None,
         check: None,
         cancel: None,
         distribution: None,

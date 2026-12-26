@@ -7,14 +7,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sidekicks_platforms::{PathRules, Spawner};
-use sidekicks_provider::account::read_folder::{CALIBRATION_CATALOG, CALIBRATION_HOME, ReadFolder};
+use sidekicks_provider::account::read_folder::{
+    CALIBRATION_CATALOG, CALIBRATION_HOME, ReadFolder, ReadFolderSelection,
+};
 use sidekicks_provider::wsl::GuestHome;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use sidekicks_std::random_hex::random_hex;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
+use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::{THREAD_START_METHOD, TURN_START_METHOD};
@@ -23,18 +27,19 @@ use crate::calibration::log_reading::{CodexTurnLimit, read_codex_turn_limit};
 use crate::calibration::process::CalibrationChild;
 use crate::calibration::stand_in::ModelEndpointStandIn;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
-use crate::model_windows::{CodexCatalogReading, read_codex_service_model_windows};
+use crate::model_windows::CodexCatalogReading;
+use crate::service::command::catalog::CatalogSelection;
 use crate::service::command::child::ScratchFolder;
-use crate::service::command::read_codex_model_catalog_dump;
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::CodexServiceKind;
+use crate::service::process::LaunchFolders;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::telemetry_switches::exporters_off_overrides;
 use crate::session::detached_conversation::CodexDetachedFrames;
 use crate::session::errors::CodexError;
 use crate::transport::connection::{
-    CodexConnectionHandlers, open_codex_connection, read_codex_object,
+    CodexConnectionHandlers, CodexRequests, open_codex_connection, read_codex_object,
 };
 use crate::transport::socket::{CodexDial, dial_service};
 use crate::version::CODEX_CLIENT_NAME;
@@ -49,8 +54,8 @@ const CALIBRATION_RUN_DEADLINE: Duration = Duration::from_secs(60);
 /// How long the run's Codex has to stop once its limit is read before its tree is killed.
 const CALIBRATION_STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// The model provider entry the run's Codex talks to, which names the stand-in.
-const STAND_IN_PROVIDER_ID: &str = "sidekicks_calibration";
+/// One JSON trace record. Longer lines cannot supply calibration evidence.
+const TRACE_LINE_BYTES: usize = 64 << 10;
 
 /// The trace that carries the limit line, and nothing louder elsewhere.
 const LIMIT_TRACE_FILTER: &str = "codex_core::session::turn=trace";
@@ -67,9 +72,9 @@ pub(super) enum CodexCalibrationError {
     /// The scratch process could not identify itself as the build being measured.
     #[error("Codex did not confirm the version selected for calibration")]
     UnconfirmedVersion,
-    /// The catalog lists no window for the model.
-    #[error("Codex's catalog lists no window for the model")]
-    WindowNotListed,
+    /// Managed settings can take precedence over the command line.
+    #[error("Codex did not confirm the private calibration provider and model")]
+    UnconfirmedProvider,
     /// The service read another account's catalog than the one the limit is for, since it moved
     /// to another account meanwhile.
     #[error("the Codex service runs on another account than the limit's")]
@@ -95,13 +100,13 @@ pub(super) enum CodexCalibrationError {
     DeadlinePassed(#[source] tokio::time::error::Elapsed),
 }
 
-/// What one run measures: the model and, where the session chose its larger one, its window.
+/// The model and actual window after applying the catalog cap.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CodexCalibrationRequest {
     /// The model.
     pub(super) model_id: String,
-    /// The larger window the session chose, `None` for the model's default.
-    pub(super) requested_window: Option<u64>,
+    /// Whole window tokens for this model in this catalog.
+    pub(super) window_tokens: u64,
 }
 
 // The members of a catalog row the run reads beyond its window: the token budget the model turns
@@ -130,8 +135,11 @@ struct TokenBudget {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StartedThread {
     thread: StartedEntity,
+    model_provider: String,
+    model: String,
 }
 
 #[derive(Deserialize)]
@@ -144,49 +152,27 @@ struct StartedEntity {
     id: String,
 }
 
-/// What a run measures on: the catalog Codex's own service printed, the whole window the
-/// session runs and the fallback buffer the model's token budget adds to the logged limit.
+/// The catalog, identity of this run's local provider and the model's fallback buffer.
 pub(super) struct CodexCalibrationCatalog {
+    selection: CatalogSelection,
     dump: Arc<str>,
-    /// The model's whole window the session runs, in tokens.
-    pub(super) window_tokens: u64,
+    provider_id: String,
     fallback_buffer_tokens: u64,
 }
 
-/// The catalog of the account `service` runs on, as its build prints it. Fails when the catalog
-/// cannot be read.
-pub(super) async fn read_codex_service_catalog(
-    service: &CodexService,
-) -> Result<CodexCatalogReading, CodexCalibrationError> {
-    let dump = read_codex_model_catalog_dump(service).await?;
-    let windows = read_codex_service_model_windows(Ok(&dump.text), service);
-    Ok(CodexCatalogReading {
-        owner: dump.owner,
-        dump: Arc::from(dump.text),
-        windows: Arc::new(windows),
-    })
-}
-
-/// `request`'s window and fallback buffer in `catalog`. Fails when the catalog lists no window for
-/// the model.
+/// Use the same effective window for the measurement, stored key and session reading.
 pub(super) fn compose_codex_calibration_catalog(
     catalog: &CodexCatalogReading,
+    selection: &CatalogSelection,
     request: &CodexCalibrationRequest,
 ) -> Result<CodexCalibrationCatalog, CodexCalibrationError> {
-    // The window a session runs without a choice: the default, else the largest, as Codex
-    // resolves it.
-    let window_tokens = request
-        .requested_window
-        .or_else(|| {
-            catalog
-                .windows
-                .get(&request.model_id)
-                .and_then(|window| window.whole_window(None))
-        })
-        .ok_or(CodexCalibrationError::WindowNotListed)?;
+    // Use a fresh id so an existing provider in managed settings cannot match our endpoint.
+    let suffix =
+        random_hex(16).map_err(|error| CodexCalibrationError::StandIn(io::Error::other(error)))?;
     Ok(CodexCalibrationCatalog {
+        selection: selection.clone(),
         dump: Arc::clone(&catalog.dump),
-        window_tokens,
+        provider_id: format!("sidekicks_calibration_{suffix}"),
         fallback_buffer_tokens: read_fallback_buffer(&catalog.dump, &request.model_id),
     })
 }
@@ -206,15 +192,7 @@ pub(super) async fn measure_codex_compaction_limit(
         .map(|home| (home, &dependencies.spawner));
     let limit = run_in_scratch_folder(&dependencies.data_folder, guest, async |folder| {
         let deadline = Instant::now() + CALIBRATION_RUN_DEADLINE;
-        run_calibration_turn(
-            service,
-            folder,
-            &catalog.dump,
-            key,
-            catalog.window_tokens,
-            deadline,
-        )
-        .await
+        run_calibration_turn(service, folder, catalog, key, deadline).await
     })
     .await?;
     Ok(limit.saturating_add(catalog.fallback_buffer_tokens))
@@ -254,16 +232,16 @@ async fn run_in_scratch_folder<Output>(
 async fn run_calibration_turn(
     service: &CodexService,
     run: &mut ScratchFolder,
-    dump: &Arc<str>,
+    reading: &CodexCalibrationCatalog,
     key: &CodexLimitKey,
-    window_tokens: u64,
     deadline: Instant,
 ) -> Result<u64, CodexCalibrationError> {
+    let provider_id = &reading.provider_id;
     let (stand_in, selected, socket, mut child, standard_error) = timeout_at(deadline, async {
         let dependencies = service.dependencies();
         let selected = run
             .folder()
-            .prepare_calibration(Arc::clone(dump))
+            .prepare_calibration(Arc::clone(&reading.dump))
             .await
             .map_err(CodexCalibrationError::Folder)?;
         let local_path = |name: &str| {
@@ -278,21 +256,24 @@ async fn run_calibration_turn(
         // Keep the socket short under the unique run name. Codex creates its private parent.
         let socket = local_path("c/s");
         let catalog = local_path(CALIBRATION_CATALOG);
+        let executable = dependencies
+            .scratch_program(&home)
+            .await
+            .map_err(CodexError::Driver)?;
+        reading.selection.verify_command(service, &executable)?;
+        if !reading.selection.can_measure(service) {
+            return Err(CodexCalibrationError::AccountChanged);
+        }
         let stand_in = ModelEndpointStandIn::for_service(service)
             .await
             .map_err(CodexCalibrationError::StandIn)?;
-        let executable = dependencies
-            .program
-            .resolve(service.home())
-            .await
-            .map_err(CodexError::Driver)?;
         let mut arguments = compose_codex_service_arguments(&CodexServiceCommandLineInput {
             // The run's own scratch home, which the daemon manages.
             kind: CodexServiceKind::Account,
             listen_address: format!("unix://{}", socket.display()),
             additional_config_overrides: exporters_off_overrides(),
         });
-        let provider_entry = format!("model_providers.{STAND_IN_PROVIDER_ID}");
+        let provider_entry = format!("model_providers.{provider_id}");
         arguments.extend(write_exec_overrides(vec![
             // The throwaway home syncs no plugin catalog and snapshots no shell: neither sets the
             // limit, and each would start processes, the plugin sync a fetch over the network.
@@ -300,11 +281,11 @@ async fn run_calibration_turn(
             ("features.shell_snapshot".to_owned(), Value::from(false)),
             (
                 "model_provider".to_owned(),
-                Value::from(STAND_IN_PROVIDER_ID),
+                Value::from(provider_id.as_str()),
             ),
             (
                 format!("{provider_entry}.name"),
-                Value::from(STAND_IN_PROVIDER_ID),
+                Value::from(provider_id.as_str()),
             ),
             (
                 format!("{provider_entry}.base_url"),
@@ -319,31 +300,37 @@ async fn run_calibration_turn(
             compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
                 .await?
                 .launch;
-        launch
-            .environment
-            .retain(|(name, _)| name != "CODEX_SQLITE_HOME");
         for (name, value) in [
-            ("CODEX_HOME", home.display().to_string()),
             ("RUST_LOG", LIMIT_TRACE_FILTER.to_owned()),
             ("LOG_FORMAT", "json".to_owned()),
         ] {
             launch.environment.retain(|(held, _)| held != name);
             launch.environment.push((name.to_owned(), value));
         }
-        let (child, standard_error) =
-            CalibrationChild::start(service, launch, selected.clone(), deadline, run)
-                .await
-                .map_err(CodexCalibrationError::Process)?;
+        let (child, standard_error) = CalibrationChild::start(
+            service,
+            &reading.selection,
+            launch,
+            selected.clone(),
+            deadline,
+            run,
+        )
+        .await
+        .map_err(CodexCalibrationError::Process)?;
         Ok::<_, CodexCalibrationError>((stand_in, selected, socket, child, standard_error))
     })
     .await
     .map_err(CodexCalibrationError::DeadlinePassed)??;
     let (limit_logged, logged_limit) = oneshot::channel();
     // Read to the end, so Codex never blocks on a full pipe; the first limit line is handed on.
-    let reading = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        let mut lines = BufReader::new(standard_error).lines();
+    let tracing = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut lines = FramedRead::new(
+            standard_error,
+            LinesCodec::new_with_max_length(TRACE_LINE_BYTES),
+        );
         let mut limit_logged = Some(limit_logged);
-        while let Some(line) = lines.next_line().await? {
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(io::Error::other)?;
             if let Some(limit) = read_codex_turn_limit(&line)
                 && let Some(sender) = limit_logged.take()
             {
@@ -355,12 +342,7 @@ async fn run_calibration_turn(
     }));
     let measured = timeout_at(deadline, async {
         let asked = ask_one_turn(
-            service,
-            &mut child,
-            &socket,
-            key,
-            window_tokens,
-            selected.path(),
+            service, &mut child, &socket, key, reading, &selected, deadline,
         )
         .await;
         match asked {
@@ -384,7 +366,7 @@ async fn run_calibration_turn(
         .map_err(CodexCalibrationError::Process)?;
     let measured = measured.map_err(CodexCalibrationError::DeadlinePassed)?;
     timeout_at(cleanup, async {
-        reading
+        tracing
             .await
             .map_err(io::Error::other)
             .and_then(|read| read)
@@ -405,8 +387,9 @@ async fn ask_one_turn(
     child: &mut CalibrationChild,
     socket: &Path,
     key: &CodexLimitKey,
-    window_tokens: u64,
-    folder: &Path,
+    reading: &CodexCalibrationCatalog,
+    folder: &ReadFolderSelection,
+    deadline: Instant,
 ) -> Result<String, CodexCalibrationError> {
     let dependencies = service.dependencies();
     let (sender, receiver) = dial_service(
@@ -433,26 +416,42 @@ async fn ask_one_turn(
     if report.parsed_version.as_ref() != Some(&key.catalog.provider_version) {
         return Err(CodexCalibrationError::UnconfirmedVersion);
     }
-    let started = connection
+    if !reading.selection.can_measure(service) {
+        return Err(CodexCalibrationError::AccountChanged);
+    }
+    let guards = reading
+        .selection
+        .login
+        .guards(service.kind() != CodexServiceKind::Transient);
+    let folders = LaunchFolders::Read(folder.clone());
+    let requests = CodexRequests::selected(&connection, &guards, Some(&folders), deadline);
+    let started = requests
         .request(
             THREAD_START_METHOD,
             &json!({
                 "model": key.request.model_id,
-                "cwd": folder,
+                "cwd": folder.path(),
                 "ephemeral": true,
-                "config": { "model_context_window": window_tokens },
+                "config": { "model_context_window": key.request.window_tokens },
             }),
         )
         .await?;
-    let thread_id = read_codex_object::<StartedThread>(started.get())
-        .ok_or_else(|| unreadable_reply(THREAD_START_METHOD))?
-        .thread
-        .id;
-    let turn = connection
+    let thread = read_codex_object::<StartedThread>(started.get())
+        .ok_or(CodexCalibrationError::UnconfirmedProvider)?;
+    if thread.model_provider != reading.provider_id
+        || thread.model != key.request.model_id
+        || thread.thread.id.is_empty()
+    {
+        return Err(CodexCalibrationError::UnconfirmedProvider);
+    }
+    if !reading.selection.can_measure(service) {
+        return Err(CodexCalibrationError::AccountChanged);
+    }
+    let turn = requests
         .request(
             TURN_START_METHOD,
             &json!({
-                "threadId": thread_id,
+                "threadId": thread.thread.id,
                 "input": [{ "type": "text", "text": CALIBRATION_PROMPT }],
             }),
         )

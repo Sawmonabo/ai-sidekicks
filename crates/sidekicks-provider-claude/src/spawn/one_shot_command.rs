@@ -179,13 +179,13 @@ pub(crate) async fn run_claude_one_shot(
     };
     let arguments = compose_claude_subcommand_arguments(&settings, arguments);
     if let Some(guest) = &executable.guest {
-        let command = wsl::GuestCommand {
-            program: executable.start.program.clone(),
+        let command = wsl::GuestCommand::provider(
+            &executable.start,
             arguments,
-            environment: executable.environment.clone(),
-            working_folder: working_folder.to_owned(),
-            files: Vec::new(),
-        };
+            executable.environment.clone(),
+            working_folder.to_owned(),
+            Vec::new(),
+        );
         let mut record;
         let check = if let Some((folders, progress, temporary)) = &mut sign_out {
             let temporary = temporary

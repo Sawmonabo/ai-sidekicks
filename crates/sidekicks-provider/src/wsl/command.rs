@@ -19,22 +19,37 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::error_causes::ExecutableUnresolvable;
 use crate::installation::{self, CheckedBuild, CommandTarget, InstallOutcome};
 use crate::spawned_version::{
-    ResolvedCommand, ResolvedProviderExecutable, resolve_provider_executable,
+    LaunchSelection, ResolvedCommand, ResolvedProviderExecutable, resolve_provider_executable,
 };
 
-/// One selected file on the guest, sent over the private launch channel only.
+/// The executable and any script it must receive, sent over the private launch channel only.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct GuestExecutable {
     /// The absolute program chosen by command discovery.
-    pub(super) program: PathBuf,
+    program: PathBuf,
     file: FileFacts,
+    script: Option<(String, FileFacts)>,
 }
 
 impl GuestExecutable {
+    /// The host and guest must both keep the interpreter paired with its selected script.
+    pub(super) fn matches(&self, launch: &super::process::GuestCommand) -> bool {
+        self.program.as_os_str() == launch.program.as_os_str()
+            && self
+                .script
+                .as_ref()
+                .is_none_or(|(script, _)| launch.arguments.first() == Some(script))
+    }
+
     /// Rechecks the path and its identity on the guest's blocking pool or spawner.
     pub(super) fn check(&self) -> io::Result<()> {
         if CommandScope::guest_launch_file(&self.program)? != self.file {
             return Err(io::Error::other("the provider program changed at launch"));
+        }
+        if let Some((script, file)) = &self.script
+            && CommandScope::guest_launch_file(std::path::Path::new(script))? != *file
+        {
+            return Err(io::Error::other("the provider script changed at launch"));
         }
         Ok(())
     }
@@ -43,10 +58,9 @@ impl GuestExecutable {
 // The configured build identifies the installation. Its launch may use a different executable.
 #[derive(Serialize, Deserialize)]
 pub(super) struct GuestBuild {
+    target: CommandTarget,
     requested_command: String,
-    resolved_executable_path: PathBuf,
     selected: GuestExecutable,
-    leading_arguments: Vec<PathBuf>,
     environment: Vec<(String, String)>,
 }
 
@@ -182,10 +196,19 @@ impl GuestHome {
         Ok(ResolvedProviderExecutable {
             guest: Some(self),
             requested_command: build.requested_command,
-            resolved_executable_path: build.resolved_executable_path,
+            resolved_executable_path: build.target.resolved_path.clone(),
+            selection: Some(LaunchSelection {
+                target: Arc::new(build.target),
+                native: None,
+            }),
             start: ProgramStart {
                 program: build.selected.program,
-                leading_arguments: build.leading_arguments,
+                leading_arguments: build
+                    .selected
+                    .script
+                    .into_iter()
+                    .map(|(script, _)| PathBuf::from(script))
+                    .collect(),
             },
             environment: build.environment,
         })
@@ -214,26 +237,42 @@ pub(super) async fn launch_build(
         }
         Err(error) => return Err(io::Error::other(error)),
     };
+    let target = CommandTarget::capture(&build)?;
     let selection = build.program;
     let build = build.executable;
     let prepare = provider.prepare_guest_folder;
     let native = provider.command.native_program;
     let worker = spawner.clone();
-    let program = build.start.program;
+    let ProgramStart {
+        program,
+        leading_arguments,
+    } = build.start;
     let selected = tokio::task::spawn_blocking(move || {
         let file = CommandScope::guest_launch_file(&program)?;
+        // A Linux script with an env-node shebang contributes one leading argument.
+        let script = match leading_arguments.as_slice() {
+            [] => None,
+            [path] => Some((
+                path.to_str().ok_or(io::ErrorKind::InvalidData)?.to_owned(),
+                CommandScope::guest_launch_file(path)?,
+            )),
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
         selection.verify(&worker, native)?;
         if let Some(prepare_folder) = prepare {
             prepare_folder(&runtime.data)?;
         }
-        Ok::<_, io::Error>(GuestExecutable { program, file })
+        Ok::<_, io::Error>(GuestExecutable {
+            program,
+            file,
+            script,
+        })
     })
     .await??;
     Ok(Ok(GuestBuild {
+        target,
         requested_command: build.requested_command,
-        resolved_executable_path: build.resolved_executable_path,
         selected,
-        leading_arguments: build.start.leading_arguments,
         environment: build.environment,
     }))
 }

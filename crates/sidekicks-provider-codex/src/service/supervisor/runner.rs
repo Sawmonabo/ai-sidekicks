@@ -156,6 +156,8 @@ impl super::LiveService {
         if forget_process {
             self.process = None;
             self.version = None;
+            self.target = None;
+            self.credential = None;
         }
         self.hook_commands = None;
         self.terminal_messages = None;
@@ -557,6 +559,8 @@ impl ServiceRunner {
                     spawn_sequence: service.dependencies.processes.mint_spawn_sequence(),
                 }),
             version: Some(started.version),
+            target: started.target,
+            credential: started.credential,
         };
         self.process = started.process;
         if (started.terminal.restart || started.telemetry_moved) && !service.is_retiring_terminal()

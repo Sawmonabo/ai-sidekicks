@@ -365,13 +365,13 @@ impl ClaudeCodeProcess {
                 flag: CLAUDE_SETTINGS_FLAG.to_owned(),
                 document: String::from_utf8(settings_document).expect("serialized JSON is UTF-8"),
             });
-            let command = GuestCommand {
-                program: launch.start.program,
+            let command = GuestCommand::provider(
+                &launch.start,
                 arguments,
-                environment: launch.environment,
-                working_folder: launch.working_folder,
+                launch.environment,
+                launch.working_folder,
                 files,
-            };
+            );
             let mut check = selection
                 .as_ref()
                 .map(ClaudeProbeFolders::guest_check)

@@ -87,7 +87,8 @@ impl CodexSwitchingAccount {
         Ok(false)
     }
 
-    async fn generation(
+    /// The current generation for work reading this registered credential home.
+    pub(in crate::service) async fn generation(
         &self,
         account: &ProviderAccountId,
     ) -> Result<CredentialGeneration, CodexError> {

@@ -99,7 +99,7 @@ const SELECT_READING_SQL: &str = "
 pub type MarkerEtag = FreeFormText<MARKER_ETAG_MAX_LEN>;
 
 /// The selected command and the executable chain verified at its last check.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct CommandTarget {
     /// The selected command before following a link to a particular release.
     pub command_path: PathBuf,

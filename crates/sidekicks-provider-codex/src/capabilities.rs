@@ -105,14 +105,14 @@ pub(crate) async fn read_codex_service_model_catalog<'a>(
 /// The selected model and its default effort, using the catalog's default row only where no
 /// model was selected. Fails on an unreadable catalog or a missing default when one is needed.
 pub(crate) async fn read_codex_lead_model(
-    connection: &CodexAppServerConnection,
+    connection: CodexRequests<'_>,
     selected: Option<CatalogText>,
     effort: Option<CatalogText>,
 ) -> Result<(CatalogText, Option<CatalogText>), DriverError> {
     if let (Some(model), Some(effort)) = (&selected, &effort) {
         return Ok((model.clone(), Some(effort.clone())));
     }
-    let catalog = read_catalog(connection.into(), selected).await?;
+    let catalog = read_catalog(connection, selected).await?;
     let Some(model) = catalog.selected_model else {
         return Err(catalog.unreadable("the catalog names no default model"));
     };

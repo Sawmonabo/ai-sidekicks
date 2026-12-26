@@ -96,8 +96,9 @@ impl CodexProgramResolver for CodexInstalledProgram {
                 environment,
                 &self.home_folder,
             )
-            .await
-            .map(|selected| selected.executable)
+            .await?
+            .into_launch()
+            .map_err(|error| DriverError::Internal(Box::new(error)))
         }
         .boxed()
     }

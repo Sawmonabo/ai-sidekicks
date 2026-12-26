@@ -1,0 +1,492 @@
+//! A model list can only borrow windows from its own running build and original payer.
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::installation::CommandTarget;
+use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::{changed_command_home, read_home_model_catalog, resolve_command_home};
+use crate::service::home::CodexServiceKind;
+use crate::service::process::{LaunchFolders, ServiceLaunchCheck};
+use crate::service::supervisor::CodexService;
+use crate::session::errors::CodexError;
+use crate::transport::connection::{
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexRequests,
+};
+
+/// Whose model catalog a dump is: the account the service runs on, else the home it ran on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CodexCatalogOwner {
+    /// The account whose sign-in the dump ran under.
+    Account(ProviderAccountId, Option<WslPlace>),
+    /// A home that runs on no account, the person's own Codex folder among them.
+    Home(PathBuf),
+}
+
+impl CodexCatalogOwner {
+    /// Whose catalog `service` reads now: the account it runs on, else its home.
+    fn of(service: &CodexService) -> Self {
+        service.provider_account_id().map_or_else(
+            || Self::Home(service.home().codex_home.clone()),
+            |id| {
+                Self::Account(
+                    id,
+                    service
+                        .dependencies()
+                        .guest
+                        .as_ref()
+                        .map(|guest| guest.place.clone()),
+                )
+            },
+        )
+    }
+
+    /// Whether a removed account owns this reading, in any place.
+    pub(crate) fn belongs_to(&self, account: &ProviderAccountId) -> bool {
+        matches!(self, Self::Account(owner, _) if owner == account)
+    }
+}
+
+/// All catalog work for this sign-in shares a child of the registration's withdrawal
+/// token. A fresh browser sign-in revokes that child even on an unchanged account ID.
+pub(in crate::service) struct CatalogCredential {
+    _registration: Arc<CancellationToken>,
+    /// Covers queued launches as well as reads from a synchronous session callback.
+    pub(in crate::service) active: Arc<CancellationToken>,
+    generation: OnceLock<CredentialGeneration>,
+}
+
+impl CatalogCredential {
+    /// Retain the registration while a process or an estimate relies on this login.
+    pub(in crate::service) fn new(registration: Arc<CancellationToken>) -> Self {
+        Self {
+            active: Arc::new(registration.child_token()),
+            _registration: registration,
+            generation: OnceLock::new(),
+        }
+    }
+
+    /// A fixed service can use the home it opened, or a new login it handled itself.
+    pub(in crate::service) fn fixed(service: &CodexService) -> Option<Arc<Self>> {
+        let account = service.home().provider_account_id()?;
+        if service.uses_handed_login() {
+            return None;
+        }
+        let deps = service.dependencies();
+        let admission = deps.admit_command(account).ok()?;
+        deps.switching
+            .admissions
+            .catalog_credential(account, &admission)
+    }
+
+    /// A process starting during a sign-in cannot attest which login it read.
+    pub(in crate::service) fn ready(&self, service: &CodexService) -> bool {
+        service
+            .home()
+            .provider_account_id()
+            .is_some_and(|account| self.available(service, account))
+    }
+
+    fn available(&self, service: &CodexService, account: &ProviderAccountId) -> bool {
+        !self.active.is_cancelled()
+            && service
+                .dependencies()
+                .account_home_lock
+                .port()
+                .is_some_and(|homes| !homes.is_signing_in(account))
+    }
+
+    async fn verify(
+        &self,
+        service: &CodexService,
+        account: &ProviderAccountId,
+    ) -> Result<(), CodexError> {
+        let current = service.dependencies().switching.generation(account).await?;
+        if self.generation.get_or_init(|| current) != &current {
+            self.active.cancel();
+        }
+        if !self.available(service, account) {
+            return Err(changed_command_home());
+        }
+        Ok(())
+    }
+}
+
+/// A live payer and dial are required even when the service cannot supply supplemental windows.
+#[derive(Clone)]
+pub(crate) struct CatalogLogin {
+    /// Whose model list this is.
+    pub(crate) owner: CodexCatalogOwner,
+    /// Invalidated by a payment change or service withdrawal.
+    pub(crate) payment: CancellationToken,
+    /// Retain the account's original registration across waits.
+    admission: Option<Arc<CancellationToken>>,
+    credential: Option<Arc<CatalogCredential>>,
+    home_verified: bool,
+    /// Handed credentials have to match both the home and this particular service.
+    handed: bool,
+    key: Option<CancellationToken>,
+    disconnected: CancellationToken,
+}
+
+impl CatalogLogin {
+    fn capture(
+        service: &CodexService,
+        connection: &CodexAppServerConnection,
+    ) -> Result<Self, CodexError> {
+        let owner = CodexCatalogOwner::of(service);
+        let dependencies = service.dependencies();
+        let (payment, admission, key) = match &owner {
+            CodexCatalogOwner::Account(account, _) => (
+                service
+                    .current_payment(account, connection)
+                    .ok_or_else(changed_command_home)?,
+                Some(dependencies.admit_command(account)?),
+                dependencies.switching.key_start(service, account),
+            ),
+            CodexCatalogOwner::Home(_) if !service.uses_handed_login() => {
+                (dependencies.switching.withdrawing.child_token(), None, None)
+            }
+            CodexCatalogOwner::Home(_) => return Err(changed_command_home()),
+        };
+        let handed = service.uses_handed_login();
+        let (credential, home_verified) = match (&owner, &admission, &key) {
+            (CodexCatalogOwner::Account(account, _), Some(admission), None) => {
+                let current = dependencies
+                    .switching
+                    .admissions
+                    .catalog_credential(account, admission)
+                    .ok_or_else(changed_command_home)?;
+                let fixed = service.catalog_credential();
+                if !handed
+                    && fixed
+                        .as_ref()
+                        .is_some_and(|original| !Arc::ptr_eq(original, &current))
+                {
+                    return Err(changed_command_home());
+                }
+                let verified = (handed || fixed.is_some()) && current.available(service, account);
+                (Some(current), verified)
+            }
+            _ => (None, false),
+        };
+        let login = Self {
+            credential,
+            home_verified,
+            handed,
+            owner,
+            payment,
+            admission,
+            key,
+            disconnected: connection.disconnected(),
+        };
+        login.verify(service)?;
+        Ok(login)
+    }
+
+    fn same_login(&self, service: &CodexService) -> bool {
+        self.verify_credential().is_ok()
+            && !self.payment.is_cancelled()
+            && self.owner == CodexCatalogOwner::of(service)
+    }
+
+    /// Only augmentation needs the separate credential-home reader.
+    fn can_read_home(&self, service: &CodexService) -> bool {
+        match &self.owner {
+            CodexCatalogOwner::Account(account, _) => {
+                self.home_verified
+                    && self
+                        .credential
+                        .as_ref()
+                        .is_some_and(|login| login.available(service, account))
+            }
+            CodexCatalogOwner::Home(_) => true,
+        }
+    }
+
+    /// A handed workspace also needs evidence from this exact hand. A service on the
+    /// registered home can share a verified reading with another reader of that login.
+    fn shares_home(&self, other: &Self) -> bool {
+        match (&self.credential, &other.credential) {
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a, b)
+                    && !a.active.is_cancelled()
+                    && (!other.handed || !self.payment.is_cancelled())
+            }
+            (None, None) => matches!(self.owner, CodexCatalogOwner::Home(_)),
+            _ => false,
+        }
+    }
+
+    /// Do not return old rows after the service has accepted a different key or payer.
+    pub(crate) fn verify(&self, service: &CodexService) -> Result<(), CodexError> {
+        service.dependencies().switching.check_sign_in(service)?;
+        if self.disconnected.is_cancelled()
+            || !self.same_login(service)
+            || service.connection()?.is_closed()
+        {
+            return Err(changed_command_home());
+        }
+        Ok(())
+    }
+
+    /// Check every page on its writer, including requests waiting behind a login replacement.
+    pub(crate) async fn read<T>(
+        service: &CodexService,
+        connection: &CodexAppServerConnection,
+        account: &ProviderAccountId,
+        read: impl AsyncFnOnce(CodexRequests<'_>) -> Result<T, DriverError>,
+    ) -> Result<(Self, T), DriverError> {
+        let mut login = Self::capture(service, connection)?;
+        if !login.owner.belongs_to(account) {
+            return Err(changed_command_home().into());
+        }
+        if login.home_verified
+            && let Some(credential) = &login.credential
+        {
+            login.home_verified = credential.verify(service, account).await.is_ok();
+            login.verify(service)?;
+        }
+        let guards = login.guards(true);
+        let check = service.launch_check();
+        let requests = CodexRequests::selected(
+            connection,
+            &guards,
+            check.as_ref().map(|check| &check.folders),
+            Instant::now() + CODEX_REQUEST_TIMEOUT,
+        );
+        let result = read(requests).await?;
+        login.verify(service)?;
+        Ok((login, result))
+    }
+
+    /// A picker or draft may outlive its temporary service, never a revoked registration,
+    /// key or browser login. Missing evidence for a supplemental command is independent.
+    pub(crate) fn verify_credential(&self) -> Result<(), CodexError> {
+        if self
+            .credential
+            .as_ref()
+            .is_some_and(|login| login.active.is_cancelled())
+            || self
+                .key
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            || self.admission.as_ref().is_some_and(|id| id.is_cancelled())
+        {
+            return Err(changed_command_home());
+        }
+        Ok(())
+    }
+
+    /// A scratch calibration may outlive a temporary reader, never an account withdrawal.
+    pub(crate) fn guards(&self, keep_dial: bool) -> Vec<&CancellationToken> {
+        let mut guards = vec![&self.payment];
+        guards.extend(self.key.as_ref());
+        guards.extend(self.admission.as_deref());
+        guards.extend(self.credential.as_ref().map(|login| login.active.as_ref()));
+        if keep_dial {
+            guards.push(&self.disconnected);
+        }
+        guards
+    }
+
+    /// A CLI command cannot inherit an in-memory API key. A joined service also lacks proof
+    /// of its original installation. Both can still answer their own model/list requests.
+    pub(crate) fn selection(
+        &self,
+        service: &CodexService,
+        connection: &Arc<CodexAppServerConnection>,
+    ) -> Option<CatalogSelection> {
+        if !self.can_read_home(service) {
+            return None;
+        }
+        let (target, version) = service.catalog_build(connection)?;
+        let selection = CatalogSelection {
+            login: self.clone(),
+            target,
+            provider_version: version.report.parsed_version,
+        };
+        selection.is_current(service).then_some(selection)
+    }
+}
+
+/// The installation and login that can supply a supplemental command.
+#[derive(Clone)]
+pub(crate) struct CatalogSelection {
+    /// The account registration and original dial.
+    pub(crate) login: CatalogLogin,
+    /// The installation that started this process, including any vendor binary.
+    pub(crate) target: Arc<CommandTarget>,
+    /// Only identified versions can share measurements.
+    pub(crate) provider_version: Option<String>,
+}
+
+impl CatalogSelection {
+    /// A cache hit needs the same credential, plus the same process for a handed login.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.provider_version == other.provider_version
+            && self.login.shares_home(&other.login)
+            && (!other.login.handed || Arc::ptr_eq(&self.target, &other.target))
+    }
+
+    /// Measurements belong to the exact credential generation, native binary and catalog text.
+    pub(crate) fn digest(&self, dump: &str) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&self.target.execution);
+        if let Some(generation) = self
+            .login
+            .credential
+            .as_ref()
+            .and_then(|id| id.generation.get())
+        {
+            hash.update(&generation.get().to_le_bytes());
+        }
+        hash.update(dump.as_bytes()).finalize()
+    }
+
+    /// Start a read independent of a picker request.
+    pub(crate) fn current(service: &CodexService) -> Option<Self> {
+        let connection = service.connection().ok()?;
+        CatalogLogin::capture(service, &connection)
+            .ok()?
+            .selection(service, &connection)
+    }
+
+    /// Reject account and service replacement, even if their names or versions coincide.
+    pub(crate) fn is_current(&self, service: &CodexService) -> bool {
+        self.login.can_read_home(service)
+            && self.login.verify(service).is_ok()
+            && service.connection().is_ok_and(|connection| {
+                !connection.is_closed()
+                    && service
+                        .catalog_build(&connection)
+                        .is_some_and(|(target, version)| {
+                            Arc::ptr_eq(&self.target, &target)
+                                && self.provider_version == version.report.parsed_version
+                        })
+            })
+    }
+
+    /// A temporary reader stops when its caller leaves. A calibration on a separate scratch
+    /// home may finish after that normal stop, provided the original payer remains valid.
+    pub(crate) fn can_measure(&self, service: &CodexService) -> bool {
+        self.is_current(service)
+            || (service.kind() == CodexServiceKind::Transient
+                && service.connection().is_err()
+                && self.login.can_read_home(service)
+                && self.login.same_login(service))
+    }
+
+    /// The payer token separately covers service withdrawal. Keep the dial through dispatch too,
+    /// except for a scratch measurement made after releasing a temporary reader.
+    pub(crate) fn bind(&self, check: &mut ServiceLaunchCheck, keep_dial: bool) {
+        check.admission = self
+            .login
+            .credential
+            .as_ref()
+            .map(|login| Arc::clone(&login.active));
+        if keep_dial {
+            check.withdrawing = self.login.disconnected.clone();
+        }
+    }
+
+    /// A command selected now may already name the next installation or another guest.
+    pub(crate) fn verify_command(
+        &self,
+        service: &CodexService,
+        executable: &ResolvedProviderExecutable,
+    ) -> Result<(), CodexError> {
+        let same_place = match (&service.dependencies().guest, &executable.guest) {
+            (None, None) => true,
+            (Some(owner), Some(selected)) => owner.shares_storage(selected),
+            _ => false,
+        };
+        if !same_place
+            || !executable
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.target == self.target)
+        {
+            return Err(CodexError::Transport {
+                detail: "The selected command no longer matches the running Codex service."
+                    .to_owned(),
+                cause: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Run the supplemental dump only on the service's selected installation and home.
+    pub(crate) async fn read(&self, service: &CodexService) -> Result<String, CodexError> {
+        if !self.is_current(service) {
+            return Err(changed_command_home());
+        }
+        let dependencies = service.dependencies();
+        let provider_account_id = match &self.login.owner {
+            CodexCatalogOwner::Account(account, _) => Some(account),
+            CodexCatalogOwner::Home(_) => None,
+        };
+        let _hold = if let Some(account) = provider_account_id {
+            let homes = dependencies
+                .account_home_lock
+                .require_port()
+                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+            let hold = homes.hold(account.clone()).await;
+            self.login
+                .credential
+                .as_ref()
+                .ok_or_else(changed_command_home)?
+                .verify(service, account)
+                .await?;
+            Some(hold)
+        } else {
+            None
+        };
+        let mut home = resolve_command_home(service, provider_account_id).await?;
+        if let Some(check) = &mut home.check {
+            self.bind(check, true);
+        }
+        let result = async {
+            if self.login.handed {
+                let account = provider_account_id.ok_or_else(changed_command_home)?;
+                let Some(LaunchFolders::Account(folders, _)) =
+                    home.check.as_ref().map(|c| &c.folders)
+                else {
+                    return Err(changed_command_home());
+                };
+                if !dependencies
+                    .switching
+                    .matches_workspace(account, folders)
+                    .await?
+                {
+                    return Err(changed_command_home());
+                }
+            }
+            let executable = home
+                .executable(dependencies, dependencies.guest.as_ref())
+                .await
+                .map_err(CodexError::Driver)?;
+            self.verify_command(service, &executable)?;
+            if !self.is_current(service) {
+                return Err(changed_command_home());
+            }
+            read_home_model_catalog(dependencies, &executable, &home, Some(&self.login.payment))
+                .await
+        }
+        .await;
+        if let Some(database) = home.database {
+            database.remove().await;
+        }
+        if !self.is_current(service) {
+            return Err(changed_command_home());
+        }
+        result
+    }
+}

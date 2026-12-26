@@ -29,8 +29,9 @@ pub(crate) struct VersionProgram {
     build: PathBuf,
     facts: FileFacts,
     /// The launcher's own start, before a native service resolves its vendor program.
-    pub(super) launcher: ProgramStart,
-    start: ProgramStart,
+    launcher: ProgramStart,
+    /// The effective program after the driver's native launcher resolution.
+    pub(crate) start: ProgramStart,
     launched: Vec<FileFacts>,
     runtime: Vec<(String, String)>,
 }

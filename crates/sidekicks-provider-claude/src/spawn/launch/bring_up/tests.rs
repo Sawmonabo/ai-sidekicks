@@ -136,6 +136,7 @@ async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor
     )
     .expect("the stand-in is written");
     let executable = ResolvedProviderExecutable {
+        selection: None,
         guest: None,
         requested_command: "claude".to_owned(),
         resolved_executable_path: program.clone(),
@@ -314,6 +315,7 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
         .await
         .expect("the stand-in is written");
     let executable = ResolvedProviderExecutable {
+        selection: None,
         guest: None,
         requested_command: "claude".to_owned(),
         resolved_executable_path: program.clone(),

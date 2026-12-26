@@ -322,7 +322,7 @@ async fn list_privately(
     let bound = dependencies.startup_timeout;
     let prepare = async {
         let executable = dependencies
-            .hook_read_program(home)
+            .scratch_program(home.path())
             .await
             .map_err(CodexError::Driver)?;
         let reservation = ManagedSocket::private(dependencies, &executable)

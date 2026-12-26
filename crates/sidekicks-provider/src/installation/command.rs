@@ -75,6 +75,11 @@ impl CommandTarget {
         let worker = spawner.clone();
         let native = descriptor.command.native_program;
         tokio::task::spawn_blocking(move || program.verify(&worker, native)).await??;
+        Self::capture(selected)
+    }
+
+    /// Capture the selection before the launch takes ownership. Dispatch rechecks its files.
+    pub(crate) fn capture(selected: &ResolvedCommand) -> io::Result<Self> {
         Ok(Self {
             command_path: selected.program.candidate.clone(),
             resolved_path: selected.executable.resolved_executable_path.clone(),
@@ -119,13 +124,9 @@ pub async fn read_build(
     home: &Path,
     data: &Path,
 ) -> io::Result<CheckedBuild> {
+    let target = CommandTarget::capture(&selected)?;
     let program = selected.program;
     let build = selected.executable;
-    let target = CommandTarget {
-        command_path: program.candidate.clone(),
-        resolved_path: build.resolved_executable_path,
-        execution: program.execution()?,
-    };
     let lookup_path = program.lookup_path();
     let folder = program.folder.clone();
     let worker = spawner.clone();

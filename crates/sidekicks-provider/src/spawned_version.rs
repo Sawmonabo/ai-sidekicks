@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
-use sidekicks_platforms::{ProgramStart, find_executables, is_path_command, program_start};
+use sidekicks_platforms::{
+    ProgramStart, Spawner, find_executables, is_path_command, program_start,
+};
 
 use crate::command_search::version::VersionProgram;
 use crate::command_search::{
@@ -21,6 +23,7 @@ use crate::driver::contract::params_and_results::{
 };
 use crate::driver::error_causes::ExecutableUnresolvable;
 use crate::driver::install_table::ResolveNativeProgram;
+use crate::installation::CommandTarget;
 
 /// One resolution with the original search entry retained for an installation check.
 pub struct ResolvedCommand {
@@ -30,8 +33,46 @@ pub struct ResolvedCommand {
     pub(crate) program: Arc<VersionProgram>,
 }
 
+impl ResolvedCommand {
+    /// Retain a native selection for dispatch and subsequent commands tied to this service.
+    pub fn into_launch(mut self) -> io::Result<ResolvedProviderExecutable> {
+        self.executable.selection = Some(LaunchSelection {
+            target: Arc::new(CommandTarget::capture(&self)?),
+            native: Some(self.program),
+        });
+        Ok(self.executable)
+    }
+}
+
+/// The installation selected for one launch. Guests verify their files in the distribution.
+#[derive(Clone)]
+pub struct LaunchSelection {
+    /// Compare this target with a later command before attributing its results to the service.
+    pub target: Arc<CommandTarget>,
+    pub(crate) native: Option<Arc<VersionProgram>>,
+}
+
+impl LaunchSelection {
+    /// Recheck both the driver's final launch path and its selected files on the native spawner.
+    pub fn verify_native(
+        &self,
+        spawner: &Spawner,
+        descriptor: &ProviderDescriptor,
+        program: &Path,
+    ) -> io::Result<()> {
+        let selected = self
+            .native
+            .as_ref()
+            .filter(|p| p.start.program == program)
+            .ok_or_else(|| io::Error::other("the selected provider program changed"))?;
+        selected.verify(spawner, descriptor.command.native_program)
+    }
+}
+
 /// The one build a spawn and its binding row both name, resolved from the configured command.
 pub struct ResolvedProviderExecutable {
+    /// Present when the resolver carries the verified launch selection through dispatch.
+    pub selection: Option<LaunchSelection>,
     /// The distribution serving this build, absent for a native launch.
     pub guest: Option<std::sync::Arc<crate::wsl::GuestHome>>,
     /// The command as configured: a bare name or a path.
@@ -140,6 +181,7 @@ pub async fn resolve_provider_executable(
     Ok(ResolvedCommand {
         program: selected.program,
         executable: ResolvedProviderExecutable {
+            selection: None,
             guest: None,
             requested_command,
             resolved_executable_path: selected.build,

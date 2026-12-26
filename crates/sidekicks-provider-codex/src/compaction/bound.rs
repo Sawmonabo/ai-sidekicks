@@ -12,6 +12,7 @@ use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::context_window::{BOTTOM_STOP_HEADROOM_PERCENT, share_percent};
 
 use crate::model_windows::{CODEX_DEFAULT_USABLE_PERCENT, CodexModelWindow};
+use crate::service::command::catalog::CatalogSelection;
 use crate::service::supervisor::CodexService;
 
 /// The window overrides Codex reports for the conversation's folder.
@@ -77,11 +78,18 @@ impl CodexCompactionRequest<'_> {
         };
         if self.percent.is_some() {
             let cache = &service.dependencies().model_windows;
-            let windows = cache.read(service).await;
+            let selection = CatalogSelection::current(service);
+            let windows = cache.read(service, selection.as_ref(), None).await;
             let requested = config.requested_window(self.larger_window);
             let measured = cache
-                .read_measured_limit(service, &windows, self.model, requested)
+                .read_measured_limit(selection.as_ref(), &windows, self.model, requested)
                 .await;
+            if selection
+                .as_ref()
+                .is_some_and(|selected| !selected.is_current(service))
+            {
+                return settings;
+            }
             settings.token_limit = settings
                 .bound(windows.get(self.model), requested, measured)
                 .and_then(|bound| bound.token_limit);
@@ -127,7 +135,6 @@ impl CodexCompactionSettings {
         let default_limit = window.default_compaction_limit(whole, configured);
         let top = match (measured, corrected, configured) {
             (Some(limit), None, None) => limit,
-            (Some(limit), None, Some(_)) => default_limit.min(limit),
             _ => default_limit,
         };
         let top_stop_percent = Percent::new(share_percent(top, whole))?;

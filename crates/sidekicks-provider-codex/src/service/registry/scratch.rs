@@ -99,12 +99,12 @@ impl CodexServiceRegistry {
 impl CodexServiceDependencies {
     /// Resolve the same installation on its private local home, including the database.
     /// Refuse a different home or a lost guest selection.
-    pub(crate) async fn hook_read_program(
+    pub(crate) async fn scratch_program(
         &self,
-        folder: &ReadFolder,
+        folder: &Path,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
         let home = CodexServiceHome {
-            codex_home: folder.path().to_owned(),
+            codex_home: folder.to_owned(),
             kind: CodexHomeKind::CapabilityRead,
         };
         let (executable, rules) = if let Some(guest) = &self.guest {
@@ -116,13 +116,13 @@ impl CodexServiceDependencies {
         if rules
             .environment_value(&executable.environment, "CODEX_HOME")
             .map(Path::new)
-            != Some(folder.path())
+            != Some(folder)
             || rules
                 .environment_value(&executable.environment, "CODEX_SQLITE_HOME")
                 .is_some()
         {
             return Err(DriverError::Internal(
-                "Codex did not select the private folder for its hook check.".into(),
+                "Codex did not select the private folder for its check.".into(),
             ));
         }
         Ok(executable)

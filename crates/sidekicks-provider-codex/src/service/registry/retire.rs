@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::transient::{retire_transient, withdrawn_refusal};
 use super::{CodexServiceRegistry, RegisteredServices, switching_home};
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::refusals::shut_down_refusal;
 use crate::service::supervisor::start::kept_records::stop::confirm_account_stop;
@@ -31,7 +32,7 @@ pub(super) enum Withdrawal {
 /// What can publish a service for this account.
 enum AccountAdmission {
     /// The identity shared by concurrent lookups until the last one finishes.
-    Resolving(Weak<CancellationToken>),
+    Resolving(Weak<CancellationToken>, Weak<CatalogCredential>),
     /// A withdrawal task is still running.
     Withdrawing,
     /// A failed withdrawal must finish before the home can be used again.
@@ -63,26 +64,54 @@ impl AccountAdmissions {
     ) -> Result<HomeLookup<'a>, CodexError> {
         let mut admissions = lock(&self.0);
         admissions.retain(
-            |_, entry| !matches!(entry, AccountAdmission::Resolving(id) if id.strong_count() == 0),
+            |_, entry| !matches!(entry, AccountAdmission::Resolving(id, _) if id.strong_count() == 0),
         );
-        let identity = match admissions.get(account) {
-            Some(AccountAdmission::Resolving(id)) => id.upgrade(),
-            Some(_) => return Err(withdrawn_refusal()),
-            None => None,
-        }
-        .unwrap_or_default();
-        admissions.insert(
-            account.clone(),
-            AccountAdmission::Resolving(Arc::downgrade(&identity)),
-        );
+        let entry = admissions
+            .entry(account.clone())
+            .or_insert_with(|| AccountAdmission::Resolving(Weak::new(), Weak::new()));
+        let AccountAdmission::Resolving(id, _) = entry else {
+            return Err(withdrawn_refusal());
+        };
+        let identity = id.upgrade().unwrap_or_default();
+        *id = Arc::downgrade(&identity);
         Ok(HomeLookup { account, identity })
+    }
+
+    /// Sign-in changes only the authority for a separate command on the same account.
+    /// Registration withdrawal also cancels that authority, through its parent token.
+    pub(in crate::service) fn catalog_credential(
+        &self,
+        account: &ProviderAccountId,
+        registration: &Arc<CancellationToken>,
+    ) -> Option<Arc<CatalogCredential>> {
+        let mut admissions = lock(&self.0);
+        let AccountAdmission::Resolving(id, current) = admissions.get_mut(account)? else {
+            return None;
+        };
+        if !id.ptr_eq(&Arc::downgrade(registration)) {
+            return None;
+        }
+        let credential = current
+            .upgrade()
+            .unwrap_or_else(|| Arc::new(CatalogCredential::new(Arc::clone(registration))));
+        *current = Arc::downgrade(&credential);
+        Some(credential)
+    }
+
+    /// Revoke catalog reads and scratch work before Codex can replace this home's login.
+    pub(in crate::service) fn signing_in(&self, account: &ProviderAccountId) {
+        if let Some(AccountAdmission::Resolving(_, current)) = lock(&self.0).get_mut(account)
+            && let Some(previous) = std::mem::take(current).upgrade()
+        {
+            previous.active.cancel();
+        }
     }
 
     /// Refuse an earlier identity after withdrawal, even if the account was readmitted.
     pub(in crate::service) fn check(&self, lookup: &HomeLookup<'_>) -> Result<(), CodexError> {
         if matches!(
             lock(&self.0).get(lookup.account),
-            Some(AccountAdmission::Resolving(id)) if id.ptr_eq(&Arc::downgrade(&lookup.identity))
+            Some(AccountAdmission::Resolving(id, _)) if id.ptr_eq(&Arc::downgrade(&lookup.identity))
         ) {
             Ok(())
         } else {
@@ -188,7 +217,7 @@ impl CodexServiceRegistry {
             };
             match admissions.insert(account.clone(), AccountAdmission::Withdrawing) {
                 Some(AccountAdmission::Withdrawing) => return Err(withdrawn_refusal()),
-                Some(AccountAdmission::Resolving(identity)) => {
+                Some(AccountAdmission::Resolving(identity, _)) => {
                     if let Some(active) = identity.upgrade() {
                         active.cancel();
                     }

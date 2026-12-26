@@ -125,6 +125,7 @@ async fn each_environment_is_admitted_by_its_own_token() {
 
     let started = relay
         .start(CodexProcessLaunch {
+            selection: None,
             check: None,
             cancel: None,
             distribution: None,

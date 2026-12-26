@@ -211,20 +211,8 @@ impl CommandScope {
             return Ok(None);
         };
         let mut environment = prepare(&environments.launch);
-        // A native service owns its launcher's final resolution at startup. A guest
-        // must return the executable in its own path spelling before crossing to the host.
-        let start = if self.guest {
-            let mut start = program.launch(self, &mut environment, native)?;
-            // Ordinary guest sessions take a single command path. A script
-            // uses its shebang there, while checks and updates pin Node directly.
-            if start.leading_arguments.first() == Some(&build) {
-                start.program = build.clone();
-                start.leading_arguments.clear();
-            }
-            start
-        } else {
-            program.launcher.clone()
-        };
+        // Return the same effective program and launcher settings to every consumer.
+        let start = program.launch(self, &mut environment, native)?;
         Ok(Some(SelectedCommand {
             build,
             start,

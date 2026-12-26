@@ -196,8 +196,7 @@ impl StepCommands for GuestSteps {
             .executable;
             // The distribution's command search already resolved and checked the
             // native program. Never resolve the configured launcher a second time.
-            let native =
-                CodexNativeCommand::of(executable.start.program.clone(), &executable.start);
+            let native = CodexNativeCommand::of(&executable.start);
             wrap(native, &executable.environment, request)
         })
     }

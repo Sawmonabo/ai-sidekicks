@@ -26,8 +26,9 @@ use crate::app_server_protocol::{
     INITIALIZE_METHOD, THREAD_LOADED_LIST_METHOD, ThreadLoadedListParams,
 };
 use crate::exec_relay::{CodexExecRelay, RelayedThread};
-use crate::native_program::{CodexNativeCommand, CodexNativeProgram, resolve_codex_native_program};
+use crate::native_program::CodexNativeCommand;
 use crate::privacy::CodexPrivacyReading;
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{
@@ -96,6 +97,10 @@ pub(crate) enum CodexServiceProcess {
 /// A service a start brought up: what it found the service to be, the process it holds, its
 /// connection and the version it reported.
 pub(super) struct StartedService {
+    /// A fixed home must still hold the login from before the process started.
+    pub(super) credential: Option<Arc<CatalogCredential>>,
+    /// Only a fresh start proves the launch target. Joins have no such selection.
+    pub(super) target: Option<Arc<sidekicks_provider::installation::CommandTarget>>,
     /// What the service is.
     pub(super) kind: CodexServiceKind,
     /// The process, `None` for a service the daemon only joined.
@@ -209,6 +214,8 @@ pub(super) async fn start_codex_service(
     {
         return Err(start_stood_down());
     }
+    let credential =
+        CatalogCredential::fixed(&service).filter(|credential| credential.ready(&service));
     let prepare = async {
         service.hook_identities.clear().await;
         service
@@ -222,7 +229,7 @@ pub(super) async fn start_codex_service(
     let executable = while_starting(&cancel, deadline, prepare).await?;
     service.set_native_command(None);
     // A transient service is the daemon's own child on any home, as the capability read's is.
-    let started = if service.kind() == CodexServiceKind::Transient {
+    let mut started = if service.kind() == CodexServiceKind::Transient {
         start_own_child_service(&service, launch, &cancel, &executable, None).await
     } else {
         match service.home().kind {
@@ -242,36 +249,13 @@ pub(super) async fn start_codex_service(
             }
         }
     }?;
+    started.credential = credential;
     if started.process.is_none() {
-        let command = if executable.guest.is_some() {
-            Some(CodexNativeCommand::of(
-                executable.start.program.clone(),
-                &executable.start,
-            ))
-        } else {
-            resolve_joined_native_command(&executable).await
-        };
-        service.set_native_command(command);
+        // Joined services can use the selected command for a new sandbox. Their
+        // own running installation remains unknown for catalog purposes.
+        service.set_native_command(Some(CodexNativeCommand::of(&executable.start)));
     }
     Ok(started)
-}
-
-// The native command of a service the daemon only joined, which launched none, so its stdio
-// servers can run in the sandbox; `None`, logged, where it cannot be found, which fails only a
-// sandboxed call's table.
-async fn resolve_joined_native_command(
-    executable: &ResolvedProviderExecutable,
-) -> Option<CodexNativeCommand> {
-    match resolve_native_program_off_thread(executable).await {
-        Ok(native) => Some(CodexNativeCommand::of(native.program, &executable.start)),
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "the joined Codex service's native program was not found"
-            );
-            None
-        }
-    }
 }
 
 // Hands an API-key account's service, on `connection`, the key sealed for `provider_account_id`,
@@ -449,6 +433,8 @@ pub(super) async fn join_former_service(
     };
     let version = SpawnedProviderVersionReading::new(&executable.resolved_executable_path, report);
     Ok(StartedService {
+        credential: None,
+        target: None,
         kind,
         process: Some(process),
         connection,
@@ -610,66 +596,44 @@ pub(crate) fn prepare_service_folder(data: &Path) -> io::Result<PathBuf> {
 /// The launch of `executable`'s native Codex program, never the npm launcher, with `arguments`
 /// after the leading arguments the build's own start carries, the launcher's variables set, in the
 /// dedicated empty working folder under `data_folder`, with the native command it runs. Fails with
-/// `CodexError::Transport` when the program cannot be found or the folder made.
+/// `CodexError::Transport` when the folder cannot be made.
 pub(crate) async fn compose_codex_native_launch(
     data_folder: &Path,
     executable: &ResolvedProviderExecutable,
     arguments: Vec<String>,
 ) -> Result<CodexNativeLaunch, CodexError> {
-    let mut environment = executable.environment.clone();
-    let (program, working_folder) = if let Some(guest) = &executable.guest {
-        // The distribution resolved its own native program and launcher variables.
-        let folder = PathBuf::from(
+    let working_folder = if let Some(guest) = &executable.guest {
+        PathBuf::from(
             sidekicks_platforms::PathRules::NATIVE
                 .posix_form(&guest.data.join(CODEX_SERVICE_WORKING_FOLDER)),
-        );
-        (executable.start.program.clone(), folder)
+        )
     } else {
-        let native = resolve_native_program_off_thread(executable)
-            .await
-            .map_err(|error| CodexError::Transport {
-                detail: "Codex's program could not be found.".to_owned(),
-                cause: Some(Box::new(error)),
-            })?;
-        native.set_launcher_environment(&mut environment);
         let data = data_folder.to_owned();
-        let working_folder = tokio::task::spawn_blocking(move || prepare_service_folder(&data))
+        tokio::task::spawn_blocking(move || prepare_service_folder(&data))
             .await
             .map_err(io::Error::other)
             .and_then(|result| result)
             .map_err(|error| CodexError::Transport {
                 detail: "The Codex service's folder could not be made.".to_owned(),
                 cause: Some(Box::new(error)),
-            })?;
-        (native.program, working_folder)
+            })?
     };
-    let command = CodexNativeCommand::of(program.clone(), &executable.start);
+    let command = CodexNativeCommand::of(&executable.start);
     let mut launch_arguments = command.leading_arguments.clone();
     launch_arguments.extend(arguments);
     Ok(CodexNativeLaunch {
         launch: CodexProcessLaunch {
+            selection: executable.selection.clone(),
             check: None,
             cancel: None,
             distribution: executable.guest.clone(),
-            program,
+            program: command.program.clone(),
             arguments: launch_arguments,
-            environment,
+            environment: executable.environment.clone(),
             working_folder,
         },
         command,
     })
-}
-
-// The native program `executable` runs, resolved off the async threads since it reads the file
-// system. Fails as the resolve or its blocking task does.
-async fn resolve_native_program_off_thread(
-    executable: &ResolvedProviderExecutable,
-) -> io::Result<CodexNativeProgram> {
-    let start = executable.start.clone();
-    let environment = executable.environment.clone();
-    tokio::task::spawn_blocking(move || resolve_codex_native_program(&start, &environment))
-        .await
-        .map_err(io::Error::other)?
 }
 
 async fn take_start_lock(

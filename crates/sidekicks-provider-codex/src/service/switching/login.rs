@@ -16,7 +16,7 @@ use super::{
     compose_login,
 };
 use crate::account::api_key::read_codex_api_key;
-use crate::account::auth_file::{CodexAuthTokens, read_codex_auth_tokens};
+use crate::account::auth_file::{CodexAuthTokens, is_same_token, read_codex_auth_tokens};
 use crate::account::login::CodexLoginAccountParams;
 use crate::service::home::{CodexHomeKind, resolve_codex_account_folders};
 use crate::service::process::LaunchFolders;
@@ -149,6 +149,25 @@ impl CodexSwitchingAccount {
             CodexHandedLogin::Tokens(tokens)
         };
         Ok((LaunchFolders::Account(folders, None), login))
+    }
+
+    /// A catalog command would read this home, while the service uses the handed login.
+    /// Do not supplement its model list if those sign-ins disagree.
+    pub(in crate::service) async fn matches_workspace(
+        &self,
+        account: &ProviderAccountId,
+        folders: &ProviderAccountFolders,
+    ) -> Result<bool, CodexError> {
+        let Some(tokens) = self.read_home_tokens(account, folders).await? else {
+            return Ok(false);
+        };
+        Ok(lock(&self.carried).as_ref().is_some_and(|current| {
+            &current.provider_account_id == account
+                && matches!(&current.sign_in,
+                    CarriedSignIn::Tokens { workspace, access_token }
+                        if workspace == &tokens.chatgpt_account_id
+                            && is_same_token(access_token, &tokens.access_token))
+        }))
     }
 
     /// A token login requires a live sign-in in the selected account home.

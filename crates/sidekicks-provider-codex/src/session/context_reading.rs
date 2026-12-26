@@ -26,8 +26,9 @@ use sidekicks_std::mutex_lock::lock;
 use crate::DESCRIPTOR;
 use crate::compaction::bound::CodexCompactionSettings;
 use crate::lifecycle::CodexDriverParts;
-use crate::model_windows::CodexModelWindows;
+use crate::model_windows::CodexModelWindow;
 use crate::notification_routing::CodexContextWindowReading;
+use crate::service::command::catalog::CatalogSelection;
 use crate::service::home::CodexConversationHome;
 use crate::session::state::CodexSessionRecord;
 
@@ -39,6 +40,7 @@ const FIXED_START_TOKENS_KEY: &str = "contextFixedStartTokens";
 struct CodexReadingSettings {
     model: String,
     requested_window: Option<u64>,
+    window: Option<CodexModelWindow>,
     compaction: CodexCompactionSettings,
     /// The limit the calibration measured for the session's build, model and window, in tokens,
     /// `None` while it is unknown.
@@ -233,12 +235,10 @@ impl CodexSessionContextReadings {
             record.thread_settings.compaction.reported_window = Some(window_max_tokens);
         }
         record.thread_settings.compaction.fixed_start_tokens = self.fixed_start_tokens();
-        let settings = CodexReadingSettings::of(parts, record);
-        let windows = parts.model_windows.cached(&record.service);
+        let selection = CatalogSelection::current(&record.service);
+        let (settings, _) = CodexReadingSettings::of(parts, record, selection.as_ref());
         let bound = settings.compaction.bound(
-            windows
-                .as_ref()
-                .and_then(|windows| windows.get(&settings.model)),
+            settings.window.as_ref(),
             settings.requested_window,
             settings.calibrated_limit_tokens,
         );
@@ -306,7 +306,8 @@ impl CodexSessionContextReadings {
         if self.note_binding(record) {
             self.keep_marked_context(parts);
         }
-        let settings = CodexReadingSettings::of(parts, record);
+        let selection = CatalogSelection::current(&record.service);
+        let (mut settings, cached) = CodexReadingSettings::of(parts, record, selection.as_ref());
         if self.published_for.as_ref() == Some(&settings) {
             return;
         }
@@ -319,11 +320,10 @@ impl CodexSessionContextReadings {
         let publisher = parts.ports.context_readings.port().map(Arc::clone);
         let session_id = self.session_id;
         let measured = settings.calibrated_limit_tokens.is_some();
-        let compose = move |windows: &CodexModelWindows, fixed_start_tokens: Option<u64>| {
-            compose_settings_reading(session_id, windows, &settings, fixed_start_tokens)
-        };
-        if let Some(windows) = parts.model_windows.cached(&record.service) {
-            let Some((composed, limit)) = compose(&windows, self.fixed_start_tokens()) else {
+        if cached {
+            let Some((composed, limit)) =
+                compose_settings_reading(session_id, &settings, self.fixed_start_tokens())
+            else {
                 return;
             };
             // A calibration can settle between turns. Move an explicit setting to the new
@@ -353,10 +353,29 @@ impl CodexSessionContextReadings {
         let binding_writes = Arc::clone(&self.binding_writes);
         let runtime_bindings = Arc::clone(&parts.runtime_bindings);
         parts.tasks.spawn(async move {
-            let windows = model_windows.read(&service).await;
+            let windows = model_windows.read(&service, selection.as_ref(), None).await;
+            if let Some((latest, limit)) = model_windows.session(
+                &service,
+                selection.as_ref(),
+                &settings.model,
+                settings.requested_window,
+            ) {
+                if !Arc::ptr_eq(&latest, &windows) {
+                    return;
+                }
+                settings.calibrated_limit_tokens = limit;
+            }
+            if selection
+                .as_ref()
+                .is_some_and(|selected| !selected.is_current(&service))
+            {
+                return;
+            }
             // Read as the session's task left it, since a report may have set it meanwhile.
+            settings.window = windows.get(&settings.model).copied();
             let fixed_start_tokens = lock(&published).fixed_start_tokens;
-            if let Some((composed, _)) = compose(&windows, fixed_start_tokens)
+            if let Some((composed, _)) =
+                compose_settings_reading(session_id, &settings, fixed_start_tokens)
                 && publish_counted(&published, Some(late), || {
                     publisher.publish_settings_reading(DESCRIPTOR.provider_id(), composed);
                 })
@@ -516,23 +535,31 @@ async fn write_kept_context(
 }
 
 impl CodexReadingSettings {
-    // The settings `record` runs under, with the limit `parts`' calibration measured for them.
-    fn of(parts: &CodexDriverParts, record: &CodexSessionRecord) -> Self {
+    // Current settings and whether their catalog is already cached.
+    fn of(
+        parts: &CodexDriverParts,
+        record: &CodexSessionRecord,
+        selection: Option<&CatalogSelection>,
+    ) -> (Self, bool) {
         let model = record.thread_settings.model.clone();
         let compaction = record.thread_settings.compaction;
         let requested_window = compaction
             .config
             .requested_window(record.thread_settings.model_context_window);
-        Self {
-            compaction,
-            calibrated_limit_tokens: parts.compaction_limits.limit(
-                &record.service,
-                &model,
+        let (windows, calibrated_limit_tokens) = parts
+            .model_windows
+            .session(&record.service, selection, &model, requested_window)
+            .map_or((None, None), |(windows, limit)| (Some(windows), limit));
+        (
+            Self {
+                compaction,
+                calibrated_limit_tokens,
+                window: windows.as_ref().and_then(|rows| rows.get(&model)).copied(),
+                model,
                 requested_window,
-            ),
-            model,
-            requested_window,
-        }
+            },
+            windows.is_some(),
+        )
     }
 }
 
@@ -596,11 +623,10 @@ fn compose_report_reading(
 // has no reading until a usage report supplies one.
 fn compose_settings_reading(
     session_id: SessionId,
-    windows: &CodexModelWindows,
     settings: &CodexReadingSettings,
     fixed_start_tokens: Option<u64>,
 ) -> Option<(SessionContextReading, Option<u64>)> {
-    let model = windows.get(&settings.model);
+    let model = settings.window.as_ref();
     let usable_window = settings
         .compaction
         .reported_window

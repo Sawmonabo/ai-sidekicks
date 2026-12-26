@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::provider_services::ProviderServiceProcesses;
 use sidekicks_platforms::{ProcessRecord, Spawner};
@@ -31,6 +32,7 @@ use crate::exec_relay::{CodexExecRelay, CodexExecRelayDependencies};
 use crate::native_program::CodexNativeCommand;
 use crate::server_requests::{CodexServerRequestResponder, CodexTokenRefresher};
 use crate::service::asks::CodexServiceAsks;
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::command_line::CodexHookCommands;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::process::LaunchFolders;
@@ -193,6 +195,8 @@ pub(crate) struct CodexServiceId(u64);
 /// Only an adopted connection can publish the commands it verified.
 #[derive(Default)]
 struct LiveService {
+    target: Option<Arc<sidekicks_provider::installation::CommandTarget>>,
+    credential: Option<Arc<CatalogCredential>>,
     connection: Option<Arc<CodexAppServerConnection>>,
     hook_commands: Option<CodexHookCommands>,
     terminal_messages: Option<launch::TerminalMessages>,
@@ -374,6 +378,33 @@ impl CodexService {
     /// The last reported version paired with the build resolved at startup.
     pub(crate) fn version_reading(&self) -> Option<SpawnedProviderVersionReading> {
         self.lock_live().version.clone()
+    }
+
+    /// Only the service handling the new sign-in can use that login without restarting.
+    pub(crate) fn signing_in(&self, account: &ProviderAccountId) {
+        self.dependencies.switching.admissions.signing_in(account);
+        let credential = CatalogCredential::fixed(self);
+        self.lock_live().credential = credential;
+    }
+
+    /// The credential selected for this process, retained across a redial.
+    pub(super) fn catalog_credential(&self) -> Option<Arc<CatalogCredential>> {
+        self.lock_live().credential.clone()
+    }
+
+    /// The verified installation and version belonging to this exact live connection.
+    pub(crate) fn catalog_build(
+        &self,
+        connection: &Arc<CodexAppServerConnection>,
+    ) -> Option<(
+        Arc<sidekicks_provider::installation::CommandTarget>,
+        SpawnedProviderVersionReading,
+    )> {
+        let live = self.lock_live();
+        if !Arc::ptr_eq(live.connection.as_ref()?, connection) {
+            return None;
+        }
+        Some((live.target.clone()?, live.version.clone()?))
     }
 
     /// The queue of every session attached to the service.

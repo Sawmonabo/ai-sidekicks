@@ -86,6 +86,30 @@ pub struct GuestCommand {
     pub files: Vec<GuestFile>,
 }
 
+impl GuestCommand {
+    /// Keep the guest's resolved interpreter and script ahead of the driver's own arguments.
+    pub fn provider(
+        start: &sidekicks_platforms::ProgramStart,
+        arguments: Vec<String>,
+        environment: Vec<(String, String)>,
+        working_folder: PathBuf,
+        files: Vec<GuestFile>,
+    ) -> Self {
+        Self {
+            program: start.program.clone(),
+            arguments: start
+                .leading_arguments
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .chain(arguments)
+                .collect(),
+            environment,
+            working_folder,
+            files,
+        }
+    }
+}
+
 /// The host end of a provider launch. Dropping the wait handle ends the stream and its child.
 pub struct GuestChild {
     /// The process id inside this distribution.
@@ -319,7 +343,7 @@ async fn launch_on_stream(
                 // Confirm the original roots and selected program before sending
                 // the environment, settings or sign-in data.
                 if let Some(selected) = selected {
-                    if selected.program.as_os_str() != command.program.as_os_str() {
+                    if !selected.matches(&command) {
                         return Err(io::ErrorKind::InvalidInput.into());
                     }
                     stream.reply(&selected).await?;
@@ -582,7 +606,7 @@ pub(super) async fn serve(
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 if let Some((folders, selected)) = &expected {
-                    if launch.program.as_os_str() != selected.program.as_os_str() {
+                    if !selected.matches(&launch) {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     if !launch.files.is_empty() {

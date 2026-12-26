@@ -259,6 +259,11 @@ pub(super) async fn start_own_child_service(
     };
     match while_starting(cancel, deadline, started).await {
         Ok((connection, version, physical_socket, verification)) => Ok(StartedService {
+            credential: None,
+            target: executable
+                .selection
+                .as_ref()
+                .map(|selected| Arc::clone(&selected.target)),
             kind: if terminal {
                 CodexServiceKind::Terminal
             } else {
