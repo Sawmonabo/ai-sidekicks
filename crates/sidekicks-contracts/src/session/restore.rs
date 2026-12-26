@@ -271,8 +271,14 @@ pub enum SessionRestoreUncoveredWork {
     Edit {
         /// The affected path.
         path: FilesystemPath,
-        /// The file change item or tool call that wrote it.
-        tool_call_id: ToolCallId,
+        /// The file change item or tool call, when the provider supplied an ID.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ToolCallId")]
+        tool_call_id: Option<ToolCallId>,
     },
     /// A turn end whose capture the service lacks or could not check.
     Turn {

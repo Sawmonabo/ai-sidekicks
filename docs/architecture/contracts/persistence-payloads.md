@@ -137,6 +137,19 @@ interface SessionRestorePreviewRequest {
   target: SessionRestoreTarget; // run-control-payloads.md §Plan-002
   scope: SessionRestoreScope;
 }
+// A provider can omit a tool call ID. The preview still names the edit or command.
+type SessionRestoreUncoveredWork =
+  | { kind: "edit"; path: string; toolCallId?: ToolCallId }
+  | { kind: "command"; command: string; toolCallId?: ToolCallId }
+  | { kind: "unrecordedCommand" }
+  | {
+      kind: "turn";
+      runId: RunId;
+      turnNumber: number;
+      openingWords: string;
+      leftIn?: string;
+      unchecked: boolean;
+    };
 interface SessionRestorePreviewResponse {
   // The files that would be put back, and how many lines across them — the two figures the question
   // states before anything is written.
@@ -156,10 +169,8 @@ interface SessionRestorePreviewResponse {
   // at all.
   ignoredFolders: string[];
   commandsRanAfterPoint: boolean;
-  // The commands after the point that ran uncovered, because their capture failed or the service
-  // did not acknowledge `starting` in time, by their command text; the dry run names each one `ran
-  // while the service could not capture it`. Empty when every command was captured.
-  uncoveredCommands: string[];
+  // Edits, commands and turn ends without a confirmed capture.
+  uncoveredWork: SessionRestoreUncoveredWork[];
   // Paths another session working in the same folder also changed since the point, left as they are
   // unless the restore includes them.
   alsoChangedBy: Array<{ sessionId: SessionId; paths: string[] }>;

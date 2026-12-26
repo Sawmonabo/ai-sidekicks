@@ -196,7 +196,7 @@ const COPY_HASHES_SQL: &str = "SELECT DISTINCT versions.copy_hash
   JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = versions.checkpoint_id
  WHERE checkpoints.session_id = @sessionId AND versions.copy_hash IS NOT NULL";
 
-// The edits whose copy failed, named by their tool call, in the order they ran.
+// The edits whose copy failed, including calls the provider did not name.
 static FAILED_EDITS_SQL: LazyLock<String> = LazyLock::new(|| {
     let edit = <&'static str>::from(CheckpointVersionLeg::Edit);
     let not_kept = <&'static str>::from(CheckpointVersionKind::NotKept);
@@ -207,7 +207,7 @@ static FAILED_EDITS_SQL: LazyLock<String> = LazyLock::new(|| {
   JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = versions.checkpoint_id
  WHERE {}
    AND versions.leg = '{edit}' AND versions.kind = '{not_kept}'
-   AND versions.not_kept_reason = '{failed}' AND versions.tool_call_id IS NOT NULL
+   AND versions.not_kept_reason = '{failed}'
  ORDER BY {}, versions.sequence",
         available_checkpoints!(),
         reached_order!(),
@@ -414,14 +414,13 @@ pub struct CommandComparison {
     pub digest: Sha256Hex,
 }
 
-/// An edit whose copy failed before its write, which a dry run names among the uncovered by its
-/// tool call.
+/// An edit whose copy failed before its write, named in the dry run by path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedEdit {
     /// The file the edit wrote.
     pub path: FilesystemPath,
-    /// The provider's tool call that made the edit.
-    pub tool_call_id: ToolCallId,
+    /// The provider's tool call, when it was supplied.
+    pub tool_call_id: Option<ToolCallId>,
 }
 
 /// A stored checkpoint member that does not read as its type; it names the member only.
@@ -717,7 +716,7 @@ pub fn versions_after(
 }
 
 /// The edits of `session_id` in the checkpoints an undo to `point` that also cuts the later lead
-/// runs `later_run_ids` cuts whose copy failed, each by its tool call, in the order they ran. Fails
+/// runs `later_run_ids` cuts whose copy failed, in the order they ran. Fails
 /// as SQLite does, or when a stored column does not read.
 pub fn failed_edits(
     connection: &Connection,
@@ -731,7 +730,7 @@ pub fn failed_edits(
         .query_map(bindings.params().as_slice(), |row| {
             Ok(FailedEdit {
                 path: text_column(row, 0, FilesystemPath::new)?,
-                tool_call_id: text_column(row, 1, ToolCallId::new)?,
+                tool_call_id: optional_text_column(row, 1, ToolCallId::new)?,
             })
         })?
         .collect()

@@ -528,7 +528,7 @@ mod tests {
             .expect("the failed edits read"),
             vec![FailedEdit {
                 path: recorded_path(&path).expect("a test path"),
-                tool_call_id: tool_call(),
+                tool_call_id: Some(tool_call()),
             }]
         );
     }
