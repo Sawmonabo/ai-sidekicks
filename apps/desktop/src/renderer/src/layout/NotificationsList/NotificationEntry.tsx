@@ -1,6 +1,8 @@
 import type { AttentionItem } from "@ai-sidekicks/contracts/attention";
 import { StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
+import { moveWithinRow } from "#renderer/components/WindowedListRow/move-within-row.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatAge, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
@@ -11,13 +13,14 @@ import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/Rele
 
 /**
  * One entry, one line: a dot (waiting amber, done a hollow ring, failed a red mark), the name, the
- * daemon's state word verbatim and the age, whose hover label is the time it stands for. A button
- * when the caller supplied a way to open it, plain text otherwise, so the list never offers a
+ * daemon's state word verbatim and the age, whose hover label is the time it stands for. A link to
+ * a run or a button to switch sessions, plain text without a destination, so the list never offers a
  * press that goes nowhere. A provider's update ends in `What's new`, which opens the provider's
  * release notes for the new build.
  */
 export function NotificationEntry(props: {
   readonly item: AttentionItem;
+  readonly tabIndex: number;
   readonly nowMilliseconds: number;
   readonly onOpen: ((place: AppRoute) => void) | undefined;
 }): React.JSX.Element {
@@ -39,15 +42,24 @@ export function NotificationEntry(props: {
       />
     </>
   );
+  const place = attentionEntryPlace(item);
+  const action = {
+    tabIndex: props.tabIndex,
+    className: "meridian-attention__row meridian-attention__row--open",
+  };
   const row =
     onOpen === undefined ? (
       <div className="meridian-attention__row">{body}</div>
+    ) : place.kind === "workflows" ? (
+      <RouteLink {...action} navigation={{ navigate: onOpen }} route={place}>
+        {body}
+      </RouteLink>
     ) : (
       <button
         type="button"
-        className="meridian-attention__row meridian-attention__row--open"
+        {...action}
         onClick={() => {
-          onOpen(attentionEntryPlace(item));
+          onOpen(place);
         }}
       >
         {body}
@@ -59,10 +71,11 @@ export function NotificationEntry(props: {
     return row;
   }
   return (
-    <div className="meridian-attention__line">
+    <div className="meridian-attention__line" onKeyDown={moveWithinRow}>
       {row}
       <ReleaseNotesButton
         onOpen={() => bridge.native.openExternal(releaseNotesAddress)}
+        tabIndex={onOpen === undefined ? props.tabIndex : -1}
         className="meridian-attention__link"
       />
     </div>

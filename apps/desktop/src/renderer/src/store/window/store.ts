@@ -26,7 +26,12 @@ import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import { UNREPORTED_MAIN_PROCESS_STATE, mainProcessReportsAreEqual } from "./main-process-state.js";
 import { LeaveGuard } from "#renderer/routing/leave-guard.js";
 import { DEFAULT_ROUTE, parseRoute, type AppRoute } from "#renderer/routing/routes.js";
-import { railDestinationFor, routeSessionId, routesAreEqual } from "#renderer/routing/readers.js";
+import {
+  railDestinationFor,
+  routeSessionId,
+  routesAreEqual,
+  workflowsRunId,
+} from "#renderer/routing/readers.js";
 
 /**
  * One frame-level banner: the banner rendering of a refusal that changes what the whole room can
@@ -88,6 +93,8 @@ export interface RouteMove {
   readonly carriesGoneSessionRaise?: boolean;
   /** A draft acquiring a session id must leave a newer list or picker in front. */
   readonly isDraftPromotion?: boolean;
+  /** A run opened from the bell stays beside its notification list when both fit. */
+  readonly fromNotifications?: boolean;
 }
 
 /** A list the sessions track beside the rail can hold: the sessions list or the notifications. */
@@ -295,7 +302,11 @@ export class WindowStore {
     if (!isViewRoute(route) || isModalDialogOpen || isScreenBehindList(this.getState())) return;
     const views = this.#ownerDocument.querySelectorAll<HTMLElement>("[data-session-view]");
     const target = views[layout.focused];
-    if (target && target.dataset["sessionView"] === layout.views[layout.focused]?.id) {
+    if (
+      target &&
+      target.dataset["sessionView"] === layout.views[layout.focused]?.id &&
+      !target.contains(this.#ownerDocument.activeElement)
+    ) {
       target.focus({ preventScroll: true });
     }
   }
@@ -661,11 +672,17 @@ export class WindowStore {
 
   #trackForDestination(
     route: AppRoute,
+    move?: RouteMove,
   ): Pick<WindowStoreState, "sessionsTrackList" | "newSessionPicker"> {
     const state = this.getState();
     const destination = railDestinationFor(route);
+    const opensRun =
+      move?.fromNotifications &&
+      !state.isFrameFolded &&
+      state.sessionsTrackList === "notifications" &&
+      workflowsRunId(route) !== undefined;
     const leavesList =
-      destination !== "sessions" && destination !== railDestinationFor(state.route);
+      !opensRun && destination !== "sessions" && destination !== railDestinationFor(state.route);
     if (leavesList) this.#listBeforeFold = undefined;
     const showDestination = state.isFrameFolded && route.kind !== "sessions";
     return {
@@ -702,7 +719,7 @@ export class WindowStore {
       layout: showRoute(layout, route),
       routeHistoryWrite,
       routeWriteCount: nextWriteCount,
-      ...(move.isDraftPromotion ? {} : this.#trackForDestination(route)),
+      ...(move.isDraftPromotion ? {} : this.#trackForDestination(route, move)),
       lastOpenedSessionId: routeSessionId(route) ?? lastOpenedSessionId,
       ...(isRaiseCarried
         ? { goneSessionRaise: { ...goneSessionRaise, standsAt: nextWriteCount } }

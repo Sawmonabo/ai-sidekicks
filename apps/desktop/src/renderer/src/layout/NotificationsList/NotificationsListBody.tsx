@@ -13,6 +13,7 @@ import { NotificationEntryList } from "./NotificationEntryList.js";
  */
 export function NotificationsListBody(props: {
   readonly reading: AttentionReading;
+  readonly activeId: string | undefined;
   readonly clock: Clock;
   readonly nowMilliseconds: number;
   readonly onOpen: ((place: AppRoute) => void) | undefined;
@@ -44,6 +45,7 @@ export function NotificationsListBody(props: {
           </h3>
           <NotificationEntryList
             items={waiting}
+            activeId={props.activeId}
             nowMilliseconds={props.nowMilliseconds}
             onOpen={props.onOpen}
           />
@@ -54,6 +56,7 @@ export function NotificationsListBody(props: {
           <h3 className="meridian-attention__group-title">Earlier</h3>
           <NotificationEntryList
             items={earlier}
+            activeId={props.activeId}
             nowMilliseconds={props.nowMilliseconds}
             onOpen={props.onOpen}
           />

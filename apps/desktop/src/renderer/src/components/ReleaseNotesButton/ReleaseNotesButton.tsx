@@ -8,12 +8,15 @@ import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 export function ReleaseNotesButton(props: {
   readonly onOpen: () => Promise<void>;
   readonly className?: string;
+  /** In a list, the row owns the tab stop and its arrows reach the link. */
+  readonly tabIndex?: number;
 }): React.JSX.Element {
   const [refusal, setRefusal] = useState<Refusal | undefined>(undefined);
   return (
     <>
       <button
         type="button"
+        tabIndex={props.tabIndex}
         className={props.className ?? "meridian-clickable-word"}
         onClick={() => {
           setRefusal(undefined);

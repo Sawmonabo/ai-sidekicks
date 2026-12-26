@@ -6,8 +6,7 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { STATUS_DOT_WORDS, StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { movedRowIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
-import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
+import { moveWithinRow } from "#renderer/components/WindowedListRow/move-within-row.js";
 import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
@@ -75,7 +74,9 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
             className="meridian-session-row"
             data-retired={isRetired}
             data-beside={isBeside}
-            onKeyDown={moveWithinRow}
+            onKeyDown={(event) =>
+              moveWithinRow(event, ":scope > button, :scope > .meridian-session-row__age > button")
+            }
             onContextMenu={
               hasMenu
                 ? (event) => {
@@ -194,28 +195,3 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
     );
   },
 );
-
-// Tab visits one row control. The horizontal arrows reach its visible
-// actions, and vertical movement returns to the next row's primary control.
-function moveWithinRow(event: React.KeyboardEvent<HTMLDivElement>): void {
-  if (
-    event.defaultPrevented ||
-    event.nativeEvent.isComposing ||
-    event.ctrlKey ||
-    event.altKey ||
-    event.metaKey ||
-    event.shiftKey ||
-    (event.key !== "ArrowRight" && event.key !== "ArrowLeft")
-  )
-    return;
-  const buttons = [
-    ...event.currentTarget.querySelectorAll<HTMLButtonElement>(
-      ":scope > button, :scope > .meridian-session-row__age > button",
-    ),
-  ].filter((button) => !button.disabled && isVisibleKeyTarget(button));
-  const from = buttons.findIndex((button) => button === event.target);
-  if (from < 0) return;
-  const direction = event.key === "ArrowRight" ? "next" : "previous";
-  event.preventDefault();
-  buttons[movedRowIndex(direction, from, buttons.length, false)]?.focus({ preventScroll: true });
-}

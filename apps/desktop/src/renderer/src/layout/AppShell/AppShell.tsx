@@ -8,11 +8,13 @@
 import { useId, useLayoutEffect, useRef } from "react";
 
 import { WindowToasts } from "./WindowToasts.js";
+import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { isScreenBehindList } from "#renderer/store/window/store.js";
 import { isViewRoute } from "#renderer/store/window/layout/views.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { railDestinationFor } from "#renderer/routing/readers.js";
+import type { AppRoute } from "#renderer/routing/routes.js";
 import type { LastSettingsPage } from "#renderer/store/last-settings-page.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
@@ -76,17 +78,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const isBehindList = useWindowStore(frameStore, isScreenBehindList);
   const isSessionDetail = isFrameFolded && !isBehindList && isViewRoute(route);
   const isWindowFocused = useWindowStore(frameStore, (state) => state.isWindowFocused);
+  const covered = props.isUnderBootCover || palette.open || isModalDialogOpen;
   useMarkAttentionSeen(
     context.bridge,
     frameStore,
     route,
     reading,
-    props.isActiveWindow &&
-      isWindowFocused &&
-      !isBehindList &&
-      !props.isUnderBootCover &&
-      !palette.open &&
-      !isModalDialogOpen,
+    props.isActiveWindow && isWindowFocused && !isBehindList && !covered,
   );
   const sessionsTrackWidth = useSessionsTrackWidth(context.uiStateStore);
   const sessionsListId = useId();
@@ -95,25 +93,105 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
 
   const sessionsButton = useRef<HTMLButtonElement>(null);
   const notificationsButton = useRef<HTMLButtonElement>(null);
+  const firstEntry = useRef<HTMLElement>(null);
+  const pendingFocus = useRef<React.RefObject<HTMLElement | null> | undefined>(undefined);
+  const notificationsOpening = useRef(0);
   const toggleNotifications = (): void => frameStore.toggleSessionsTrackList("notifications");
-  const previousList = useRef(sessionsTrackList);
+  const previousList = useRef<typeof sessionsTrackList>(undefined);
   const wasFolded = useRef(isFrameFolded);
   const previousRoute = useRef(route);
   useLayoutEffect(() => {
-    // A destination change gives focus to the new screen. Only an explicit close returns it.
-    if (
-      !isSessionDetail &&
-      route === previousRoute.current &&
-      sessionsTrackList === undefined &&
-      previousList.current !== undefined
-    ) {
-      const button = previousList.current === "sessions" ? sessionsButton : notificationsButton;
-      button.current?.focus({ preventScroll: true });
-    }
+    const previous = previousList.current;
+    const widened = wasFolded.current && !isFrameFolded;
+    const moved = previousRoute.current !== route;
     wasFolded.current = isFrameFolded;
     previousList.current = sessionsTrackList;
     previousRoute.current = route;
-  }, [route, sessionsTrackList, isSessionDetail, isFrameFolded]);
+    // A quick reopen can still find the closing list mounted in the sliding track.
+    if (previous === "notifications" && sessionsTrackList !== "notifications") {
+      notificationsOpening.current += 1;
+    }
+
+    // Widening restores the list beside a focused conversation. A destination
+    // change gives focus to the new screen. Neither is a request to take focus.
+    if (
+      moved ||
+      previous !== sessionsTrackList ||
+      isSessionDetail ||
+      palette.open ||
+      !props.isActiveWindow ||
+      !isWindowFocused
+    )
+      pendingFocus.current = undefined;
+    if (sessionsTrackList === "notifications" && previous !== sessionsTrackList && !widened) {
+      pendingFocus.current = firstEntry;
+    } else if (!isSessionDetail && !moved && sessionsTrackList === undefined && previous) {
+      if (previous === "sessions") sessionsButton.current?.focus({ preventScroll: true });
+      else pendingFocus.current = notificationsButton;
+    }
+    const pending = pendingFocus.current;
+    if (covered || !pending) return;
+    // Even without a transition Base UI can restore the popup opener in a
+    // microtask on unmount. Follow it once for the still-current command.
+    let current = true;
+    queueMicrotask(() => {
+      if (!current) return;
+      pendingFocus.current = undefined;
+      const state = frameStore.getState();
+      if (
+        state.route === route &&
+        state.sessionsTrackList === sessionsTrackList &&
+        !state.isModalDialogOpen &&
+        isVisibleKeyTarget(pending.current)
+      ) {
+        pending.current?.focus({ preventScroll: true });
+      }
+    });
+    return () => {
+      current = false;
+    };
+  }, [
+    route,
+    sessionsTrackList,
+    isSessionDetail,
+    isFrameFolded,
+    props.isActiveWindow,
+    isWindowFocused,
+    covered,
+    palette.open,
+    frameStore,
+  ]);
+
+  function openNotification(place: AppRoute): void {
+    frameStore.navigate(place, {
+      fromNotifications: true,
+      afterCommit: (destination) => {
+        queueMicrotask(() => {
+          const state = destination.getState();
+          if (state.route !== place || state.isModalDialogOpen) return;
+          // Raising another window can leave its caret in a neighboring view.
+          // A local list alongside a session keeps its own keyboard cursor.
+          if (destination !== frameStore) {
+            if (place.kind === "session") destination.focusSelectedView();
+            return;
+          }
+          // A folded run replaces the list before its page has loaded.
+          // Leave any focus the destination took alone.
+          if (
+            place.kind !== "workflows" ||
+            !state.isFrameFolded ||
+            state.sessionsTrackList !== undefined
+          )
+            return;
+          const bell = notificationsButton.current;
+          if (!bell || !isVisibleKeyTarget(bell)) return;
+          const doc = bell.ownerDocument;
+          if (doc.activeElement === doc.body || !isVisibleKeyTarget(doc.activeElement))
+            bell.focus({ preventScroll: true });
+        });
+      },
+    });
+  }
 
   return (
     <AppFrame
@@ -156,17 +234,16 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           </section>
         ) : sessionsTrackList === "notifications" ? (
           <NotificationsList
+            key={notificationsOpening.current}
             id={notificationsListId}
-            focusOnMount={isFrameFolded || !wasFolded.current}
+            firstEntryRef={firstEntry}
             onClose={toggleNotifications}
             reading={reading}
-            onOpen={(route) => {
-              frameStore.navigate(route);
-            }}
+            onOpen={openNotification}
           />
         ) : undefined
       }
-      modalOverlayOpen={props.isUnderBootCover || palette.open || isModalDialogOpen}
+      modalOverlayOpen={covered}
       toasts={
         <WindowToasts
           frameStore={frameStore}
