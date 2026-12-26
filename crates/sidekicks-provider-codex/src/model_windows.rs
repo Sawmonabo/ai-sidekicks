@@ -139,7 +139,7 @@ impl CodexModelWindowCache {
     /// The windows kept for the account `service` runs on, else for its home, and for its running
     /// build; `None` before a read of them.
     pub(crate) fn cached(&self, service: &CodexService) -> Option<Arc<CodexModelWindows>> {
-        let provider_version = service.version_reading()?.report.raw_version;
+        let provider_version = service.version_reading()?.report.parsed_version?;
         lock(&self.readings)
             .get(&CodexCatalogOwner::of(service))
             .filter(|cached| cached.provider_version == provider_version)
@@ -203,7 +203,10 @@ impl CodexModelWindowCache {
         if windows.is_empty() {
             return windows;
         }
-        let provider_version = version.report.raw_version;
+        let Some(provider_version) = version.report.parsed_version else {
+            // Use this catalog now, without reusing or calibrating an unidentified build.
+            return windows;
+        };
         let digest = blake3::hash(dump.text.as_bytes());
         lock(&self.readings).insert(
             dump.owner.clone(),

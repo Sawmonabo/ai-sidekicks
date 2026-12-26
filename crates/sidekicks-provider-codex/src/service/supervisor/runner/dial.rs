@@ -12,8 +12,8 @@ use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::socket_link::is_listening;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::reconnect::reconnect_wait;
+use crate::service::supervisor::start::CodexServiceProcess;
 use crate::service::supervisor::start::lasting_launch::connect;
-use crate::service::supervisor::start::{CodexServiceProcess, read_service_version};
 use crate::service::supervisor::transition::event::SupervisorEvent;
 use crate::service::trust::{TerminalVerification, verify_retained_terminal};
 use crate::transport::socket::CodexDial;
@@ -43,7 +43,7 @@ impl ServiceRunner {
                     .physical_socket()
                     .unwrap_or_else(|| dialing.socket_path().to_owned());
                 let connected = async {
-                    let (connection, reply) =
+                    let (connection, report) =
                         connect(&dialing, &socket, dial, target, None, &cancel).await?;
                     let terminal = if dialing.kind() == CodexServiceKind::Terminal {
                         // A responsive process can refuse the hook read. It is not silent.
@@ -56,7 +56,7 @@ impl ServiceRunner {
                     } else {
                         TerminalVerification::default()
                     };
-                    Ok::<_, crate::session::errors::CodexError>((connection, reply, terminal))
+                    Ok::<_, crate::session::errors::CodexError>((connection, report, terminal))
                 };
                 let timeout = dialing.dependencies.startup_timeout;
                 match tokio::time::timeout(timeout, connected).await {
@@ -67,11 +67,10 @@ impl ServiceRunner {
                         );
                         failed_dial(dial, true)
                     }
-                    Ok(Ok((connection, reply, terminal))) => {
-                        let version = dialing.version_reading().and_then(|original| {
-                            read_service_version(&reply, &original.resolved_executable_path)
-                                .inspect_err(|error| report_version_unread(error))
-                                .ok()
+                    Ok(Ok((connection, report, terminal))) => {
+                        let version = dialing.version_reading().map(|mut current| {
+                            current.report = report;
+                            current
                         });
                         RunnerInput {
                             event: SupervisorEvent::Reconnected {
@@ -147,11 +146,4 @@ fn failed_dial(dial: u64, is_listening: bool) -> RunnerInput {
         is_listening,
         is_unwaited_process_gone: false,
     })
-}
-
-fn report_version_unread(error: &(dyn std::error::Error + 'static)) {
-    tracing::warn!(
-        error,
-        "the version of a redialed Codex service could not be read"
-    );
 }

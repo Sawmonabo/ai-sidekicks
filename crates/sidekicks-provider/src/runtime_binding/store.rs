@@ -1,10 +1,9 @@
 //! The durable record of each run's legs on its provider, over the `runtime_bindings` table; a
 //! binding never touches a remote provider.
 //!
-//! - `contract_version`, `resume_handle` and the CLI version pair are provider-declared: the SQL
-//!   `CHECK` constraints bound length and NULs, and each write checks them first. The version pair
-//!   and the build's path come from one reading of the spawned build, so every row names the build
-//!   it ran.
+//! - SQL bounds the provider's contract version, resume handle and optional CLI version.
+//!   The CLI reading and executable path come from the same running process, even if it
+//!   cannot identify its version.
 //! - `spawn_config` holds the spawn-bound legs and the build's path: recovery reads the legs back
 //!   to resume without the original request, and the path records what ran, which no start reads.
 //! - A stored provider id is kept as written and only checked to be a valid id, so a row stays
@@ -25,6 +24,7 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -36,7 +36,9 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, named_bindings, nullable_text_binding,
     text_binding,
 };
-use sidekicks_store::database::stored_column::{parse_stored_json_object, text_column};
+use sidekicks_store::database::stored_column::{
+    optional_text_column, parse_stored_json_object, text_column,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::driver::contract::params_and_results::{
@@ -412,7 +414,7 @@ pub fn compose_binding_insert(
             text_binding("@run_id", input.run_id.text().as_str()),
             text_binding("@provider_name", input.provider_name.as_str()),
             text_binding("@contract_version", input.contract_version.as_str()),
-            text_binding("@cli_version_raw", &cli_version.raw_version),
+            nullable_text_binding("@cli_version_raw", cli_version.printed_version()),
             nullable_text_binding("@cli_version_semver", cli_version.parsed_version.as_deref()),
             nullable_text_binding("@resume_handle", input.resume_handle.as_deref()),
             text_binding("@spawn_config", &spawn_config_text),
@@ -699,7 +701,7 @@ pub fn compose_relaunch_statements(
         sql: Cow::Borrowed(INSERT_RELAUNCHED_BINDING_SQL),
         bindings: StatementBindings::Named(vec![
             text_binding("@id", relaunch.binding_id.as_str()),
-            text_binding("@cli_version_raw", &cli_version.raw_version),
+            nullable_text_binding("@cli_version_raw", cli_version.printed_version()),
             nullable_text_binding("@cli_version_semver", cli_version.parsed_version.as_deref()),
             text_binding("@resume_handle", &relaunch.resume_handle),
             text_binding(
@@ -797,7 +799,7 @@ fn binding_from_row(row: &Row<'_>) -> rusqlite::Result<RuntimeBinding> {
         stored_column_unreadable(3, &id, "contract_version", Some(Box::new(error)))
     })?;
     let cli_version = DriverCliVersionReport {
-        raw_version: row.get(4)?,
+        raw_version: optional_text_column(row, 4, ProviderVersion::new)?,
         parsed_version: row.get(5)?,
     };
     let (resolved_executable_path, spawn_config) =

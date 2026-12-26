@@ -37,10 +37,13 @@ fn provider_drivers_schema_sql() -> String {
     let cli_version_raw_bound = printed_version_bound("cli_version_raw");
     let build_version_bound = printed_version_bound("version");
     let from_version_bound = printed_version_bound("from_version");
-    let cli_version_semver_check = format!(
-        "cli_version_semver IS NULL OR (length(cli_version_semver) > 0 \
-         AND length(cli_version_semver) <= {CLI_VERSION_SEMVER_MAX_LEN} \
-         AND instr(cli_version_semver, char(0)) = 0)"
+    let cli_version_columns = format!(
+        "cli_version_raw     TEXT CHECK(cli_version_raw IS NULL OR ({cli_version_raw_bound})),
+  cli_version_semver  TEXT
+                      CHECK(cli_version_semver IS NULL OR (cli_version_raw IS NOT NULL
+                        AND length(cli_version_semver) > 0
+                        AND length(cli_version_semver) <= {CLI_VERSION_SEMVER_MAX_LEN}
+                        AND instr(cli_version_semver, char(0)) = 0))"
     );
     format!(
         "
@@ -55,10 +58,8 @@ CREATE TABLE runtime_bindings (
   run_id              TEXT NOT NULL,
   provider_name       TEXT NOT NULL,            -- the provider's open id
   contract_version    TEXT NOT NULL CHECK({contract_version_check}),
-  -- The provider-printed CLI version verbatim, captured at every binding write.
-  cli_version_raw     TEXT NOT NULL CHECK({cli_version_raw_bound}),
-  -- Its parsed form; NULL where the printed version does not parse. Shown, never compared.
-  cli_version_semver  TEXT CHECK({cli_version_semver_check}),
+  -- A process may answer without identifying its version.
+  {cli_version_columns},
   resume_handle       TEXT                      -- provider-owned opaque handle
                       CHECK(resume_handle IS NULL OR (length(resume_handle) > 0
                         AND length(resume_handle) <= {RESUME_HANDLE_MAX_LEN}
@@ -122,10 +123,7 @@ CREATE TABLE driver_tools (
 CREATE TABLE driver_contract_meta (
   provider_name       TEXT PRIMARY KEY,
   contract_version    TEXT NOT NULL CHECK({contract_version_check}),
-  cli_version_raw     TEXT CHECK(cli_version_raw IS NULL OR ({cli_version_raw_bound})),
-  cli_version_semver  TEXT
-                      CHECK((cli_version_raw IS NOT NULL OR cli_version_semver IS NULL)
-                        AND ({cli_version_semver_check})),
+  {cli_version_columns},
   -- Every capability refresh, and the refresh of the CLI version alone, so it may lead
   -- driver_capabilities.refreshed_at.
   refreshed_at        TEXT NOT NULL

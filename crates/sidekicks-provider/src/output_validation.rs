@@ -5,9 +5,10 @@
 
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::provider::settings::PROVIDER_VERSION_MAX_LEN;
+use sidekicks_contracts::provider::settings::{PROVIDER_VERSION_MAX_LEN, ProviderVersion};
 use sidekicks_contracts::wire::integer::MAX_SAFE_INTEGER;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, is_within_length};
+use sidekicks_ipc::redaction::{redact_paths, scrub_credentials};
 
 use crate::driver::contract::params_and_results::DriverCliVersionReport;
 
@@ -75,36 +76,28 @@ pub(crate) fn check_resume_handle(
     })
 }
 
-/// Checks a version report against its storage bounds, once, where the daemon reads the version
-/// off the spawned build; the stores trust the report after that. An error naming `provider_name`
-/// when the printed version is blank, holds a NUL or is too long, or the parsed one is not a
-/// canonical semantic version within its bound.
-pub fn check_cli_version_report(
-    provider_name: ProviderId,
-    report: &DriverCliVersionReport,
-) -> Result<(), ProviderOutputValidationError> {
-    if !is_free_form_text::<PROVIDER_VERSION_MAX_LEN>(&report.raw_version) {
-        return Err(ProviderOutputValidationError {
-            provider_name: Some(provider_name),
-            field: "cli_version_raw",
-            reason: "must be a non-empty, non-whitespace, NUL-free string within length bounds",
-        });
+impl DriverCliVersionReport {
+    /// Reads only the provider's designated version field. A missing or unusable token
+    /// keeps the handshake successful without retaining any of its other text.
+    pub fn from_reported_token(token: Option<&str>) -> Self {
+        let raw_version = token
+            .filter(|text| {
+                is_within_length(text, 1, PROVIDER_VERSION_MAX_LEN)
+                    && !text.contains(char::is_control)
+                    && scrub_credentials(text) == *text
+                    && redact_paths(text) == *text
+            })
+            .and_then(|text| ProviderVersion::new(text.to_owned()).ok());
+        let parsed_version = raw_version
+            .as_ref()
+            .map(ProviderVersion::as_str)
+            .filter(|text| text.len() <= CLI_VERSION_SEMVER_MAX_LEN && is_canonical_semver(text))
+            .map(str::to_owned);
+        Self {
+            raw_version,
+            parsed_version,
+        }
     }
-    if report
-        .parsed_version
-        .as_deref()
-        .is_some_and(|parsed_version| {
-            !is_free_form_text::<CLI_VERSION_SEMVER_MAX_LEN>(parsed_version)
-                || !is_canonical_semver(parsed_version)
-        })
-    {
-        return Err(ProviderOutputValidationError {
-            provider_name: Some(provider_name),
-            field: "cli_version_semver",
-            reason: "must be a canonical, NUL-free semver string within length bounds",
-        });
-    }
-    Ok(())
 }
 
 // Whether `text` meets the free-form text rules at `MAX` code points.

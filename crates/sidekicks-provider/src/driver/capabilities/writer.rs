@@ -8,8 +8,8 @@
 //! - One provider's declares take turns, each write committing before the next declare reads, so
 //!   two declares never decide from one stale snapshot or overwrite each other; a declare its
 //!   caller stops waiting for still runs to its commit before the next one reads.
-//! - A printed version that differs from the stored one is the provider's new build: the write
-//!   that moves the pair also records it, so the pair never moves without its line in the record.
+//! - Record a build change only when both reports identify a version. A missing version
+//!   still allows the service to publish its current capabilities.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -21,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN;
 use sidekicks_contracts::provider::driver::tools::ProviderToolMetadata;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -186,11 +187,10 @@ pub struct DriverCapabilitiesWriter {
     declares: Arc<KeyedLock<ProviderId>>,
 }
 
-// What is stored for one provider: the snapshot, and the version pair, `None` when the row has
-// none.
+// Capabilities are always stored, including when a refresh could not identify the build.
 struct StoredCapabilities {
     snapshot: CapabilitySnapshot,
-    cli_version: Option<DriverCliVersionReport>,
+    cli_version: DriverCliVersionReport,
 }
 
 // The part of a reading change detection compares: the flags, the contract version and the tools
@@ -224,8 +224,8 @@ impl DriverCapabilitiesWriter {
 
     /// Stores `provider`'s capability reading in one write, in turn with its other declares; an
     /// identical reading writes no capability row and rewrites the CLI version pair only when it
-    /// differs. A printed version other than the stored one, of a build the record does not hold
-    /// as installed, is recorded in the same write, moved from the stored one. Fails with
+    /// differs. A change between two identified versions records the new build in the same
+    /// write unless the record already holds it as installed. Fails with
     /// [`DriverCapabilitiesWriterError::InvalidOutput`] for a contract version that is no
     /// canonical semantic version or a tool name declared twice, before anything is read or
     /// written, and otherwise when the read or the write fails. A declare that took its turn runs
@@ -305,9 +305,10 @@ impl DriverCapabilitiesWriter {
         let Some(stored) = stored else {
             return Ok(CapabilityHydration::NeverWritten {});
         };
-        let Some(cli_version) = stored.cli_version else {
+        let cli_version = stored.cli_version;
+        if cli_version.raw_version.is_none() {
             return Ok(CapabilityHydration::CliVersionMissing {});
-        };
+        }
         let output_speed_levels = descriptor.static_output_speed_levels(
             stored
                 .snapshot
@@ -338,36 +339,34 @@ async fn store_declared(
     declared_cli_version: DriverCliVersionReport,
 ) -> Result<DeclaredCapabilities, DriverCapabilitiesWriterError> {
     let stored_provider = provider.clone();
-    let declared_raw_version = declared_cli_version.raw_version.clone();
-    let (stored, moved_from_version) = reads
+    let declared_version = declared_cli_version.parsed_version.clone();
+    let (stored, movement) = reads
         .read(ReadLength::Short, move |reader| {
             let stored = read_stored_capabilities(reader, &stored_provider)?;
-            let moved_from_version = match stored
+            let previous = stored
                 .as_ref()
-                .and_then(|stored| stored.cli_version.as_ref())
-            {
-                // Versions compare as printed; a build already installed is never recorded
-                // again, retired or not.
-                Some(stored_version) if stored_version.raw_version != declared_raw_version => {
-                    (recorded_arrival(reader, &stored_provider, &declared_raw_version)?
+                .and_then(|stored| stored.cli_version.parsed_version.as_ref());
+            let movement = match previous.zip(declared_version) {
+                Some((previous, current)) if previous != &current => {
+                    (recorded_arrival(reader, &stored_provider, &current)?
                         != Some(RecordedArrival::Installed))
-                    .then(|| stored_version.raw_version.clone())
+                    .then(|| (previous.clone(), current))
                 }
-                Some(_) | None => None,
+                _ => None,
             };
-            Ok::<_, DriverCapabilitiesWriterError>((stored, moved_from_version))
+            Ok::<_, DriverCapabilitiesWriterError>((stored, movement))
         })
         .await?;
     let is_cli_version_refreshed = stored
         .as_ref()
-        .is_none_or(|stored| stored.cli_version.as_ref() != Some(&declared_cli_version));
+        .is_none_or(|stored| stored.cli_version != declared_cli_version);
     let refreshed_at = WireInstant::now();
-    let is_build_recorded = moved_from_version.is_some();
-    let build_record = moved_from_version.map_or_else(Vec::new, |from_version| {
+    let is_build_recorded = movement.is_some();
+    let build_record = movement.map_or_else(Vec::new, |(from_version, version)| {
         record_statements(
             &RecordedProviderBuild {
                 provider: provider.clone(),
-                version: declared_cli_version.raw_version.clone(),
+                version,
                 from_version: Some(from_version),
                 recorded_at: refreshed_at.clone(),
             },
@@ -442,7 +441,7 @@ fn read_stored_capabilities(
                     0,
                     FreeFormText::<PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN>::new,
                 )?,
-                row.get::<_, Option<String>>(1)?,
+                optional_text_column(row, 1, ProviderVersion::new)?,
                 row.get::<_, Option<String>>(2)?,
             ))
         })
@@ -499,10 +498,10 @@ fn read_stored_capabilities(
             },
             tools,
         },
-        cli_version: cli_version_raw.map(|raw_version| DriverCliVersionReport {
-            raw_version,
+        cli_version: DriverCliVersionReport {
+            raw_version: cli_version_raw,
             parsed_version: cli_version_semver,
-        }),
+        },
     }))
 }
 
@@ -560,7 +559,7 @@ fn snapshot_statements(
                 "@contract_version",
                 snapshot.capabilities.contract_version.as_str(),
             ),
-            text_binding("@cli_version_raw", &cli_version.raw_version),
+            nullable_text_binding("@cli_version_raw", cli_version.printed_version()),
             nullable_text_binding("@cli_version_semver", cli_version.parsed_version.as_deref()),
             text_binding("@refreshed_at", refreshed_at.as_str()),
         ]),
@@ -578,7 +577,7 @@ fn refresh_cli_version_statement(
         sql: Cow::Borrowed(REFRESH_CLI_VERSION_SQL),
         bindings: StatementBindings::Named(vec![
             text_binding("@provider_name", provider.as_str()),
-            text_binding("@cli_version_raw", &cli_version.raw_version),
+            nullable_text_binding("@cli_version_raw", cli_version.printed_version()),
             nullable_text_binding("@cli_version_semver", cli_version.parsed_version.as_deref()),
             text_binding("@refreshed_at", refreshed_at.as_str()),
         ]),

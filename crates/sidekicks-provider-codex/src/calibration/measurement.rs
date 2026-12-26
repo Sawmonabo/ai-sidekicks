@@ -18,6 +18,7 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::{THREAD_START_METHOD, TURN_START_METHOD};
+use crate::calibration::CodexLimitKey;
 use crate::calibration::log_reading::{CodexTurnLimit, read_codex_turn_limit};
 use crate::calibration::process::CalibrationChild;
 use crate::calibration::stand_in::ModelEndpointStandIn;
@@ -63,6 +64,9 @@ pub(super) enum CodexCalibrationError {
     /// Codex's catalog could not be read, or Codex could not be started or asked.
     #[error("Codex could not be run for the calibration")]
     Codex(#[from] CodexError),
+    /// The scratch process could not identify itself as the build being measured.
+    #[error("Codex did not confirm the version selected for calibration")]
+    UnconfirmedVersion,
     /// The catalog lists no window for the model.
     #[error("Codex's catalog lists no window for the model")]
     WindowNotListed,
@@ -187,13 +191,13 @@ pub(super) fn compose_codex_calibration_catalog(
     })
 }
 
-/// Measures where `service`'s Codex build compacts `model_id` on `catalog`'s window: the limit it
-/// logs for one turn plus the fallback buffer the model's token budget adds. The caller serializes
-/// runs through cleanup. Fails as [`CodexCalibrationError`] says.
+/// Measures the limit for the build and model in `key` using the catalog's window. Adds the
+/// model's fallback buffer to the limit logged for one turn. The caller serializes runs through
+/// cleanup. Fails as [`CodexCalibrationError`] says.
 pub(super) async fn measure_codex_compaction_limit(
     service: &CodexService,
     catalog: &CodexCalibrationCatalog,
-    model_id: &str,
+    key: &CodexLimitKey,
 ) -> Result<u64, CodexCalibrationError> {
     let dependencies = service.dependencies();
     let guest = dependencies
@@ -206,7 +210,7 @@ pub(super) async fn measure_codex_compaction_limit(
             service,
             folder,
             &catalog.dump,
-            model_id,
+            key,
             catalog.window_tokens,
             deadline,
         )
@@ -251,7 +255,7 @@ async fn run_calibration_turn(
     service: &CodexService,
     run: &mut ScratchFolder,
     dump: &Arc<str>,
-    model_id: &str,
+    key: &CodexLimitKey,
     window_tokens: u64,
     deadline: Instant,
 ) -> Result<u64, CodexCalibrationError> {
@@ -354,7 +358,7 @@ async fn run_calibration_turn(
             service,
             &mut child,
             &socket,
-            model_id,
+            key,
             window_tokens,
             selected.path(),
         )
@@ -400,7 +404,7 @@ async fn ask_one_turn(
     service: &CodexService,
     child: &mut CalibrationChild,
     socket: &Path,
-    model_id: &str,
+    key: &CodexLimitKey,
     window_tokens: u64,
     folder: &Path,
 ) -> Result<String, CodexCalibrationError> {
@@ -413,7 +417,7 @@ async fn ask_one_turn(
     )
     .await?;
     let (events, _) = CodexDetachedFrames::new();
-    let (connection, _reply) = open_codex_connection(
+    let (connection, report) = open_codex_connection(
         sender,
         receiver,
         CodexConnectionHandlers {
@@ -426,11 +430,14 @@ async fn ask_one_turn(
         dependencies.startup_timeout,
     )
     .await?;
+    if report.parsed_version.as_ref() != Some(&key.catalog.provider_version) {
+        return Err(CodexCalibrationError::UnconfirmedVersion);
+    }
     let started = connection
         .request(
             THREAD_START_METHOD,
             &json!({
-                "model": model_id,
+                "model": key.request.model_id,
                 "cwd": folder,
                 "ephemeral": true,
                 "config": { "model_context_window": window_tokens },

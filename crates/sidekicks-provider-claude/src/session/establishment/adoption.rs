@@ -262,7 +262,7 @@ impl ClaudeSessionEstablishment {
         sources.processes.record(session_id, started.identity);
         self.figures.for_build(
             legs.guest.as_deref(),
-            Some(&started.spawned_version.cli_version.raw_version),
+            Some(&started.spawned_version.cli_version),
         );
         let checked = self
             .check_started(

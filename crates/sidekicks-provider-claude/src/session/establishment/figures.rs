@@ -5,17 +5,18 @@
 //! and the next session reads it again. A few such processes run at once, so a burst of session
 //! starts, a daemon start resuming many sleeping sessions among them, reads its figures in turn.
 
-use sidekicks_contracts::place::WslPlace;
-use sidekicks_provider::wsl::GuestHome;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Semaphore;
 
@@ -72,12 +73,19 @@ impl ClaudeHeldFigures {
     pub(crate) fn for_build(
         &self,
         guest: Option<&GuestHome>,
-        version: Option<&str>,
+        report: Option<&DriverCliVersionReport>,
     ) -> Arc<ClaudeModelFigures> {
         let rules = guest.map_or(self.rules, |_| PathRules::Posix);
         let mut stores = lock(&self.current);
+        let place = guest.map(|guest| guest.place.clone());
+        let version = report.and_then(|report| report.parsed_version.as_deref());
+        if report.is_some() && version.is_none() {
+            // Do not carry a previous catalog forward or share one under an unknown version.
+            stores.remove(&place);
+            return Arc::new(ClaudeModelFigures::new(None, rules));
+        }
         let current = stores
-            .entry(guest.map(|guest| guest.place.clone()))
+            .entry(place)
             .or_insert_with(|| Arc::new(ClaudeModelFigures::new(None, rules)));
         if let Some(version) = version
             && current.build_version.get_or_init(|| version.to_owned()) != version

@@ -10,6 +10,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 
 use super::control::ClaudeSettingsReply;
 
@@ -110,7 +111,7 @@ pub(crate) struct ClaudeCommandChoicesReading {
     /// Claude Code's merged advisor, where configured.
     pub(crate) effective_advisor_model: Option<String>,
     /// The build the reading process ran, as its `get_binary_version` reply reports it.
-    pub(crate) build_version: String,
+    pub(crate) build_version: DriverCliVersionReport,
     /// The style names the `initialize` reply gave.
     pub(crate) output_style_names: Vec<String>,
     /// What `/output-style` printed.

@@ -83,7 +83,7 @@ impl CodexLimitKey {
         model_id: &str,
         requested_window: Option<u64>,
     ) -> Option<Self> {
-        let provider_version = service.version_reading()?.report.raw_version;
+        let provider_version = service.version_reading()?.report.parsed_version?;
         Some(Self {
             catalog: CodexCatalogKey {
                 provider_version,
@@ -315,8 +315,7 @@ impl CodexCompactionLimits {
             return Ok(limit);
         }
         let run_turn = self.runs.lock().await;
-        let limit =
-            measure_codex_compaction_limit(service, &catalog, &key.request.model_id).await?;
+        let limit = measure_codex_compaction_limit(service, &catalog, key).await?;
         drop(run_turn);
         let writer = self.writer.require_port()?;
         store_codex_limit(writer, &measured, limit).await?;

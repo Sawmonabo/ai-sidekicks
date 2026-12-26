@@ -821,10 +821,7 @@ mod tests {
                 contract_version: FreeFormText::new("1.0.0".to_owned()).expect("a version"),
             },
             tools: Vec::new(),
-            cli_version: DriverCliVersionReport {
-                raw_version: "2.0.0".to_owned(),
-                parsed_version: Some("2.0.0".to_owned()),
-            },
+            cli_version: DriverCliVersionReport::from_reported_token(Some("2.0.0")),
             detection_source: None,
             output_speed_levels: None,
         };

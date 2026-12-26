@@ -432,7 +432,7 @@ impl ClaudeDriver {
         let result = read?;
         verified?;
         self.figures
-            .for_build(guest.as_deref(), Some(&result.cli_version.raw_version));
+            .for_build(guest.as_deref(), Some(&result.cli_version));
         Ok(result)
     }
 

@@ -102,21 +102,18 @@ struct CodexCapabilityProbeExchange<'connection> {
     connection: &'connection CodexAppServerConnection,
 }
 
-/// Starts `service` if it has not started and reads its build's capabilities, probed on a
-/// connection of the probe's own, which is closed as it is let go. Fails with the start's or the
-/// dial's error, when the service reported no build, and as the capability read does.
+/// Reads capabilities and the version on the same detached connection. Fails if the service
+/// cannot start or connect, the executable path is unavailable or the capability read fails.
 pub(crate) async fn probe_codex_service_capabilities(
     service: &CodexService,
 ) -> Result<GetCapabilitiesResult, DriverError> {
-    let connection = service
-        .open_detached_connection(Arc::new(DetachedConnectionEvents))
+    let (connection, version) = service
+        .open_detached_with_version(Arc::new(DetachedConnectionEvents))
         .await?;
-    let version = service
-        .version_reading()
-        .ok_or_else(|| CodexError::Transport {
-            detail: "The Codex service reported no build at its start.".to_owned(),
-            cause: None,
-        })?;
+    let version = version.ok_or_else(|| CodexError::Transport {
+        detail: "The Codex service has no recorded executable path.".to_owned(),
+        cause: None,
+    })?;
     read_codex_capabilities(
         &version,
         &mut CodexCapabilityProbeExchange {

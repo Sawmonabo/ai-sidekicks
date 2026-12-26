@@ -8,6 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::{ProgramStart, find_executables, is_path_command, program_start};
 
@@ -22,7 +23,7 @@ use crate::driver::contract::params_and_results::{
 };
 use crate::driver::error_causes::ExecutableUnresolvable;
 use crate::driver::install_table::ResolveNativeProgram;
-use crate::output_validation::{check_cli_version_report, is_canonical_semver};
+use crate::output_validation::is_canonical_semver;
 
 // The first `X.Y.Z` word in prose such as `cli-name 2.1.245 (build 7)`. A partial version such as
 // `v2` is no match, so it stays unparsed.
@@ -54,25 +55,6 @@ pub struct ResolvedProviderExecutable {
     pub environment: Vec<(String, String)>,
 }
 
-/// What one zero-turn version handshake needs: the provider, its build as resolved, and the client
-/// name the handshake sends, which a provider may echo beside its own version.
-pub struct ProviderVersionHandshakeRequest {
-    /// The provider.
-    pub provider: ProviderId,
-    /// The build to start, never the configured name.
-    pub executable: ResolvedProviderExecutable,
-    /// The client name sent, with no `/` or whitespace.
-    pub client_name: &'static str,
-}
-
-/// A driver's zero-turn version handshake: starts the request's build as resolved, under a
-/// deadline the driver owns, and answers the version text its own reader took from the reply. It
-/// fails with the driver's error when the build cannot be started or does not answer.
-pub trait ProviderVersionHandshake:
-    AsyncFnOnce(&ProviderVersionHandshakeRequest) -> Result<String, DriverError>
-{
-}
-
 /// One spawned-build reading: the build that answered the handshake and what it reported. Never
 /// kept across spawns, so a later read sees a build replaced in the meantime.
 #[derive(Clone, Debug)]
@@ -89,7 +71,7 @@ struct SearchPathMiss {
     is_build_found: bool,
 }
 
-/// The version a provider printed: the text as printed, and the first `X.Y.Z` word in it as its
+/// A standalone version command's bounded output, and the first `X.Y.Z` word in it as its
 /// parse when that word is a canonical semantic version. Never fails.
 pub fn parse_cli_version_report(raw: &str) -> DriverCliVersionReport {
     let parsed_version = VERSION_TOKEN_PATTERN
@@ -99,7 +81,7 @@ pub fn parse_cli_version_report(raw: &str) -> DriverCliVersionReport {
         .filter(|token| is_canonical_semver(token))
         .map(str::to_owned);
     DriverCliVersionReport {
-        raw_version: raw.to_owned(),
+        raw_version: ProviderVersion::new(raw.to_owned()).ok(),
         parsed_version,
     }
 }
@@ -194,27 +176,14 @@ pub fn start_resolved_build(
     })
 }
 
-/// Reads the version the build `request` names reports in-band, through its driver's `handshake`,
-/// and checks it against what a binding row stores. A reply that carried no version keeps its text
-/// unparsed, since a version-shaped word in it may name something else, such as the caller's own
-/// client version. Fails with the handshake's error, or [`DriverError::Internal`] when the report
-/// is blank, holds a NUL or passes its storage bounds.
-pub async fn read_spawned_version(
-    request: &ProviderVersionHandshakeRequest,
-    handshake: impl ProviderVersionHandshake,
-) -> Result<SpawnedProviderVersionReading, DriverError> {
-    let version_text = handshake(request).await?;
-    // A driver's reader answers a canonical version alone, or the reply text that carried none.
-    let report = DriverCliVersionReport {
-        parsed_version: is_canonical_semver(&version_text).then(|| version_text.clone()),
-        raw_version: version_text,
-    };
-    check_cli_version_report(request.provider.clone(), &report)
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    Ok(SpawnedProviderVersionReading {
-        resolved_executable_path: request.executable.resolved_executable_path.clone(),
-        report,
-    })
+impl SpawnedProviderVersionReading {
+    /// Pairs the selected executable with its own connection's version report.
+    pub fn new(executable: &Path, report: DriverCliVersionReport) -> Self {
+        Self {
+            resolved_executable_path: executable.to_owned(),
+            report,
+        }
+    }
 }
 
 /// The two binding carriers of one reading, so a binding row never pairs one build's version with
@@ -226,11 +195,6 @@ pub fn to_binding_version_carriers(
         cli_version: reading.report.clone(),
         resolved_executable_path: reading.resolved_executable_path.clone(),
     }
-}
-
-impl<Handshake> ProviderVersionHandshake for Handshake where
-    Handshake: AsyncFnOnce(&ProviderVersionHandshakeRequest) -> Result<String, DriverError>
-{
 }
 
 // The first build on the lookup path, prepared for the child's own environment. Fails

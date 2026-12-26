@@ -86,12 +86,11 @@ pub(crate) struct ClaudeAgentSdkCalls {
     private_files_folder: PathBuf,
 }
 
-// How a read of the installed build's version ended: the version, its text where it holds no
-// semantic version, or why the read failed.
+// The last build reading, without keeping an untrusted reply as diagnostic text.
 #[derive(Clone)]
 enum InstalledVersion {
     Parsed(Version),
-    Unparsed(String),
+    Unparsed,
     Unread(Arc<InstalledVersionReadError>),
 }
 
@@ -132,12 +131,9 @@ pub(crate) struct AgentSdkCall {
 /// Why bun or the SDK's file was not ready for a call.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AgentSdkReadyError {
-    /// Claude Code reported a version no SDK release can name.
-    #[error("Claude Code reported its version as {raw_version}, which holds no semantic version")]
-    UnparsedVersion {
-        /// The version text as Claude Code reported it.
-        raw_version: String,
-    },
+    /// Claude Code did not identify a matching SDK release.
+    #[error("Claude Code did not report a usable version for the Agent SDK")]
+    UnparsedVersion,
     /// The SDK's fetch for the installed version was refused, or its last try failed and the next
     /// waits on the retry schedule.
     #[error("the Agent SDK's file could not be fetched")]
@@ -225,7 +221,7 @@ impl ClaudeAgentSdkCalls {
                 self.sdk.start_fetch(&version).await;
                 InstalledVersion::Parsed(version)
             }
-            None => InstalledVersion::Unparsed(report.raw_version.clone()),
+            None => InstalledVersion::Unparsed,
         };
         self.installed_version.send_replace(Some(version));
     }
@@ -337,9 +333,7 @@ impl ClaudeAgentSdkCalls {
             .clone();
         match noted.expect("the wait ends on a noted read") {
             InstalledVersion::Parsed(version) => Ok(version),
-            InstalledVersion::Unparsed(raw_version) => {
-                Err(AgentSdkReadyError::UnparsedVersion { raw_version })
-            }
+            InstalledVersion::Unparsed => Err(AgentSdkReadyError::UnparsedVersion),
             InstalledVersion::Unread(failure) => {
                 Err(AgentSdkReadyError::VersionReadFailed(failure))
             }

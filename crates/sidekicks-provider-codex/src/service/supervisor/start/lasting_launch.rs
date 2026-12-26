@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use serde_json::value::RawValue;
 use sidekicks_platforms::read_socket_link;
+use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::service_log::provider_service_log_file;
 use tokio_util::sync::CancellationToken;
 
@@ -25,14 +25,14 @@ use crate::transport::socket::{CodexDial, dial_service};
 use crate::version::CODEX_CLIENT_NAME;
 
 /// A lasting service launched and answering on its socket, kept in its record: its process, the
-/// daemon's connection and its `initialize` reply, and where its socket really is.
+/// daemon's connection and its `initialize` report, and where its socket really is.
 pub(super) struct LaunchedLastingService {
     /// The process, kept in its record.
     pub(super) process: CodexServiceProcess,
     /// The daemon's connection.
     pub(super) connection: Arc<CodexAppServerConnection>,
     /// The service's answer to the connection's `initialize`.
-    pub(super) reply: Box<RawValue>,
+    pub(super) report: DriverCliVersionReport,
     /// Where its socket really is.
     pub(super) physical_socket: PathBuf,
     /// The name its launch published its own over.
@@ -121,7 +121,7 @@ pub(super) async fn launch_lasting_service(
         record_file,
     };
     let kept = async {
-        let (connection, reply) = opened?;
+        let (connection, report) = opened?;
         let physical_socket = read_physical_socket(launch_socket).await?;
         // Kept under the same hold, so a later daemon finds the socket the service really holds.
         let answered = LastingServiceRecord {
@@ -131,14 +131,14 @@ pub(super) async fn launch_lasting_service(
         on_record(locked, move |locked| locked.write(&answered))
             .await
             .map_err(record_unkept)?;
-        Ok::<_, CodexError>((connection, reply, physical_socket))
+        Ok::<_, CodexError>((connection, report, physical_socket))
     }
     .await;
     match kept {
-        Ok((connection, reply, physical_socket)) => Ok(LaunchedLastingService {
+        Ok((connection, report, physical_socket)) => Ok(LaunchedLastingService {
             process,
             connection,
-            reply,
+            report,
             physical_socket,
             earlier_record_file: published.hand_back(),
         }),
@@ -161,7 +161,7 @@ fn record_unkept(error: io::Error) -> CodexError {
 /// Dials the service's socket at `socket` under the ticket `dial` and opens the connection,
 /// within the start's deadline and ended early by `exit`, the process's end, or `cancel`; a
 /// connection to another process than the last one's begins a new reading of its settings.
-/// Answers the connection and its `initialize` reply.
+/// Answers the connection and its `initialize` report.
 pub(in crate::service::supervisor) async fn connect(
     service: &Arc<CodexService>,
     socket: &Path,
@@ -169,7 +169,7 @@ pub(in crate::service::supervisor) async fn connect(
     target: CodexDial,
     exit: Option<CodexServiceExit>,
     cancel: &CancellationToken,
-) -> Result<(Arc<CodexAppServerConnection>, Box<RawValue>), CodexError> {
+) -> Result<(Arc<CodexAppServerConnection>, DriverCliVersionReport), CodexError> {
     let dependencies = service.dependencies();
     let startup_timeout = dependencies.startup_timeout;
     let opening = async {
@@ -203,7 +203,7 @@ pub(in crate::service::supervisor) async fn connect(
         }),
         // The handshake owns its remaining deadline. Preserve whether a request
         // was sent and went unanswered, distinct from never reaching a listener.
-        opened = opening => opened.map(|(connection, reply)| (Arc::new(connection), reply)),
+        opened = opening => opened.map(|(connection, report)| (Arc::new(connection), report)),
     }
 }
 

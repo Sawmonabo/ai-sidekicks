@@ -47,10 +47,7 @@ pub async fn open_store(database: &TestDatabase) -> RuntimeBindingStore {
 /// One spawned build's reading: its version and where it ran.
 pub fn spawned_build(version: &str, path: &str) -> SpawnedVersionBindingCarriers {
     SpawnedVersionBindingCarriers {
-        cli_version: DriverCliVersionReport {
-            raw_version: version.to_owned(),
-            parsed_version: Some(version.to_owned()),
-        },
+        cli_version: DriverCliVersionReport::from_reported_token(Some(version)),
         resolved_executable_path: PathBuf::from(path),
     }
 }

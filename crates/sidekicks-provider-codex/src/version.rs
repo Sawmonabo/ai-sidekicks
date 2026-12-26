@@ -1,40 +1,38 @@
-//! Reads Codex's version out of its `initialize` reply's `userAgent`, which also carries the
-//! caller's own name and version.
+//! Read the responding Codex version from the composite initialization reply.
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
-use sidekicks_provider::driver::ReportedVersionReading;
+use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
+use sidekicks_provider::lenient_json::read_lenient;
 
-/// The client name the daemon sends at every Codex handshake, which Codex echoes at the start of
-/// its `userAgent`; it holds no `/` and no whitespace.
+use crate::app_server_protocol::INITIALIZE_METHOD;
+use crate::session::errors::CodexError;
+use crate::transport::connection::{read_codex_object, unreadable_reply};
+
+/// The client name the daemon sends at every Codex handshake, echoed before the version.
 pub(crate) const CODEX_CLIENT_NAME: &str = "ai-sidekicks-daemon";
 
-/// The member of an `initialize` reply the version is read from.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CodexInitializeReply {
-    /// Codex's agent text, `None` when the reply carried none as text.
-    #[serde(default)]
-    pub(crate) user_agent: Option<String>,
+struct CodexInitializeReply {
+    #[serde(default, deserialize_with = "read_lenient")]
+    user_agent: Option<String>,
 }
 
-/// The version in `user_agent`: only the word right after `<client_name>/` counts, and only in its
-/// canonical form, since the agent text names other versions too. `client_name` is the name the
-/// daemon sent at the handshake, holding no `/` and no whitespace.
-pub(super) fn read_reported_version(
-    user_agent: Option<&str>,
+/// An initialization result must be an object. Only the token following the echoed
+/// client name identifies Codex. The agent string can also contain the client's own version.
+pub(crate) fn read_reported_version(
+    reply: &RawValue,
     client_name: &str,
-) -> ReportedVersionReading {
-    let Some(user_agent) = user_agent else {
-        return ReportedVersionReading::UnreadableReply(String::new());
-    };
-    match user_agent.split_once('/') {
-        Some((name, rest)) if name == client_name => {
-            let token = rest
-                .find(is_ecmascript_whitespace)
-                .map_or(rest, |end| &rest[..end]);
-            ReportedVersionReading::from_token(token, user_agent)
-        }
-        Some(_) | None => ReportedVersionReading::UnreadableReply(user_agent.to_owned()),
-    }
+) -> Result<DriverCliVersionReport, CodexError> {
+    let reply = read_codex_object::<CodexInitializeReply>(reply.get())
+        .ok_or_else(|| unreadable_reply(INITIALIZE_METHOD))?;
+    let token = reply
+        .user_agent
+        .as_deref()
+        .and_then(|agent| agent.strip_prefix(client_name))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|rest| rest.split(is_ecmascript_whitespace).next());
+    Ok(DriverCliVersionReport::from_reported_token(token))
 }

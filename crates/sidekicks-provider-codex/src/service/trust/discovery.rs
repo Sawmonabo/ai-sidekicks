@@ -27,9 +27,7 @@ use crate::service::process::{
     CodexListener, LaunchFolders, ManagedCodexService, ServiceLaunchCheck, UnconfirmedLaunch,
 };
 use crate::service::supervisor::connection_events::DetachedConnectionEvents;
-use crate::service::supervisor::start::{
-    ManagedSocket, compose_codex_native_launch, launch_child, read_service_version,
-};
+use crate::service::supervisor::start::{ManagedSocket, compose_codex_native_launch, launch_child};
 use crate::service::supervisor::{CodexService, CodexServiceDependencies, SERVICE_STOP_GRACE};
 use crate::service::telemetry_switches::exporters_off_overrides;
 use crate::session::errors::CodexError;
@@ -380,14 +378,19 @@ async fn list_privately(
             token_refresher: None,
             raw_messages: Arc::new(PortRegistration::new("private hook listing")),
         };
-        let (connection, reply) =
+        let (connection, report) =
             open_codex_connection(sender, receiver, handlers, CODEX_CLIENT_NAME, bound)
                 .await
                 .map_err(list_failure)?;
-        let actual = read_service_version(&reply, &executable.resolved_executable_path)?;
+        // This listing only proposes identities. The serving connection must still
+        // confirm each effective declaration before a thread or terminal can use it.
         if let Some(build) = build
-            && (actual.resolved_executable_path != build.resolved_executable_path
-                || actual.report.raw_version != build.report.raw_version)
+            && (executable.resolved_executable_path != build.resolved_executable_path
+                || report
+                    .parsed_version
+                    .as_ref()
+                    .zip(build.report.parsed_version.as_ref())
+                    .is_some_and(|(private, serving)| private != serving))
         {
             return Err(refusal("Codex changed versions while checking hooks."));
         }

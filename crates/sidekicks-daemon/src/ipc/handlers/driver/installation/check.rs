@@ -253,7 +253,7 @@ impl Installations {
                 let parsed_version = report
                     .parsed_version
                     .and_then(|value| ProviderVersion::new(value).ok());
-                if let Ok(raw_version) = ProviderVersion::new(report.raw_version) {
+                if let Some(raw_version) = report.raw_version {
                     let version = parsed_version
                         .clone()
                         .unwrap_or_else(|| raw_version.clone());

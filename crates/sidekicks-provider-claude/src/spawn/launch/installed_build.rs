@@ -19,16 +19,16 @@ use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::capability::probe::CapabilityProbeExchange;
 use sidekicks_provider::command_search::ProviderCommandSearch;
+use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     GetCapabilitiesResult, SpawnedVersionBindingCarriers,
 };
 use sidekicks_provider::driver::session_control::SubagentDefinition;
-use sidekicks_provider::driver::{DriverServices, ReportedVersionReading};
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::spawned_version::{
-    ProviderVersionHandshakeRequest, ResolvedProviderExecutable, read_spawned_version,
-    resolve_provider_executable, to_binding_version_carriers,
+    ResolvedProviderExecutable, SpawnedProviderVersionReading, resolve_provider_executable,
+    to_binding_version_carriers,
 };
 use tokio::time::Instant;
 
@@ -364,21 +364,15 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             )?;
             let brought_up = bring_up_claude_process(&self.launcher, &executable, request).await?;
             let process = brought_up.process;
-            let handshake_process = Arc::clone(&process);
-            let handshake = ProviderVersionHandshakeRequest {
-                provider: DESCRIPTOR.provider_id(),
-                executable,
-                client_name: DESCRIPTOR.id,
-            };
-            let version = read_spawned_version(
-                &handshake,
-                async move |_request: &ProviderVersionHandshakeRequest| {
-                    read_version_text(&*handshake_process).await
-                },
-            )
-            .await;
-            match version {
-                Ok(version) => {
+            match read_reported_version(&*process)
+                .await
+                .map_err(DriverError::from)
+            {
+                Ok(report) => {
+                    let version = SpawnedProviderVersionReading::new(
+                        &executable.resolved_executable_path,
+                        report,
+                    );
                     if native {
                         self.agent_sdk.note_installed_version(&version.report).await;
                     }
@@ -391,7 +385,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                         settings_readback: brought_up.settings_readback,
                         launch_held_rules: brought_up.launch_held_rules,
                         spawned_version: to_binding_version_carriers(&version),
-                        executable: handshake.executable,
+                        executable,
                     })
                 }
                 Err(error) => {
@@ -638,16 +632,11 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 .ok_or_else(|| {
                     crate::lifecycle::internal(io::Error::from(io::ErrorKind::InvalidInput))
                 })?;
-            let request = ProviderVersionHandshakeRequest {
-                provider: DESCRIPTOR.provider_id(),
-                client_name: DESCRIPTOR.id,
-                executable,
-            };
             let short = self.note_failed_version_read(
                 native,
                 ClaudeShortProcess::start_control_only(
                     &self.launcher,
-                    &request.executable,
+                    &executable,
                     Some(working_folder),
                     None,
                     None,
@@ -663,17 +652,16 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     native,
                     short.initialize().await.map_err(ClaudeLaunchError::from),
                 )?;
-                let process = Arc::clone(&short.process);
-                let version = self.note_failed_version_read(
+                let report = self.note_failed_version_read(
                     native,
-                    read_spawned_version(
-                        &request,
-                        async move |_request: &ProviderVersionHandshakeRequest| {
-                            read_version_text(&*process).await
-                        },
-                    )
-                    .await,
+                    read_reported_version(&*short.process)
+                        .await
+                        .map_err(DriverError::from),
                 )?;
+                let version = SpawnedProviderVersionReading::new(
+                    &executable.resolved_executable_path,
+                    report,
+                );
                 if native {
                     temporary
                         .verify()
@@ -807,26 +795,6 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     fn stop_every_process(&self, deadline: Instant) -> BoxFuture<'_, ()> {
         self.launcher.stop_every_process(deadline).boxed()
     }
-}
-
-/// The version text a process's `get_binary_version` reply carries: the canonical version alone,
-/// else the reply's text. Fails as the request does.
-pub(crate) async fn read_version_text(
-    channel: &dyn ClaudeProcessChannel,
-) -> Result<String, DriverError> {
-    let answer = channel
-        .send_control_request(ClaudeControlRequest::GetBinaryVersion {})
-        .await
-        .map_err(DriverError::from)?;
-    let reply = answer
-        .response
-        .and_then(|reply| serde_json::from_str::<Value>(reply.get()).ok())
-        .unwrap_or(Value::Null);
-    Ok(match read_reported_version(&reply) {
-        ReportedVersionReading::Version(version) => version,
-        ReportedVersionReading::UnreadableReply(text) if !text.is_empty() => text,
-        ReportedVersionReading::UnreadableReply(_) => reply.to_string(),
-    })
 }
 
 impl CapabilityProbeExchange for ClaudeProbeExchange<'_> {

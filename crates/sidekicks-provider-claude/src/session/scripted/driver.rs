@@ -540,10 +540,7 @@ impl ScriptedDriver {
                 provider_name: DESCRIPTOR.provider_id(),
                 contract_version: FreeFormText::new("1.0.0".to_owned())
                     .expect("a contract version fits"),
-                cli_version: DriverCliVersionReport {
-                    raw_version: "1.0.0".to_owned(),
-                    parsed_version: Some("1.0.0".to_owned()),
-                },
+                cli_version: DriverCliVersionReport::from_reported_token(Some("1.0.0")),
                 resume_handle: Some(resume_handle.to_owned()),
                 resolved_executable_path: "/opt/provider/bin".to_owned(),
                 spawn_config: spawn_config_on(provider_account_id),

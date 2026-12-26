@@ -13,9 +13,11 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::value::RawValue;
 use sidekicks_platforms::ProcessRecord;
-use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
+use sidekicks_provider::spawned_version::{
+    ResolvedProviderExecutable, SpawnedProviderVersionReading,
+};
 use sidekicks_provider::start_lock::check_and_clear_socket;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -35,8 +37,8 @@ use crate::service::supervisor::start::lasting_launch::{
     read_physical_socket,
 };
 use crate::service::supervisor::start::{
-    StartFailure, StartedService, compose_launch, join_former_service, name_beside,
-    read_service_version, start_failed, start_stood_down, take_start_lock,
+    StartFailure, StartedService, compose_launch, join_former_service, name_beside, start_failed,
+    start_stood_down, take_start_lock,
 };
 use crate::service::trust::TerminalHooks;
 use crate::session::errors::CodexError;
@@ -132,9 +134,9 @@ pub(super) async fn start_terminal_service(
                 })?.map_err(socket_unreached)?,
         };
         if listening {
-            let (connection, reply) =
+            let (connection, report) =
                 connect(service, &socket, launch, CodexDial::Personal, None, cancel).await?;
-            return join_listener(connection, &reply, executable, &socket).await;
+            return join_listener(connection, report, executable, &socket).await;
         }
         let vacancy =
             reserved.ok_or_else(|| socket_unreached(io::ErrorKind::NotConnected.into()))?;
@@ -218,11 +220,11 @@ pub(super) async fn start_terminal_service(
         if is_listening(&socket).await.map_err(socket_unreached)? {
             // Something answers that is not the daemon's: Codex's own managed daemon or another
             // service on the folder.
-            let (connection, reply) =
+            let (connection, report) =
                 connect(service, &socket, launch, CodexDial::Personal, None, cancel).await?;
             // An empty thread listing cannot exclude a new client or identify the process
             // a subsequent provider stop command would actually terminate.
-            return join_listener(connection, &reply, executable, &socket).await;
+            return join_listener(connection, report, executable, &socket).await;
         }
         let start_lock = take_start_lock(&codex_home, remaining).await?;
         // Codex's updater holds the lock across a restart of its own, so a service may listen
@@ -262,14 +264,14 @@ async fn launch_beside(
 // A service already listening on the folder's socket, joined as it is.
 async fn join_listener(
     connection: Arc<CodexAppServerConnection>,
-    reply: &RawValue,
+    report: DriverCliVersionReport,
     executable: &ResolvedProviderExecutable,
     socket: &Path,
 ) -> Result<StartedService, StartFailure> {
     Ok(StartedService {
         kind: CodexServiceKind::Joined,
         process: None,
-        version: read_service_version(reply, &executable.resolved_executable_path)?,
+        version: SpawnedProviderVersionReading::new(&executable.resolved_executable_path, report),
         physical_socket: if executable.guest.is_some() {
             socket.to_owned()
         } else {
@@ -316,7 +318,7 @@ pub(super) async fn launch_terminal_service(
     let LaunchedLastingService {
         process,
         connection,
-        reply,
+        report,
         physical_socket,
         earlier_record_file,
     } = launch_lasting_service(
@@ -331,7 +333,8 @@ pub(super) async fn launch_terminal_service(
     .await?;
     let trusted = async {
         let terminal = hooks.confirm(&connection).await?;
-        let version = read_service_version(&reply, &executable.resolved_executable_path)?;
+        let version =
+            SpawnedProviderVersionReading::new(&executable.resolved_executable_path, report);
         // Only a start that succeeded takes the link. A plain `codex` that waited on Codex's
         // start lock re-reads the link once it is free, so the link names this service first.
         let target = process

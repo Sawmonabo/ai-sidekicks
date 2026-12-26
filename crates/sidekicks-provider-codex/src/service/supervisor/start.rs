@@ -14,18 +14,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{ProcessRecord, check_private_run_folder, create_private_run_folder};
-use sidekicks_provider::driver::ReportedVersionReading;
-use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
-use sidekicks_provider::output_validation::check_cli_version_report;
 use sidekicks_provider::spawned_version::{
-    ResolvedProviderExecutable, SpawnedProviderVersionReading, parse_cli_version_report,
+    ResolvedProviderExecutable, SpawnedProviderVersionReading,
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::DESCRIPTOR;
 use crate::account::api_key::{log_in_with_api_key, read_codex_api_key};
 use crate::app_server_protocol::{
     INITIALIZE_METHOD, THREAD_LOADED_LIST_METHOD, ThreadLoadedListParams,
@@ -62,7 +57,6 @@ use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 use crate::transport::socket::{CodexDial, UpgradeTimeout};
-use crate::version::{CODEX_CLIENT_NAME, CodexInitializeReply, read_reported_version};
 
 mod account;
 pub(crate) mod kept_records;
@@ -421,7 +415,7 @@ pub(super) async fn join_former_service(
         unpublished: None,
         record_file,
     };
-    let (connection, reply) = match opened {
+    let (connection, report) = match opened {
         Err(error)
             if kind == CodexServiceKind::Account
                 && !cancel.is_cancelled()
@@ -452,7 +446,7 @@ pub(super) async fn join_former_service(
     } else {
         TerminalVerification::default()
     };
-    let version = read_service_version(&reply, &executable.resolved_executable_path)?;
+    let version = SpawnedProviderVersionReading::new(&executable.resolved_executable_path, report);
     Ok(StartedService {
         kind,
         process: Some(process),
@@ -531,35 +525,6 @@ pub(crate) async fn is_thread_unloaded(
             true
         }
     }
-}
-
-/// The version the service reported in its `initialize` reply, with the build resolved at its
-/// start, checked against what a binding row stores. Fails with `CodexError::Transport` when the
-/// report passes those bounds.
-pub(in crate::service) fn read_service_version(
-    reply: &RawValue,
-    executable: &Path,
-) -> Result<SpawnedProviderVersionReading, CodexError> {
-    let user_agent = read_codex_object::<CodexInitializeReply>(reply.get())
-        .unwrap_or_default()
-        .user_agent;
-    let report = match read_reported_version(user_agent.as_deref(), CODEX_CLIENT_NAME) {
-        ReportedVersionReading::Version(version) => parse_cli_version_report(&version),
-        ReportedVersionReading::UnreadableReply(text) => DriverCliVersionReport {
-            raw_version: text,
-            parsed_version: None,
-        },
-    };
-    check_cli_version_report(DESCRIPTOR.provider_id(), &report).map_err(|error| {
-        CodexError::Transport {
-            detail: "The Codex service reported no version a binding can keep.".to_owned(),
-            cause: Some(Box::new(error)),
-        }
-    })?;
-    Ok(SpawnedProviderVersionReading {
-        resolved_executable_path: executable.to_owned(),
-        report,
-    })
 }
 
 // The launch of a service on the native program the build runs, with the launcher's variables

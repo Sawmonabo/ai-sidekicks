@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_provider::account::read_folder::PrivateSocket;
-use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::spawned_version::{
+    ResolvedProviderExecutable, SpawnedProviderVersionReading,
+};
 use sidekicks_provider::wsl::{
     GuestDispatch, GuestLaunchSource, GuestSocket, GuestStart, GuestVacancy,
 };
@@ -15,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 use super::lasting_launch::{connect, read_physical_socket};
 use super::terminal::while_starting;
 use super::{
-    CodexServiceProcess, StartFailure, StartedService, compose_launch, hand_api_key,
-    read_service_version, start_failed, start_stood_down,
+    CodexServiceProcess, StartFailure, StartedService, compose_launch, hand_api_key, start_failed,
+    start_stood_down,
 };
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{
@@ -223,8 +225,9 @@ pub(super) async fn start_own_child_service(
     );
     let process = Some(CodexServiceProcess::Managed(managed));
     let started = async {
-        let (connection, reply) = opening.await?;
-        let version = read_service_version(&reply, &executable.resolved_executable_path)?;
+        let (connection, report) = opening.await?;
+        let version =
+            SpawnedProviderVersionReading::new(&executable.resolved_executable_path, report);
         let verification = match hooks {
             Some(hooks) => hooks.confirm(&connection).await?,
             None => TerminalVerification::default(),

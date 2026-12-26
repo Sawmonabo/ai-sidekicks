@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::ProviderAccountFolders;
-use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::spawned_version::{
+    ResolvedProviderExecutable, SpawnedProviderVersionReading,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::ENVIRONMENT_ADD_METHOD;
@@ -29,8 +31,8 @@ use crate::service::supervisor::start::lasting_launch::{
 };
 use crate::service::supervisor::start::{
     StartFailure, StartedService, compose_codex_native_launch, compose_exec_relay, compose_launch,
-    hand_api_key, join_former_service, name_beside, read_codex_loaded_threads,
-    read_service_version, start_failed, start_own_child_service, start_stood_down, while_starting,
+    hand_api_key, join_former_service, name_beside, read_codex_loaded_threads, start_failed,
+    start_own_child_service, start_stood_down, while_starting,
 };
 use crate::session::errors::CodexError;
 use crate::thread::view::{CodexThreadStatus, request_thread_reading};
@@ -280,7 +282,7 @@ async fn start_account_home_service(
     let LaunchedLastingService {
         process,
         connection,
-        reply,
+        report,
         physical_socket,
         earlier_record_file,
     } = launch_lasting_service(
@@ -293,24 +295,16 @@ async fn start_account_home_service(
         &socket,
     )
     .await?;
-    let earlier_record_file = Some(Box::new(earlier_record_file));
-    match read_service_version(&reply, &executable.resolved_executable_path) {
-        Ok(version) => Ok(StartedService {
-            kind: CodexServiceKind::Account,
-            process: Some(process),
-            connection,
-            version,
-            physical_socket,
-            terminal: super::TerminalVerification::default(),
-            telemetry_moved: false,
-            earlier_record_file,
-        }),
-        Err(error) => Err(StartFailure {
-            error,
-            process: Some(Box::new(process)),
-            earlier_record_file,
-        }),
-    }
+    Ok(StartedService {
+        kind: CodexServiceKind::Account,
+        process: Some(process),
+        connection,
+        version: SpawnedProviderVersionReading::new(&executable.resolved_executable_path, report),
+        physical_socket,
+        terminal: super::TerminalVerification::default(),
+        telemetry_moved: false,
+        earlier_record_file: Some(Box::new(earlier_record_file)),
+    })
 }
 
 // Settles the records the start reads under its hold `locked` of its own socket's record. The

@@ -56,7 +56,6 @@ use crate::driver::daemon_stop::RecordedServices;
 use crate::driver::install_table::{ProviderCommand, ProviderCommandLookup};
 use crate::driver::ports::DriverPorts;
 use crate::driver::session_control::ProviderBuildChange;
-use crate::output_validation::is_canonical_semver;
 use crate::process_registry::ProviderProcessRegistry;
 use crate::run::posture::ExecutionPostureService;
 use crate::runtime_binding::writer::RuntimeBindingWriter;
@@ -109,9 +108,6 @@ pub mod task_list;
 pub mod test_registry;
 pub mod unified_diff;
 pub mod written_name;
-
-/// The longest version text a provider's reply is read as a version from, in characters.
-const VERSION_TOKEN_MAX_LEN: usize = 256;
 
 /// The fixed facts a provider's driver declares about itself, the same for every installed build,
 /// account, model and session; what depends on those comes from the driver's methods.
@@ -330,16 +326,6 @@ pub struct ProviderMemoryEstimates {
     /// One more conversation on a process of the provider already running; `None` where each
     /// conversation is a process of its own.
     pub conversation_bytes: Option<u64>,
-}
-
-/// What a provider's version reply says: its canonical version, or the reply text that carried
-/// none, which the version gate keeps as the printed version with no parse.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReportedVersionReading {
-    /// The version, a canonical semantic version.
-    Version(String),
-    /// The reply's text, empty where the reply held none.
-    UnreadableReply(String),
 }
 
 /// The shared services every driver's build takes, one bundle, so adding a provider never edits the
@@ -761,19 +747,6 @@ impl ProviderDescriptor {
             .into_iter()
             .flatten()
             .flat_map(|lookup| lookup.names.iter().copied())
-    }
-}
-
-impl ReportedVersionReading {
-    /// `token` as the version where it is a canonical semantic version of at most
-    /// [`VERSION_TOKEN_MAX_LEN`] characters, else `reply`, the text
-    /// that carried it, as unreadable; every driver's version reader decides through this one rule.
-    pub fn from_token(token: &str, reply: &str) -> Self {
-        if token.chars().count() <= VERSION_TOKEN_MAX_LEN && is_canonical_semver(token) {
-            Self::Version(token.to_owned())
-        } else {
-            Self::UnreadableReply(reply.to_owned())
-        }
     }
 }
 

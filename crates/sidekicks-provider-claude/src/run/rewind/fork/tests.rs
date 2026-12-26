@@ -447,10 +447,7 @@ async fn ready_fork(session: &ScriptedSession, exit_code: u8) -> TempDir {
             .register(Arc::new(StandInBun(bun)) as Arc<dyn BunProgram>)
             .is_ok()
     );
-    let report = DriverCliVersionReport {
-        raw_version: CLAUDE_CODE_VERSION.to_owned(),
-        parsed_version: Some(CLAUDE_CODE_VERSION.to_owned()),
-    };
+    let report = DriverCliVersionReport::from_reported_token(Some(CLAUDE_CODE_VERSION));
     session
         .driver
         .sources

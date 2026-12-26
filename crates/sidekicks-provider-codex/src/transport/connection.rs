@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 use sidekicks_contracts::jsonrpc::message::JsonRpcId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::port::raw_provider_messages::{
     RawProviderMessages, record_raw_provider_message,
@@ -251,17 +252,15 @@ trait ServiceMessageReader: Send {
     fn receive(&mut self) -> BoxFuture<'_, Result<CodexSocketEvent, CodexError>>;
 }
 
-/// Starts a connection on a service's open socket halves and runs the `initialize` handshake
-/// under `client_name`, answering the connection and the handshake's reply, which carries the
-/// service's version. Fails as a request does when the handshake fails or outlives
-/// `handshake_timeout`; the connection is let go of then, which closes the socket.
+/// Opens the connection and reads its own version. A failed or timed-out
+/// handshake drops the connection and closes its socket.
 pub(crate) async fn open_codex_connection(
     sender: CodexServiceSocketSender,
     receiver: CodexServiceSocketReceiver,
     handlers: CodexConnectionHandlers,
     client_name: &str,
     handshake_timeout: Duration,
-) -> Result<(CodexAppServerConnection, Box<RawValue>), CodexError> {
+) -> Result<(CodexAppServerConnection, DriverCliVersionReport), CodexError> {
     let connection = CodexAppServerConnection::start(
         CodexDial::Additional(sender.id),
         Box::new(sender),
@@ -283,6 +282,7 @@ pub(crate) async fn open_codex_connection(
     let reply = connection
         .request_within(INITIALIZE_METHOD, &initialize, handshake_timeout)
         .await?;
+    let report = crate::version::read_reported_version(&reply, client_name)?;
     let text = json!({
         "jsonrpc": JSON_RPC_VERSION,
         "method": INITIALIZED_METHOD,
@@ -298,7 +298,7 @@ pub(crate) async fn open_codex_connection(
             handshake_timeout,
         )
         .await?;
-    Ok((connection, reply))
+    Ok((connection, report))
 }
 
 impl CodexAppServerConnection {

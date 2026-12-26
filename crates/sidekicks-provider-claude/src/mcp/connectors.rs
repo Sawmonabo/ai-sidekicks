@@ -9,7 +9,6 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_provider::driver::ReportedVersionReading;
 use sidekicks_provider::driver::mcp_server::read::McpProbeReading;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusEmission;
 use tokio::time::Instant;
@@ -74,10 +73,7 @@ where
 {
     let channel = &process.channel;
     let deadline = Instant::now() + CONNECTOR_WAIT;
-    let version = channel
-        .send_control_request(ClaudeControlRequest::GetBinaryVersion {})
-        .await?;
-    let build_version = read_build_version(version.response.as_deref());
+    let build_version = read_reported_version(&**channel).await?.parsed_version;
     let settings = channel
         .send_control_request(ClaudeControlRequest::GetSettings {})
         .await?;
@@ -178,15 +174,6 @@ fn count_connector_rows(reply: &ClaudeMcpStatusReply) -> usize {
 /// Whether `row` is one of the account's claude.ai connectors.
 pub(crate) fn is_connector_row(row: &ClaudeMcpServerStatusRow) -> bool {
     row.origin() == Some("claudeai")
-}
-
-// The canonical version a `get_binary_version` `reply` reports; `None` where it reports none.
-fn read_build_version(reply: Option<&RawValue>) -> Option<String> {
-    let reply: serde_json::Value = serde_json::from_str(reply?.get()).ok()?;
-    match read_reported_version(&reply) {
-        ReportedVersionReading::Version(version) => Some(version),
-        ReportedVersionReading::UnreadableReply(_) => None,
-    }
 }
 
 // What the account's process reported of `binding` through `row`: the row's reading and error

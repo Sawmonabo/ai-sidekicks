@@ -18,7 +18,7 @@ use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::ProviderToolMetadata;
-use sidekicks_contracts::provider::settings::CompactPercent;
+use sidekicks_contracts::provider::settings::{CompactPercent, ProviderVersion};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::controls::methods::{
@@ -196,15 +196,21 @@ pub enum ProviderRequestAnswer {
     Permission(ProviderPermissionAnswer),
 }
 
-/// The provider version the spawned process printed, never read from a launcher link that may
-/// name another build: the text always, and its canonical parse when it parses. Every version
-/// runs; nothing refuses on it.
+/// A version reading. A successful handshake can identify a running process without
+/// reporting a usable version. Only a parsed version can identify a build for comparisons.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverCliVersionReport {
-    /// The version as printed.
-    pub raw_version: String,
+    /// The provider's version text when the reply supplies a safe, bounded value.
+    pub raw_version: Option<ProviderVersion>,
     /// Its canonical parse, when it parses.
     pub parsed_version: Option<String>,
+}
+
+impl DriverCliVersionReport {
+    /// Borrows the safe printed version for storage, if the provider supplied one.
+    pub(crate) fn printed_version(&self) -> Option<&str> {
+        self.raw_version.as_ref().map(ProviderVersion::as_str)
+    }
 }
 
 /// One spawned-build reading's two binding carriers, read together so a binding row never pairs

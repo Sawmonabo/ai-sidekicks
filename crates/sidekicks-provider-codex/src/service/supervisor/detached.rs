@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_platforms::ProcessRecord;
+use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
+use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::CodexService;
+use super::{CodexService, LiveService};
 use crate::service::process::CodexListener;
 use crate::session::errors::CodexError;
 use crate::transport::connection::{
@@ -31,21 +33,41 @@ impl CodexService {
             .then(|| (process, Arc::clone(connection)))
     }
 
-    /// Opens a second connection on the running service that belongs to no session, for a read
-    /// that must not touch one, such as the capability probe, or a conversation of the driver's
-    /// own, such as a title's; its notifications and close go to `events`. Fails as a start or a
-    /// dial fails.
+    /// Opens a connection outside any session. Its notifications and close go to `events`.
+    /// Fails if the service cannot start, changes or cannot be reached.
     pub(crate) async fn open_detached_connection(
         &self,
         events: Arc<dyn CodexConnectionEvents>,
     ) -> Result<CodexAppServerConnection, CodexError> {
+        let (connection, _) = self.open_detached_with_version(events).await?;
+        Ok(connection)
+    }
+
+    /// Opens a detached connection with its own handshake report paired with the primary's
+    /// executable path when available. Fails if the service cannot start, changes or cannot
+    /// be reached.
+    pub(crate) async fn open_detached_with_version(
+        &self,
+        events: Arc<dyn CodexConnectionEvents>,
+    ) -> Result<
+        (
+            CodexAppServerConnection,
+            Option<SpawnedProviderVersionReading>,
+        ),
+        CodexError,
+    > {
         self.ensure_started(self.dependencies.startup_timeout)
             .await?;
         let primary = self.connection()?;
         let (target, disconnected) = primary.additional_dial().ok_or_else(service_disconnected)?;
         let socket = self.physical_socket();
-        let check_primary = || {
-            if primary.is_closed() || !Arc::ptr_eq(&self.connection()?, &primary) {
+        let check_primary = |live: &LiveService| {
+            if primary.is_closed()
+                || live
+                    .connection
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(current, &primary))
+            {
                 return Err(CodexError::Transport {
                     detail: "The Codex service changed during the connection.".to_owned(),
                     cause: None,
@@ -62,7 +84,7 @@ impl CodexService {
                 // The reader can receive a refresh during initialization. Check
                 // the primary after capturing its ticket and before starting it.
                 let handlers = self.detached_connection_handlers(events);
-                check_primary()?;
+                check_primary(&self.lock_live())?;
                 Ok(handlers)
             },
         );
@@ -70,9 +92,13 @@ impl CodexService {
             biased;
             () = disconnected.cancelled() => Err(service_disconnected()),
             result = dial => {
-                let connection = result?;
-                check_primary()?;
-                Ok(connection)
+                let (connection, report) = result?;
+                let live = self.lock_live();
+                check_primary(&live)?;
+                let version = live.version.as_ref().map(|build| {
+                    SpawnedProviderVersionReading::new(&build.resolved_executable_path, report)
+                });
+                Ok((connection, version))
             }
         }
     }
@@ -87,21 +113,23 @@ impl CodexService {
         bound: Duration,
     ) -> Result<CodexAppServerConnection, CodexError> {
         // A kept record may name an older process with a different payer.
-        self.dial_with_handlers(
-            socket,
-            CodexDial::Rejoin(listener),
-            &CancellationToken::new(),
-            bound,
-            || {
-                Ok(CodexConnectionHandlers {
-                    events,
-                    responder: None,
-                    token_refresher: None,
-                    raw_messages: Arc::clone(&self.dependencies.raw_messages),
-                })
-            },
-        )
-        .await
+        let (connection, _) = self
+            .dial_with_handlers(
+                socket,
+                CodexDial::Rejoin(listener),
+                &CancellationToken::new(),
+                bound,
+                || {
+                    Ok(CodexConnectionHandlers {
+                        events,
+                        responder: None,
+                        token_refresher: None,
+                        raw_messages: Arc::clone(&self.dependencies.raw_messages),
+                    })
+                },
+            )
+            .await?;
+        Ok(connection)
     }
 
     async fn dial_with_handlers(
@@ -111,10 +139,10 @@ impl CodexService {
         cancel: &CancellationToken,
         bound: Duration,
         handlers: impl FnOnce() -> Result<CodexConnectionHandlers, CodexError>,
-    ) -> Result<CodexAppServerConnection, CodexError> {
+    ) -> Result<(CodexAppServerConnection, DriverCliVersionReport), CodexError> {
         let deadline = Instant::now() + bound;
         let (sender, receiver) = dial_service(socket, target, &self.dependencies, cancel).await?;
-        let (connection, _reply) = open_codex_connection(
+        let (connection, report) = open_codex_connection(
             sender,
             receiver,
             handlers()?,
@@ -125,7 +153,7 @@ impl CodexService {
         if connection.is_closed() {
             return Err(service_disconnected());
         }
-        Ok(connection)
+        Ok((connection, report))
     }
 
     /// The handlers of a connection on the service that belongs to no session: its notifications

@@ -37,10 +37,10 @@ use crate::spawn::launch::control_only::{
     compose_claude_catalog_arguments, read_claude_context_usage,
 };
 use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
-use crate::spawn::launch::installed_build::read_version_text;
 use crate::spawn::launch::one_turn::answer_short_request;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::turn_evidence::classify_claude_turn_evidence;
+use crate::version::read_reported_version;
 
 // The members of a context-usage reply the window reads name the model by.
 #[derive(Deserialize)]
@@ -103,7 +103,7 @@ async fn read_commands(
     let settings = ClaudeSettingsReply::read(answer.response.as_deref());
     // One at a time, since each command is answered by its own `result`.
     Ok(ClaudeCommandChoicesReading {
-        build_version: read_version_text(&*short.process).await?,
+        build_version: read_reported_version(&*short.process).await?,
         effective_output_style: settings.effective_text("outputStyle").map(str::to_owned),
         effective_advisor_model: settings.effective_text("advisorModel").map(str::to_owned),
         output_style_names,

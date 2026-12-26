@@ -51,10 +51,7 @@ fn reading(cli_version: &str) -> GetCapabilitiesResult {
             idempotency_class: IdempotencyClass::Idempotent,
             description: None,
         }],
-        cli_version: DriverCliVersionReport {
-            raw_version: cli_version.to_owned(),
-            parsed_version: Some(cli_version.to_owned()),
-        },
+        cli_version: DriverCliVersionReport::from_reported_token(Some(cli_version)),
         detection_source: None,
         output_speed_levels: None,
     }

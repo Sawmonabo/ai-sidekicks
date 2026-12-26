@@ -676,7 +676,7 @@ fn log_version(service: &CodexService, version: &SpawnedProviderVersionReading) 
             .provider_account_id()
             .as_ref()
             .map(ProviderAccountId::as_str),
-        version = version.report.raw_version.as_str(),
+        version = version.report.parsed_version.as_deref(),
         executable = %version.resolved_executable_path.display(),
         "the Codex service reported its version"
     );
