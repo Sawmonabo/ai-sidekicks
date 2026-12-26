@@ -24,6 +24,7 @@ use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{BoundedText, is_ecmascript_whitespace};
 use sidekicks_std::text_cut::cut_to_code_points;
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use unicode_normalization::UnicodeNormalization as _;
@@ -148,6 +149,7 @@ impl ArtifactPipeline {
         payload: SpooledPayload,
         mut manifest: PublishedManifest,
         cancel_before_queue: Option<AppendCancellation>,
+        staging: Option<WriteStatement>,
     ) -> Result<ArtifactManifest, ArtifactError> {
         if let Some(picture) = payload.format.and_then(PictureFormat::from_file_format) {
             let path = payload.spool_path.clone();
@@ -155,7 +157,9 @@ impl ArtifactPipeline {
                 tokio::task::spawn_blocking(move || read_picture_size(&path, picture)).await??;
         }
         self.store(Some(payload.spool_path), manifest, |manifest| {
-            published_manifest_write(manifest).append(appender, cancel_before_queue)
+            let mut write = published_manifest_write(manifest);
+            write.statements.extend(staging);
+            write.append(appender, cancel_before_queue)
         })
         .await
     }
@@ -255,7 +259,7 @@ pub(crate) fn attachment_metadata(
 /// A caller's file name as the manifest keeps it: its last path segment that is not blank, without
 /// control or format characters, in Unicode NFC, trimmed and cut to the wire's path bound. A name
 /// with nothing left is kept as `attachment`.
-pub(crate) fn normalize_file_name(file_name: &str) -> BoundedText<1, FILE_PATH_MAX_LEN> {
+pub fn normalize_file_name(file_name: &str) -> BoundedText<1, FILE_PATH_MAX_LEN> {
     let last_segment = file_name
         .split(['/', '\\'])
         .rfind(|segment| !segment.trim_matches(is_ecmascript_whitespace).is_empty())

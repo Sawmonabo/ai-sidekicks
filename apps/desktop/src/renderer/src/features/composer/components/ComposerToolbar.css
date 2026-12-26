@@ -119,3 +119,11 @@
 .meridian-composer-tool-server__failure {
   flex-basis: 100%;
 }
+
+.meridian-composer-tool-server__resources {
+  flex-basis: 100%;
+  padding-inline-start: var(--meridian-space-2);
+  max-block-size: var(--meridian-enumeration-max-height);
+  overflow: auto;
+  overscroll-behavior: contain;
+}

@@ -351,7 +351,7 @@ describe("useSendController — a press takes the draft as it stands", () => {
           return {
             status: "served",
             value:
-              item.path === "bad-file"
+              item.kind === "file" && item.path === "bad-file"
                 ? {
                     sessionId: SESSION_ID,
                     attachments: [notes],
@@ -422,7 +422,7 @@ describe("useSendController — a press takes the draft as it stands", () => {
     expect(wireCalls).toHaveLength(2);
     const failure = SESSION_STORE.sentMessages.snapshot().at(-1);
     expect(failure?.kind === "sent" && failure.failedCopy?.reasons).toStrictEqual([
-      "bad.txt did not copy",
+      "bad.txt was not attached · Read failed",
     ]);
   });
 });

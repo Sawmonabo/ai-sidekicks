@@ -81,17 +81,17 @@ CREATE TABLE session_drafts (
   updated_at  TEXT NOT NULL                     -- RFC 3339 UTC, ms precision
 ) STRICT;
 
--- The files staged for the session's next message, one row per staged artifact in staging order.
--- A retried item finds its rows by its client staging id; a resource whose read answers several
--- contents stages each under the item's one id. The queue item that sends a file deletes its row
--- in the item's own write.
+-- One outcome per file or resource content. Until publication the refusal describes
+-- an interrupted copy. A row with neither artifact nor refusal is a cancellation.
 CREATE TABLE session_staged_attachments (
   session_id         TEXT NOT NULL,
-  artifact_id        TEXT NOT NULL,             -- by value: a higher crate's table
+  artifact_id        TEXT,                      -- by value: a higher crate's table
   client_staging_id  TEXT NOT NULL,
   position           INTEGER NOT NULL,          -- staging order within the session
   staged_at          TEXT NOT NULL,             -- RFC 3339 UTC, ms precision
-  PRIMARY KEY (session_id, artifact_id)
+  refusal            TEXT CHECK (refusal IS NULL OR (artifact_id IS NULL AND json_valid(refusal))),
+  PRIMARY KEY (session_id, position),
+  UNIQUE (session_id, artifact_id)
 ) STRICT, WITHOUT ROWID;
 
 -- A retry finds the item already staged under its client staging id.

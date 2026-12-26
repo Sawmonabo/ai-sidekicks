@@ -20,6 +20,7 @@ use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::mcp::server::McpServerName;
 use crate::method::methods;
+use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::WorkspaceId;
 use crate::run::queue::QueuedSkillPick;
 use crate::session::id::SessionId;
@@ -215,6 +216,14 @@ pub enum SessionAttachmentItem {
         server_name: McpServerName,
         /// The resource's own address on the server.
         uri: NonEmptyText,
+        /// Retry only this previously refused content, under a new staging id.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SessionResourcePart")]
+        part: Option<SessionResourcePart>,
     },
 }
 
@@ -359,6 +368,18 @@ pub enum SessionAttachmentRefusalCause {
     IngestBusy(SessionAttachmentIngestBusy),
 }
 
+/// Identifies one content in a resource without retaining its address or bytes in the draft.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionResourcePart {
+    /// Original zero-based position in the server's answer.
+    pub index: SafeInt<0>,
+    /// Opaque identity of this selection and content.
+    pub digest: Sha256Hex,
+    /// The actual length of this content, independent of the advertised resource size.
+    pub size_bytes: SafeInt<0>,
+}
+
 /// One item the daemon did not stage, by the name the refusal line shows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -367,6 +388,14 @@ pub struct SessionAttachmentRefusal {
     pub client_staging_id: ClientUuid,
     /// The name the refusal line shows.
     pub name: NonEmptyText,
+    /// Present for a single refused content of a successful resource read.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionResourcePart")]
+    pub part: Option<SessionResourcePart>,
     /// Why it was not staged.
     pub cause: SessionAttachmentRefusalCause,
 }
@@ -396,16 +425,30 @@ pub struct SessionAttachmentAddResponse {
     pub refused: Vec<SessionAttachmentRefusal>,
 }
 
-/// Unstages one file. The artifact itself keeps its own life; only its place in the staged set
-/// goes. Removing a file that is no longer staged answers with the set as it is.
+/// Remove one staged artifact or cancel a pending pick with all its contents.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 #[garde(allow_unvalidated)]
-pub struct SessionAttachmentRemoveRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// The staged file's artifact.
-    pub artifact_id: ArtifactId,
+pub enum SessionAttachmentRemoveRequest {
+    /// Unstage one chip without removing the artifact itself.
+    Staged {
+        /// The owning session.
+        session_id: SessionId,
+        /// The artifact to unstage.
+        artifact_id: ArtifactId,
+    },
+    /// Withdraw a pick before the caller knows its artifact ids.
+    Pending {
+        /// The owning session.
+        session_id: SessionId,
+        /// The original add's id for this pick alone.
+        client_staging_id: ClientUuid,
+    },
 }
 
 /// The whole staged set left after the removal.
@@ -587,6 +630,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionDraftSubscribeRequest>(),
         Definition::read::<HeldSessionDraft>(),
         Definition::read::<SessionAttachmentSummary>(),
+        Definition::read::<SessionResourcePart>(),
         Definition::read::<SessionAttachmentItem>(),
         Definition::read::<SessionAttachmentAddRequest>(),
         Definition::read::<SessionAttachmentLimitReason>(),

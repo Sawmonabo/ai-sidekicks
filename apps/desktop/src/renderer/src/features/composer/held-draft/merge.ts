@@ -3,6 +3,7 @@
 // one first. Of what rides with the words, files removed since the last shared draft stay removed, and
 // the held draft's speed and repository stand, this composer's filling in only where it named none.
 
+import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionDraft, SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
@@ -21,6 +22,25 @@ export function mergeDrafts(
     text: mergeTexts(held.text, own.text),
     extras: mergeExtras(held.extras, own.extras, previous?.extras),
   };
+}
+
+/** A retry fills a hole in one server response. Rejoin only siblings still on this line. */
+export function orderedAttachments(
+  ids: readonly ArtifactId[],
+  groups: Iterable<readonly (ArtifactId | undefined)[]>,
+): ArtifactId[] {
+  let ordered = [...new Set(ids)];
+  for (const group of new Set(groups)) {
+    const present = new Set(ordered);
+    const siblings = new Set(
+      group.filter((id): id is ArtifactId => id !== undefined && present.has(id)),
+    );
+    if (siblings.size < 2) continue;
+    const position = ordered.findIndex((id) => siblings.has(id));
+    ordered = ordered.filter((id) => !siblings.has(id));
+    ordered.splice(position, 0, ...siblings);
+  }
+  return ordered;
 }
 
 /** Both texts, each kept once: one that holds the other stands for both. */

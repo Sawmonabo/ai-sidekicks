@@ -1,16 +1,17 @@
 //! A session's staged files for its next message: `session.attachment.add` copies each picked,
 //! dropped or pasted file, or a working tool server's resource, into the artifact store and stages
 //! it beside the session's draft, refusing each item it does not take with its cause; and
-//! `session.attachment.remove` unstages one, leaving its artifact as it is. Both answer the whole
+//! `session.attachment.remove` cancels a pick or unstages one file. Both answer the whole
 //! staged set, so every device draws what the daemon holds.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_approval::service::ApprovalService;
 use sidekicks_artifact::staging::{StagedAttachmentStore, StagingSource};
+use sidekicks_artifact::validation::normalize_file_name;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method::Method as _;
@@ -22,7 +23,7 @@ use sidekicks_contracts::session::draft::{
     SessionAttachmentPreview, SessionAttachmentPreviewRequest, SessionAttachmentRefusal,
     SessionAttachmentRefusalCause, SessionAttachmentRefusedCode, SessionAttachmentRemove,
     SessionAttachmentRemoveRequest, SessionAttachmentRemoveResponse, SessionAttachmentSummary,
-    StagedSessionAttachment,
+    SessionResourcePart, StagedSessionAttachment,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -38,10 +39,12 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_session::questions::service::QuestionsService;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::keyed_lock::handles::KeyHandles;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
+use tokio_util::sync::CancellationToken;
 
 use crate::ipc::handlers::session::attachments::resource::{
-    content_file, read_resource, resource_name,
+    read_resource, resource_files, resource_name,
 };
 use crate::ipc::handlers::session::mcp_servers::McpServerMethods;
 
@@ -91,18 +94,12 @@ struct SessionRules {
     picture_limit: Option<PictureRefusal>,
 }
 
-/// The session's total file count and the outcomes of this request alone.
-struct AddProgress {
-    staged_count: u64,
-    staged: Vec<StagedSessionAttachment>,
-    refused: Vec<SessionAttachmentRefusal>,
-}
+type PendingPicks = KeyHandles<(SessionId, ClientUuid), CancellationToken>;
 
-/// One item, or one content of a resource item, to stage: its client's id and the name its
-/// refusal line shows.
-struct StagedItem {
-    client_staging_id: ClientUuid,
+struct PickContent {
     name: NonEmptyText,
+    part: Option<SessionResourcePart>,
+    source: StagingSource,
 }
 
 /// Registers `session.attachment.add` and `session.attachment.remove` over `methods`, each one call
@@ -113,14 +110,13 @@ pub(crate) fn register_session_attachments(
     methods: Arc<SessionAttachmentMethods>,
 ) -> Result<(), RegistrationError> {
     let adding = Arc::clone(&methods);
+    let pending = Arc::new(PendingPicks::new());
+    let copying = Arc::clone(&pending);
     registry.register::<SessionAttachmentAdd, _>(
         move |request: SessionAttachmentAddRequest, context: HandlerContext| {
             let methods = Arc::clone(&adding);
-            async move {
-                let _turn = methods.turns.acquire(request.session_id).await;
-                add_attachments(&methods, request, &context).await
-            }
-            .boxed()
+            let copying = Arc::clone(&copying);
+            async move { add_attachments(&methods, request, &context, &copying).await }.boxed()
         },
     )?;
     let previewing = Arc::clone(&methods);
@@ -167,14 +163,43 @@ pub(crate) fn register_session_attachments(
     registry.register::<SessionAttachmentRemove, _>(
         move |request: SessionAttachmentRemoveRequest, _context: HandlerContext| {
             let methods = Arc::clone(&methods);
+            let pending = Arc::clone(&pending);
             async move {
-                let SessionAttachmentRemoveRequest {
-                    session_id,
-                    artifact_id,
-                } = request;
-                let _turn = methods.turns.acquire(session_id).await;
-                let attachments = methods.store.unstage(session_id, &artifact_id).await?;
-                methods.signals.unstaged(session_id, artifact_id);
+                let (session_id, attachments) = match request {
+                    SessionAttachmentRemoveRequest::Staged {
+                        session_id,
+                        artifact_id,
+                    } => {
+                        let _turn = methods.turns.acquire(session_id).await;
+                        let attachments = methods.store.unstage(session_id, &artifact_id).await?;
+                        methods.signals.unstaged(session_id, artifact_id);
+                        (session_id, attachments)
+                    }
+                    SessionAttachmentRemoveRequest::Pending {
+                        session_id,
+                        client_staging_id,
+                    } => {
+                        // Signal before taking the turn. A copy already admitted to the writer
+                        // finishes first, then cancellation releases all of this pick's results.
+                        let pick = pending.join((session_id, client_staging_id.clone()));
+                        pick.lock_ref().cancel();
+                        let _turn = methods.turns.acquire(session_id).await;
+                        let earlier = methods
+                            .store
+                            .earlier_answer(session_id, &client_staging_id)
+                            .await?;
+                        let attachments = methods
+                            .store
+                            .cancel_pick(session_id, &client_staging_id)
+                            .await?;
+                        if let Some(earlier) = earlier {
+                            for staged in earlier.staged {
+                                methods.signals.unstaged(session_id, staged.artifact_id);
+                            }
+                        }
+                        (session_id, attachments)
+                    }
+                };
                 Ok(SessionAttachmentRemoveResponse {
                     session_id,
                     attachments,
@@ -220,7 +245,7 @@ impl SessionAttachmentMethods {
         let key = ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is valid");
         let file = self
             .store
-            .stage(session_id, &key, source, rules.picture_limit.as_ref())
+            .stage(session_id, &key, None, source, rules.picture_limit.as_ref())
             .await?
             .map_err(mark_refusal)?;
         self.signals.on_unstage(
@@ -254,130 +279,184 @@ async fn add_attachments(
     methods: &SessionAttachmentMethods,
     request: SessionAttachmentAddRequest,
     context: &HandlerContext,
+    pending: &PendingPicks,
 ) -> Result<SessionAttachmentAddResponse, HandlerError> {
     let SessionAttachmentAddRequest { session_id, items } = request;
-    let (_, driver) = methods.servers.sources.resolve_driver(session_id).await?;
-    let is_this_machine = context.calling_device(SessionAttachmentAdd::DESCRIPTOR.method)?
+    let mut seen = HashSet::new();
+    // Register before waiting on this session's other picks, including later items in a batch.
+    let picks: Vec<_> = items
+        .as_slice()
+        .iter()
+        .filter_map(|item| {
+            let id = match item {
+                SessionAttachmentItem::File {
+                    client_staging_id, ..
+                }
+                | SessionAttachmentItem::McpResource {
+                    client_staging_id, ..
+                } => client_staging_id,
+            };
+            seen.insert(id)
+                .then(|| (id, item, pending.join((session_id, id.clone()))))
+        })
+        .collect();
+    let _turn = methods.turns.acquire(session_id).await;
+    let (provider, driver) = methods.servers.sources.resolve_driver(session_id).await?;
+    let provider_name = methods
+        .servers
+        .sources
+        .providers
+        .descriptor(&provider)?
+        .name;
+    let is_local = context.calling_device(SessionAttachmentAdd::DESCRIPTOR.method)?
         == methods.machine_device_id;
     let rules = read_session_rules(methods, &*driver, session_id).await?;
-    let mut progress = AddProgress {
-        staged_count: count_of(methods.store.staged_set(session_id).await?.len()),
-        staged: Vec::new(),
-        refused: Vec::new(),
-    };
-    let mut seen = HashSet::new();
-    for item in items.as_slice() {
-        let client_staging_id = match item {
-            SessionAttachmentItem::File {
-                client_staging_id, ..
-            }
-            | SessionAttachmentItem::McpResource {
-                client_staging_id, ..
-            } => client_staging_id,
-        };
-        if !seen.insert(client_staging_id) {
+    let mut count = count_of(methods.store.staged_set(session_id).await?.len());
+    let mut staged = Vec::new();
+    let mut refused = Vec::new();
+    for (id, item, hold) in picks {
+        let cancel = hold.lock_ref();
+        if cancel.is_cancelled() {
             continue;
         }
-        if let Some(earlier) = methods
-            .store
-            .earlier_answer(session_id, client_staging_id)
-            .await?
-        {
-            progress.staged.extend(earlier.staged);
-            progress.refused.extend(earlier.refused);
+        if let Some(earlier) = methods.store.earlier_answer(session_id, id).await? {
+            staged.extend(earlier.staged);
+            refused.extend(earlier.refused);
             continue;
         }
-        let client_staging_id = client_staging_id.clone();
-        let name = item_name(item);
-        if let Some(cause) = rule_refusal(&rules, progress.staged_count) {
-            refuse(
-                methods,
-                session_id,
-                &mut progress,
-                client_staging_id,
-                name,
-                cause,
-            );
-            continue;
-        }
-        match item {
-            SessionAttachmentItem::File {
-                path, file_name, ..
-            } if is_this_machine => {
-                let source = StagingSource::File {
-                    path: PathBuf::from(path.as_str()),
-                    file_name: file_name.as_ref().map(|name| name.as_str().to_owned()),
-                };
-                let item = StagedItem {
-                    client_staging_id,
-                    name,
-                };
-                stage(methods, session_id, &rules, &mut progress, item, source).await?;
+        let read = async {
+            if let Some(cause) = rule_refusal(&rules, count) {
+                return Err(cause);
             }
-            SessionAttachmentItem::File { .. } => {
-                let cause = copy_failed(PATH_FROM_ANOTHER_DEVICE);
-                refuse(
-                    methods,
-                    session_id,
-                    &mut progress,
-                    client_staging_id,
-                    name,
-                    cause,
-                );
-            }
-            SessionAttachmentItem::McpResource {
-                server_name, uri, ..
-            } => {
-                let read = read_resource(&methods.servers, &*driver, session_id, server_name, uri);
-                let contents = match read.await {
-                    Ok(contents) => contents,
-                    Err(cause) => {
-                        refuse(
-                            methods,
-                            session_id,
-                            &mut progress,
-                            client_staging_id,
-                            name,
-                            cause,
-                        );
-                        continue;
-                    }
-                };
-                // Each content is its own staged file under the item's one id, in the server's
-                // order; one refused, by the count or its copy, is named by its own name and the
-                // rest are still taken in turn.
-                for content in contents {
-                    let (file_name, bytes) = content_file(content, server_name);
-                    let item = StagedItem {
-                        client_staging_id: client_staging_id.clone(),
-                        name: resource_refusal_name(file_name.clone()),
-                    };
-                    if let Some(cause) = rule_refusal(&rules, progress.staged_count) {
-                        let StagedItem {
-                            client_staging_id,
-                            name,
-                        } = item;
-                        refuse(
-                            methods,
-                            session_id,
-                            &mut progress,
-                            client_staging_id,
-                            name,
-                            cause,
-                        );
-                        continue;
-                    }
-                    let source = StagingSource::Bytes { file_name, bytes };
-                    stage(methods, session_id, &rules, &mut progress, item, source).await?;
+            match item {
+                SessionAttachmentItem::File {
+                    path, file_name, ..
+                } if is_local => Ok(vec![PickContent {
+                    name: item_name(item),
+                    part: None,
+                    source: StagingSource::File {
+                        path: PathBuf::from(path.as_str()),
+                        file_name: file_name.as_ref().map(|name| name.as_str().to_owned()),
+                    },
+                }]),
+                SessionAttachmentItem::File { .. } => Err(copy_failed(PATH_FROM_ANOTHER_DEVICE)),
+                SessionAttachmentItem::McpResource {
+                    server_name,
+                    uri,
+                    part,
+                    ..
+                } => {
+                    let contents = read_resource(
+                        &methods.servers,
+                        &*driver,
+                        provider_name,
+                        session_id,
+                        server_name,
+                        uri,
+                        cancel,
+                    )
+                    .await?;
+                    resource_files(contents, server_name, uri, part.as_ref(), cancel).await
                 }
             }
+        };
+        let result = read.await;
+        if cancel.is_cancelled() {
+            continue;
+        }
+        let contents = match result {
+            Ok(contents) => contents,
+            Err(cause) => {
+                let refusal = SessionAttachmentRefusal {
+                    client_staging_id: id.clone(),
+                    name: item_name(item),
+                    cause,
+                    part: None,
+                };
+                methods
+                    .store
+                    .reserve_pick(session_id, id, std::slice::from_ref(&refusal))
+                    .await?;
+                refused.push(refusal);
+                continue;
+            }
+        };
+        // A crash after publishing some siblings must not turn a partial result into success.
+        let provisional: Vec<_> = contents
+            .iter()
+            .map(|content| SessionAttachmentRefusal {
+                client_staging_id: id.clone(),
+                name: content.name.clone(),
+                part: content.part.clone(),
+                cause: copy_failed("Copy interrupted"),
+            })
+            .collect();
+        let positions = methods
+            .store
+            .reserve_pick(session_id, id, &provisional)
+            .await?;
+        let before = (count, staged.len(), refused.len());
+        for ((content, position), mut refusal) in
+            contents.into_iter().zip(positions).zip(provisional)
+        {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let result = if let Some(cause) = rule_refusal(&rules, count) {
+                Err(cause)
+            } else {
+                match methods
+                    .store
+                    .stage(
+                        session_id,
+                        id,
+                        Some((position, cancel.clone().into())),
+                        content.source,
+                        rules.picture_limit.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) if cancel.is_cancelled() => {
+                        tracing::debug!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "stopped copying an attachment"
+                        );
+                        break;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            match result {
+                Ok(file) => {
+                    count += 1;
+                    staged.push(StagedSessionAttachment {
+                        client_staging_id: id.clone(),
+                        artifact_id: file.artifact_id,
+                    });
+                }
+                Err(cause) => {
+                    refusal.cause = cause;
+                    methods
+                        .store
+                        .refuse_copy(session_id, position, &refusal)
+                        .await?;
+                    refused.push(refusal);
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            // The pending removal owns this pick. Leave its places free for the rest of the batch.
+            count = before.0;
+            staged.truncate(before.1);
+            refused.truncate(before.2);
         }
     }
     Ok(SessionAttachmentAddResponse {
         session_id,
         attachments: methods.store.staged_set(session_id).await?,
-        staged: progress.staged,
-        refused: progress.refused,
+        staged,
+        refused,
     })
 }
 
@@ -456,89 +535,18 @@ fn rule_refusal(rules: &SessionRules, staged_count: u64) -> Option<SessionAttach
     ))
 }
 
-// Copies `source` in and stages it as `item`, counting it, or refuses `item` with the cause the
-// copy answered. Fails as the store faults.
-async fn stage(
-    methods: &SessionAttachmentMethods,
-    session_id: SessionId,
-    rules: &SessionRules,
-    progress: &mut AddProgress,
-    item: StagedItem,
-    source: StagingSource,
-) -> Result<(), HandlerError> {
-    let StagedItem {
-        client_staging_id,
-        name,
-    } = item;
-    let staged = methods
-        .store
-        .stage(
-            session_id,
-            &client_staging_id,
-            source,
-            rules.picture_limit.as_ref(),
-        )
-        .await?;
-    match staged {
-        Ok(summary) => {
-            progress.staged_count += 1;
-            progress.staged.push(StagedSessionAttachment {
-                client_staging_id,
-                artifact_id: summary.artifact_id,
-            });
-        }
-        Err(cause) => refuse(
-            methods,
-            session_id,
-            progress,
-            client_staging_id,
-            name,
-            cause,
-        ),
-    }
-    Ok(())
-}
-
-// Answers `cause` for the item `client_staging_id` named `name`, and keeps it so a retry of the
-// item answers it again.
-fn refuse(
-    methods: &SessionAttachmentMethods,
-    session_id: SessionId,
-    progress: &mut AddProgress,
-    client_staging_id: ClientUuid,
-    name: NonEmptyText,
-    cause: SessionAttachmentRefusalCause,
-) {
-    let refusal = SessionAttachmentRefusal {
-        client_staging_id,
-        name,
-        cause,
-    };
-    methods.store.remember_refusal(session_id, refusal.clone());
-    progress.refused.push(refusal);
-}
-
 // The name an item's refusal line shows before anything is read: a file's own name, or the last
 // segment of a resource's address.
 fn item_name(item: &SessionAttachmentItem) -> NonEmptyText {
     match item {
         SessionAttachmentItem::File {
-            client_staging_id,
-            path,
-            file_name,
+            path, file_name, ..
         } => {
-            if let Some(name) = file_name {
-                return NonEmptyText::new(name.as_str().to_owned()).expect("a name is non-empty");
-            }
-            let name = Path::new(path.as_str()).file_name().map_or_else(
-                || path.as_str().to_owned(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-            // A path may be empty, which names nothing, so its line shows the item's own id.
-            NonEmptyText::new(name).unwrap_or_else(|| {
-                NonEmptyText::new(client_staging_id.as_str().to_owned())
-                    .expect("a client staging id is never empty")
-            })
+            let name = file_name
+                .as_ref()
+                .map_or(path.as_str(), |name| name.as_str());
+            NonEmptyText::new(normalize_file_name(name).as_str().to_owned())
+                .expect("a normalized file name has visible text")
         }
         SessionAttachmentItem::McpResource {
             server_name, uri, ..
@@ -561,11 +569,11 @@ fn limit(reason: SessionAttachmentLimitReason) -> SessionAttachmentRefusalCause 
 
 // A copy that did not complete, with the daemon's own cause, which the refusal line shows after
 // `·`.
-fn copy_failed(detail: &'static str) -> SessionAttachmentRefusalCause {
+fn copy_failed(detail: impl Into<String>) -> SessionAttachmentRefusalCause {
     SessionAttachmentRefusalCause::CopyFailed(SessionAttachmentCopyFailure {
         code: SessionAttachmentRefusedCode::Value,
         reason: CopyFailedReason::Value,
-        detail: NonEmptyText::new(detail.to_owned()).expect("every cause is written out"),
+        detail: NonEmptyText::new(detail.into()).expect("every cause is written out"),
     })
 }
 

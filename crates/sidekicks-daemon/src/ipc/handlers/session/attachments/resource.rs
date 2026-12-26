@@ -3,39 +3,59 @@
 //! own read over the reach where the driver hands one. A resource's address names it on its server
 //! and is never read as a path.
 
+use sha2::{Digest as _, Sha256};
+use sidekicks_artifact::staging::StagingSource;
+use sidekicks_artifact::validation::normalize_file_name;
+use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::McpServerName;
-use sidekicks_contracts::session::draft::SessionAttachmentRefusalCause;
+use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_contracts::session::draft::{SessionAttachmentRefusalCause, SessionResourcePart};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::{ComposedText, NonEmptyText};
 use sidekicks_mcp::client::resources::McpResourceReadError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
     McpResourceContent, McpResourceReadSource,
 };
+use tokio_util::sync::CancellationToken;
 
-use crate::ipc::handlers::session::attachments::copy_failed;
+use super::{PickContent, copy_failed, count_of, resource_refusal_name};
 use crate::ipc::handlers::session::mcp_servers::{McpServerMethods, is_server_working};
 
 // The cause a server the session does not read as working, or its provider does not run, is
 // refused with, nothing asked of it.
-const SERVER_NOT_RUNNING: &str = "Server not running";
-
-// The cause a server whose sign-in the provider holds is refused with; its sign-in is never read.
-const SIGNED_IN_BY_PROVIDER: &str = "Signed in by the provider";
+pub(crate) const SERVER_NOT_CONNECTED: &str = "Server not connected";
 
 // The cause a read that answered no content is refused with, so no item goes unanswered.
 const NO_CONTENT: &str = "No content";
 
-// The causes a failed read is refused with, each naming only the failure's kind; the failure
-// itself goes to the service log, since it can carry the server's address, headers or command.
+// The causes a failed read is refused with, each naming only the failure's kind; a raw error
+// can carry the server's address, headers or command.
 const READ_FAILED: &str = "Read failed";
 const PROVIDER_REFUSED: &str = "Refused by the provider";
 const NO_ANSWER: &str = "No answer";
 const TURN_RUNNING: &str = "Turn running";
 const SERVER_UNREACHABLE: &str = "Server unreachable";
 const UNREADABLE_CONTENT: &str = "Unreadable content";
+
+/// Keep credential ownership visible without exposing a server's configuration.
+pub(crate) fn provider_sign_in(provider: &str) -> String {
+    format!("{provider} holds this server's sign-in")
+}
+
+/// A server can repeat its resource address in the name the picker displays.
+pub(crate) fn listed_name(name: &ComposedText, server: &McpServerName) -> ComposedText {
+    let display =
+        if url::Url::parse(name.as_str()).is_ok() || name.as_str().contains(['?', '#', '@']) {
+            resource_name(name.as_str(), server)
+        } else {
+            normalize_file_name(name.as_str()).as_str().to_owned()
+        };
+    ComposedText::new(display).expect("a normalized file name has visible text")
+}
 
 /// The contents `server_name` answers for `uri` in `session_id`, in the server's order, or the
 /// item's refusal: a server not working, one whose sign-in the provider holds, a read that failed,
@@ -44,26 +64,40 @@ const UNREADABLE_CONTENT: &str = "Unreadable content";
 pub(crate) async fn read_resource(
     servers: &McpServerMethods,
     driver: &dyn ProviderDriver,
+    provider_name: &str,
     session_id: SessionId,
     server_name: &McpServerName,
     uri: &NonEmptyText,
+    cancel: &CancellationToken,
 ) -> Result<Vec<McpResourceContent>, SessionAttachmentRefusalCause> {
     if !is_server_working(&servers.statuses, session_id, server_name) {
-        return Err(copy_failed(SERVER_NOT_RUNNING));
+        return Err(copy_failed(SERVER_NOT_CONNECTED));
     }
-    let source = driver
-        .read_mcp_resource(session_id, server_name.clone(), uri.as_str().to_owned())
+    let source = cancel
+        .run_until_cancelled(driver.read_mcp_resource(
+            session_id,
+            server_name.clone(),
+            uri.as_str().to_owned(),
+        ))
         .await
-        .map_err(|error| read_failed(&error, driver_failure_cause(&error), server_name))?;
+        .ok_or_else(|| copy_failed(READ_FAILED))?
+        .map_err(|error| copy_failed(driver_failure(&error).1))?;
     let contents = match source {
         McpResourceReadSource::Read(contents) => contents,
         McpResourceReadSource::Reach { binding, reach } => servers
             .client
-            .read_server_resource(session_id, &binding, *reach, uri.as_str(), &servers.spawner)
+            .read_server_resource(
+                session_id,
+                &binding,
+                *reach,
+                uri.as_str(),
+                &servers.spawner,
+                cancel,
+            )
             .await
-            .map_err(|error| read_failed(&error, client_failure_cause(&error), server_name))?,
+            .map_err(|error| copy_failed(client_failure_cause(&error)))?,
         McpResourceReadSource::SignedInByProvider => {
-            return Err(copy_failed(SIGNED_IN_BY_PROVIDER));
+            return Err(copy_failed(provider_sign_in(provider_name)));
         }
     };
     if contents.is_empty() {
@@ -75,46 +109,93 @@ pub(crate) async fn read_resource(
 /// The name a resource's content is stored and shown under: the last non-empty segment of its
 /// address, else the server's name.
 pub(super) fn resource_name(uri: &str, server_name: &McpServerName) -> String {
-    uri.rsplit('/')
-        .find(|segment| !segment.is_empty())
-        .unwrap_or_else(|| server_name.as_str())
-        .to_owned()
+    let parsed = url::Url::parse(uri).ok();
+    let segment = parsed
+        .as_ref()
+        .and_then(url::Url::path_segments)
+        .and_then(|mut parts| parts.rfind(|part| !part.is_empty()))
+        .filter(|part| !part.contains('@'))
+        .unwrap_or_else(|| server_name.as_str());
+    normalize_file_name(segment).as_str().to_owned()
 }
 
-/// A content's file name and its bytes: a text's UTF-8 bytes, a blob's decoded ones. The media
-/// type the server declared is left out, since the store reads the type from the bytes.
-pub(super) fn content_file(
-    content: McpResourceContent,
-    server_name: &McpServerName,
-) -> (String, Vec<u8>) {
-    match content {
-        McpResourceContent::Text { uri, text, .. } => {
-            (resource_name(&uri, server_name), text.into_bytes())
+// Bind an explicit retry to exactly the same bytes and server content. A new list selection
+// may take changed bytes, but a retry must never substitute a sibling with the same name.
+pub(super) async fn resource_files(
+    contents: Vec<McpResourceContent>,
+    server: &McpServerName,
+    selected: &NonEmptyText,
+    retry: Option<&SessionResourcePart>,
+    cancel: &CancellationToken,
+) -> Result<Vec<PickContent>, SessionAttachmentRefusalCause> {
+    let server = server.clone();
+    let selected = selected.clone();
+    let retry = retry.cloned();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        let mut selection = Sha256::new();
+        for value in [server.as_str(), selected.as_str()] {
+            selection.update(count_of(value.len()).to_be_bytes());
+            selection.update(value.as_bytes());
         }
-        McpResourceContent::Blob { uri, bytes, .. } => (resource_name(&uri, server_name), bytes),
-    }
-}
-
-// A read that failed, logged whole and refused with `cause`, its kind in plain words.
-fn read_failed(
-    error: &(dyn std::error::Error + 'static),
-    cause: &'static str,
-    server_name: &McpServerName,
-) -> SessionAttachmentRefusalCause {
-    tracing::warn!(
-        error = error,
-        server_name = server_name.as_str(),
-        "a session's tool server's resource could not be read for staging"
-    );
-    copy_failed(cause)
+        for (offset, content) in contents.into_iter().enumerate() {
+            let index = SafeInt::new(count_of(offset)).expect("a resource index fits on the wire");
+            if retry.as_ref().is_some_and(|part| part.index != index) {
+                continue;
+            }
+            let (uri, bytes) = match content {
+                McpResourceContent::Text { uri, text, .. } => (uri, text.into_bytes()),
+                McpResourceContent::Blob { uri, bytes, .. } => (uri, bytes),
+            };
+            let mut hash = selection.clone();
+            hash.update(count_of(uri.len()).to_be_bytes());
+            hash.update(uri.as_bytes());
+            for chunk in bytes.chunks(ARTIFACT_CHUNK_MAX_BYTES) {
+                if cancel.is_cancelled() {
+                    return Err(copy_failed("Copy interrupted"));
+                }
+                hash.update(chunk);
+            }
+            let part = SessionResourcePart {
+                index,
+                digest: Sha256Hex::new(base16ct::lower::encode_string(&hash.finalize()))
+                    .expect("SHA-256 has 64 hex digits"),
+                size_bytes: SafeInt::new(count_of(bytes.len()))
+                    .expect("a resource reply fits on the wire"),
+            };
+            if retry.as_ref().is_some_and(|expected| *expected != part) {
+                continue;
+            }
+            let file_name = resource_name(&uri, &server);
+            files.push(PickContent {
+                name: resource_refusal_name(file_name.clone()),
+                part: Some(part),
+                source: StagingSource::Bytes { file_name, bytes },
+            });
+        }
+        if files.is_empty() {
+            Err(copy_failed("Resource changed"))
+        } else {
+            Ok(files)
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "could not prepare resource contents"
+        );
+        Err(copy_failed(READ_FAILED))
+    })
 }
 
 // The cause of the driver's failed read: a server its provider does not run reads as the working
 // check's, and every other failure by its kind alone.
-fn driver_failure_cause(error: &DriverError) -> &'static str {
-    match error {
+pub(crate) fn driver_failure(error: &DriverError) -> (RefusalCode, &'static str) {
+    let cause = match error {
         DriverError::Refused(refusal) if refusal.code == RefusalCode::McpServerNotRunning => {
-            SERVER_NOT_RUNNING
+            return (RefusalCode::McpServerNotRunning, SERVER_NOT_CONNECTED);
         }
         DriverError::Refused(_) => PROVIDER_REFUSED,
         DriverError::Unanswered(_) => NO_ANSWER,
@@ -130,7 +211,8 @@ fn driver_failure_cause(error: &DriverError) -> &'static str {
         | DriverError::NoPersonServerEntry(_)
         | DriverError::SignInFailed(_)
         | DriverError::Internal(_) => READ_FAILED,
-    }
+    };
+    (RefusalCode::ProviderUnavailable, cause)
 }
 
 // The cause of the daemon's own failed read, by its kind.

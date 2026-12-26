@@ -24,7 +24,13 @@ import {
 } from "#renderer/store/session/sent-messages.js";
 import { selectTranscript } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import type { ComposerStaging, PendingCopy } from "../../attachments/staging.js";
+import {
+  stagingRefusalWords,
+  type ComposerStaging,
+  type PendingCopy,
+  type CopyResult,
+} from "../../attachments/staging.js";
+import { orderedAttachments } from "../../held-draft/merge.js";
 import type { CommandOutcome } from "../../types.js";
 import type { ComposerSendRouter } from "./router.js";
 import { DAEMON_REFUSAL_ORIGIN, sendFailedLabel } from "./refusals.js";
@@ -64,6 +70,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
   const { sentMessages, composerRequests } = sessionStore;
   let content = request.content;
   const order = sessionStore.heldValues.valueOf(SEND_ORDER, () => new SendOrder());
+  const groups = message.copies.flatMap((pick) => (pick.siblings ? [pick.siblings] : []));
   const send = async (
     files: readonly (SessionAttachmentSummary | PendingCopy)[],
     firstCommand?: () => Promise<CommandOutcome>,
@@ -104,31 +111,34 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         }
         const copying = staging?.copy(pending) ?? [];
         let next = 0;
-        const settled = await Promise.all(
-          files.map(async (file) => {
-            if ("artifactId" in file) {
-              return { status: "staged", file } as const;
-            }
-            const copy = copying[next++]?.copy;
-            if (copy === undefined) {
-              throw new Error("The session could not copy the file");
-            }
-            return await copy;
-          }),
-        );
+        const settled = (
+          await Promise.all(
+            files.map(async (file): Promise<readonly CopyResult[]> => {
+              if ("artifactId" in file) {
+                return [{ status: "staged", file }];
+              }
+              const copy = copying[next++]?.copy;
+              if (copy === undefined) {
+                throw new Error("The session could not copy the file");
+              }
+              return await copy;
+            }),
+          )
+        ).flat();
         const staged = settled.flatMap((part) => (part.status === "staged" ? [part.file] : []));
         const failures = settled.flatMap((part) => (part.status === "failed" ? [part] : []));
         if (staged.length > 0) {
+          const attachments = orderedAttachments(
+            [...(taken.extras.attachments ?? []), ...staged.map((file) => file.artifactId)],
+            groups,
+          );
+          const summaries = new Map(
+            [...taken.files, ...staged].map((file) => [file.artifactId, file]),
+          );
           restored = {
             ...taken,
-            extras: {
-              ...taken.extras,
-              attachments: [
-                ...(taken.extras.attachments ?? []),
-                ...staged.map((file) => file.artifactId),
-              ],
-            },
-            files: [...taken.files, ...staged],
+            extras: { ...taken.extras, attachments },
+            files: attachments.flatMap((id) => summaries.get(id) ?? []),
           };
         }
         if (failures.length > 0) {
@@ -149,7 +159,10 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
                   entry.key === key && entry.kind === "sent" && entry.failedCopy === failure,
               );
           const failure: FailedCopy = {
-            reasons: failures.map(({ line }) => `${line.name} did not copy`),
+            reasons: failures.map(
+              ({ line }) =>
+                `${line.name} was not attached · ${stagingRefusalWords(line.cause, undefined)}`,
+            ),
             retry: () => {
               if (isCurrent()) {
                 sentMessages.showFiles(key, chips(true));
@@ -176,10 +189,10 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
           sentMessages.showFiles(key, chips(false), failure);
           return undefined;
         }
-        const attachments = [
-          ...(request.attachments ?? []),
-          ...staged.map((file) => file.artifactId),
-        ];
+        const attachments = orderedAttachments(
+          [...(request.attachments ?? []), ...staged.map((file) => file.artifactId)],
+          groups,
+        );
         if (staged.length > 0) {
           sentMessages.showFiles(key, sentFiles(restored.files, []));
         }

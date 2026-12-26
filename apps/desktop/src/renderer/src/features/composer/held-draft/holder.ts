@@ -33,7 +33,7 @@ import {
 } from "#renderer/store/session/composer-requests.js";
 import { COMPOSER_DRAFT_SAVE_PAUSE_MILLISECONDS } from "../bounds.js";
 import { wordsAheadOf } from "../draft-line/returned-words.js";
-import { mergeDrafts, skillPickKey } from "./merge.js";
+import { mergeDrafts, orderedAttachments, skillPickKey } from "./merge.js";
 
 /** What the composer draws beside the words: the draft's extras, its files, a refused save. */
 export interface HeldDraftReading {
@@ -288,20 +288,26 @@ export class ComposerHeldDraft {
   }
 
   /** Add only the copies this line still owns. */
-  public addFiles(added: readonly MessageAttachmentSummary[], prepend = false): void {
+  public addFiles(
+    added: readonly MessageAttachmentSummary[],
+    prepend = false,
+    groups: Parameters<typeof orderedAttachments>[1] = [],
+  ): void {
     if (added.length === 0) {
       return;
     }
     const { files, extras } = this.#reading;
     const ids = added.map((file) => file.artifactId);
     const previous = extras.attachments ?? [];
+    const attachments = orderedAttachments(
+      prepend ? [...ids, ...previous] : [...previous, ...ids],
+      groups,
+    );
+    const summaries = new Map([...files, ...added].map((file) => [file.artifactId, file]));
     this.#publish({
       ...this.#reading,
-      extras: {
-        ...extras,
-        attachments: prepend ? [...ids, ...previous] : [...previous, ...ids],
-      },
-      files: prepend ? [...added, ...files] : [...files, ...added],
+      extras: { ...extras, attachments },
+      files: attachments.flatMap((id) => summaries.get(id) ?? []),
     });
     this.#armPause();
   }

@@ -37,6 +37,7 @@ async fn three_files_stage_in_the_order_they_were_staged() {
             .stage(
                 store.session_id,
                 &client_id(),
+                None,
                 file(&folder, name, contents),
                 None,
             )
@@ -66,6 +67,7 @@ async fn a_retried_item_finds_its_first_answer() {
             .stage(
                 store.session_id,
                 &staged_id,
+                None,
                 StagingSource::Bytes {
                     file_name: name.to_owned(),
                     bytes: name.as_bytes().to_vec(),
@@ -85,6 +87,7 @@ async fn a_retried_item_finds_its_first_answer() {
         .stage(
             store.session_id,
             &refused_id,
+            None,
             folder_source(folder.path()),
             None,
         )
@@ -93,19 +96,29 @@ async fn a_retried_item_finds_its_first_answer() {
         .expect_err("a folder is refused");
     let refusal = SessionAttachmentRefusal {
         client_staging_id: refused_id.clone(),
+        part: None,
         name: NonEmptyText::new("folder".to_owned()).expect("a name has words"),
         cause,
     };
-    staging.remember_refusal(store.session_id, refusal.clone());
+    staging
+        .reserve_pick(
+            store.session_id,
+            &refused_id,
+            std::slice::from_ref(&refusal),
+        )
+        .await
+        .expect("the refusal is kept");
 
     let refused_contents = ["third.txt", "fourth.txt"].map(|name| SessionAttachmentRefusal {
         client_staging_id: staged_id.clone(),
+        part: None,
         name: NonEmptyText::new(name.to_owned()).expect("a file name is nonempty"),
         cause: copy_failed("Read failed"),
     });
-    for content in &refused_contents {
-        staging.remember_refusal(store.session_id, content.clone());
-    }
+    staging
+        .reserve_pick(store.session_id, &staged_id, &refused_contents)
+        .await
+        .expect("both refused contents are kept");
     let retried = staging
         .earlier_answer(store.session_id, &staged_id)
         .await
@@ -220,6 +233,7 @@ async fn a_file_past_the_providers_limit_is_refused_in_its_words_and_one_at_it_s
         .stage(
             store.session_id,
             &client_id(),
+            None,
             file(&folder, "past.txt", "123456789"),
             Some(&limit),
         )
@@ -241,6 +255,7 @@ async fn a_file_past_the_providers_limit_is_refused_in_its_words_and_one_at_it_s
         .stage(
             store.session_id,
             &client_id(),
+            None,
             file(&folder, "at.txt", "12345678"),
             Some(&limit),
         )
@@ -262,6 +277,7 @@ async fn unstaging_answers_the_set_left_and_keeps_the_artifact() {
                 .stage(
                     store.session_id,
                     &client_id(),
+                    None,
                     file(&folder, name, name),
                     None,
                 )
@@ -322,7 +338,7 @@ async fn refused_cause(
     source: StagingSource,
 ) -> SessionAttachmentRefusalCause {
     staging
-        .stage(store.session_id, &client_id(), source, None)
+        .stage(store.session_id, &client_id(), None, source, None)
         .await
         .expect("the stage is no fault")
         .expect_err("the item is refused")

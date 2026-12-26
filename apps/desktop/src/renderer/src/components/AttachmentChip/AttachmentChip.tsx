@@ -26,15 +26,15 @@ export function AttachmentChip(props: {
         name={props.review ? "diff" : props.markCount !== undefined ? "comment" : "artifact"}
       />
       {props.review ? props.name : <WireFigure value={props.name} truncate />}
-      {size === undefined ? null : props.copying === undefined ? (
+      {props.copying !== undefined ? (
+        <LoadingNotice title="Copying…" placement="inline" clock={props.copying} />
+      ) : size === undefined ? null : (
         <HoverLabel
           text={size.exactText === size.text ? undefined : size.exactText}
           textRole="description"
         >
           <span className="meridian-attachment-chip__size">{size.text}</span>
         </HoverLabel>
-      ) : (
-        <LoadingNotice title="Copying…" placement="inline" clock={props.copying} />
       )}
     </>
   );

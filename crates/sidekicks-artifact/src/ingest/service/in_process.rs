@@ -13,6 +13,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_std::utf8_stream::Utf8Check;
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::SessionEventAppendError;
@@ -56,8 +57,8 @@ pub(crate) enum InProcessIngest<Refusal> {
     Stored(IngestedCopy),
     /// The source failed to read, with its own failure; nothing was stored.
     SourceFailed(io::Error),
-    /// The source held more bytes than it had when the ingest began; nothing was stored.
-    SourceGrew,
+    /// The length changed while the file was copied; nothing was stored.
+    SourceChanged,
     /// The caller's check refused what the pipeline read of the bytes; nothing was kept.
     Refused(Refusal),
 }
@@ -86,8 +87,8 @@ pub(crate) enum Spooled {
     },
     /// The source failed to read.
     SourceFailed(io::Error),
-    /// The source held more than `size_bytes`.
-    SourceGrew,
+    /// The source length changed during the copy.
+    SourceChanged,
 }
 
 impl ArtifactIngestService {
@@ -103,6 +104,7 @@ impl ArtifactIngestService {
         opened: OpenedSource,
         marks: Option<serde_json::Value>,
         cancel_before_queue: Option<AppendCancellation>,
+        stage: impl FnOnce(ArtifactId) -> Option<WriteStatement> + Send,
         refuse: impl FnOnce(&str, u64) -> Option<Refusal> + Send,
     ) -> Result<InProcessIngest<Refusal>, ArtifactError>
     where
@@ -142,7 +144,7 @@ impl ArtifactIngestService {
                     EventAppendError::Canceled,
                 )));
             }
-            spool_source(source, &copied_path, size_bytes).map_err(ArtifactError::from)
+            spool_source(source, &copied_path, size_bytes, before_copy.as_ref())
         })
         .await;
         let (content_hash, leading_bytes, is_utf8, copied_bytes) = match spooled {
@@ -155,8 +157,8 @@ impl ArtifactIngestService {
             Ok(Ok(Spooled::SourceFailed(failure))) => {
                 return discard_spool(spool_path, InProcessIngest::SourceFailed(failure)).await;
             }
-            Ok(Ok(Spooled::SourceGrew)) => {
-                return discard_spool(spool_path, InProcessIngest::SourceGrew).await;
+            Ok(Ok(Spooled::SourceChanged)) => {
+                return discard_spool(spool_path, InProcessIngest::SourceChanged).await;
             }
             Ok(Err(failure)) => {
                 return Err(fail_with_spool_discarded(spool_path, failure).await);
@@ -197,7 +199,13 @@ impl ArtifactIngestService {
         };
         if let Err(failure) = self
             .pipeline
-            .validate_and_store(&self.appender, payload, manifest, cancel_before_queue)
+            .validate_and_store(
+                &self.appender,
+                payload,
+                manifest,
+                cancel_before_queue,
+                stage(artifact_id),
+            )
             .await
         {
             return Err(fail_with_spool_discarded(spool_path, failure).await);
@@ -217,9 +225,10 @@ fn spool_source(
     source: Box<dyn Read + Send>,
     spool_path: &Path,
     size_bytes: u64,
-) -> io::Result<Spooled> {
+    cancellation: Option<&AppendCancellation>,
+) -> Result<Spooled, ArtifactError> {
     let mut spool = sidekicks_platforms::create_new_file(spool_path, SPOOL_FILE_MODE)?;
-    copy_source(source, &mut spool, size_bytes)
+    copy_source(source, &mut spool, size_bytes, cancellation)
 }
 
 /// Copy, type and hash a local pick into an already opened private spool.
@@ -227,13 +236,19 @@ pub(crate) fn copy_source(
     mut source: Box<dyn Read + Send>,
     spool: &mut std::fs::File,
     size_bytes: u64,
-) -> io::Result<Spooled> {
+    cancellation: Option<&AppendCancellation>,
+) -> Result<Spooled, ArtifactError> {
     let mut content_hash = Sha256::new();
     let mut utf8 = Utf8Check::default();
     let mut leading_bytes = Vec::new();
     let mut copied_bytes = 0_u64;
     let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
     loop {
+        if cancellation.is_some_and(AppendCancellation::is_canceled) {
+            return Err(ArtifactError::Append(SessionEventAppendError::Append(
+                EventAppendError::Canceled,
+            )));
+        }
         let read = match source.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
@@ -242,13 +257,16 @@ pub(crate) fn copy_source(
         };
         copied_bytes += u64::try_from(read).expect("a read's length fits in u64");
         if copied_bytes > size_bytes {
-            return Ok(Spooled::SourceGrew);
+            return Ok(Spooled::SourceChanged);
         }
         let chunk = &buffer[..read];
         spool.write_all(chunk)?;
         content_hash.update(chunk);
         utf8.feed(chunk);
         keep_leading_bytes(&mut leading_bytes, chunk);
+    }
+    if copied_bytes != size_bytes {
+        return Ok(Spooled::SourceChanged);
     }
     Ok(Spooled::Whole {
         content_hash: ContentHash::of_sha256(&content_hash.finalize()),

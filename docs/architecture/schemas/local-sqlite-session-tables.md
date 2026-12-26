@@ -223,16 +223,17 @@ CREATE TABLE session_drafts (
   updated_at  TEXT NOT NULL                     -- RFC 3339 UTC, ms precision
 ) STRICT;
 
--- One row per staged artifact, in staging order. Staging copies the file into the artifact store
--- first, so a row names an artifact that exists; the artifact keeps its own life when its row goes.
+-- One outcome per file or resource content. Until publication the refusal describes
+-- an interrupted copy. A row with neither artifact nor refusal is a cancellation.
 CREATE TABLE session_staged_attachments (
   session_id         TEXT NOT NULL,
-  artifact_id        TEXT NOT NULL,             -- kept by value: the artifact tables sit higher
-  client_staging_id  TEXT NOT NULL,             -- the client's id for the item; a retry with it
-                                                -- answers the item already staged
+  artifact_id        TEXT,                      -- by value: a higher crate's table
+  client_staging_id  TEXT NOT NULL,
   position           INTEGER NOT NULL,          -- staging order within the session
   staged_at          TEXT NOT NULL,             -- RFC 3339 UTC, ms precision
-  PRIMARY KEY (session_id, artifact_id)
+  refusal            TEXT CHECK (refusal IS NULL OR (artifact_id IS NULL AND json_valid(refusal))),
+  PRIMARY KEY (session_id, position),
+  UNIQUE (session_id, artifact_id)
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX idx_session_staged_attachments_staging_id
@@ -255,7 +256,7 @@ CREATE TABLE session_console_state (
 ) STRICT;
 ```
 
-A staged file's row is written once its copy lands in the artifact store, and every device reads the same set through `session.read`. `session.attachment.remove` deletes the row and leaves the artifact. Send takes the set: the queue item that carries a message's `attachments` deletes, in its own write, the rows of the artifacts it carries, so no device sees a sent file still staged, while a file staged after the press stays. A refused item has no row: the daemon keeps the last 256 refusals in memory, so a retry of a refused item answers the same cause until the daemon restarts. The session's purge deletes its staged rows in the same write as its other rows.
+One pick reserves its contents in server order. The artifact publication replaces each interrupted-copy refusal in the same transaction. An answered refusal retains its own cause, safe name and optional content identity, with no resource address or bytes. An unanswered add can recover all results by staging id across a restart. A cancellation stops the copy and replaces the pick with a cancellation record. Replay keeps the latest 256 inactive picks per session and every pick that still holds a staged file. Only rows with artifacts appear on `session.read`. Removing an individual chip or sending it releases its staged reference, leaving the artifact intact. Send takes only the files it carries in the same write as the queued message. Purging the session removes all its outcomes.
 
 The number is carried onto a spawn through `runtime_bindings.spawn_config` and counted by the daemon per turn on every provider, a Claude Code process also started with the number plus one as `--max-turns`, a backstop the daemon's interrupt comes before; a change reaches the session's next turn and never the turn in flight. The mode is read when a restart resumes the session, so a session left in Plan comes back in Plan. The advisor rides the same path: every Claude Code process started for the session (after a restart, a resume or a provider switch, and a helper the bridge starts) reads `advisor_model` at launch. So does the `Auto memory` switch once it is set: every process the daemon starts for the session carries it.
 

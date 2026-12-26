@@ -137,7 +137,7 @@ async fn a_resource_of_a_server_signed_in_by_its_provider_is_refused_without_a_c
 
     let detail = resource_refusal_detail(&fixture).await;
 
-    assert_eq!(detail, "Signed in by the provider");
+    assert_eq!(detail, "Stand-in A holds this server's sign-in");
 }
 
 // A resource of a server the session's leg reads as failed is refused before the driver is asked.
@@ -151,7 +151,7 @@ async fn a_resource_of_a_server_the_session_does_not_read_as_working_is_refused_
 
     let detail = resource_refusal_detail(&fixture).await;
 
-    assert_eq!(detail, "Server not running");
+    assert_eq!(detail, "Server not connected");
 }
 
 // With a feed open, switching `tracker` off calls the driver once with the whole set, `tracker`
@@ -412,7 +412,7 @@ fn refusal_of(answer: Result<impl std::fmt::Debug, HandlerError>) -> (RefusalCod
 // The cause the staging read of a resource of `fixture`'s server answers, which must be a failed
 // copy.
 async fn resource_refusal_detail(fixture: &Fixture) -> String {
-    let (_, driver) = fixture
+    let (provider, driver) = fixture
         .methods
         .sources
         .resolve_driver(fixture.session_id)
@@ -422,9 +422,17 @@ async fn resource_refusal_detail(fixture: &Fixture) -> String {
     let answer = read_resource(
         &fixture.methods,
         &*driver,
+        fixture
+            .methods
+            .sources
+            .providers
+            .descriptor(&provider)
+            .expect("the driver is registered")
+            .name,
         fixture.session_id,
         &fixture.server_name,
         &uri,
+        &tokio_util::sync::CancellationToken::new(),
     )
     .await;
     let Err(SessionAttachmentRefusalCause::CopyFailed(failure)) = answer else {

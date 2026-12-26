@@ -375,6 +375,7 @@ function ComposerBody({
                     <>
                       {chips}
                       <ToolServersChip
+                        staging={staging.staging}
                         bridge={props.bridge}
                         sessionId={wireSessionId}
                         frameStore={props.frameStore}

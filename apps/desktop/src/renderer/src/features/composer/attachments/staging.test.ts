@@ -80,7 +80,13 @@ describe("the composer's file staging", () => {
     staging.stage([{ ref: "token-notes" as FilePathRef, name: "notes.md", sizeBytes: 2048 }]);
     await settle();
     expect(sent).toStrictEqual([
-      [{ clientStagingId: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e81", path: "token-notes" }],
+      [
+        {
+          kind: "file",
+          clientStagingId: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e81",
+          path: "token-notes",
+        },
+      ],
     ]);
     expect(staging.snapshot().pending.map((each) => each.name)).toStrictEqual(["notes.md"]);
 
@@ -159,7 +165,7 @@ describe("the composer's file staging", () => {
     staging.retry("0b1c2d3e-4f50-4617-8829-3a4b5c6d7e81");
     await settle();
     expect(sent[1]).toStrictEqual([
-      { clientStagingId: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e83", path: "token-shot" },
+      { kind: "file", clientStagingId: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e83", path: "token-shot" },
     ]);
   });
 });

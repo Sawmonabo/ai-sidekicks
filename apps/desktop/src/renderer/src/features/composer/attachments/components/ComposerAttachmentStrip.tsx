@@ -147,14 +147,10 @@ export function ComposerAttachmentStrip(
               }
               sizeBytes={pending.sizeBytes}
               copying={pending.copy === undefined ? undefined : clock}
-              remove={
-                pending.copy === undefined
-                  ? () => {
-                      if (picked?.file === pending) close();
-                      staging.discard(pending.clientStagingId);
-                    }
-                  : undefined
-              }
+              remove={() => {
+                if (picked?.file === pending) close();
+                staging.discard(pending.clientStagingId);
+              }}
             />
           </li>
         ))}
@@ -219,7 +215,10 @@ function RefusalLine(props: {
   readonly providerName?: string | undefined;
 }): React.JSX.Element {
   const { refusal, staging, providerName } = props;
-  const line = `${refusal.name} was not attached · ${stagingRefusalWords(refusal.cause, providerName)}`;
+  const cause = stagingRefusalWords(refusal.cause, providerName);
+  const line = refusal.removing
+    ? `Couldn't remove ${refusal.name} · ${cause}`
+    : `${refusal.name} was not attached · ${cause}`;
   return (
     <AnnouncedLine
       element="p"
@@ -228,7 +227,7 @@ function RefusalLine(props: {
       politeness="assertive"
     >
       {line}
-      {refusal.retry === undefined ? null : (
+      {refusal.retry === undefined && refusal.retryRemoval === undefined ? null : (
         <>
           {" "}
           <TryAgainButton

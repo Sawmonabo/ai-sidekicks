@@ -349,15 +349,18 @@ async fn list_resources(
         session_id,
         server_name,
     } = request;
-    let (_, driver) = methods.sources.resolve_driver(session_id).await?;
+    let (provider, driver) = methods.sources.resolve_driver(session_id).await?;
     require_working_server(&methods.statuses, session_id, &server_name)?;
     let McpServerResources {
-        resources,
+        mut resources,
         complete,
     } = match driver
         .list_mcp_resources(session_id, server_name.clone())
-        .await?
-    {
+        .await
+        .map_err(|error| {
+            let (code, cause) = super::attachments::resource::driver_failure(&error);
+            DomainError::new(cause, code)
+        })? {
         McpResourceSource::Listed {
             resources,
             complete,
@@ -370,27 +373,29 @@ async fn list_resources(
             .list_server_resources(session_id, &binding, *reach, &methods.spawner)
             .await
             .map_err(|error| {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    server_name = server_name.as_str(),
-                    "a session's tool server's resources could not be read"
-                );
-                DomainError::new(
-                    format!("{}'s resources could not be read", server_name.as_str()),
-                    RefusalCode::ProviderUnavailable,
-                )
+                // Provider transport errors can contain credential-bearing addresses.
+                let message = match error {
+                    sidekicks_mcp::client::resources::McpResourceListError::Reach(_) => {
+                        "Server unreachable"
+                    }
+                    sidekicks_mcp::client::resources::McpResourceListError::List(_) => {
+                        "Read failed"
+                    }
+                };
+                DomainError::new(message, RefusalCode::ProviderUnavailable)
             })?,
         McpResourceSource::SignedInByProvider => {
+            let name = methods.sources.providers.descriptor(&provider)?.name;
             return Err(DomainError::new(
-                format!(
-                    "{} is signed in through the provider, which keeps its sign-in to itself",
-                    server_name.as_str()
-                ),
+                super::attachments::resource::provider_sign_in(name),
                 RefusalCode::McpServerNotRunning,
             )
             .into());
         }
     };
+    for resource in &mut resources {
+        resource.name = super::attachments::resource::listed_name(&resource.name, &server_name);
+    }
     Ok(McpResourceListResponse {
         session_id,
         server_name,
@@ -406,7 +411,7 @@ fn require_working_server(
 ) -> Result<(), HandlerError> {
     if !is_server_working(statuses, session_id, server_name) {
         return Err(DomainError::new(
-            format!("{} is not working in this session", server_name.as_str()),
+            super::attachments::resource::SERVER_NOT_CONNECTED,
             RefusalCode::McpServerNotRunning,
         )
         .into());

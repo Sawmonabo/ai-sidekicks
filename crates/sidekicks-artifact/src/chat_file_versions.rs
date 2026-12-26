@@ -557,7 +557,7 @@ impl ChatFileVersions {
         };
         let stored = self
             .pipeline
-            .validate_and_store(&self.appender, spooled.payload, manifest, None)
+            .validate_and_store(&self.appender, spooled.payload, manifest, None, None)
             .await;
         match stored {
             Ok(_admitted) => {

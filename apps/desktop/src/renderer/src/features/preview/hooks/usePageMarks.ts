@@ -147,6 +147,7 @@ export function usePageMarks(
         if (!first) {
           if (!artifactId) return undefined;
           const removed = await callDaemon(bridge, "session.attachment.remove", {
+            kind: "staged",
             sessionId,
             artifactId,
           });

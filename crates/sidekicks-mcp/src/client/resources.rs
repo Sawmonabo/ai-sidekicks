@@ -14,6 +14,7 @@ use sidekicks_provider::driver::mcp_server::resources::{
     McpResourceContent, McpServerReach, read_listed_mcp_resource, read_mcp_resource_content,
 };
 use sidekicks_std::keyed_lock::KeyHold;
+use tokio_util::sync::CancellationToken;
 
 use crate::binding::store::McpBindingKey;
 use crate::client::McpClient;
@@ -105,16 +106,27 @@ impl McpClient {
         reach: McpServerReach,
         uri: &str,
         spawner: &Spawner,
+        cancel: &CancellationToken,
     ) -> Result<Vec<McpResourceContent>, McpResourceReadError> {
-        let opened = self
-            .open_resource_connection(session_id, binding, reach, spawner)
+        let interrupted = || {
+            McpResourceReadError::Reach(Box::new(std::io::Error::from(
+                std::io::ErrorKind::Interrupted,
+            )))
+        };
+        let opened = cancel
+            .run_until_cancelled(self.open_resource_connection(session_id, binding, reach, spawner))
             .await
+            .ok_or_else(interrupted)?
             .map_err(McpResourceReadError::Reach)?;
-        let read = opened.connection.requests.read_resource(uri).await;
+        // Cancel just the read so a private program still closes under its binding's hold.
+        let read = cancel
+            .run_until_cancelled(opened.connection.requests.read_resource(uri))
+            .await;
         if !opened.shared {
             opened.connection.close().await;
         }
-        read.map_err(McpResourceReadError::Read)?
+        read.ok_or_else(interrupted)?
+            .map_err(McpResourceReadError::Read)?
             .into_iter()
             .map(|content| {
                 read_mcp_resource_content(

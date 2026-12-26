@@ -63,7 +63,7 @@ impl StagedAttachmentStore {
         let (spool, file) = open_spool(pipeline.admission.spool_folder()).await?;
         let mut file = file.into_std().await;
         let (mut spool, copy) = tokio::task::spawn_blocking(move || {
-            let copy = copy_source(source.reader, &mut file, source.size_bytes);
+            let copy = copy_source(source.reader, &mut file, source.size_bytes, None);
             (spool, copy)
         })
         .await?;
@@ -75,7 +75,7 @@ impl StagedAttachmentStore {
                 size_bytes,
             } => (content_hash, leading_bytes, is_utf8, size_bytes),
             Spooled::SourceFailed(error) => return Err(refused().with_source(error).into()),
-            Spooled::SourceGrew => return Err(refused().into()),
+            Spooled::SourceChanged => return Err(refused().into()),
         };
         upload.set_remaining_bytes(0);
         let format = detect_media_type(&leading_bytes);

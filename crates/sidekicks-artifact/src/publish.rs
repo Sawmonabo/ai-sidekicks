@@ -197,7 +197,7 @@ impl ArtifactPublishService {
         };
         match self
             .pipeline
-            .validate_and_store(&self.appender, spooled, manifest, None)
+            .validate_and_store(&self.appender, spooled, manifest, None, None)
             .await
         {
             Ok(manifest) => Ok(ArtifactPublishResponse { manifest }),

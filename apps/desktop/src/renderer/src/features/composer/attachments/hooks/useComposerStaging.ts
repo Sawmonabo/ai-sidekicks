@@ -83,15 +83,9 @@ export function useComposerStaging(
 export function stagingCallsOver(bridge: PlatformBridge, sessionId: SessionId): StagingCalls {
   return {
     add: async ([first, ...rest]) =>
-      await callDaemon(bridge, "session.attachment.add", {
-        sessionId,
-        items: [
-          { kind: "file", ...first },
-          ...rest.map((item) => ({ kind: "file" as const, ...item })),
-        ],
-      }),
-    remove: async (artifactId) =>
-      await callDaemon(bridge, "session.attachment.remove", { sessionId, artifactId }),
+      await callDaemon(bridge, "session.attachment.add", { sessionId, items: [first, ...rest] }),
+    remove: async (target) =>
+      await callDaemon(bridge, "session.attachment.remove", { sessionId, ...target }),
   };
 }
 

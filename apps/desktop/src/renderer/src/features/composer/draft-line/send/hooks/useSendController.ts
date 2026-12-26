@@ -397,7 +397,9 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         const results = await Promise.all(copies.map((copy) => copy.copy));
         if (
           leadChangeFor(sessionStore).snapshot().isWriting ||
-          results.some((result) => result?.status !== "staged") ||
+          results.some(
+            (result) => !result?.length || result.some((part) => part.status !== "staged"),
+          ) ||
           sessionStore.composerRequests.editSnapshot() !== edit ||
           readDraftText() !== body ||
           (staging?.snapshot().pending.length ?? 0) > 0

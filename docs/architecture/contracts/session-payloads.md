@@ -442,31 +442,39 @@ interface SessionAttachmentAddRequest {
   sessionId: SessionId;
   items: SessionAttachmentItem[];
 }
-// `clientStagingId` is the client's own id for one item, a UUID, so a retried item is staged once: the
-// daemon answers a repeated id with the item it already staged or refused.
+// Replay an unanswered item's UUID for the same files and refusals, or no results if canceled.
+// Each session retains active picks and the last 256 inactive picks. Retry a refusal with a new
+// UUID and its part when given.
+interface SessionResourcePart {
+  index: number; // zero-based position in the server's original answer
+  digest: string; // opaque SHA-256 identity of the selection and content
+  sizeBytes: number;
+}
 type SessionAttachmentItem =
-  | { kind: "file"; clientStagingId: string; path: string }
-  // Preview's marks chip is staged by `preview.mark.send` (page-host-payloads.md §Page-Host Method
-  // Registry), never here.
-  // One resource a tool server offers, picked from `mcp.resource.list`. Its content is untrusted
-  // and its `uri` is never used as a path.
-  | { kind: "mcpResource"; clientStagingId: string; serverName: string; uri: string };
+  | { kind: "file"; clientStagingId: string; path: string; fileName?: string }
+  // Preview marks use `preview.mark.send` only (page-host-payloads.md §Page-Host Method Registry).
+  // Treat content from `mcp.resource.list` as untrusted. Never use the URI as a path.
+  | {
+      kind: "mcpResource";
+      clientStagingId: string;
+      serverName: string;
+      uri: string;
+      part?: SessionResourcePart; // retry just this content, refusing a changed result
+    };
 interface SessionAttachmentAddResponse {
   sessionId: SessionId;
   // The WHOLE staged set, so a client renders what the daemon holds instead of merging its own add.
   attachments: SessionAttachmentSummary[];
-  // One result per successfully staged file in item and resource content order. A retried id
-  // returns its original artifact. A single resource can produce several files.
+  // One artifact per file in item and resource content order. Replay returns the same IDs.
   staged: { clientStagingId: string; artifactId: ArtifactId }[];
   // The individual items or resource contents the daemon could not stage.
   refused: SessionAttachmentRefusal[];
 }
-// One item the daemon did not stage, by the name the refusal line shows, and the limit it hit. The
-// strip's line names the file and the cause; a failed copy reads
-// `<name> was not attached · <cause>`.
+// The strip shows a failed copy as `<name> was not attached · <cause>`.
 interface SessionAttachmentRefusal {
   clientStagingId: string;
   name: string;
+  part?: SessionResourcePart; // present for a refused content of a successful resource read
   cause:
     | {
         code: "session.attachment.refused";
@@ -498,8 +506,7 @@ interface SessionAttachmentRefusal {
     // The file only waits on the files already being taken.
     | { code: "artifact.ingest.capacityExhausted" };
 }
-// The daemon reads the media type and size from the bytes and the mark count from the marks
-// it resolved against the held snapshot.
+// The daemon reads type and size from the bytes and counts marks resolved on the held snapshot.
 interface SessionAttachmentSummary {
   artifactId: ArtifactId;
   markCount?: number; // present only for a marked page, counting comments, boxes and strokes
@@ -507,10 +514,10 @@ interface SessionAttachmentSummary {
   mimeType: string;
   sizeBytes: number;
 }
-interface SessionAttachmentRemoveRequest {
-  sessionId: SessionId;
-  artifactId: ArtifactId;
-}
+type SessionAttachmentRemoveRequest =
+  | { kind: "staged"; sessionId: SessionId; artifactId: ArtifactId }
+  // Cancel just this pick, including any of its contents already copied.
+  | { kind: "pending"; sessionId: SessionId; clientStagingId: string };
 interface SessionAttachmentRemoveResponse {
   sessionId: SessionId;
   attachments: SessionAttachmentSummary[]; // the whole remaining set, the same reason as on add

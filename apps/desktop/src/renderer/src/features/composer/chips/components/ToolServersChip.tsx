@@ -22,6 +22,8 @@ import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { updateSessionMcpServerEnabled } from "#renderer/services/daemon/session-mcp-servers.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
+import type { ComposerStaging } from "../../attachments/staging.js";
+import { ResourceList } from "./ResourceList.js";
 import { readToolServersChip } from "../tool-servers.js";
 
 /** What the chip reads and where its link goes. */
@@ -29,6 +31,7 @@ export interface ToolServersChipProps {
   readonly bridge: PlatformBridge;
   readonly sessionId: SessionId;
   readonly frameStore: WindowStore;
+  readonly staging: ComposerStaging;
 }
 
 /** The tool-servers chip, always drawn. */
@@ -41,6 +44,11 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
     props.bridge,
     props.sessionId,
     () => false,
+  );
+  const { value: expanded, publish: expand } = useSubjectScopedState<string | undefined>(
+    props.staging,
+    isOpen ? props.sessionId : undefined,
+    () => undefined,
   );
   const { value: changes, publish: setChanges } = useSubjectScopedState<
     ReadonlyMap<string, SwitchChange>
@@ -102,7 +110,10 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
     },
   });
   const row = (server: SessionMcpServer, isWorking: boolean): React.JSX.Element => {
-    const change = changes.get(server.serverName);
+    const { serverName } = server;
+    const change = changes.get(serverName);
+    const canAttach = server.status === "connected" && server.enabled && change?.kind !== "sending";
+    const showResources = canAttach && expanded === serverName;
     return (
       <li
         key={server.serverName}
@@ -120,6 +131,18 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
             </span>
           </HoverLabel>
         )}
+        {isWorking && (
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            disabled={!canAttach}
+            aria-expanded={showResources}
+            aria-label={`Attach a resource from ${serverName}`}
+            onClick={() => expand(showResources ? undefined : serverName)}
+          >
+            Attach a resource…
+          </button>
+        )}
         <Switch
           checked={server.enabled}
           disabled={change?.kind === "sending"}
@@ -128,6 +151,19 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
             setEnabled(server.serverName, enabled);
           }}
         />
+        {showResources && (
+          <div className="meridian-composer-tool-server__resources">
+            <ResourceList
+              bridge={props.bridge}
+              sessionId={props.sessionId}
+              serverName={serverName}
+              select={(resource) => {
+                props.staging.stageResource(serverName, resource);
+                setIsOpen(false);
+              }}
+            />
+          </div>
+        )}
         {server.pendingUntilNextTurn ? (
           <span className="meridian-composer-tool-server__pending">Applies at the next turn</span>
         ) : null}

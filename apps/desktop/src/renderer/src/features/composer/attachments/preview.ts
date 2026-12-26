@@ -26,11 +26,12 @@ export async function readPick(
       refusal: refuse("composer", "pick-failed", stagingRefusalWords(source.cause, undefined)),
     };
   }
-  const { ref } = source;
   const failure = (detail: string): DaemonReply<Preview> => ({
     status: "refused",
     refusal: refuse("composer", "preview-failed", detail),
   });
+  if (source.status === "resource") return failure("Resource still copying");
+  const { ref } = source;
   if (signal?.aborted) return failure("Preview closed");
   let release: (() => void) | undefined;
   try {
