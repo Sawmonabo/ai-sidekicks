@@ -1,8 +1,8 @@
 // A pane another screen asked a session's pane layout to open. The layout is born inside the
 // session screen, so a screen elsewhere (a workflow run's page) cannot reach it: it leaves the
 // request here, moves the window to the session, and the session's layout takes it once its saved
-// arrangement is restored. One request is held per session; a newer one replaces it, since only the
-// last press says where the person meant to go.
+// arrangement is restored. One request is held per session. A toggle acts on that request even
+// before the layout can say whether the inspector was saved open.
 
 import type { PictureCover } from "#renderer/components/PicturePreview/PicturePreview.js";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
@@ -27,13 +27,26 @@ export interface ArtifactRequest {
   readonly restoreFocus?: (() => void) | undefined;
 }
 
-/** One held request: the session whose layout should open the pane, and the pane's address. */
+/** The provider answers these sections only when they open. */
+export type InspectorSection = "memory" | "hooks" | "rules";
+
+/** A section heading or the spending or token field inside a session's Inspector. */
+export type InspectorFocus = InspectorSection | "status" | "context" | "usage" | "spend" | "tokens";
+
+/** Inspector entry resolves its checkout on the target layout, after any navigation. */
 export interface PaneOpenRequest {
   readonly sessionId: string;
-  readonly address: BlockPaneAddress;
+  readonly address:
+    | BlockPaneAddress
+    | {
+        readonly kind: "inspect-session";
+        readonly action: "open" | "close" | "toggle";
+        /** A menu can navigate before the destination layout mounts. */
+        readonly isCurrent?: () => boolean;
+      };
   readonly restoreFocus?: (() => void) | undefined;
-  /** Only until the inspector has mounted and loaded the receipt. */
-  readonly focusLimit?: "spend" | "tokens";
+  /** Only until the requested section or field mounts for this press. */
+  readonly inspectorFocus?: InspectorFocus | undefined;
   readonly returnToEnd?: boolean;
 }
 
@@ -52,7 +65,8 @@ export class PaneOpenRequests {
 
   readonly #held = new Map<string, PaneOpenRequest>();
 
-  readonly #limit = new Map<string, PaneOpenRequest>();
+  readonly #inspectorFocus = new Map<string, PaneOpenRequest>();
+  readonly #inspectorReads = new Map<string, ReadScope>();
   readonly #fileReads = new Map<string, ReadScope>();
 
   /** Across the header, transcript and inspector only the last file press may take Review. */
@@ -116,15 +130,33 @@ export class PaneOpenRequests {
     return unsubscribe;
   }
 
-  /** Hold a request, replacing any request still held, and tell the layouts it arrived. */
-  public request(request: PaneOpenRequest): void {
+  /** A missing request leaves the saved state alone. Two toggles return to that state,
+   * while a toggle after an explicit open or close reverses it regardless of the save. */
+  public request(press: PaneOpenRequest): void {
+    const { sessionId, address } = press;
+    const held = this.#held.get(sessionId)?.address;
+    const previous =
+      held?.kind === "inspect-session" && held.isCurrent?.() !== false
+        ? held.action
+        : this.#inspectorReads.has(sessionId)
+          ? "open"
+          : undefined;
+    this.retireInspector(sessionId);
+    let request = press;
+    if (address.kind === "inspect-session" && address.action === "toggle" && previous) {
+      if (previous === "toggle") return;
+      request = {
+        ...press,
+        address: { ...address, action: previous === "open" ? "close" : "open" },
+      };
+    }
     if (request.address.kind === "diff" || request.address.kind === "file") {
       this.cancelFileOpen(request.sessionId);
       this.#waitingForReader.delete(request.sessionId);
     }
     this.#held.set(request.sessionId, request);
-    if (request.focusLimit === undefined) this.#limit.delete(request.sessionId);
-    else this.#limit.set(request.sessionId, request);
+    if (request.inspectorFocus && address.kind === "inspector")
+      this.#inspectorFocus.set(sessionId, request);
     this.#arrivals.emit(request);
   }
 
@@ -135,20 +167,65 @@ export class PaneOpenRequests {
       return undefined;
     }
     this.#held.delete(sessionId);
+    if (held.address.kind === "inspect-session" && held.address.isCurrent?.() === false)
+      return undefined;
     return held;
   }
 
-  /** A limit's field takes focus only in the requested inspector, once. */
-  public takeLimit(sessionId: string, checkoutId: string, limit: "spend" | "tokens"): boolean {
-    const request = this.#limit.get(sessionId);
+  /** The restored layout has taken the open and is now resolving its checkout. */
+  public beginInspectorRead(sessionId: string): AbortSignal {
+    const scope = new ReadScope();
+    this.#inspectorReads.set(sessionId, scope);
+    return scope.openRound().signal;
+  }
+
+  /** Retire the same press whether it is waiting for restore, reading, or awaiting focus. */
+  public retireInspector(sessionId: string, leavingMount = false): void {
+    const held = this.#held.get(sessionId)?.address;
+    // The destination can remount while this exact menu navigation is still current.
+    if (held?.kind === "inspect-session" && !(leavingMount && held.isCurrent?.()))
+      this.#held.delete(sessionId);
+    this.#inspectorFocus.delete(sessionId);
+    const read = this.#inspectorReads.get(sessionId);
+    this.#inspectorReads.delete(sessionId);
+    read?.abandon();
+  }
+
+  /** Deliver after the opening layout has captured the control that should get focus back. */
+  public onInspectorFocus(sessionId: string, focus: InspectorFocus, show: () => void): Unsubscribe {
+    let current = true;
+    const deliver = (): void => {
+      const pending = this.#inspectorFocus.get(sessionId);
+      if (!pending || pending.inspectorFocus !== focus) return;
+      queueMicrotask(() => {
+        if (current && this.#inspectorFocus.get(sessionId) === pending) show();
+      });
+    };
+    deliver();
+    const stop = this.onArrival((request) => {
+      if (request.sessionId === sessionId && request.address.kind === "inspector") deliver();
+    });
+    return () => {
+      current = false;
+      stop();
+    };
+  }
+
+  /** A single matching heading or limit takes focus for this press, once. */
+  public takeInspectorFocus(
+    sessionId: string,
+    focus: InspectorFocus,
+    checkoutId?: string,
+  ): boolean {
+    const request = this.#inspectorFocus.get(sessionId);
     if (
       request?.sessionId !== sessionId ||
       request.address.kind !== "inspector" ||
-      request.address.entity.id !== checkoutId ||
-      request.focusLimit !== limit
+      (checkoutId !== undefined && request.address.entity.id !== checkoutId) ||
+      request.inspectorFocus !== focus
     )
       return false;
-    this.#limit.delete(sessionId);
+    this.#inspectorFocus.delete(sessionId);
     return true;
   }
 

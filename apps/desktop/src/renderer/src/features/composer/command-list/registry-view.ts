@@ -5,6 +5,9 @@
 
 import { type WindowWhenClauseContext } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
+import { OPEN_INSPECTOR_COMMAND_ID } from "#renderer/lib/chord/inspector.js";
+import type { ComposerProps } from "#renderer/registries/composer/registry.js";
+import type { InspectorFocus } from "#renderer/store/window/pane-open-requests.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { type CommandInvocationOutcome } from "#renderer/registries/commands/registry.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
@@ -52,6 +55,31 @@ export function readComposerCommands(
     runnableCommandIds: runnableCommands.map((command) => command.id),
     invoke: (commandId: string) => commandRegistry.invoke(commandId, whenContext),
   };
+}
+
+/** Details and local slash commands require the same live target as the palette. */
+export function inspectFromComposer(
+  input: Pick<ComposerProps, "frameStore" | "sessionStore" | "route">,
+  inspectorFocus?: InspectorFocus,
+): boolean {
+  const sessionId = input.sessionStore.sessionId;
+  const command = commandRegistry.get(OPEN_INSPECTOR_COMMAND_ID);
+  if (
+    input.route.kind !== "session" ||
+    input.route.sessionId !== sessionId ||
+    input.frameStore.activeSessionId !== sessionId ||
+    command?.target?.id !== sessionId ||
+    command.disabledReason !== undefined ||
+    !commandRegistry.commandsFor(composerWhenContext(input.route)).includes(command)
+  )
+    return false;
+  commandRegistry.recordInvocation(command.id);
+  input.frameStore.paneOpenRequests.request({
+    sessionId,
+    address: { kind: "inspect-session", action: "open" },
+    inspectorFocus,
+  });
+  return true;
 }
 
 // A draft has no session to act on. The composer sits outside the focused pane.

@@ -1,27 +1,24 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
-import {
-  inspectorRequests,
-  type InspectorDestination,
-} from "#renderer/services/daemon/session/inspector.js";
+import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import type { InspectorFocus } from "#renderer/store/window/pane-open-requests.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
 /** Honor a section request even when it arrived before the pane mounted. */
 export function useInspectorHeading<Element extends HTMLElement>(
   session: SessionStore,
-  section: InspectorDestination,
+  section: Exclude<InspectorFocus, "spend" | "tokens">,
   expand?: (open: boolean) => void,
 ): RefObject<Element | null> {
   const heading = useRef<Element>(null);
-  const requests = inspectorRequests(session);
+  const { paneOpenRequests: requests } = useSessionDestinations();
+  const { sessionId } = session;
   useLayoutEffect(() => {
-    const show = (target: InspectorDestination): void => {
-      if (target !== section) return;
-      requests.pending = undefined;
+    const show = (): void => {
+      if (!heading.current || !requests.takeInspectorFocus(sessionId, section)) return;
       expand?.(true);
-      heading.current?.focus();
+      heading.current.focus();
     };
-    if (requests.pending !== undefined) show(requests.pending);
-    return requests.opened.subscribe(show);
-  }, [section, requests, expand]);
+    return requests.onInspectorFocus(sessionId, section, show);
+  }, [sessionId, section, requests, expand]);
   return heading;
 }

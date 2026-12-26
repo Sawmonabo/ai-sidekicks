@@ -5,7 +5,7 @@
 // A move needs focus in a pane. Opening a pane works from the message box too. Inside the
 // terminal the table answers only the keys it derives for the shell.
 
-import { OPEN_INSPECTOR_COMMAND_ID } from "#renderer/lib/chord/inspector.js";
+import { OPEN_INSPECTOR_COMMAND } from "#renderer/lib/chord/inspector.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { type CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
@@ -71,7 +71,7 @@ const PANE_LAYOUT_KEY_BINDINGS: readonly Keybinding[] = [
     { chord: "$mod+Shift+g", commandId: TOGGLE_REVIEW_COMMAND_ID },
     { chord: "$mod+Shift+b", commandId: OPEN_PREVIEW_COMMAND_ID },
     { chord: "$mod+Shift+t", commandId: "paneLayout.toggleTerminal" },
-    { chord: "$mod+i", commandId: OPEN_INSPECTOR_COMMAND_ID },
+    { chord: "$mod+i", commandId: OPEN_INSPECTOR_COMMAND.id },
   ].map((binding) => ({ ...binding, when: WHEN_SESSION_ACTIVE, allowInTextInput: true })),
 ];
 
@@ -94,7 +94,8 @@ function paneLayoutPaletteCommands(mounted: MountedPaneLayouts): readonly Comman
   const perform = (act: PaneLayoutActName) => () => mounted.perform(act, readCommandWindow());
   const target = {
     get id() {
-      return mounted.current(readCommandWindow())?.controls?.sessionId;
+      const layout = mounted.current(readCommandWindow());
+      return layout?.inspector?.sessionId ?? layout?.controls?.sessionId;
     },
     subscribe: mounted.subscribe,
   };
@@ -212,14 +213,16 @@ function paneLayoutPaletteCommands(mounted: MountedPaneLayouts): readonly Comman
       keywords: ["pane", "browser", "dev server"],
     }),
     {
-      id: OPEN_INSPECTOR_COMMAND_ID,
-      title: "Inspector",
-      description: "Opens the inspector pane for this session.",
-      name: "Open inspector",
+      ...OPEN_INSPECTOR_COMMAND,
+      description: "Opens or closes the inspector pane for this session.",
       group: PANE_LAYOUT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       keywords: ["pane", "workspace", "details", "facts"],
-      run: perform("openInspector"),
+      target,
+      get isUnavailable() {
+        return mounted.current(readCommandWindow())?.inspector === undefined;
+      },
+      run: (_folder, origin) => mounted.current(readCommandWindow())?.inspector?.request(origin),
     },
   ];
 }

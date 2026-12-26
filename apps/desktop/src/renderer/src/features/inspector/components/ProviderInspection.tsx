@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import type { InspectorSection } from "#renderer/services/daemon/session/inspector.js";
+import type { InspectorSection } from "#renderer/store/window/pane-open-requests.js";
 import { useInspectorHeading } from "../hooks/useInspectorHeading.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";

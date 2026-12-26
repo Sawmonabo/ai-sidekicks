@@ -44,15 +44,12 @@ export function LimitRow({
       if (pending !== undefined) return;
       pending = clock.scheduleFrame(() => {
         pending = undefined;
-        if (!requests.takeLimit(sessionId, checkoutId, kind)) return;
-        amount.current?.focus();
-        amount.current?.select();
+        if (!amount.current || !requests.takeInspectorFocus(sessionId, kind, checkoutId)) return;
+        amount.current.focus();
+        amount.current.select();
       });
     };
-    focus();
-    const unsubscribe = requests.onArrival((request) => {
-      if (request.focusLimit === kind) focus();
-    });
+    const unsubscribe = requests.onInspectorFocus(sessionId, kind, focus);
     return () => {
       unsubscribe();
       if (pending !== undefined) clock.cancel(pending);

@@ -23,8 +23,8 @@ export interface NotificationsListProps {
   /** The projection read's result; the destination performs it and the session list shares it. */
   readonly reading: AttentionReading;
   /**
-   * Opens the place an entry lands on: its session, or its provider's section of Settings ›
-   * Providers. Renderer-local navigation; resolves nothing.
+   * Opens the entry's session, workflow run or provider section in Settings › Providers.
+   * The destination is already resolved.
    */
   readonly onOpen?: (place: AppRoute) => void;
 }

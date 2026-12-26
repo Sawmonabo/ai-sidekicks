@@ -21,7 +21,7 @@ export interface SessionViewActions {
     readonly registerDetach: (action: () => void) => () => void;
     readonly detach: (address: BlockPaneAddress) => boolean;
     readonly raise: (address: BlockPaneAddress) => boolean;
-    readonly isDetached: (kind: BlockPaneKind) => boolean;
+    readonly detachedAddress: (kind: BlockPaneKind) => BlockPaneAddress | undefined;
     readonly setFloor: (paneFloorRem: number) => void;
   };
 }

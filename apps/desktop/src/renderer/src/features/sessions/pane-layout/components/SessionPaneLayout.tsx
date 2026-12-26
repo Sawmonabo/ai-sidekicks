@@ -12,7 +12,7 @@
 import "./SessionPaneLayout.css";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { isElement } from "@floating-ui/utils/dom";
+import { isElement, isHTMLElement } from "@floating-ui/utils/dom";
 
 import { PaneEdgeDragContext } from "#renderer/components/PaneEdge/drag-context.js";
 import { usePaneEdgeDrag } from "#renderer/components/PaneEdge/hooks/usePaneEdgeDrag.js";
@@ -28,7 +28,6 @@ import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { useReorderDrag, type ReorderDragSettings } from "#renderer/hooks/useReorderDrag.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { type PaneRegistry } from "#renderer/registries/panes/registry.js";
 import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
@@ -47,13 +46,17 @@ import { useMountedPaneLayout } from "../hooks/useMountedPaneLayout.js";
 import { rowPanes, terminalPane, type SessionPane } from "../state.js";
 import { commitPaneDrop } from "../drag.js";
 import { PANE_WIDTH_RULE_BY_KIND } from "../widths.js";
-import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
+import { useReadInspectedCheckout } from "../hooks/useReadInspectedCheckout.js";
+import type { SessionInspector } from "../hooks/usePaneOpenRequests.js";
 import { SessionPaneSlot, paneSlotSelector, type PaneSlotPlacement } from "./SessionPaneSlot.js";
 
 /** What the pane layout needs: its store, its registry, each pane's context, the conversation. */
 export interface SessionPaneLayoutProps {
   readonly layout: PaneLayoutStore;
   readonly controls?: SessionPaneControls | undefined;
+  readonly inspector?: SessionInspector | undefined;
+  /** A palette command can resolve while the closing dialog still holds focus. */
+  readonly isModalDialogOpen?: boolean;
   /** Where pane bodies come from. Passed rather than reached for, so a host picks its own. */
   readonly registry: PaneRegistry;
   /** What each pane's body is handed, or why its address cannot be served. */
@@ -139,8 +142,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     [layout],
   );
 
-  const bridge = usePlatformBridge();
-  const { sessionId } = props;
+  const readInspectedCheckout = useReadInspectedCheckout(props.sessionId);
   // Built once per (layout, announcer, session) and shared by this component's keys, the window's
   // chords and the palette rows in `contributions/commands.ts`, so a chord and a row cannot mean
   // two moves.
@@ -148,14 +150,13 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     () =>
       paneLayoutActsOn(layout, announce, {
         focusPane: focusPaneFrame,
-        readInspectedCheckout: async () =>
-          sessionId === undefined
-            ? { status: "served", value: undefined }
-            : readSessionWorkspace(bridge, sessionId),
+        readInspectedCheckout,
       }),
-    [layout, announce, focusPaneFrame, bridge, sessionId],
+    [layout, announce, focusPaneFrame, readInspectedCheckout],
   );
-  useMountedPaneLayout(acts, props.controls);
+  const { inspector } = props;
+  useLayoutEffect(() => inspector?.bind(acts.openInspector), [acts, inspector]);
+  useMountedPaneLayout(acts, props.controls, inspector);
 
   // A pane holding the full width does not move; the order it sits in stays as it was.
   const rowKeys = useMemo(() => (isFull ? [] : row.map((pane) => pane.paneId)), [isFull, row]);
@@ -221,21 +222,82 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
   // the view never moves the focus.
   const lastOpened = state.lastOpened;
   const drawnSinceSerialRef = useRef(lastOpened?.serial ?? 0);
+  const returnToConversation = useRef<{ paneId: string; element: HTMLElement } | undefined>(
+    undefined,
+  );
+  const openedInspector =
+    state.panes.find((pane) => pane.paneId === lastOpened?.paneId)?.kind === "inspector";
+  // Capture the opener synchronously. A mounted heading can take focus as soon
+  // as the request is delivered, before the next React commit.
+  useLayoutEffect(() => {
+    let opened = layout.snapshot().lastOpened;
+    return layout.subscribe(({ panes, lastOpened: next }) => {
+      if (next === opened) return;
+      opened = next;
+      if (!next || !panes.some((pane) => pane.paneId === next.paneId && pane.kind === "inspector"))
+        return;
+      const conversation = conversationRef.current;
+      const active = conversation?.ownerDocument.activeElement;
+      if (isHTMLElement(active) && conversation?.contains(active)) {
+        returnToConversation.current = { paneId: next.paneId, element: active };
+      } else if (
+        !blockRef.current?.querySelector(paneSlotSelector(next.paneId))?.contains(active ?? null)
+      ) {
+        returnToConversation.current = undefined;
+      }
+    });
+  }, [layout]);
   useLayoutEffect(() => {
     const block = blockRef.current;
-    if (lastOpened === undefined || block === null) {
+    if (lastOpened === undefined || block === null || openedInspector) {
       return;
     }
+    const slot = block.querySelector(paneSlotSelector(lastOpened.paneId));
+    if (!slot) return;
     if (lastOpened.serial > drawnSinceSerialRef.current) {
       drawnSinceSerialRef.current = lastOpened.serial;
       focusPaneFrame(lastOpened.paneId);
       return;
     }
-    const slot = block.querySelector(paneSlotSelector(lastOpened.paneId));
-    if (slot !== null) {
-      revealInRow(block, slot, "pane-reveal");
+    revealInRow(block, slot, "pane-reveal");
+  }, [lastOpened, focusPaneFrame, openedInspector]);
+
+  // Follow the palette's own focus restoration. If a section or a limit field
+  // already has focus in Inspector, leave the caret there.
+  useLayoutEffect(() => {
+    const block = blockRef.current;
+    if (
+      !block ||
+      !openedInspector ||
+      !lastOpened ||
+      lastOpened.serial <= drawnSinceSerialRef.current
+    )
+      return;
+    if (!isFocused) {
+      drawnSinceSerialRef.current = lastOpened.serial;
+      return;
     }
-  }, [lastOpened, focusPaneFrame]);
+    if (props.isModalDialogOpen) return;
+    let current = true;
+    queueMicrotask(() => {
+      if (!current) return;
+      drawnSinceSerialRef.current = lastOpened.serial;
+      const slot = block.querySelector(paneSlotSelector(lastOpened.paneId));
+      if (!slot) return;
+      const active = block.ownerDocument.activeElement;
+      if (slot.contains(active)) {
+        revealInRow(block, slot, "pane-reveal");
+        return;
+      }
+      if (isHTMLElement(active) && conversationRef.current?.contains(active)) {
+        returnToConversation.current = { paneId: lastOpened.paneId, element: active };
+      }
+      focusPaneFrame(lastOpened.paneId);
+    });
+    return () => {
+      current = false;
+    };
+  }, [lastOpened, focusPaneFrame, isFocused, openedInspector, props.isModalDialogOpen]);
 
   // A pane closed while it held the window's focus hands it to the pane the layout now focuses,
   // rather than leaving it on the document's body.
@@ -245,7 +307,6 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     const activeElement = layoutRef.current?.ownerDocument.activeElement;
     if (
       holder === undefined ||
-      focusedPaneId === undefined ||
       state.panes.some((pane) => pane.paneId === holder) ||
       // Focus the person already moved elsewhere stays where they put it.
       (activeElement?.isConnected === true && activeElement !== activeElement.ownerDocument.body)
@@ -253,19 +314,31 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       return;
     }
     focusHolderPaneIdRef.current = undefined;
-    focusPaneFrame(focusedPaneId);
+    const previous = returnToConversation.current;
+    if (previous?.paneId === holder) {
+      returnToConversation.current = undefined;
+      if (previous.element.isConnected) {
+        previous.element.focus({ preventScroll: true });
+        return;
+      }
+    }
+    if (focusedPaneId !== undefined) focusPaneFrame(focusedPaneId);
   }, [state.panes, focusedPaneId, focusPaneFrame]);
 
   const onBlockFocus = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
     focusHolderPaneIdRef.current =
       event.target.closest<HTMLElement>(paneSlotSelector())?.dataset["paneId"];
   }, []);
-  const onBlockBlur = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
-    // Focus that left for somewhere else is no longer a pane's to hand on.
-    if (event.relatedTarget !== null && !event.currentTarget.contains(event.relatedTarget)) {
-      focusHolderPaneIdRef.current = undefined;
-    }
-  }, []);
+  const onBlockBlur = useCallback(
+    (event: React.FocusEvent<HTMLDivElement>) => {
+      // Focus that left for somewhere else is no longer a pane's to hand on.
+      if (event.relatedTarget !== null && !event.currentTarget.contains(event.relatedTarget)) {
+        focusHolderPaneIdRef.current = undefined;
+        inspector?.leave();
+      }
+    },
+    [inspector],
+  );
 
   const leaveFullWidth = useViewDismissal("fullWidth", (event) => {
     const { fullWidthPaneId } = layout.snapshot();
@@ -421,7 +494,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
         onSetTerminalHeight={setTerminalHeight}
         onFocus={focusPane}
         onClose={closePane}
-        onDetach={paneWindows && props.isSessionOpen ? detach : undefined}
+        onDetach={paneWindows && props.isSessionOpen && !pane.openRefusal ? detach : undefined}
         onToggleFullWidth={toggleFullWidth}
       />
     );

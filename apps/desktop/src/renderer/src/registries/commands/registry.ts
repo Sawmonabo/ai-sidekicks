@@ -109,6 +109,7 @@ export class CommandRegistry {
     commandId: string,
     context: WhenClauseContext,
     folder?: CommandFolder,
+    origin?: "shortcut",
   ): CommandInvocationOutcome {
     const command = this.#commandsById.get(commandId);
     if (command === undefined) {
@@ -124,7 +125,7 @@ export class CommandRegistry {
     this.recordInvocation(commandId);
     let completion: Promise<void>;
     try {
-      completion = Promise.resolve(command.run(folder));
+      completion = Promise.resolve(command.run(folder, origin));
     } catch (error) {
       // `String(...)` throws on a null-prototype value, which would escape `invoke`.
       completion = Promise.reject(

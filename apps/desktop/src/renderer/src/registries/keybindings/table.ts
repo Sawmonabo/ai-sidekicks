@@ -249,7 +249,12 @@ export class KeybindingTable {
 
   #dispatch(prepared: PreparedBinding, event: KeyboardEvent, context: WhenClauseContext): boolean {
     const report = captureCommandResult();
-    const outcome = this.#registry.invoke(prepared.binding.commandId, context);
+    const outcome = this.#registry.invoke(
+      prepared.binding.commandId,
+      context,
+      undefined,
+      "shortcut",
+    );
     if (outcome.status !== "ran") {
       // Only a press that ran something is consumed; a refused binding leaves the key to others.
       return false;

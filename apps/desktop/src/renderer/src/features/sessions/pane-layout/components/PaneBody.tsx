@@ -32,7 +32,10 @@ export function PaneBody(props: {
   if (!isPaneContext(context)) {
     return (
       <PaneFrame kind={descriptor.kind}>
-        <InlineRefusal {...context} />
+        <InlineRefusal
+          {...context}
+          attempt={descriptor.kind === "inspector" ? context : undefined}
+        />
       </PaneFrame>
     );
   }

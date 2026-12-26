@@ -255,6 +255,8 @@ export class WindowStores {
     if (!create && !this.#heldByWindowId.has(id)) return false;
     const route = sessionRoute(sessionId, undefined);
     if (!this.#open(id, route, this.lastConsole()?.store, restored)) return false;
+    // Raising an existing detached pane bypasses the docked layout's open event.
+    if (!restored && address.kind !== "inspector") this.#requests.retireInspector(sessionId);
     this.#heldByWindowId.get(id)?.store.showDetachedPane(address, restored);
     return true;
   }
@@ -264,6 +266,7 @@ export class WindowStores {
     const { detachedPane: address } = store.getState();
     const sessionId = store.activeSessionId;
     if (!address || !sessionId || store.getState().isReturningPane) return;
+    if (address.kind === "inspector") this.#requests.retireInspector(sessionId);
     const destination = this.showing(sessionId) ?? this.lastConsole();
     const route = sessionRoute(sessionId, undefined);
     const finish = (): void => {
@@ -307,8 +310,17 @@ export class WindowStores {
           !this.#closing.has(openWindow.windowId) &&
           !openWindows.list().includes(openWindow),
       );
+      const previous = this.#usedLastFirst[0]?.store;
       this.#holdOnly(openWindows.list());
       const focused = this.#usedLastFirst[0]?.store;
+      if (
+        previous &&
+        previous !== focused &&
+        previous.getState().detachedPane?.kind === "inspector" &&
+        previous.activeSessionId
+      ) {
+        this.#requests.retireInspector(previous.activeSessionId);
+      }
       const id = focused?.activeSessionId;
       if (focused?.getState().detachedPane && id) {
         const source = this.showing(id)?.store;
@@ -327,8 +339,9 @@ export class WindowStores {
       if (returnToEnd) return;
       const origin = this.#usedLastFirst[0]?.store;
       if (!origin?.getState().detachedPane || origin.activeSessionId !== sessionId) return;
+      if (address.kind === "inspect-session" && this.showing(sessionId)) return;
       // A detached pane can navigate inside itself, even after its conversation closed.
-      if (this.showPane(sessionId, address, false)) {
+      if (address.kind !== "inspect-session" && this.showPane(sessionId, address, false)) {
         this.#requests.takeRequest(sessionId);
         return;
       }
@@ -385,6 +398,10 @@ export class WindowStores {
     const openWindowIds = new Set(openWindows.map(({ windowId }) => windowId));
     for (const [windowId, held] of this.#heldByWindowId) {
       if (!openWindowIds.has(windowId)) {
+        const sessionId = held.store.activeSessionId;
+        const detached = held.store.getState().detachedPane;
+        if (sessionId && (!detached || detached.kind === "inspector"))
+          this.#requests.retireInspector(sessionId);
         held.stopHearingRoute();
         this.toasts.closeWindow(held.store);
         this.#heldByWindowId.delete(windowId);
@@ -431,6 +448,7 @@ export class WindowStores {
   }
 
   #releaseSession(sessionId: string): void {
+    this.#requests.retireInspector(sessionId);
     for (const { store, openWindow } of this.#usedLastFirst) {
       if (!store.getState().detachedPane) store.forgetSession(sessionId);
       else if (store.activeSessionId === sessionId) {

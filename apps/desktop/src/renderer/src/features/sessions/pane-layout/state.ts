@@ -2,6 +2,7 @@
 // one way: `store` → `snapshot` → `state`.
 
 import type { EntityRef } from "#renderer/lib/entity-kinds.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
 
 /** The sides of the conversation the pane block can stand on. */
@@ -30,6 +31,8 @@ export interface SessionPane {
   readonly kind: BlockPaneKind;
   /** The entity this pane is a view of, or `undefined` for a session-scoped pane. */
   readonly entity: EntityRef | undefined;
+  /** An open that could not resolve a subject. Only the live pane may carry its line. */
+  readonly openRefusal?: Refusal | undefined;
   /** The pane focused when this one opened, which takes focus back when this one closes. */
   readonly returnFocusPaneId: string | undefined;
   /** A live opener, never saved to disk. */

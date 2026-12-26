@@ -1,4 +1,4 @@
-import { OPEN_INSPECTOR_COMMAND_ID } from "#renderer/lib/chord/inspector.js";
+import { OPEN_INSPECTOR_COMMAND } from "#renderer/lib/chord/inspector.js";
 import { Menu } from "@base-ui/react/menu";
 import { Fragment, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { composeAppLink } from "@ai-sidekicks/contracts/app-link/uri";
@@ -22,10 +22,6 @@ import {
   findComposerRenderers,
 } from "#renderer/registries/composer/registry.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
-import {
-  NO_INSPECTED_CHECKOUT_SENTENCE,
-  readSessionWorkspace,
-} from "#renderer/services/daemon/session/workspace.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
@@ -43,7 +39,7 @@ import "./SessionMenu.css";
 
 /** The header and context menu act on their own entry, even when a different view is focused. */
 export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Element | null {
-  const { bridge, frameStore, perform, setEdit } = useSessionActions();
+  const { frameStore, perform, setEdit } = useSessionActions();
   const { sessionId } = row;
   const source = target === undefined ? "header" : "row";
   const isFocused = useWindowStore(
@@ -136,24 +132,12 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
     source,
   ]);
 
-  async function inspect(): Promise<void> {
-    const reply = await readSessionWorkspace(bridge, sessionId);
-    if (reply.status === "refused") {
-      frameStore.raiseRefusalBanner(reply.refusal);
-    } else if (reply.value === undefined) {
-      frameStore.raiseBanner({
-        id: "session-inspector",
-        dismissible: true,
-        code: "no-inspected-checkout",
-        detail: NO_INSPECTED_CHECKOUT_SENTENCE,
-      });
-    } else {
-      openSessionPane(
-        frameStore,
-        { sessionId, address: { kind: "inspector", entity: reply.value } },
-        "session-inspector",
-      );
-    }
+  function inspect(): void {
+    openSessionPane(
+      frameStore,
+      { sessionId, address: { kind: "inspect-session", action: "open" } },
+      "session-inspector",
+    );
   }
 
   if (!commands.length) return null;
@@ -240,11 +224,9 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
                   </Menu.Item>
                   {command.id === "session.rename" ? (
                     <>
-                      <Menu.Item
-                        className="meridian-session-menu__row"
-                        onClick={() => void inspect()}
-                      >
-                        Open inspector <BoundChordHint commandId={OPEN_INSPECTOR_COMMAND_ID} />
+                      <Menu.Item className="meridian-session-menu__row" onClick={inspect}>
+                        {OPEN_INSPECTOR_COMMAND.name}{" "}
+                        <BoundChordHint commandId={OPEN_INSPECTOR_COMMAND.id} />
                       </Menu.Item>
                       {source === "row" && !views.isOnScreen(sessionId) ? (
                         <Menu.Item

@@ -41,9 +41,10 @@ export interface CommandDefinition {
   /**
    * Performs the act. A command that can fail may throw its refusal. The palette and chords
    * report the result in the originating window through `captureCommandResult`. The composer
-   * keeps its command failure beside the draft.
+   * keeps its command failure beside the draft. Only a keybinding supplies an origin, so
+   * a shortcut can toggle the pane that an explicit open always brings forward.
    */
-  readonly run: (folder?: CommandFolder) => void | Promise<void>;
+  readonly run: (folder?: CommandFolder, origin?: "shortcut") => void | Promise<void>;
   /**
    * Warms whatever `run` will open (a loader-backed destination or pane body); the palette
    * calls it when the row is highlighted. It runs on every arrow key, so it must be

@@ -5,6 +5,12 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import type { SessionPaneControls } from "../header/panes.js";
 import type { PaneLayoutActName, PaneLayoutActs } from "./acts.js";
 
+/** The session exists before its optional directory controls are ready. */
+export interface InspectorTarget {
+  readonly sessionId: string;
+  readonly request: (origin?: "shortcut") => void;
+}
+
 /**
  * The mounted pane layouts, in mount order; the newest is the one a command acts on.
  *
@@ -27,8 +33,9 @@ export class MountedPaneLayouts {
     acts: PaneLayoutActs,
     ownerDocument: Document,
     controls?: SessionPaneControls,
+    inspector?: InspectorTarget,
   ): () => void {
-    const mounted: MountedPaneLayout = { acts, ownerDocument, controls };
+    const mounted: MountedPaneLayout = { acts, ownerDocument, controls, inspector };
     this.#mounted.push(mounted);
     this.#changes.emit();
     return () => {
@@ -53,6 +60,7 @@ export class MountedPaneLayouts {
 
 /** One mounted layout's acts and the document of the window it is drawn in. */
 interface MountedPaneLayout {
+  readonly inspector: InspectorTarget | undefined;
   readonly acts: PaneLayoutActs;
   readonly controls: SessionPaneControls | undefined;
   readonly ownerDocument: Document;

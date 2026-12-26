@@ -23,7 +23,7 @@ import { useComposerStaging } from "./attachments/hooks/useComposerStaging.js";
 import { PlanCard } from "./plan/PlanCard.js";
 import { SessionLeadChips, SessionLeadProvider } from "./chips/components/SessionLeadChips.js";
 import { ToolServersChip } from "./chips/components/ToolServersChip.js";
-import { readComposerCommands } from "./command-list/registry-view.js";
+import { inspectFromComposer } from "./command-list/registry-view.js";
 import { ComposerStrip } from "./strip/components/ComposerStrip.js";
 import { WorkspaceChip } from "./strip/components/WorkspaceChip.js";
 import { RewindMenu } from "./rewind/RewindMenu.js";
@@ -398,7 +398,7 @@ function ComposerBody({
               sessionStore={props.sessionStore}
               sessionId={wireSessionId}
               openDetails={() => {
-                readComposerCommands(props.route).invoke("paneLayout.openInspector");
+                inspectFromComposer(props);
               }}
               openSidekicks={() => {
                 props.frameStore.paneOpenRequests.request({

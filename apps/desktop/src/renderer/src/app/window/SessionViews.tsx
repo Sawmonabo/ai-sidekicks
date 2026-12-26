@@ -151,10 +151,11 @@ function View({
           registerDetach: (act: () => void) => windows.registerDetach(frameStore, act),
           detach: (address: BlockPaneAddress) => windows.showPane(sessionId, address, true),
           raise: (address: BlockPaneAddress) => windows.showPane(sessionId, address, false),
-          isDetached: (kind: BlockPaneKind) =>
+          detachedAddress: (kind: BlockPaneKind) =>
             windows
               .list()
-              .some(({ openWindow }) => openWindow.windowId === paneWindowId(kind, sessionId)),
+              .find(({ openWindow }) => openWindow.windowId === paneWindowId(kind, sessionId))
+              ?.store.getState().detachedPane,
         };
   useLayoutEffect(() => {
     const viewNode = node.current;

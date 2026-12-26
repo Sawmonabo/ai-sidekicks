@@ -6,10 +6,7 @@ import type { SessionDestinations } from "#renderer/registries/screens/hooks/use
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
 import { showReview } from "#renderer/services/daemon/session/open-changes.js";
-import {
-  inspectorRequests,
-  toggleAutoMemory,
-} from "#renderer/services/daemon/session/inspector.js";
+import { toggleAutoMemory } from "#renderer/services/daemon/session/inspector.js";
 import { voices } from "#renderer/services/voice/controller.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
@@ -19,7 +16,7 @@ import { splitFirstWord } from "../../slash-command-syntax.js";
 import { readComposerTarget } from "../../target.js";
 import type { CommandExecutor, CommandOutcome } from "../../types.js";
 import { goalCommand } from "../goal.js";
-import { readComposerCommands } from "../registry-view.js";
+import { inspectFromComposer } from "../registry-view.js";
 import type { ConsoleWord } from "./words.js";
 
 const AS_TYPED = { status: "send-as-typed" } as const;
@@ -162,11 +159,9 @@ export function mountedActions(
     return true;
   });
   for (const word of ["status", "context", "usage", "memory", "hooks"] as const) {
-    press(word, () => {
-      const opened = readComposerCommands(input.route).invoke("paneLayout.openInspector");
-      if (opened.status !== "ran") return false;
-      inspectorRequests(sessionStore).open(word);
-      return true;
+    actions.set(word, async (line) => {
+      if (splitFirstWord(line.text).rest.trim() !== "") return AS_TYPED;
+      return inspectFromComposer(input, word) ? APPLIED : { status: "not-run" };
     });
   }
   press("background", () => {

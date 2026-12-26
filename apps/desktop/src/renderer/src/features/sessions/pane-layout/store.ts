@@ -13,6 +13,7 @@
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { clampedRowIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
 import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
 import type { BlockPaneAddress, PaneLink } from "#renderer/routing/panes/address.js";
@@ -79,20 +80,36 @@ export class PaneLayoutStore {
    * the focused pane, else at the row's end; the terminal takes its place against the row. Either
    * way the pane is brought into view, and a pane holding the full width gives it up first.
    */
-  public open(address: BlockPaneAddress, link?: PaneLink): string {
-    if (this.#raise?.(address)) return address.kind;
+  public open(
+    address: BlockPaneAddress | { readonly kind: "inspector"; readonly refusal: Refusal },
+    link?: PaneLink,
+  ): string {
+    if (!("refusal" in address) && this.#raise?.(address)) return address.kind;
+    const openRefusal = "refusal" in address ? address.refusal : undefined;
     const entity = "entity" in address ? address.entity : undefined;
     const { panes, focusedPaneId } = this.#state;
     const existing = panes.find((pane) => pane.kind === address.kind);
     if (existing !== undefined) {
+      const returnFocusPaneId =
+        address.kind === "inspector" && focusedPaneId && focusedPaneId !== existing.paneId
+          ? focusedPaneId
+          : existing.returnFocusPaneId;
       this.#commit({
         panes:
           paneEntitiesAreEqual(existing.entity, entity) &&
+          existing.openRefusal === openRefusal &&
+          existing.returnFocusPaneId === returnFocusPaneId &&
           existing.restoreFocus === link?.restoreFocus
             ? panes
             : panes.map((pane) =>
                 pane.paneId === existing.paneId
-                  ? { ...pane, entity, restoreFocus: link?.restoreFocus }
+                  ? {
+                      ...pane,
+                      entity,
+                      openRefusal,
+                      returnFocusPaneId,
+                      restoreFocus: link?.restoreFocus,
+                    }
                   : pane,
               ),
         focusedPaneId: existing.paneId,
@@ -108,6 +125,7 @@ export class PaneLayoutStore {
       paneId,
       kind: address.kind,
       entity,
+      ...(openRefusal ? { openRefusal } : {}),
       returnFocusPaneId: focusedPaneId,
       restoreFocus: link?.restoreFocus,
     };

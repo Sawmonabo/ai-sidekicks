@@ -4,10 +4,6 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import {
-  NO_INSPECTED_CHECKOUT_SENTENCE,
-  readSessionWorkspace,
-} from "#renderer/services/daemon/session/workspace.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useSessionEntity } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -21,7 +17,6 @@ export function LimitAction({
   readonly limit: NonNullable<SystemMessageContent["limit"]>;
   readonly session: SessionStore | undefined;
 }): React.JSX.Element | null {
-  const bridge = usePlatformBridge();
   const { paneOpenRequests } = useSessionDestinations();
   if (limit.kind === "steps")
     return session === undefined ? null : <ContinueRun event={limit.event} session={session} />;
@@ -30,14 +25,10 @@ export function LimitAction({
     <LimitButton
       label="Raise limit"
       act={async () => {
-        const workspace = await readSessionWorkspace(bridge, sessionId);
-        if (workspace.status === "refused")
-          return refusedActWords("open the inspector", workspace.refusal);
-        if (!workspace.value) return NO_INSPECTED_CHECKOUT_SENTENCE;
         paneOpenRequests.request({
           sessionId,
-          address: { kind: "inspector", entity: workspace.value },
-          focusLimit: kind,
+          address: { kind: "inspect-session", action: "open" },
+          inspectorFocus: kind,
         });
         return undefined;
       }}

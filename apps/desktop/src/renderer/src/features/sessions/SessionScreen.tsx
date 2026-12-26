@@ -15,6 +15,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { isUnreadableRecordRefusal } from "#renderer/store/persistence/durable-view-state.js";
@@ -67,6 +68,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       : cloningSessionFor(props, props.sessionStore, entry);
   const registry = props.paneRegistry;
   const layout = usePaneLayoutStore();
+  const isModalDialogOpen = useWindowStore(props.frameStore, (state) => state.isModalDialogOpen);
   const clock = useClock();
 
   const saveRefused = useCallback(
@@ -95,7 +97,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     [clock],
   );
 
-  const layoutRestored = usePaneOpenRequests({
+  const { onRestored, inspector } = usePaneOpenRequests({
     layout,
     requests: props.frameStore.paneOpenRequests,
     sessionId,
@@ -107,11 +109,12 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     sessionId,
     onSaveRefused: saveRefused,
     onRestoreRefused: restoreRefused,
-    onRestored: layoutRestored,
+    onRestored,
   });
 
   const paneContextFor = useCallback(
     (pane: SessionPane): PaneContext | Refusal => {
+      if (pane.openRefusal) return pane.openRefusal;
       // The kind and entity arrive as a loose pair (a restored snapshot or a typed route),
       // so `parsePaneAddress` turns them into an address or a refusal here.
       const address = parsePaneAddress(pane.kind, pane.entity);
@@ -238,6 +241,8 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
           ? undefined
           : {
               controls,
+              inspector,
+              isModalDialogOpen,
               layout,
               registry,
               paneContextFor,

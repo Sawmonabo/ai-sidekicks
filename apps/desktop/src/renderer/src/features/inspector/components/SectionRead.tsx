@@ -3,10 +3,8 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
-import {
-  inspectorRequests,
-  type InspectorSection,
-} from "#renderer/services/daemon/session/inspector.js";
+import { autoMemoryChanges } from "#renderer/services/daemon/session/inspector.js";
+import type { InspectorSection } from "#renderer/store/window/pane-open-requests.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -59,9 +57,7 @@ export function SectionRead<Value>(props: {
         subscribe: (refresh) => {
           const release = subscribeToSessionEventKinds(session, TRIGGERS[section], refresh);
           const unsubscribe =
-            section === "memory"
-              ? inspectorRequests(session).changed.subscribe(refresh)
-              : undefined;
+            section === "memory" ? autoMemoryChanges(session).subscribe(refresh) : undefined;
           return () => {
             unsubscribe?.();
             release();

@@ -18,8 +18,17 @@ export function openSessionPane(
   frameStore.navigate(
     { kind: "session", sessionId: request.sessionId },
     {
-      afterCommit: () => {
-        frameStore.paneOpenRequests.request(request);
+      afterCommit: (destination) => {
+        const { address } = request;
+        if (address.kind !== "inspect-session") {
+          frameStore.paneOpenRequests.request(request);
+          return;
+        }
+        const route = destination.getState().route;
+        destination.paneOpenRequests.request({
+          ...request,
+          address: { ...address, isCurrent: () => destination.getState().route === route },
+        });
       },
       pressedControl,
     },

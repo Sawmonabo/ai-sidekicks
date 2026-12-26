@@ -1,81 +1,146 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import type { PaneLayoutStore } from "../store.js";
+import type { PaneLayoutActs } from "../acts.js";
+import type { InspectorTarget } from "../mounted.js";
 
-/** What the hook binds: this screen's layout, the window's held request, and the session shown. */
-export interface PaneOpenRequestsOptions {
+/** A session owns its command address before its directory entry loads. */
+export interface SessionInspector extends InspectorTarget {
+  readonly bind: (open: PaneLayoutActs["openInspector"]) => () => void;
+  readonly leave: () => void;
+}
+
+/** Hold all entry points until this session's saved arrangement has landed. */
+export function usePaneOpenRequests({
+  layout,
+  requests,
+  sessionId,
+}: {
   readonly layout: PaneLayoutStore;
   readonly requests: PaneOpenRequests;
   readonly sessionId: string | undefined;
-}
+}): {
+  readonly onRestored: (sessionId: string) => void;
+  readonly inspector: SessionInspector | undefined;
+} {
+  const views = useSessionViews();
+  const paneWindows = useLatestRef(views.paneWindows);
+  const restored = useRef<string | undefined>(undefined);
+  const receive = useRef<PaneLayoutActs["openInspector"] | undefined>(undefined);
+  const inspector = useMemo<SessionInspector | undefined>(
+    () =>
+      sessionId === undefined
+        ? undefined
+        : {
+            sessionId,
+            leave: () => requests.retireInspector(sessionId),
+            bind: (open) => {
+              receive.current = open;
+              return () => {
+                receive.current = undefined;
+              };
+            },
+            request: (origin) =>
+              requests.request({
+                sessionId,
+                address: {
+                  kind: "inspect-session",
+                  action: origin === "shortcut" ? "toggle" : "open",
+                },
+              }),
+          },
+    [requests, sessionId],
+  );
 
-/**
- * Open the pane another screen asked this session's layout for, never before the saved
- * arrangement has landed, so the restore cannot treat it as the person's edit or drop it. Returns
- * the call the persistence hook makes when its restore lands; a request arriving after that is
- * opened at once.
- */
-export function usePaneOpenRequests(
-  options: PaneOpenRequestsOptions,
-): (restoredSessionId: string) => void {
-  const { layout, requests, sessionId } = options;
-  const paneWindows = useLatestRef(useSessionViews().paneWindows);
-  // The session whose arrangement this layout last restored; a session switch re-reads the
-  // record, so arrivals wait again until that read lands.
-  const restoredSessionIdRef = useRef<string | undefined>(undefined);
-
-  useEffect(() => {
-    restoredSessionIdRef.current = undefined;
-  }, [layout, sessionId]);
-
-  useEffect(() => {
-    if (!sessionId) return;
-    let previous = layout.snapshot().panes;
-    return layout.subscribe(({ panes }) => {
-      if (previous === panes) return;
-      // Both the pane's close control and its keyboard shortcut remove it here.
-      const closed = previous.some(
-        (pane) =>
-          (pane.kind === "diff" || pane.kind === "file") &&
-          !panes.some((next) => next.paneId === pane.paneId),
-      );
-      previous = panes;
-      if (closed && restoredSessionIdRef.current === sessionId) requests.cancelFileOpen(sessionId);
+  useLayoutEffect(() => {
+    if (sessionId === undefined) return;
+    let previous = layout.snapshot();
+    const stop = layout.subscribe((state) => {
+      const before = previous;
+      previous = state;
+      const { panes, focusedPaneId } = state;
+      // Only a direct open changes lastOpened. Restore can move focus while it
+      // fills the row, but it must not supersede a press waiting for that row.
+      if (
+        (before.lastOpened !== state.lastOpened ||
+          (restored.current === sessionId && focusedPaneId !== before.focusedPaneId)) &&
+        !panes.some((pane) => pane.kind === "inspector" && pane.paneId === focusedPaneId)
+      )
+        requests.retireInspector(sessionId);
+      if (before.panes === panes || restored.current !== sessionId) return;
+      for (const pane of before.panes) {
+        if (panes.some((next) => next.paneId === pane.paneId)) continue;
+        if (pane.kind === "inspector") requests.retireInspector(sessionId);
+        if (pane.kind === "diff" || pane.kind === "file") requests.cancelFileOpen(sessionId);
+      }
     });
+    const release = requests.onArrival((request) => {
+      if (request.sessionId !== sessionId) return;
+      if (restored.current === sessionId)
+        openHeldPane(layout, requests, sessionId, receive.current);
+    });
+    return () => {
+      stop();
+      release();
+      restored.current = undefined;
+      requests.retireInspector(sessionId, true);
+    };
   }, [layout, requests, sessionId]);
 
-  useEffect(
-    () =>
-      requests.onArrival((request) => {
-        if (request.sessionId === sessionId && restoredSessionIdRef.current === sessionId) {
-          openHeldPane(layout, requests, request.sessionId);
-        }
-      }),
-    [layout, requests, sessionId],
-  );
+  useLayoutEffect(() => {
+    if (views.isFocused || !sessionId) return;
+    requests.retireInspector(sessionId);
+  }, [views.isFocused, requests, sessionId]);
 
-  return useCallback(
-    (restoredSessionId: string) => {
+  const commandTarget = useRef(views.isCommandTarget);
+  useLayoutEffect(() => {
+    if (commandTarget.current && !views.isCommandTarget && sessionId) {
+      requests.retireInspector(sessionId);
+    }
+    commandTarget.current = views.isCommandTarget;
+  }, [views.isCommandTarget, requests, sessionId]);
+
+  const onRestored = useCallback(
+    (id: string) => {
       for (const pane of layout.snapshot().panes) {
-        if (paneWindows.current?.isDetached(pane.kind)) layout.close(pane.paneId);
+        if (paneWindows.current?.detachedAddress(pane.kind)) layout.close(pane.paneId);
       }
-      restoredSessionIdRef.current = restoredSessionId;
-      openHeldPane(layout, requests, restoredSessionId);
+      restored.current = id;
+      openHeldPane(layout, requests, id, views.isFocused ? receive.current : undefined);
     },
-    [layout, requests, paneWindows],
+    [layout, requests, paneWindows, views.isFocused],
   );
+  return { onRestored, inspector };
 }
 
 function openHeldPane(
   layout: PaneLayoutStore,
   requests: PaneOpenRequests,
   sessionId: string,
+  inspect: PaneLayoutActs["openInspector"] | undefined,
 ): void {
   const request = requests.takeRequest(sessionId);
   if (!request) return;
+  if (request.address.kind === "inspect-session") {
+    if (!inspect) return;
+    const { action } = request.address;
+    const docked = layout.snapshot().panes.find((pane) => pane.kind === "inspector");
+    if (action === "close" || (action === "toggle" && docked)) {
+      if (docked) layout.close(docked.paneId);
+      return;
+    }
+    inspect({
+      signal: requests.beginInspectorRead(sessionId),
+      onResolved: (address) => {
+        if (address) requests.request({ ...request, address });
+        else requests.retireInspector(sessionId);
+      },
+    });
+    return;
+  }
   const id = layout.open(request.address, { restoreFocus: request.restoreFocus });
   if (request.returnToEnd) {
     if (request.address.kind === "terminal") layout.placeTerminal("below");

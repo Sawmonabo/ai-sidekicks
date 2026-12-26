@@ -97,12 +97,17 @@ export function encodePaneLayoutSnapshot(state: PaneLayoutState): PaneLayoutSnap
     side: state.side,
     terminalPlace: state.terminalPlace,
   };
-  if (state.focusedPaneId !== undefined) {
+  // A refused open has no address to restore and its diagnostic belongs to this attempt.
+  const panes = state.panes.filter((pane) => !pane.openRefusal);
+  if (
+    state.focusedPaneId !== undefined &&
+    panes.some((pane) => pane.paneId === state.focusedPaneId)
+  ) {
     header["focusedPaneId"] = state.focusedPaneId;
   }
 
   const snapshot: PaneLayoutSnapshotRecord = { [PANE_LAYOUT_SNAPSHOT_HEADER_KEY]: header };
-  state.panes.forEach((pane, position) => {
+  panes.forEach((pane, position) => {
     snapshot[pane.paneId] = {
       position,
       kind: pane.kind,
