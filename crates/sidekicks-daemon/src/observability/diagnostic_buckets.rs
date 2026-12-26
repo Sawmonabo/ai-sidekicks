@@ -1,5 +1,4 @@
-//! The diagnostic logs the service keeps: the buckets it writes, the provider diagnostics in each
-//! account home, and their expiry.
+//! The service's diagnostic buckets and expiry of the app's diagnostic files.
 
 pub(crate) mod daily_file;
 pub(crate) mod expiry;

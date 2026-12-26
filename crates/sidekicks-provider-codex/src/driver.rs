@@ -1,10 +1,8 @@
 //! Provider operations over the driver’s process and session services.
 
-use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
@@ -792,15 +790,6 @@ impl ProviderDriver for CodexDriver {
         self.model_windows.forget_account(provider_account_id);
         self.account_legs
             .release_account(provider_account_id, owner)
-    }
-
-    fn expire_account_home_diagnostics(
-        &self,
-        home: &Path,
-        cutoff: SystemTime,
-    ) -> Result<u64, Box<dyn Error + Send + Sync>> {
-        self.log_expiry
-            .expire(home, cutoff, || self.registry.is_home_quiet(home))
     }
 
     fn running_service_log_files(&self) -> io::Result<Vec<PathBuf>> {

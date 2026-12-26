@@ -391,7 +391,7 @@ impl CodexServiceRegistry {
         Ok(())
     }
 
-    // Whether a transient service is on `codex_home`.
+    #[cfg(test)]
     pub(super) fn has_transient_on(&self, codex_home: &Path) -> bool {
         self.lock()
             .transient

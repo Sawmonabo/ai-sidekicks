@@ -13,7 +13,7 @@
 
 ## Context
 
-**How long the product keeps a session.** A finished session stays until the person deletes it. Settings › Runtime carries `Keep sessions for`, 90 days by default, and past it a session is only eligible for deletion: the control's own line says nothing goes until `Delete old data` is pressed, and `Delete old data` is the one act that removes sessions ([Spec-020 §Retention Policy](../specs/020-data-retention-export-and-deletion.md#retention-policy)). The service drops one thing on its own: the diagnostic logs past `Keep diagnostic logs for`, a bound the person sets that does not turn deletion on or off. A workflow run's step data and its snapshots stay until the person deletes the run or its session. Background compaction may compress, repack and move the service's own storage, and never removes anything a person could see.
+**How long the product keeps a session.** A finished session stays until the person deletes it. Settings › Runtime carries `Keep sessions for`, 90 days by default, and past it a session is only eligible for deletion: the control's own line says nothing goes until `Delete old data` is pressed, and `Delete old data` is the one act that removes sessions ([Spec-020 §Retention Policy](../specs/020-data-retention-export-and-deletion.md#retention-policy)). The service drops its own diagnostic logs past `Keep diagnostic logs for`, a bound the person sets that does not turn deletion on or off. A workflow run's step data and its snapshots stay until the person deletes the run or its session. Background compaction may compress, repack and move the service's own storage, and never removes anything a person could see.
 
 **Why the provider's files matter.** Resuming a session reads the provider's own record of it. Claude Code resumes from its conversation file in the account home the session ran in; Codex resumes a thread it keeps. If the provider deletes that file while the product still shows the session, the session can be read but not continued, which breaks the promise above without anyone pressing anything.
 
@@ -30,7 +30,7 @@
 | Zero | A validation error ("Setting `0` fails validation, so pick a large value such as `3650`"); with it the sweep pauses only as a side effect of the invalid settings file. |
 | The ceiling | The schema is a positive whole number with no maximum. With a file dated Jan 2, 1970, a value of 20,000 deleted it and 21,000 kept it. |
 
-**What Codex deletes on its own.** Nothing, in 0.156.0: a conversation stays until `thread/delete`, which removes its conversation file and the threads it spawned.
+**How Codex removes conversations.** In 0.156.0 a conversation stays until `thread/delete`, which removes its conversation file and the threads it spawned. Codex manages the lifetime of its diagnostic logs separately.
 
 ## Problem Statement
 
@@ -50,7 +50,7 @@ The rule that nothing deletes a session automatically, set against a probe showi
 2. **Each account home's `settings.json` holds the same value**, for a process started in that home without the flag, such as a sign-in.
 3. **A managed value below it raises `settingsIgnored`.** A managed policy outranks the flag. After each spawn the daemon reads `effective.cleanupPeriodDays` from `get_settings`, and when it is lower the session shows the `session.notice.posted` kind `settingsIgnored`.
 4. **`Delete old data` removes each purged session's provider files from every account home it ran in.** On Claude Code that is the conversation file with its subagent and tool-result files, its file history, session environment, todo and task lists, plan file and debug log; on Codex it is `thread/delete`. A session typed in a terminal keeps its conversation in the person's own Codex folder, which the purge never touches.
-5. **The provider's other files go past `Keep diagnostic logs for`.** With the sweep held off, what the provider writes into an account home and never reads back for a session — its logs, telemetry, traces, shell snapshots and paste cache — is diagnostic data and follows the service's own diagnostic bound. The list is Claude Code's own cleanup list, as measured, minus what belongs to a session.
+5. **Providers manage their own logs and caches.** `Keep diagnostic logs for` covers the app's diagnostics, including service output the app captures. The app leaves provider diagnostics alone in personal, shared and app-managed locations.
 
 The daemon never writes these values into the person's own `~/.claude` or `~/.codex`: a home the person uses in a terminal keeps the person's own settings.
 
@@ -60,11 +60,11 @@ The flag is the provider's own setting, used as the provider documents it, so th
 
 ### Antithesis — The Strongest Case Against
 
-The value is home-wide. It keeps plans, pastes, debug logs, file history and tool results as long as conversations, and it cannot keep one session longer than another. The product becomes responsible for deleting what Claude Code would have deleted, and if the purge or the diagnostic sweep misses a file, it stays forever. A managed policy the person cannot change can still delete conversations the product shows as resumable.
+The value is home-wide. It keeps plans, pastes, debug logs, file history and tool results as long as conversations, and it cannot keep one session longer than another. The product must delete session files at purge. Provider caches and logs can grow while Claude Code's sweep is held off. A managed policy the person cannot change can still delete conversations the product shows as resumable.
 
 ### Synthesis — Why It Still Holds
 
-The product already promises the person that nothing goes until they say so, and a provider sweep that deletes on its own schedule is exactly what that promise rules out. What the provider would have swept is not left: the files that belong to a session go with the session in the purge, and everything else in the home goes past the diagnostic bound, driven by the pinned build's own cleanup list so a new kind of file is not missed. The managed-policy case cannot be prevented, so it is said out loud in the session rather than hidden.
+Kept sessions must remain resumable. The purge removes each session's own files when the person deletes it. A provider can share a diagnostic database across homes, including a personal home, without marking which rows belong to the app. Leaving retention to the provider protects those rows and keeps the app independent of provider database layouts. The session warns when managed policy can shorten conversation retention.
 
 ---
 
@@ -109,7 +109,7 @@ The product already promises the person that nothing goes until they say so, and
 | 1 | `cleanupPeriodDays` accepts 36500 | The schema is a positive whole number with no maximum; 21,000 was accepted and kept a 1970 file | A build that adds a maximum rejects the flag's settings, which the `get_settings` read-back after each spawn shows |
 | 2 | `--settings` outranks project and local files | Measured: with the flag, a repository value of 1 deleted nothing | A repository could empty a home |
 | 3 | A managed value outranks the flag | Claude Code's settings precedence and its binary | Assumed true, which is why the read-back exists |
-| 4 | Codex deletes nothing by age | 0.156.0 has no age sweep; `thread/delete` is its only delete | A Codex build that adds one needs the same treatment |
+| 4 | Codex keeps conversations regardless of age | 0.156.0 uses `thread/delete` to remove conversations | A Codex build that adds one needs the same treatment |
 | 5 | Age is file modification time | Measured on planted files | If content times were used, the value's reach would change; still covered by the ceiling |
 
 ## Failure Mode Analysis
@@ -118,7 +118,7 @@ The product already promises the person that nothing goes until they say so, and
 | --- | --- | --- | --- | --- |
 | A managed policy sets a lower value | Low for one person | High: conversations deleted while shown as resumable | `get_settings` read after each spawn | The `settingsIgnored` notice in the session |
 | A process starts in an account home without the flag | Medium (sign-in) | High without the home file | Review of every spawn path | The same value in the home's `settings.json` |
-| A new Claude Code build adds a kind of per-session file | Medium | Files outlive their purged session | A session file left in an account home after its purge, investigated when seen | Session files join the purge list; the rest follow the diagnostic bound |
+| A new Claude Code build adds a kind of per-session file | Medium | Files outlive their purged session | A session file left in an account home after its purge, investigated when seen | Add session files to the purge list. Leave other files to Claude Code. |
 | The purge misses a home a session ran in | Low | A conversation file outlives its session | The integration run across an account switch (Success Criteria) | The purge walks every account home the session ran in |
 
 ## Reversibility Assessment
@@ -138,7 +138,7 @@ The product already promises the person that nothing goes until they say so, and
 
 ### Negative (accepted trade-offs)
 
-- The value is home-wide and keeps every kind of file the sweep would have removed; accepted because the purge and the diagnostic bound delete what the sweep would have.
+- The value applies across a home. Claude Code's logs and caches may grow for as long as the sweep is held off. The app still removes files tied to a session when it purges that session.
 - The purge must reach every account home a session ran in; accepted because the purge already runs per session.
 
 ### Unknowns

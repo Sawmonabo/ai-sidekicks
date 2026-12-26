@@ -59,10 +59,6 @@ pub struct GuestCalibration {
 /// Serves one operation on a driver's session inboxes over a private distribution stream.
 pub type GuestInboxes = fn(&Spawner, WslStream) -> futures::future::BoxFuture<'_, io::Result<()>>;
 
-/// A driver's blocking expiry of diagnostic rows on Linux. Returns the number of rows removed.
-pub type GuestLogExpiry =
-    fn(&Path, std::time::SystemTime) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
-
 /// One operation on the provider channel. Secrets travel only on the open child stream.
 #[derive(Serialize, Deserialize)]
 pub enum Request {

@@ -1,7 +1,7 @@
 //! Provider accounts, naming no provider: the registry of the accounts this machine runs providers
 //! on, with each account's minted identity, its current-account mark, its generation and stored
 //! health, the credential home the daemon makes for each under its data folder and its reset, the
-//! folders in every home that a backup keeps and the diagnostic expiry sweeps, each provider's
+//! conversation folders in every home that a backup keeps, each provider's
 //! readiness derived from those rows, the one resolver of a provider's current account and of an
 //! account's folders before a spawn, the broker of each provider's own sign-in, the custody of
 //! each pasted token, the usage turns the daemon keeps per account, the lock every act in an

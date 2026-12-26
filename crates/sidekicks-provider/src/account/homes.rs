@@ -1,8 +1,5 @@
-//! The account homes the app manages, from the accounts table, each provider's switching home
-//! under the data folder, and the folders each provider's descriptor names in them: the ones it
-//! writes for its own diagnosis, which hold no session's files, so only `Delete old data` removes
-//! those, and the ones that hold its conversations, which a backup keeps; and every home an erase
-//! signs out before it deletes it, the marked ones beside the listed.
+//! Registered and switching homes, the conversation folders a backup keeps, and
+//! the homes the app signs out before erasing, including marked homes.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -419,32 +416,19 @@ pub fn homes_to_erase(
     Ok(homes)
 }
 
-/// The diagnostic folders in a provider's home, on the same disk as the provider.
-pub fn account_home_diagnostic_folders(
-    descriptor: &ProviderDescriptor,
-    home: &Path,
-) -> Vec<PathBuf> {
-    descriptor_folders(home, descriptor.account_home_diagnostic_folders)
-        .map(|(_, folder)| folder)
-        .collect()
-}
-
 /// The provider's conversation folders and their components under `home`.
 pub fn account_home_conversation_folders(
     descriptor: &ProviderDescriptor,
     home: &Path,
 ) -> Vec<(&'static [&'static str], PathBuf)> {
-    descriptor_folders(home, descriptor.account_home_conversation_folders).collect()
-}
-
-fn descriptor_folders(
-    home: &Path,
-    folders: &'static [&'static [&'static str]],
-) -> impl Iterator<Item = (&'static [&'static str], PathBuf)> {
-    folders.iter().map(move |components| {
-        let folder = components
-            .iter()
-            .fold(home.to_path_buf(), |path, part| path.join(part));
-        (*components, folder)
-    })
+    descriptor
+        .account_home_conversation_folders
+        .iter()
+        .map(|components| {
+            let folder = components
+                .iter()
+                .fold(home.to_path_buf(), |path, part| path.join(part));
+            (*components, folder)
+        })
+        .collect()
 }

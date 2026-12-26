@@ -27,7 +27,6 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::service_log::provider_service_log_file_of_key;
 use sidekicks_std::mutex_lock::lock;
-use tokio::runtime::Handle;
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
@@ -39,10 +38,9 @@ use crate::service::registry::personal_folder::stored_turns::StoredTurnWaits;
 use crate::service::registry::replacement::PendingReplacement;
 use crate::service::registry::retire::retire_service;
 use crate::service::registry::transient::SharedTransients;
-use crate::service::socket_link::{SocketLinkMove, is_listening, prepare_socket_link};
+use crate::service::socket_link::{SocketLinkMove, prepare_socket_link};
 use crate::service::start_lock::take_codex_start_lock;
 use crate::service::supervisor::own_record::prepare_record_replacement;
-use crate::service::supervisor::start::kept_records::read_running_kept_services;
 use crate::service::supervisor::start::kept_records::stop::{
     KeptServicesStop, report_kept_service_unstopped, stop_kept_services,
 };
@@ -292,26 +290,6 @@ impl CodexServiceRegistry {
                 .find(|replaced| replaced.home().codex_home == codex_home)
                 .cloned()
         })
-    }
-
-    /// Whether no service holds `codex_home`: none of the driver's is on it, a transient one a read
-    /// or an account act holds among them, no service a record of the home keeps still runs, a
-    /// former daemon's second service on a socket of its own among them, and nothing listens on the
-    /// home's control socket, a service of the person's own among them; a read or a connect that
-    /// tells nothing either way reads as held. The records are read as
-    /// [`read_running_kept_services`] reads them. Blocking: called on a blocking thread of the
-    /// daemon's runtime.
-    pub(crate) fn is_home_quiet(&self, codex_home: &Path) -> bool {
-        let runtime = Handle::current();
-        self.service_on(codex_home).is_none()
-            && !self.has_transient_on(codex_home)
-            && runtime
-                .block_on(read_running_kept_services(
-                    &self.dependencies.data_folder,
-                    codex_home,
-                ))
-                .is_ok_and(|running| running.is_empty())
-            && is_home_socket_quiet(codex_home)
     }
 
     /// Starts a second service on `service`'s home, which becomes the home's service once it is
@@ -801,14 +779,6 @@ pub(crate) fn compose_home_exec_switches(
 /// The switching service's home: its folder under the daemon's `data_folder`.
 pub(crate) fn switching_home(data_folder: &Path) -> PathBuf {
     data_folder.join(CODEX_SWITCHING_HOME_FOLDER)
-}
-
-/// Whether the home's socket has no listener. A failed check leaves its log database
-/// alone. Called from a blocking thread on the same machine as the socket.
-pub(crate) fn is_home_socket_quiet(home: &Path) -> bool {
-    Handle::current()
-        .block_on(is_listening(&home_socket_path(home)))
-        .is_ok_and(|listening| !listening)
 }
 
 /// The home's own control socket.

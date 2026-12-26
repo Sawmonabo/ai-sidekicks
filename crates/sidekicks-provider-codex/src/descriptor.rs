@@ -91,7 +91,6 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         folder: crate::calibration::measurement::CALIBRATION_FOLDER_NAME,
         serve: crate::calibration::serve_endpoint,
     }),
-    guest_log_expiry: Some(crate::account_home_logs::expire_guest_logs),
     id: "codex",
     name: "Codex",
     // Its own word for `config.toml`, as its loader's messages and its app-server protocol say it.
@@ -248,9 +247,6 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     own_wake_up_tool: None,
     // Its login runs its own loopback listener for the browser's return.
     can_mcp_sign_in_return_to_daemon_receiver: false,
-    // Codex's log folder; the rows its service logs into the home's database the driver's own
-    // expiry deletes.
-    account_home_diagnostic_folders: &[&["log"]],
     // Each thread's rollout, a spawned child thread's under its own id.
     account_home_conversation_folders: &[&["sessions"]],
     // Its memories stay each home's own, read in by the memory import.

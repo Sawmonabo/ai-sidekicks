@@ -35,7 +35,6 @@ use sidekicks_store::data_folder::{program_link_folder, service_log_folder};
 use tokio_util::task::TaskTracker;
 
 use crate::account::CodexAccountLegs;
-use crate::account_home_logs::AccountHomeLogExpiry;
 use crate::calibration::CodexCompactionLimits;
 use crate::commands::{CodexCommandSource, CodexProviderCommandCache};
 use crate::delivery::asks::attribution::CodexAskIntake;
@@ -134,8 +133,6 @@ pub(crate) struct CodexDriver {
     helper_roles_folder: PathBuf,
     // The folder each session's command channel opens under.
     command_channel_root: PathBuf,
-    /// The expiry of Codex's log rows in its account homes.
-    pub(super) log_expiry: AccountHomeLogExpiry,
     /// The Codex service of each credential home.
     pub(super) registry: Arc<CodexServiceRegistry>,
     /// The browser's temporary hold on the catalog service and its plugin addresses.
@@ -477,7 +474,6 @@ impl CodexDriver {
                 home_folder: services.home_folder.clone(),
                 repositories: Arc::clone(&services.ports.repositories),
             }),
-            log_expiry: AccountHomeLogExpiry::default(),
             registry,
             plugin_catalog: PluginCatalog::default(),
             release,

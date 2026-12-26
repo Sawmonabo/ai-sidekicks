@@ -30,8 +30,7 @@ ts_constants! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct DaemonRetentionBounds {
-    /// The service's own logs and, in each account home, what the provider writes and never reads
-    /// back for a session. Any period is taken as set.
+    /// How long the app keeps its own diagnostics. Each provider manages its own logs.
     pub keep_diagnostic_logs_days: SafeInt<1>,
     /// How long a finished session stays before it can be deleted.
     pub keep_sessions_days: SafeInt<1>,

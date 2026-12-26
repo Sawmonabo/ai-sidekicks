@@ -122,8 +122,6 @@ pub struct ProviderDescriptor {
     pub guest_inboxes: Option<crate::wsl::GuestInboxes>,
     /// Serves the provider's local calibration endpoint for one measurement inside a distribution.
     pub guest_calibration: Option<crate::wsl::GuestCalibration>,
-    /// Expires a provider's local diagnostic database on the distribution's disk.
-    pub guest_log_expiry: Option<crate::wsl::GuestLogExpiry>,
     /// The provider's id: a lowercase letter, then up to 31 lowercase letters, digits or hyphens.
     pub id: &'static str,
     /// The provider's name as a person reads it.
@@ -241,10 +239,6 @@ pub struct ProviderDescriptor {
     /// Whether the provider's own MCP sign-in can take the browser's return at the daemon's
     /// loopback receiver; where it cannot, its own listener takes it and the daemon binds none.
     pub can_mcp_sign_in_return_to_daemon_receiver: bool,
-    /// The folders, as components under an account home, the provider writes for its own
-    /// diagnosis and never reads back for a session; `Keep diagnostic logs for` deletes their files
-    /// by age in each account home the app manages.
-    pub account_home_diagnostic_folders: &'static [&'static [&'static str]],
     /// The folders, as components under an account home, the provider keeps its conversations
     /// and their files in, which hold no credential; a backup keeps them in each account home the
     /// app manages.
@@ -255,8 +249,8 @@ pub struct ProviderDescriptor {
     pub account_home_memory_folder: Option<&'static [&'static str]>,
     /// The folder under the daemon's data folder of the home the provider's one switching service
     /// runs in, apart from every account home, carrying every session that follows the current
-    /// account; `None` where the provider runs no such service. A backup and the diagnostic expiry
-    /// treat it as they treat an account home.
+    /// account; `None` where the provider runs no such service. A backup includes its
+    /// conversation folders as it would for an account home.
     pub switching_home_folder: Option<&'static str>,
     /// Other top-level folders in service storage that this driver owns and erase can remove.
     pub storage_folders: &'static [&'static str],

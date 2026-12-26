@@ -9,7 +9,6 @@ use sidekicks_provider::driver::{DriverServices, HelperModeServices};
 use std::sync::Arc;
 
 mod account;
-mod account_home_logs;
 mod agent_list;
 mod app_server_protocol;
 mod attachments;

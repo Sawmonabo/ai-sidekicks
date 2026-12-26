@@ -125,7 +125,6 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     guest_calibration: None,
     mcp_connector_group_name: Some("claude.ai"),
     mcp_connector_place_name: Some("claude.ai"),
-    guest_log_expiry: None,
     id: "claude",
     name: "Claude Code",
     // Its own word for its settings files together, as its error report says it (`Invalid
@@ -329,16 +328,6 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         // setting turns them back on.
         off_switch: ("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1"),
     }),
-    // Large pastes, shell snapshots, feedback bundles and drafts, and `/insights` reports: Claude
-    // Code's own age-swept folders that hold no session's files. `debug/` is not among them: it
-    // holds one log per session, which `delete_claude_side_files` deletes with its session.
-    account_home_diagnostic_folders: &[
-        &["paste-cache"],
-        &["shell-snapshots"],
-        &["feedback-bundles"],
-        &["feedback", "drafts"],
-        &["usage-data"],
-    ],
     // Transcripts with their subagents' and tools' files, the pre-edit snapshots a checkpoint
     // restores, task lists, uploads and dev mods, each kept per conversation.
     account_home_conversation_folders: &[

@@ -1,11 +1,9 @@
 //! Drivers accept trusted daemon parameters and check provider output at the boundary. Authority
 //! to run stays local even when the provider uses a remote service.
 
-use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use futures::future::BoxFuture;
 use secrecy::SecretString;
@@ -799,20 +797,6 @@ pub trait ProviderDriver:
         provider_account_id: &ProviderAccountId,
         owner: Option<sidekicks_contracts::provider::id::ProviderId>,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
-
-    /// Prunes diagnostic rows older than `cutoff` outside the descriptor's log folders.
-    /// Returns the count deleted or the store failure on the caller's blocking thread.
-    #[expect(
-        unused_variables,
-        reason = "the default expires nothing; the generated mock reads both"
-    )]
-    fn expire_account_home_diagnostics(
-        &self,
-        home: &Path,
-        cutoff: SystemTime,
-    ) -> Result<u64, Box<dyn Error + Send + Sync>> {
-        Ok(0)
-    }
 
     /// Lists active service logs to preserve during expiry. This blocking read fails when
     /// a service may be running and its log cannot be identified.
