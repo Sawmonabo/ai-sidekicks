@@ -133,8 +133,11 @@ impl ServiceLogin {
             }
             WhileSignedOut::On | WhileSignedOut::Off => None,
         };
-        let process = (registration == ScheduledRegistration::UserService && task.is_login_enabled)
-            .then_some(task.process);
+        let process = (task.is_login_enabled
+            || matches!(start, LoginStart::SystemService { .. })
+            || (registration == ScheduledRegistration::LoginTasks
+                && matches!(task.process, ScheduledProcess::Unavailable { .. })))
+        .then_some(task.process);
         Self {
             start,
             notice,
@@ -194,7 +197,8 @@ fn read_status_login_start(
         Err(failure) => {
             writeln!(
                 stderr,
-                "warning: could not read whether the background service starts at login: {failure:#}"
+                "warning: could not read whether the background service starts at login: \
+                 {failure:#}"
             )?;
             Ok(None)
         }

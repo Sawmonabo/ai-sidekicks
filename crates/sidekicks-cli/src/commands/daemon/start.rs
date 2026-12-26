@@ -32,7 +32,9 @@ use sidekicks_client::daemon_ending::{
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::daemon::service_status::DaemonCannotStart;
-use sidekicks_platforms::service::{ScheduledStartup, ServiceSchedule, scheduled_service};
+use sidekicks_platforms::service::{
+    ScheduledStartup, SelectedService, ServiceSchedule, scheduled_service,
+};
 use sidekicks_platforms::{
     CtrlCListener, DaemonInstance, ISOLATED_SERVICE_MODE, LastingChild, LastingCommand,
     NULL_DEVICE_PATH, PinnedProcess, ServiceOwner, ServiceRegistration, SystemServiceKickstart,
@@ -92,7 +94,7 @@ type DaemonExit = Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + Send>>;
 /// How a start reaches the service.
 enum StartRoute {
     /// The login agent was started through the service manager, which keeps its process.
-    Agent,
+    Agent(Option<SelectedService>),
     /// The program starts as this command's lasting child.
     LastingChild,
 }
@@ -234,20 +236,14 @@ fn start_registered_agent(daemon_path: Option<&Path>) -> anyhow::Result<StartRou
         let Some(installed) = scheduled_start(schedule, daemon_path)? else {
             return Ok(StartRoute::LastingChild);
         };
-        let tasks = schedule.service;
-        if installed.program.is_none() {
-            tasks
-                .install(
-                    &daemon_program(daemon_path)?,
-                    ServiceOwner::CommandLine,
-                    false,
-                )
-                .context("could not register the background service")?;
-        }
-        tasks
-            .start(false)
+        let program = match &installed.program {
+            Some(program) => program.clone(),
+            None => daemon_program(daemon_path)?,
+        };
+        let selected = schedule
+            .start(&installed, ServiceOwner::CommandLine, &program)
             .context("could not start the background service")?;
-        return Ok(StartRoute::Agent);
+        return Ok(StartRoute::Agent(selected));
     }
     let Some(registration) = service_registration() else {
         return refuse_app_turned_off().map(|()| StartRoute::LastingChild);
@@ -287,7 +283,7 @@ fn start_registered_agent(daemon_path: Option<&Path>) -> anyhow::Result<StartRou
             registration.kickstart().map_err(|failure| {
                 registration_failure(failure, "could not start the background service")
             })?;
-            Ok(StartRoute::Agent)
+            Ok(StartRoute::Agent(None))
         }
         ServiceOwner::App => {
             if daemon_path.is_some() {
@@ -298,7 +294,7 @@ fn start_registered_agent(daemon_path: Option<&Path>) -> anyhow::Result<StartRou
             registration.kickstart().map_err(|failure| {
                 registration_failure(failure, "could not start the background service")
             })?;
-            Ok(StartRoute::Agent)
+            Ok(StartRoute::Agent(None))
         }
     }
 }
@@ -475,6 +471,7 @@ async fn startup_status(instance: &DaemonInstance) -> anyhow::Result<Option<Daem
 /// handshake or ownership error, preferring the service's recorded reason on timeout.
 pub(super) async fn wait_for_registered_daemon(
     endpoint: DaemonEndpoint,
+    selected: Option<SelectedService>,
     deadline: Duration,
     on_repairing: impl FnMut(DaemonRepairingDetails),
     timeout: impl FnOnce(ClientError) -> CommandFailure,
@@ -482,7 +479,10 @@ pub(super) async fn wait_for_registered_daemon(
     // The service manager owns the process, so there is no child exit to watch.
     match wait_for_handshake(endpoint, deadline, on_repairing, pending::<Infallible>()).await {
         Ok(HandshakeWaitEnd::Connected(connection)) => {
-            let verified = verify_scheduled_service(connection.client()).await;
+            let verified = match selected {
+                Some(selected) => verify_scheduled_service(connection.client(), selected).await,
+                None => Ok(()),
+            };
             connection.close().await;
             verified?;
             Ok(())
@@ -527,8 +527,8 @@ async fn start_and_wait(
             .await
             .context("the background service's start stopped before it answered")??
     };
-    if let StartRoute::Agent = route {
-        wait_for_registered_daemon(endpoint, deadline, on_repairing, |last_failure| {
+    if let StartRoute::Agent(selected) = route {
+        wait_for_registered_daemon(endpoint, selected, deadline, on_repairing, |last_failure| {
             CommandFailure::RegisteredNotAnswering {
                 waited: deadline,
                 last_failure,

@@ -255,6 +255,33 @@ impl<'a> StageAccess<'a> {
     }
 }
 
+/// Create the scheduler's XML with the same protected grant as a service record.
+/// Keep a read handle on the selected file when closing the exclusive writer.
+pub(super) fn stage_task_file(
+    run: &crate::DaemonRunFolder,
+    parent: &HeldFolder,
+    path: &Path,
+    bytes: &[u8],
+) -> io::Result<File> {
+    let mut stage = StageAccess::RunFile.create(path, false)?;
+    let staged = (|| {
+        FolderSecurity::check_private_file(&stage)?;
+        run.verify_file(parent, path, &stage)?;
+        std::io::Write::write_all(&mut stage, bytes)?;
+        let selected = File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        run.verify_file(parent, path, &stage)?;
+        run.verify_file(parent, path, &selected)?;
+        Ok(selected)
+    })();
+    if staged.is_err() {
+        discard_open_file(&stage, None, 0)?;
+    }
+    staged
+}
+
 /// Keep the checked parents in place and bind both the final move and cleanup to the
 /// temporary file that received the contents.
 pub(crate) fn write_regular_file(

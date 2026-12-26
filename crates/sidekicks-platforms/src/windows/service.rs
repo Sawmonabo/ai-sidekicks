@@ -1,9 +1,9 @@
 //! Task Scheduler owns both launches. Only its console tool sees a password.
 
-use std::ffi::OsString;
-use std::io::{self, Write as _};
-use std::os::windows::ffi::OsStringExt as _;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::path::Path;
 use std::process::Command;
 
 use ::windows::Win32::Foundation::{
@@ -15,27 +15,35 @@ use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use ::windows::Win32::System::TaskScheduler::{
-    IExecAction, IExecAction2, ILogonTrigger, IRegisteredTask, ITaskDefinition, ITaskFolder,
-    ITaskService, TASK_ACTION_EXEC, TASK_CREATE, TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW,
-    TASK_LOGON_INTERACTIVE_TOKEN, TASK_LOGON_PASSWORD, TASK_RUNLEVEL_LUA, TASK_STATE_RUNNING,
-    TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TaskScheduler,
+    IExecAction, IExecAction2, ILogonTrigger, ITaskDefinition, ITaskFolder, ITaskService,
+    TASK_ACTION_EXEC, TASK_CREATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_LOGON_PASSWORD, TASK_RUNLEVEL_LUA, TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TASK_UPDATE,
+    TaskScheduler,
 };
 use ::windows::Win32::System::Variant::VARIANT;
 use ::windows::core::{BSTR, HRESULT, Interface as _};
 use sidekicks_contracts::app_identity::{APP_BUNDLE_IDENTIFIER, APP_DISPLAY_NAME};
-use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
-use crate::service::{BANNERS_MODE, ScheduledService, ScheduledStartup, WhileSignedOut};
+use self::registration::{Action, REPAIR_PAIR, Registration, Triggers};
+use crate::regular_write::staging_name;
+use crate::service::{
+    BANNERS_MODE, REGISTRATION_CHANGED, SERVICE_DISABLED, ScheduledService, ScheduledStartup,
+    SelectedService, WhileSignedOut,
+};
 use crate::windows::address_opening::can_reach_display;
+use crate::windows::file_system::{hold_parents, stage_task_file};
+use crate::windows::folder_security::FolderSecurity;
 use crate::windows::known_folder::{native_account_home, system_folder};
-use crate::windows::process_user::{account_sid_text, read_user_sid_text};
+use crate::windows::process_user::read_user_sid_text;
 use crate::windows::volume::is_local_drive_path;
 use crate::{
-    RunFile, ServiceOwner, check_private_run_folder, create_private_run_folder, daemon_run_folder,
-    real_path,
+    RunFile, RunningProgramPath, ServiceOwner, create_private_run_folder, daemon_run_folder,
+    file_facts_of, read_running_program_path, real_path,
 };
 
 mod hold;
+mod registration;
 
 pub(crate) use hold::{take_mutex, update_wsl_status};
 
@@ -56,75 +64,103 @@ struct Account {
     sid: String,
 }
 
-struct Registration {
-    task: IRegisteredTask,
-    owner: ServiceOwner,
-    program: PathBuf,
-}
-
-struct Tasks {
-    login: Option<Registration>,
-    signed_out: Option<Registration>,
-}
-
 impl ScheduledService for Scheduler {
     fn read(&self) -> io::Result<ScheduledStartup> {
-        with_account(|account| {
-            let tasks = account.tasks()?;
-            let registration = tasks.login.as_ref().or(tasks.signed_out.as_ref());
-            Ok(ScheduledStartup {
-                process: crate::service::ScheduledProcess::LoginTask,
-                owner: registration.map_or(ServiceOwner::None, |entry| entry.owner),
-                is_login_enabled: tasks
-                    .login
-                    .as_ref()
-                    .map(Registration::is_enabled)
-                    .transpose()?
-                    .unwrap_or(false),
-                program: registration.map(|entry| entry.program.clone()),
-                while_signed_out: tasks.while_signed_out()?,
-            })
-        })
+        with_account(|account| account.tasks()?.startup())
     }
 
-    fn install(&self, program: &Path, owner: ServiceOwner, signed_out: bool) -> io::Result<()> {
-        let program = real_path(program)?;
-        if !is_local_drive_path(&program) || !program.is_file() {
+    fn install(&self, selected: &SelectedService, signed_out: bool) -> io::Result<()> {
+        let owner = selected.owner;
+        let _writer = hold::change_registration()?;
+        let program = selected.checked_program()?.to_owned();
+        if owner == ServiceOwner::None || !is_local_drive_path(&program) || !program.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the service must be installed from a local program",
             ));
         }
         with_account(|account| {
-            let existing = account.tasks()?;
             let folder = account.ensure_folder()?;
-            let login = account.definition(
-                &program,
+            let existing = account.tasks()?;
+            let original_login = existing.login.as_ref().map(|entry| &entry.action);
+            let original_signed = existing.signed_out.as_ref().map(|entry| &entry.action);
+            if original_login.or(original_signed).is_some_and(|task| {
+                task.owner != owner
+                    || (signed_out && owner == ServiceOwner::App && task.program != program)
+            }) {
+                return Err(io::Error::other(REGISTRATION_CHANGED));
+            }
+            if original_login.is_some_and(|task| !task.starts_at_login()) {
+                return Err(io::Error::other(SERVICE_DISABLED));
+            }
+            if !signed_out && original_signed.is_some_and(|task| task.program != program) {
+                return Err(io::Error::other(REPAIR_PAIR));
+            }
+            let banners = signed_out || original_signed.is_some();
+            let login_action = Action {
                 owner,
-                false,
-                signed_out || existing.signed_out.is_some(),
-            )?;
-            if signed_out {
-                account.register_signed_out(&program, owner)?;
-            }
-            let installed = register_login(&folder, &login, &account.sid, existing.login.is_some());
-            if let Err(failure) = installed {
-                if signed_out && existing.signed_out.is_none() {
-                    account.remove(SIGNED_OUT).map_err(|rollback| {
-                        io::Error::other(format!(
-                            "{failure}. The signed-out task could not be removed: {rollback}"
-                        ))
-                    })?;
+                program: program.clone(),
+                banners,
+                enabled: true,
+                triggers: Triggers::for_install(false),
+            };
+            let login = account.definition(&login_action, false)?;
+            let signed_action = Action {
+                owner,
+                program,
+                banners: false,
+                enabled: true,
+                triggers: Triggers::for_install(signed_out),
+            };
+            let expected_signed = if signed_out {
+                Some(&signed_action)
+            } else {
+                original_signed
+            };
+            let result = (|| {
+                if signed_out {
+                    account.register_signed_out(selected, &signed_action)?;
                 }
-                return Err(failure);
-            }
-            Ok(())
+                // Windows can leave the password prompt open while the person edits a task.
+                if !account.tasks()?.matches(original_login, expected_signed) {
+                    return Err(io::Error::other(REGISTRATION_CHANGED));
+                }
+                selected.checked_program()?;
+                register_login(&folder, &login, &account.sid, existing.login.is_some())?;
+                let installed = account.tasks()?;
+                if !installed.matches(Some(&login_action), expected_signed) {
+                    return Err(io::Error::other(REGISTRATION_CHANGED));
+                }
+                installed.startup()?.require_startable()
+            })();
+            // schtasks gives us no identity for the task it wrote. Even an identical action
+            // can now be a replacement, so never delete it to roll back a failed pair.
+            result.map_err(|failure| {
+                if !signed_out
+                    || (original_signed.is_none()
+                        && account
+                            .tasks()
+                            .is_ok_and(|tasks| tasks.signed_out.is_none()))
+                {
+                    return failure;
+                }
+                io::Error::new(
+                    failure.kind(),
+                    format!(
+                        "{failure}. The signed-out task may have changed. Check both tasks in Task \
+                         Scheduler, then run sidekicks daemon install --while-signed-out again."
+                    ),
+                )
+            })
         })
     }
 
-    fn start(&self, password_refreshed: bool) -> io::Result<()> {
+    fn start(&self, selected: &SelectedService, password_refreshed: bool) -> io::Result<()> {
+        let _writer = hold::change_registration()?;
         with_account(|account| {
             let tasks = account.tasks()?;
+            let startup = tasks.startup()?;
+            selected.check(&startup)?;
             // On access denied let the daemon attempt the hold itself, so it records the
             // collision in the private status file before exiting.
             match hold::is_running() {
@@ -133,42 +169,47 @@ impl ScheduledService for Scheduler {
                 Ok(false) | Err(_) => {}
             }
             if let Some(task) = &tasks.signed_out
-                && task.is_enabled()?
-                && (password_refreshed || !task.password_failed()?)
+                && task.action.can_start()
+                && (password_refreshed
+                    || startup.while_signed_out != WhileSignedOut::PasswordOutOfDate)
             {
                 // A password may have changed since the scheduler last ran this task. The login
                 // instance reads the new result and runs the service itself in that case.
                 // SAFETY: the task belongs to this account. Its action takes no parameters.
                 if let Err(failure) = unsafe { task.task.Run(&VARIANT::default()) }
                     && failure.code() != SCHED_E_ALREADY_RUNNING
-                    && !password_failed(failure.code().0)
+                    && (!password_failed(failure.code().0) || !startup.is_login_enabled)
                 {
                     return Err(failure.into());
                 }
             }
-            if let Some(login) = tasks.login {
+            if let Some(login) = tasks.login.filter(|entry| entry.action.starts_at_login()) {
                 run_login_task(&login)?;
-            } else if tasks.signed_out.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "no service task is installed",
-                ));
             }
             Ok(())
         })
     }
 
     fn uninstall(&self) -> io::Result<()> {
+        let _writer = hold::change_registration()?;
         with_account(|account| {
             let tasks = account.tasks()?;
             // Keep a new service from publishing a replacement token during removal.
             let Some(_guard) = take_mutex()? else {
                 return Err(io::Error::other("the background service is still running"));
             };
-            if tasks.signed_out.is_some() {
+            let login = tasks.login.as_ref().map(|entry| &entry.action);
+            let signed = tasks.signed_out.as_ref().map(|entry| &entry.action);
+            if signed.is_some() {
+                if !account.tasks()?.matches(login, signed) {
+                    return Err(io::Error::other(REGISTRATION_CHANGED));
+                }
                 account.remove(SIGNED_OUT)?;
             }
-            if tasks.login.is_some() {
+            if login.is_some() {
+                if !account.tasks()?.matches(login, None) {
+                    return Err(io::Error::other(REGISTRATION_CHANGED));
+                }
                 account.remove(LOGIN)?;
             }
             let folder = daemon_run_folder()?;
@@ -182,6 +223,33 @@ impl ScheduledService for Scheduler {
     }
 }
 
+/// Checks the current login action before the banner helper serves the account. Fails if
+/// its registration is missing, disabled, unreadable or belongs to another program.
+pub(crate) fn needs_login_service() -> io::Result<bool> {
+    with_account(|account| {
+        let tasks = account.tasks()?;
+        let startup = tasks.startup()?;
+        startup.require_startable()?;
+        let Some(login) = tasks.login else {
+            return Err(foreign_task(LOGIN));
+        };
+        if !login.action.starts_at_login()
+            || !login.action.banners
+            || read_running_program_path()? != RunningProgramPath::OnDisk(login.action.program)
+        {
+            return Err(foreign_task(LOGIN));
+        }
+        Ok(tasks
+            .signed_out
+            .as_ref()
+            .is_none_or(|task| !task.serves_login())
+            || matches!(
+                startup.while_signed_out,
+                WhileSignedOut::Off | WhileSignedOut::PasswordOutOfDate
+            ))
+    })
+}
+
 /// Starts the interactive listener after a service restart while someone is still signed in.
 pub(crate) fn service_started() -> io::Result<()> {
     if can_reach_display(&[]) {
@@ -189,12 +257,18 @@ pub(crate) fn service_started() -> io::Result<()> {
     }
     with_account(|account| {
         let tasks = account.tasks()?;
-        let signed_out = tasks.while_signed_out()?;
+        let startup = tasks.startup()?;
+        startup.require_startable()?;
         if matches!(
-            signed_out,
+            startup.while_signed_out,
             WhileSignedOut::On | WhileSignedOut::WslSessionsWait
-        ) && let Some(login) = tasks.login
+        ) && let Some(login) = tasks.login.filter(|entry| entry.action.starts_at_login())
         {
+            if read_running_program_path()?
+                != RunningProgramPath::OnDisk(login.action.program.clone())
+            {
+                return Err(foreign_task(SIGNED_OUT));
+            }
             run_login_task(&login)?;
         }
         Ok(())
@@ -217,7 +291,7 @@ fn run_login_task(login: &Registration) -> io::Result<()> {
     }
 }
 
-fn with_account<T>(operation: impl FnOnce(&Account) -> io::Result<T>) -> io::Result<T> {
+fn with_account<T>(operation: impl FnOnce(&mut Account) -> io::Result<T>) -> io::Result<T> {
     let home = std::env::home_dir().ok_or_else(|| io::Error::other("no home folder"))?;
     if real_path(&home)? != real_path(&native_account_home()?)?
         || daemon_run_folder()?.folder_path
@@ -232,7 +306,7 @@ fn with_account<T>(operation: impl FnOnce(&Account) -> io::Result<T>) -> io::Res
     if joined != RPC_E_CHANGED_MODE {
         joined.ok()?;
     }
-    let result = Account::connect().and_then(|account| operation(&account));
+    let result = Account::connect().and_then(|mut account| operation(&mut account));
     if joined.is_ok() {
         // SAFETY: all interfaces have dropped and this balances one successful initialization.
         unsafe { CoUninitialize() };
@@ -266,97 +340,23 @@ impl Account {
         }
     }
 
-    fn ensure_folder(&self) -> io::Result<ITaskFolder> {
+    fn ensure_folder(&mut self) -> io::Result<ITaskFolder> {
         if let Some(folder) = &self.folder {
             return Ok(folder.clone());
         }
         // SAFETY: a live local scheduler. The new folder inherits the scheduler's permissions.
-        unsafe {
-            Ok(self
-                .scheduler
+        let folder = unsafe {
+            self.scheduler
                 .GetFolder(&"\\".into())?
-                .CreateFolder(&APP_DISPLAY_NAME.into(), &VARIANT::default())?)
-        }
-    }
-
-    fn tasks(&self) -> io::Result<Tasks> {
-        Ok(Tasks {
-            login: self.read_task(LOGIN)?,
-            signed_out: self.read_task(SIGNED_OUT)?,
-        })
-    }
-
-    fn read_task(&self, name: &str) -> io::Result<Option<Registration>> {
-        let Some(folder) = &self.folder else {
-            return Ok(None);
+                .CreateFolder(&APP_DISPLAY_NAME.into(), &VARIANT::default())?
         };
-        // SAFETY: these are local interfaces and every output is a live slot of its native type.
-        unsafe {
-            let Some(task) = optional(folder.GetTask(&name.into()))? else {
-                return Ok(None);
-            };
-            let definition = task.Definition()?;
-            let principal = definition.Principal()?;
-            let mut user = BSTR::new();
-            let mut source = BSTR::new();
-            let mut level = TASK_RUNLEVEL_LUA;
-            let mut logon = TASK_LOGON_INTERACTIVE_TOKEN;
-            principal.UserId(&raw mut user)?;
-            principal.RunLevel(&raw mut level)?;
-            principal.LogonType(&raw mut logon)?;
-            definition.RegistrationInfo()?.Source(&raw mut source)?;
-            let expected_logon = if name == LOGIN {
-                TASK_LOGON_INTERACTIVE_TOKEN
-            } else {
-                TASK_LOGON_PASSWORD
-            };
-            let owner = if source == registration_source(ServiceOwner::App) {
-                ServiceOwner::App
-            } else if source == registration_source(ServiceOwner::CommandLine) {
-                ServiceOwner::CommandLine
-            } else {
-                ServiceOwner::None
-            };
-            let actions = definition.Actions()?;
-            let mut count = 0;
-            actions.Count(&raw mut count)?;
-            // Task Scheduler can return a different account alias from ConnectedUser even
-            // when registration used the token SID. Verify the identity behind that name.
-            if owner == ServiceOwner::None
-                || level != TASK_RUNLEVEL_LUA
-                || logon != expected_logon
-                || count != 1
-                || (user != self.sid && account_sid_text(&OsString::from_wide(&user))? != self.sid)
-            {
-                return Err(foreign_task(name));
-            }
-            let action: IExecAction = actions.get_Item(1)?.cast()?;
-            let mut path = BSTR::new();
-            let mut arguments = BSTR::new();
-            action.Path(&raw mut path)?;
-            action.Arguments(&raw mut arguments)?;
-            let program = PathBuf::from(OsString::from_wide(&path));
-            if !is_local_drive_path(&program)
-                || (!arguments.is_empty() && (name != LOGIN || arguments != BANNERS_MODE))
-            {
-                return Err(foreign_task(name));
-            }
-            Ok(Some(Registration {
-                task,
-                owner,
-                program,
-            }))
-        }
+        self.folder = Some(folder.clone());
+        Ok(folder)
     }
 
-    fn definition(
-        &self,
-        program: &Path,
-        owner: ServiceOwner,
-        signed_out: bool,
-        banners: bool,
-    ) -> io::Result<ITaskDefinition> {
-        let path = program
+    fn definition(&self, registration: &Action, signed_out: bool) -> io::Result<ITaskDefinition> {
+        let path = registration
+            .program
             .to_str()
             .ok_or_else(|| io::Error::other("the service path is not text"))?;
         if path.contains('%') {
@@ -370,7 +370,7 @@ impl Account {
         unsafe {
             let task = self.scheduler.NewTask(0)?;
             task.RegistrationInfo()?
-                .SetSource(&registration_source(owner).into())?;
+                .SetSource(&registration_source(registration.owner).into())?;
             let principal = task.Principal()?;
             principal.SetUserId(&user)?;
             principal.SetRunLevel(TASK_RUNLEVEL_LUA)?;
@@ -382,7 +382,7 @@ impl Account {
             let triggers = task.Triggers()?;
             let login: ILogonTrigger = triggers.Create(TASK_TRIGGER_LOGON)?.cast()?;
             login.SetUserId(&user)?;
-            if signed_out && IsUserAnAdmin() != 0 {
+            if registration.triggers.starts_at_boot() {
                 triggers.Create(TASK_TRIGGER_BOOT)?;
             }
             let settings = task.Settings()?;
@@ -400,30 +400,70 @@ impl Account {
                 Err(error) if error.code() != E_NOINTERFACE => return Err(error.into()),
                 Err(_) => {}
             }
-            if banners {
+            if registration.banners {
                 action.SetArguments(&BANNERS_MODE.into())?;
             }
             Ok(task)
         }
     }
 
-    fn register_signed_out(&self, program: &Path, owner: ServiceOwner) -> io::Result<()> {
-        let definition = self.definition(program, owner, true, false)?;
+    fn register_signed_out(
+        &self,
+        selection: &SelectedService,
+        registration: &Action,
+    ) -> io::Result<()> {
+        let definition = self.definition(registration, true)?;
         let mut xml = BSTR::new();
         // SAFETY: the local definition writes one owned string into the live output.
         unsafe { definition.XmlText(&raw mut xml) }?;
         let run = daemon_run_folder()?;
         create_private_run_folder(&run.folder_path)?;
-        check_private_run_folder(&run.folder_path).map_err(io::Error::other)?;
+        let name = staging_name()?;
+        let _guard = hold_parents(&run.folder_path, Path::new(&name), false)?;
+        let parent = run
+            .hold_private_if_present()
+            .map_err(io::Error::other)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        let path = run.folder_path.join(name);
         // Task Scheduler serializes its definition as UTF-16. Only its own console reads a
         // password, directly from the terminal, with no intermediary pipe or shell.
-        let mut file = tempfile::NamedTempFile::new_in(run.folder_path)?;
         let bytes: Vec<_> = std::iter::once(0xfeff_u16)
             .chain(xml.iter().copied())
             .flat_map(u16::to_le_bytes)
             .collect();
-        file.write_all(&bytes)?;
-        file.flush()?;
+        let selected = stage_task_file(&run, &parent, &path, &bytes)?;
+        let facts = file_facts_of(&selected)?;
+        let result = (|| {
+            // schtasks need only share read access. The writer has closed, so prove both
+            // identity and contents again with writes and deletion denied until it exits.
+            let mut guard = File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)?;
+            run.verify_file(&parent, &path, &guard)?;
+            FolderSecurity::check_private_file(&guard)?;
+            if file_facts_of(&guard)? != facts || usize::try_from(facts.size) != Ok(bytes.len()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut actual = vec![0; bytes.len()];
+            guard.read_exact(&mut actual)?;
+            if actual != bytes {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            selection.checked_program()?;
+            self.install_task_file(&path)
+        })();
+        let cleanup = run.remove_selected_file(&parent, &path, &selected, facts);
+        match (result, cleanup) {
+            (Err(error), Err(cleanup)) => Err(io::Error::other(format!(
+                "{error}. Could not remove the task definition: {cleanup}"
+            ))),
+            (result, cleanup) => result.and(cleanup),
+        }
+    }
+
+    fn install_task_file(&self, path: &Path) -> io::Result<()> {
         let status = Command::new(system_folder().join("schtasks.exe"))
             .args([
                 "/create",
@@ -431,7 +471,7 @@ impl Account {
                 &format!(r"\{APP_DISPLAY_NAME}\{SIGNED_OUT}"),
                 "/xml",
             ])
-            .arg(file.path())
+            .arg(path)
             .args(["/ru", &self.user, "/f", "/hresult"])
             .status()?;
         if !status.success() {
@@ -443,42 +483,13 @@ impl Account {
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
+        let folder = self
+            .folder
+            .as_ref()
+            .ok_or_else(|| io::Error::other(REGISTRATION_CHANGED))?;
         // SAFETY: the task was checked against this account and the application's source.
-        unsafe { self.ensure_folder()?.DeleteTask(&name.into(), 0) }?;
+        unsafe { folder.DeleteTask(&name.into(), 0) }?;
         Ok(())
-    }
-}
-
-impl Registration {
-    fn is_enabled(&self) -> io::Result<bool> {
-        // SAFETY: this task belongs to the current account and the COM apartment is alive.
-        Ok(unsafe { self.task.Enabled()? } != VARIANT_FALSE)
-    }
-
-    fn password_failed(&self) -> io::Result<bool> {
-        // SAFETY: this task belongs to the current account and the COM apartment is alive.
-        unsafe {
-            Ok(self.task.State()? != TASK_STATE_RUNNING
-                && password_failed(self.task.LastTaskResult()?))
-        }
-    }
-}
-
-impl Tasks {
-    fn while_signed_out(&self) -> io::Result<WhileSignedOut> {
-        let Some(entry) = &self.signed_out else {
-            return Ok(WhileSignedOut::Off);
-        };
-        if !entry.is_enabled()? {
-            return Ok(WhileSignedOut::Off);
-        }
-        if entry.password_failed()? {
-            return Ok(WhileSignedOut::PasswordOutOfDate);
-        }
-        if hold::wsl_sessions_wait()? {
-            return Ok(WhileSignedOut::WslSessionsWait);
-        }
-        Ok(WhileSignedOut::On)
     }
 }
 
@@ -488,11 +499,7 @@ fn register_login(
     user: &str,
     replaces: bool,
 ) -> io::Result<()> {
-    let flags = if replaces {
-        TASK_CREATE_OR_UPDATE
-    } else {
-        TASK_CREATE
-    };
+    let flags = if replaces { TASK_UPDATE } else { TASK_CREATE };
     // SAFETY: the scheduler receives a live definition and this account's interactive token.
     unsafe {
         folder.RegisterTaskDefinition(

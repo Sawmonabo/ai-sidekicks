@@ -4,7 +4,6 @@
 use std::convert::Infallible;
 use std::future::pending;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
@@ -15,8 +14,11 @@ use sidekicks_client::daemon_ending::{self, DaemonEnd, DaemonEndingTerms, Daemon
 use sidekicks_client::service_status::read_service_status;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
-use sidekicks_platforms::service::{scheduled_service, while_signed_out, withdraw_banner};
+use sidekicks_platforms::service::{
+    SelectedService, scheduled_service, while_signed_out, withdraw_banner,
+};
 use sidekicks_platforms::{DaemonInstance as Instance, ServiceOwner};
+use tokio::sync::Mutex;
 
 use super::{
     ConnectOutcome, DaemonEnded, DaemonEndingOutcome, DaemonEndingRequest, child_ended,
@@ -27,7 +29,7 @@ use super::{
 #[napi]
 pub struct DaemonInstance {
     instance: Result<Instance, String>,
-    scheduled_start: AtomicBool,
+    scheduled_start: Mutex<Option<SelectedService>>,
 }
 
 #[napi]
@@ -42,7 +44,7 @@ impl DaemonInstance {
         };
         Self {
             instance,
-            scheduled_start: AtomicBool::new(false),
+            scheduled_start: Mutex::new(None),
         }
     }
 
@@ -59,16 +61,15 @@ impl DaemonInstance {
             Err(error) => return connect_refused(error),
         };
         match DaemonConnection::connect(endpoint).await {
-            Ok(connection) => connected(connection, on_state),
+            Ok(connection) => self.accept(connection, on_state).await,
             Err(error) => connect_failed(&error),
         }
     }
 
-    /// Connects to a daemon that is starting: the handshake is tried again, at pauses that double from
-    /// 50 ms to 1 s, while no socket answers or no token is written yet, until it is answered or the
-    /// handshake deadline passes. Each answer that the daemon is repairing its database file goes to
-    /// `on_repairing` as its `DaemonRepairingDetails` and moves the deadline on. Otherwise as
-    /// [`Self::connect`]; the error at the deadline is the last attempt's.
+    /// Waits for a starting daemon's handshake, doubling pauses from 50 ms to 1 s while no
+    /// socket answers or no token is written. Each repair answer sends `DaemonRepairingDetails`
+    /// to `on_repairing` and extends the deadline. Both this wait and [`Self::connect`] verify
+    /// the responder until a scheduled start succeeds.
     #[napi]
     pub async fn wait_for_daemon(
         &self,
@@ -94,25 +95,36 @@ impl DaemonInstance {
         )
         .await
         {
-            Ok(HandshakeWaitEnd::Connected(connection)) => {
-                if self.scheduled_start.swap(false, Ordering::AcqRel)
-                    && let Err(error) =
-                        daemon_ending::verify_scheduled_service(connection.client()).await
-                {
-                    connection.close().await;
-                    return connect_refused(wire_value(&JsonRpcError::internal(error.to_string())));
-                }
-                connected(connection, on_state)
-            }
+            Ok(HandshakeWaitEnd::Connected(connection)) => self.accept(connection, on_state).await,
             Ok(HandshakeWaitEnd::Ended(never)) => match never {},
             Err(error) => connect_failed(&error),
         }
     }
 
-    /// Ends the daemon on this machine through the client's one ending: a flush, then `request`, then
-    /// the daemon's own drain bound, then the terminate signal, and the kill once its grace passes;
-    /// the handshake presents the token as `connect` does. Answers which end took effect, or the
-    /// error in the wire's shape.
+    async fn accept(
+        &self,
+        connection: DaemonConnection,
+        on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
+    ) -> ConnectOutcome {
+        // A later start cannot lose its verification to an earlier handshake.
+        let mut pending_start = self.scheduled_start.lock().await;
+        if let Some(selected) = pending_start.as_ref() {
+            if let Err(error) =
+                daemon_ending::verify_scheduled_service(connection.client(), selected.clone()).await
+            {
+                drop(pending_start);
+                connection.close().await;
+                return connect_refused(wire_value(&JsonRpcError::internal(error.to_string())));
+            }
+            *pending_start = None;
+        }
+        drop(pending_start);
+        connected(connection, on_state)
+    }
+
+    /// Ends the daemon through the shared client. It flushes, sends `request`, waits for the
+    /// drain bound, then sends the terminate signal and kills after the grace period. The
+    /// handshake presents the token as `connect` does. Returns the outcome or a wire error.
     #[napi]
     pub async fn end_daemon(
         &self,
@@ -158,27 +170,14 @@ impl DaemonInstance {
         let Some(schedule) = scheduled_service() else {
             return Ok(false);
         };
+        let mut pending_start = self.scheduled_start.lock().await;
         let started = blocking(move || {
-            let Some(current) = schedule.read_for_start()? else {
-                return Ok(false);
-            };
-            let tasks = schedule.service;
-            let program = std::path::Path::new(&program);
-            if current.owner == ServiceOwner::None
-                || (current.owner == ServiceOwner::App
-                    && current.is_login_enabled
-                    && current.while_signed_out
-                        == sidekicks_platforms::service::WhileSignedOut::Off
-                    && current.program.as_deref() != Some(program))
-            {
-                tasks.install(program, ServiceOwner::App, false)?;
-            }
-            tasks.start(false)?;
-            Ok(true)
+            let current = schedule.service.read()?;
+            schedule.start(&current, ServiceOwner::App, std::path::Path::new(&program))
         })
         .await?;
-        self.scheduled_start.store(started, Ordering::Release);
-        Ok(started)
+        *pending_start = started;
+        Ok(pending_start.is_some())
     }
 
     /// Reads the scheduler's current signed-out setting, null for a private home or a system

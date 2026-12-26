@@ -9,7 +9,8 @@ use crate::linux::service::manager::{Enablement, inspect, systemctl};
 use crate::linux::service::unit::{Directory, NAME, Unit, conflict, unit_contents};
 use crate::posix::executable_file::is_executable_file;
 use crate::service::{
-    SERVICE_DISABLED, ScheduledProcess, ScheduledService, ScheduledStartup, WhileSignedOut,
+    SERVICE_DISABLED, ScheduledProcess, ScheduledService, ScheduledStartup, SelectedService,
+    WhileSignedOut,
 };
 use crate::{ServiceOwner, real_path};
 
@@ -78,17 +79,17 @@ impl ScheduledService for UserService {
         })
     }
 
-    fn install(&self, program: &Path, owner: ServiceOwner, signed_out: bool) -> io::Result<()> {
-        if owner != ServiceOwner::CommandLine || signed_out {
+    fn install(&self, selected: &SelectedService, signed_out: bool) -> io::Result<()> {
+        if selected.owner != ServiceOwner::CommandLine || signed_out {
             return Err(io::Error::other(
                 "Use sidekicks daemon install to register the user service.",
             ));
         }
-        let program = real_path(program)?;
-        if !can_run(&program) {
+        let program = selected.checked_program()?;
+        if !can_run(program) {
             return Err(io::Error::other("The service needs a local executable."));
         }
-        let contents = unit_contents(&program)?;
+        let contents = unit_contents(program)?;
         let path = Directory::location()?;
         manager::require_search_path(&path)?;
         let directory = Directory::open(path, true)?;
@@ -98,9 +99,11 @@ impl ScheduledService for UserService {
             return Err(conflict());
         }
         // Leave the registration and any running daemon alone on a policy refusal.
+        selected.checked_program()?;
         manager::enable_linger()?;
         let changed = previous.as_ref().is_none_or(|unit| unit.program != program);
         if changed {
+            selected.checked_program()?;
             directory.write(previous.as_ref(), &contents)?;
         }
         let state = match existing {
@@ -121,12 +124,13 @@ impl ScheduledService for UserService {
                 "systemd did not enable the background service.",
             ));
         }
-        installed.readiness(&program).map_err(io::Error::other)
+        installed.readiness(program).map_err(io::Error::other)
     }
 
-    fn start(&self, _password_refreshed: bool) -> io::Result<()> {
+    fn start(&self, selected: &SelectedService, _password_refreshed: bool) -> io::Result<()> {
         let directory = Directory::open(Directory::location()?, false)?;
         let unit = directory.read()?.ok_or_else(conflict)?;
+        selected.check_program(ServiceOwner::CommandLine, Some(&unit.program))?;
         let state = inspect(&directory.path)?.ok_or_else(conflict)?;
         if state.enablement != Enablement::Permanent {
             return Err(io::Error::other(SERVICE_DISABLED));

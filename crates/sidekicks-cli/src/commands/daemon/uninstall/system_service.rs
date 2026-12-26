@@ -214,7 +214,7 @@ pub(crate) fn put_agent_back(
             })?;
             match installed {
                 ServiceInstall::Loaded => {
-                    wait_for_installed_daemon(stderr, HANDSHAKE_DEADLINE)?;
+                    wait_for_installed_daemon(stderr, HANDSHAKE_DEADLINE, None)?;
                     return Ok(REMOVED_RUNNING_LINE);
                 }
                 ServiceInstall::AtNextLogin => return Ok(REMOVED_AT_NEXT_LOGIN_LINE),
@@ -233,7 +233,7 @@ pub(crate) fn put_agent_back(
         .map_err(|failure| registration_failure(failure, "could not start the login agent"))?;
     // Root cannot pass the service's own-account check, so only the account's own run waits.
     if !registration.runs_as_root() {
-        wait_for_installed_daemon(stderr, HANDSHAKE_DEADLINE)?;
+        wait_for_installed_daemon(stderr, HANDSHAKE_DEADLINE, None)?;
     }
     Ok(REMOVED_RUNNING_LINE)
 }

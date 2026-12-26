@@ -33,6 +33,14 @@ pub(crate) fn take_mutex() -> io::Result<Option<OwnedHandle>> {
     take("")
 }
 
+/// Keeps two installers or an uninstall from changing the pair during the password prompt.
+/// Fails if another writer owns the registration or Windows cannot create the mutex.
+pub(super) fn change_registration() -> io::Result<OwnedHandle> {
+    take("-registration")?.ok_or_else(|| {
+        io::Error::other("Another command is changing the background service registration.")
+    })
+}
+
 fn take(suffix: &str) -> io::Result<Option<OwnedHandle>> {
     let name = name(suffix)?;
     let descriptor = UserOnlyDescriptor::new()?;

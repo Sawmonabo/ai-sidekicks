@@ -18,11 +18,20 @@ pub const SERVICE_DISABLED: &str = "The background service is installed but turn
 pub const SERVICE_MISMATCH: &str = "The running background service does not match its \
     registration. Run sidekicks daemon install again.";
 
+/// The registration changed between selection and a guarded operation.
+pub(crate) const REGISTRATION_CHANGED: &str =
+    "The background service registration changed. Try again.";
+
 /// What the scheduler knows about the process, independently of the saved registration.
 #[derive(Debug)]
 pub enum ScheduledProcess {
-    /// The login task uses an account hold instead of tracking an individual process.
-    LoginTask,
+    /// The active account task and the executable it was registered to run.
+    LoginTask {
+        /// The registered file's identity.
+        image: crate::EntryIdentity,
+        /// Whether the login task took over the service in banners mode.
+        banners: bool,
+    },
     /// No process or pending restart.
     Inactive,
     /// A launch or restart is pending, or its program differs from the registration.
@@ -39,11 +48,19 @@ pub enum ScheduledProcess {
 }
 
 impl ScheduledProcess {
-    /// Fails unless the live responder is still the process observed by the manager.
+    /// Fails unless the live responder matches the manager's process or active task action.
     pub fn verify(&self, responder: &ProcessIdentity) -> io::Result<()> {
         if let Self::Running(identity) = self
             && identity == responder
             && crate::pin_identified_process(identity)?.is_some()
+        {
+            return Ok(());
+        }
+        if let Self::LoginTask { image, banners } = self
+            && let Some(process) = crate::pin_identified_process(responder)?
+            && let Some((_, _, [first, None])) =
+                crate::read_verified_helper_arguments(&process, std::slice::from_ref(image))?
+            && first.as_deref() == banners.then_some(BANNERS_MODE)
         {
             return Ok(());
         }
@@ -53,9 +70,9 @@ impl ScheduledProcess {
     /// Whether the scheduler has a process or pending restart to stop.
     pub const fn is_active(&self) -> bool {
         match self {
-            Self::Running(_) | Self::Unverified => true,
+            Self::Running(_) | Self::LoginTask { .. } | Self::Unverified => true,
             Self::Unavailable { active, .. } => *active,
-            Self::Inactive | Self::LoginTask => false,
+            Self::Inactive => false,
         }
     }
 }
@@ -89,6 +106,77 @@ pub struct ScheduledStartup {
     pub while_signed_out: WhileSignedOut,
 }
 
+/// The owner and program selected before a cold start. Recheck them under the scheduler's
+/// launch guard and again against the registration that answers the handshake.
+#[derive(Clone, Debug)]
+pub struct SelectedService {
+    pub(crate) owner: ServiceOwner,
+    program: PathBuf,
+    requested: Option<PathBuf>,
+}
+
+impl SelectedService {
+    /// Selects the actual file to register. Fails if its path cannot be resolved.
+    pub fn for_install(owner: ServiceOwner, program: &Path) -> io::Result<Self> {
+        let resolved = crate::real_path(program)?;
+        Ok(Self {
+            owner,
+            requested: (program != resolved).then(|| program.to_owned()),
+            program: resolved,
+        })
+    }
+
+    /// Returns the canonical selection. Refuses a redirected argument or registered path.
+    pub fn checked_program(&self) -> io::Result<&Path> {
+        if let Some(path) = &self.requested
+            && crate::real_path(path)? != self.program
+        {
+            return Err(io::Error::other(REGISTRATION_CHANGED));
+        }
+        if crate::real_path(&self.program)? != self.program {
+            return Err(io::Error::other(REGISTRATION_CHANGED));
+        }
+        Ok(&self.program)
+    }
+
+    /// Refuses a removed, replaced or disabled registration.
+    pub fn check(&self, startup: &ScheduledStartup) -> io::Result<()> {
+        self.check_program(startup.owner, startup.program.as_deref())?;
+        startup.require_startable()
+    }
+
+    /// Refuses an absent program or a different owner or path before scheduler dispatch.
+    pub(crate) fn check_program(
+        &self,
+        owner: ServiceOwner,
+        program: Option<&Path>,
+    ) -> io::Result<()> {
+        if owner != self.owner || program != Some(self.checked_program()?) {
+            return Err(io::Error::other(REGISTRATION_CHANGED));
+        }
+        Ok(())
+    }
+}
+
+impl ScheduledStartup {
+    /// Fails if neither task can serve the account, or the registration needs repair.
+    pub fn require_startable(&self) -> io::Result<()> {
+        if self.owner != ServiceOwner::None
+            && !self.is_login_enabled
+            && !matches!(
+                self.while_signed_out,
+                WhileSignedOut::On | WhileSignedOut::WslSessionsWait
+            )
+        {
+            return Err(io::Error::other(SERVICE_DISABLED));
+        }
+        if let ScheduledProcess::Unavailable { reason, .. } = self.process {
+            return Err(io::Error::other(reason));
+        }
+        Ok(())
+    }
+}
+
 /// The session uses a different home from the one the service manager would serve.
 #[derive(Debug, thiserror::Error)]
 #[error("HOME does not name this account's home folder")]
@@ -119,18 +207,53 @@ impl ServiceSchedule {
     /// Fails if the scheduler cannot read the registration or the person disabled the service.
     pub fn read_for_start(self) -> io::Result<Option<ScheduledStartup>> {
         let startup = self.service.read()?;
-        if self.registration == ScheduledRegistration::UserService {
-            if startup.owner == ServiceOwner::None {
-                return Ok(None);
-            }
-            if !startup.is_login_enabled {
-                return Err(io::Error::other(SERVICE_DISABLED));
-            }
-            if let ScheduledProcess::Unavailable { reason, .. } = startup.process {
-                return Err(io::Error::other(reason));
-            }
+        if self.detached(&startup) {
+            return Ok(None);
         }
+        startup.require_startable()?;
         Ok(Some(startup))
+    }
+
+    /// Starts the selected registration, installing a missing login task or refreshing the
+    /// app's own login program. Returns none for a detached launch. Fails on a disabled,
+    /// conflicting or unreadable registration, or if the scheduler refuses the operation.
+    pub fn start(
+        self,
+        startup: &ScheduledStartup,
+        owner: ServiceOwner,
+        program: &Path,
+    ) -> io::Result<Option<SelectedService>> {
+        if self.detached(startup) {
+            return Ok(None);
+        }
+        let installing = startup.owner == ServiceOwner::None
+            || (owner == ServiceOwner::App && startup.owner == owner && startup.is_login_enabled);
+        let selected = if installing {
+            let selected = SelectedService::for_install(owner, program)?;
+            if startup.program.as_ref() != Some(&selected.program) {
+                if startup.while_signed_out != WhileSignedOut::Off {
+                    return Err(io::Error::other(
+                        "The signed-out task uses a different program. Reinstall the service.",
+                    ));
+                }
+                self.service.install(&selected, false)?;
+            }
+            selected
+        } else {
+            startup.require_startable()?;
+            SelectedService {
+                owner: startup.owner,
+                program: startup.program.clone().ok_or(io::ErrorKind::NotFound)?,
+                requested: None,
+            }
+        };
+        self.service.start(&selected, false)?;
+        Ok(Some(selected))
+    }
+
+    fn detached(self, startup: &ScheduledStartup) -> bool {
+        self.registration == ScheduledRegistration::UserService
+            && startup.owner == ServiceOwner::None
     }
 }
 
@@ -141,11 +264,11 @@ pub trait ScheduledService: std::fmt::Debug + Sync {
 
     /// Registers the program, using the scheduler's own prompt for an optional signed-out task.
     /// Fails if the account or executable is wrong or the scheduler refuses the registration.
-    fn install(&self, program: &Path, owner: ServiceOwner, signed_out: bool) -> io::Result<()>;
+    fn install(&self, selected: &SelectedService, signed_out: bool) -> io::Result<()>;
 
     /// Starts the registered service unless already running. Fails if it cannot run.
     /// A refreshed password supersedes the last result recorded by the scheduler.
-    fn start(&self, password_refreshed: bool) -> io::Result<()>;
+    fn start(&self, selected: &SelectedService, password_refreshed: bool) -> io::Result<()>;
 
     /// Removes the account's registration after shutdown. Fails if removal cannot finish.
     fn uninstall(&self) -> io::Result<()>;
@@ -181,7 +304,7 @@ pub fn while_signed_out() -> io::Result<Option<WhileSignedOut>> {
                         WhileSignedOut::Off
                     }
                     ScheduledProcess::Running(_)
-                    | ScheduledProcess::LoginTask
+                    | ScheduledProcess::LoginTask { .. }
                     | ScheduledProcess::Inactive => startup.while_signed_out,
                 })
         })
@@ -230,6 +353,15 @@ pub fn service_started(instance: &DaemonInstance) -> io::Result<()> {
     #[cfg(not(any(windows, target_os = "linux")))]
     let _instance = instance;
     Ok(())
+}
+
+/// Whether this login helper should take over from the signed-out task. Fails if the
+/// registration cannot be read or this process no longer matches its enabled login action.
+pub fn needs_login_service() -> io::Result<bool> {
+    #[cfg(windows)]
+    return crate::windows::service::needs_login_service();
+    #[cfg(not(windows))]
+    Err(io::Error::new(io::ErrorKind::Unsupported, "no login task"))
 }
 
 /// Whether a failure creating the account's hold or opening its named pipe means the name

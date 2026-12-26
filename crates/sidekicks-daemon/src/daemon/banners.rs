@@ -15,9 +15,7 @@ use sidekicks_contracts::attention::{
     AttentionBannerState, AttentionItem, AttentionProjection, AttentionSubscribe,
     AttentionSubscribeRequest, NOTIFY_MOMENT_PREFIX,
 };
-use sidekicks_platforms::service::{
-    ScheduledRegistration, WhileSignedOut, posted_banners, scheduled_service, withdraw_banner,
-};
+use sidekicks_platforms::service::{needs_login_service, posted_banners, withdraw_banner};
 use sidekicks_platforms::{Spawner, restrict_library_search};
 use sidekicks_session::attention::banner_launcher::BannerLauncher;
 use sidekicks_std::standard_error::write_error_line;
@@ -50,18 +48,6 @@ fn login() -> io::Result<()> {
         return run_login_service();
     }
     result
-}
-
-fn needs_login_service() -> io::Result<bool> {
-    let tasks = scheduled_service()
-        .filter(|schedule| schedule.registration == ScheduledRegistration::LoginTasks)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no login task"))?;
-    let startup = tasks.service.read()?;
-    Ok(startup.is_login_enabled
-        && matches!(
-            startup.while_signed_out,
-            WhileSignedOut::Off | WhileSignedOut::PasswordOutOfDate
-        ))
 }
 
 fn run_login_service() -> io::Result<()> {

@@ -302,7 +302,7 @@ pub(crate) fn install_while_signed_out<Output: Write, ErrorOutput: Write>(
     }
     taken?;
     remove_replaced_agent(&registration, owner)?;
-    wait_for_installed_daemon(&mut context.stderr, deadline)?;
+    wait_for_installed_daemon(&mut context.stderr, deadline, None)?;
     write_line(context, INSTALLED_LINE)
 }
 
