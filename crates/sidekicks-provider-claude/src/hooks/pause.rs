@@ -124,7 +124,7 @@ struct HoldRenewal {
 #[derive(Default)]
 pub(crate) struct ClaudeRunPauses {
     /// Each session's lead pause and the run it stops; a lead holds no callback.
-    lead_pauses: HookPauses<SessionId, RunId, ()>,
+    lead_pauses: HookPauses<SessionId, Arc<RunId>, ()>,
     /// Each paused helper, by session and agent id, and its held callbacks.
     helper_pauses: HookPauses<(SessionId, String), Arc<OnceLock<()>>, ClaudeHeldCallback>,
     /// The stopped helpers, whose tool uses are denied.
@@ -138,8 +138,12 @@ pub(crate) struct ClaudeRunPauses {
 impl ClaudeRunPauses {
     /// Pauses the session's lead run from its next hook on; a pause already in place is kept.
     pub(crate) fn pause_lead(&mut self, session_id: &SessionId, run_id: &RunId) {
-        self.lead_pauses
-            .pause(*session_id, *session_id, PausedRole::Lead, *run_id);
+        self.lead_pauses.pause(
+            *session_id,
+            *session_id,
+            PausedRole::Lead,
+            Arc::new(*run_id),
+        );
     }
 
     /// Pauses one helper from its next tool call on.
@@ -159,7 +163,12 @@ impl ClaudeRunPauses {
         agent_id: &str,
         reason: HelperStopReason,
     ) {
-        self.stopped_helpers.stop(session_id, agent_id, reason);
+        let held = self
+            .helper_pauses
+            .get(&(session_id, agent_id.to_owned()))
+            .map(|pause| pause.detail());
+        self.stopped_helpers
+            .stop(session_id, agent_id, reason, held);
     }
 
     /// Clears the helper `agent_id`'s stop as its new own run starts, unless the stop is final.
@@ -199,9 +208,13 @@ impl ClaudeRunPauses {
         session_id: &SessionId,
         agent_id: &str,
     ) -> Arc<OnceLock<()>> {
-        self.helper_pauses
-            .get(&(*session_id, agent_id.to_owned()))
-            .map(|pause| Arc::clone(pause.detail()))
+        self.stopped_helpers
+            .interrupt_report(*session_id, agent_id)
+            .or_else(|| {
+                self.helper_pauses
+                    .get(&(*session_id, agent_id.to_owned()))
+                    .map(|pause| Arc::clone(pause.detail()))
+            })
             .unwrap_or_default()
     }
 
@@ -302,12 +315,19 @@ impl ClaudeRunPauses {
     /// leaves the pause armed for the next; the pause is reported once, so a turn Claude Code
     /// starts by itself and the pause stops again reports nothing new.
     pub(crate) fn take_lead_pause_effect(&mut self, session_id: &SessionId) -> Option<RunId> {
-        self.lead_pauses.report_effect(session_id).copied()
+        self.lead_pauses
+            .report_effect(session_id)
+            .map(|owner| **owner)
+    }
+
+    /// Each pause keeps its own identity, even across turns of the same run.
+    pub(crate) fn lead_pause(&self, session_id: &SessionId) -> Option<&Arc<RunId>> {
+        self.lead_pauses.get(session_id).map(|pause| pause.detail())
     }
 
     /// The lead run whose pause already took effect and still holds, or `None`.
     pub(crate) fn reported_lead_pause(&self, session_id: &SessionId) -> Option<&RunId> {
-        self.lead_pauses.reported(session_id)
+        self.lead_pauses.reported(session_id).map(Arc::as_ref)
     }
 
     /// Continues the lead, answering whether its pause lost a held call; a pause that had not yet

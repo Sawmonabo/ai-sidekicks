@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 mod children;
 pub(crate) mod continuation;
+mod interrupt;
 
 /// How many changes of one session's turn holder the routes keep for the export's time join; past
 /// it the oldest goes, and a request that began before every kept change counts on no run.
@@ -150,6 +151,9 @@ struct TurnState {
     changes: u64,
     // A completed delivery can wake waiters without changing the holder.
     holder_generation: u64,
+    // A lead result may leave its holder and pending input receipt intact.
+    // Only controls for the turn that ended expire in that case.
+    ends_in_place: u64,
     opening: Option<Arc<continuation::ClaudeContinuationOpening>>,
 }
 
@@ -186,6 +190,9 @@ pub(crate) struct ClaudeCompactionRun<'routes> {
 #[derive(Default)]
 pub(crate) struct ClaudeRunRoutes {
     tables: Mutex<RouteTables>,
+    /// Each process's live foreground waits, including calls whose route is opening.
+    pub(crate) routing_bands:
+        Mutex<HashMap<SessionId, Arc<Mutex<crate::session::state::ClaudeSessionRoutingBand>>>>,
     // Woken each time a helper's child run is bound.
     child_bound: Notify,
 }
@@ -696,11 +703,13 @@ impl ClaudeRunRoutes {
                 }
                 Some(TurnHolder::Run { is_carried, .. }) if *is_carried => {
                     *is_carried = false;
+                    state.ends_in_place += 1;
                     (false, ())
                 }
                 Some(TurnHolder::Command { command_uuid })
                     if ended_input_uuid != Some(*command_uuid) =>
                 {
+                    state.ends_in_place += 1;
                     (false, ())
                 }
                 Some(TurnHolder::Run {
@@ -714,7 +723,11 @@ impl ClaudeRunRoutes {
                     state.holder = None;
                     (true, ())
                 }
-                Some(TurnHolder::ClaudeCodeOpening { .. }) | None => (false, ()),
+                Some(TurnHolder::ClaudeCodeOpening { .. }) => (false, ()),
+                None => {
+                    state.ends_in_place += 1;
+                    (false, ())
+                }
             });
     }
 

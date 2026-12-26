@@ -436,11 +436,11 @@ pub(crate) struct ClaudeInterruptReceipt {
     pub(crate) cancelled: Option<LenientList<String>>,
 }
 
-/// A `background_tasks` answer. Only an explicit boolean confirms the result.
+/// Claude Code can omit the result flag on a successful `background_tasks` reply.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeBackgroundTasksReply {
-    /// Whether work moved; absent from a build that does not say.
-    #[serde(default, deserialize_with = "read_lenient")]
+    /// Only an explicit false indicates that no task matched.
+    #[serde(default)]
     pub(crate) backgrounded: Option<bool>,
 }
 

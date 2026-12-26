@@ -121,6 +121,8 @@ pub(crate) struct ClaudeHelperTask {
 
 /// A resumed helper keeps its original parent on messages and gets a new native run.
 pub(crate) struct ClaudeRegisteredHelper {
+    /// The accepted start's background event, also held by its child route.
+    pub(crate) backgrounded: Arc<OnceLock<()>>,
     /// The first launching call, when known.
     pub(crate) original_parent: Option<String>,
     /// The thread that can answer this start's foreground call, even if it registered later.
@@ -342,6 +344,17 @@ pub(crate) enum ClaudeSessionSlot {
 }
 
 impl ClaudeSessionRoutingBand {
+    /// The active invocation at the reader, including the interval before its
+    /// start has reached the delivery task.
+    pub(crate) fn active_helper(&self, agent: &str) -> Option<&ClaudeRegisteredHelper> {
+        let task = self.helper_tasks.get(agent)?;
+        let start = task.registered.as_ref()?;
+        (start.terminal.is_none()
+            && (!start.run.is_numbered() || start.run == task.latest)
+            && self.router.child_attribution_for(agent).is_some())
+        .then_some(start)
+    }
+
     /// A parent id can identify a helper only while exactly one live start claims it.
     pub(crate) fn helper_started_by(&self, call_id: &str) -> Option<&str> {
         let mut children = self.helper_tasks.iter().filter(|(child, task)| {

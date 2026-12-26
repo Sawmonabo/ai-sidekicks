@@ -99,12 +99,15 @@ impl ClaudeSelfStartedTurns {
         {
             return;
         }
-        let paused = lock(&self.pauses).reported_lead_pause(&session_id).copied();
-        if paused.is_some_and(|run_id| {
-            routes
-                .hold_turn_again(run_id, ClaudeTurnOpener::ClaudeCode)
-                .is_ok()
-        }) {
+        if lock(&self.pauses)
+            .reported_lead_pause(&session_id)
+            .copied()
+            .is_some_and(|run_id| {
+                routes
+                    .hold_turn_again(run_id, ClaudeTurnOpener::ClaudeCode)
+                    .is_ok()
+            })
+        {
             return;
         }
         // Held from here until the run takes it, so no start of the daemon's writes into this turn
@@ -131,11 +134,11 @@ impl ClaudeSelfStartedTurns {
         // A run that started meanwhile holds the turn and takes its frames; a command's hold alone
         // leaves the turn running with no run, so it is interrupted. A process that is not the
         // session's live one is left to the transition that holds its slot.
-        if routes.is_turn_held_by_run(session_id) || !self.start.is_live(live) {
+        let Some(current) = self.start.lead_control(live, None) else {
             return;
-        }
+        };
         let hook = live.interrupt_hooks.capture(&self.start, live, None);
-        match send_claude_interrupt(live, false).await {
+        match send_claude_interrupt(&self.start, live, false, current, None).await {
             Ok(outcome) => {
                 if let Some(hook) = hook {
                     hook.notify(matches!(

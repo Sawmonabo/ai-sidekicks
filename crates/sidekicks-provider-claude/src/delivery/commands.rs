@@ -301,9 +301,14 @@ impl ClaudeHeldCommand {
         }
     }
 
+    /// A reused native task id can refer to a different command, even in the same run.
+    pub(crate) fn same_task(&self, current: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &current.identity)
+    }
+
     /// Whether the provider has now reported this same task running in the background.
     pub(crate) fn moved(&self, current: &Self) -> bool {
-        Arc::ptr_eq(&self.identity, &current.identity) && current.start.is_backgrounded
+        self.same_task(current) && current.start.is_backgrounded
     }
 }
 

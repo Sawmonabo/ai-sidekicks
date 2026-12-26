@@ -254,6 +254,20 @@ impl ClaudeStreamSession {
 }
 
 impl ClaudeSessionStream {
+    /// A reported pause already ended its turn. Keep the interrupted run
+    /// continuable without waiting for a second provider result.
+    pub(crate) fn interrupt_paused_lead(&self, routes: &ClaudeRunRoutes, run_id: RunId) -> bool {
+        let mut readings = self.lock();
+        if readings.turn.is_some()
+            || readings.daemon_ended.contains_key(&run_id)
+            || !routes.owns_idle_lead(self.session_id, run_id)
+        {
+            return false;
+        }
+        readings.settle_ended_run(routes, run_id, ClaudeEndedAs::Interrupted, false);
+        true
+    }
+
     /// Marks a run whose turn an intervention's interrupt is about to stop, whose end the daemon
     /// writes from the interrupt's answer; settled by [`Self::interrupt_daemon_end`] or
     /// [`Self::release_daemon_end`].

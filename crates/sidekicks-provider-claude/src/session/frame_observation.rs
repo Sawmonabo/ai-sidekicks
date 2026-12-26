@@ -580,6 +580,7 @@ impl ClaudeStreamFrameRead {
             signal,
             is_declared_helper: self.task_type.as_deref() == Some(CLAUDE_HELPER_TASK_TYPE),
             prior_outcome: None,
+            backgrounded: None,
             subagent_id,
             parent_tool_use_id: filter_non_empty(self.tool_use_id.clone()),
             parent_task_id: filter_non_empty(self.parent_task_id.clone()),

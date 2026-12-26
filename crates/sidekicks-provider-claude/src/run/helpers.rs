@@ -15,11 +15,11 @@ use sidekicks_std::mutex_lock::lock;
 use crate::ClaudeDriver;
 use crate::intervention::stop_on_cut_write;
 use crate::run::controls::ClaudeRunControls;
-use crate::session::errors::ClaudeSessionError;
-use crate::session::transport::control::ClaudeControlRequest;
-
 use crate::run::routes::ClaudeRunRoute;
+use crate::run::start::claude_session_unavailable;
+use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::establishment::resume::ask_helper_again;
+use crate::session::transport::control::ClaudeControlRequest;
 
 impl NativeHelpers for ClaudeDriver {
     fn uses_native_helper_memory(
@@ -41,7 +41,20 @@ impl NativeHelpers for ClaudeDriver {
         let Some(ClaudeRunRoute::Child(route)) = parts.run_start.routes.route_of(run_id) else {
             return false;
         };
-        lock(&parts.run_controls.pauses).is_helper_held(&route.session_id, route.agent_id.as_str())
+        let pauses = lock(&parts.run_controls.pauses);
+        parts
+            .run_start
+            .live_session(route.session_id)
+            .is_ok_and(|live| {
+                parts
+                    .run_start
+                    .helper_control(&live, run_id, &route)
+                    .is_some()
+            })
+            && pauses
+                .helper_stop_reason(&route.session_id, route.agent_id.as_str())
+                .is_none()
+            && pauses.is_helper_held(&route.session_id, route.agent_id.as_str())
     }
 
     fn helper_followup(
@@ -61,8 +74,20 @@ impl ClaudeRunControls {
         &self,
         params: &HelperStopParams,
     ) -> Result<(), DriverError> {
-        self.start.live_session(params.session_id)?;
-        lock(&self.pauses).stop_helper(
+        let live = self.start.live_session(params.session_id)?;
+        let mut pauses = lock(&self.pauses);
+        if !matches!(self.start.routes.route_of(params.run_id),
+            Some(ClaudeRunRoute::Child(route)) if route.agent_id == params.subagent_id
+                && self.start.helper_control(&live, params.run_id, &route).is_some())
+        {
+            return Err(claude_session_unavailable(
+                ClaudeSessionUnavailableReason::NoLiveRun,
+                params.session_id,
+                Some(params.run_id),
+            )
+            .into());
+        }
+        pauses.stop_helper(
             params.session_id,
             params.subagent_id.as_str(),
             HelperStopReason::TokenLimit,
@@ -86,27 +111,37 @@ impl ClaudeRunControls {
         };
         // The helper's task id is its agent id.
         let agent_id = params.subagent_id.as_str();
-        let owns_task = self
+        let Some(ClaudeRunRoute::Child(route)) = self.start.routes.route_of(params.run_id) else {
+            return Ok(HelperStopOutcome::AlreadyEnded);
+        };
+        let Some(owns_task) = self
             .start
-            .routes
-            .controls_child(params.run_id, session_id, agent_id);
+            .helper_control(&live, params.run_id, &route)
+            .filter(|_| route.agent_id == params.subagent_id)
+        else {
+            return Ok(HelperStopOutcome::AlreadyEnded);
+        };
         // Marked before anything is sent, so a tool use racing the stop is denied.
         let report = {
             let mut pauses = lock(&self.pauses);
+            if !owns_task() {
+                return Ok(HelperStopOutcome::AlreadyEnded);
+            }
             pauses.stop_helper(session_id, agent_id, HelperStopReason::StopAll);
             pauses.interrupt_report(&session_id, agent_id)
         };
-        let hook = if owns_task {
-            live.interrupt_hooks
-                .capture(&self.start, &live, Some(params.run_id))
-        } else {
-            None
-        };
+        let hook = live
+            .interrupt_hooks
+            .capture(&self.start, &live, Some(params.run_id));
         let stopped = live
             .channel
-            .send_control_request(ClaudeControlRequest::StopTask {
-                task_id: agent_id.to_owned(),
-            })
+            .send_control_request_if(
+                ClaudeControlRequest::StopTask {
+                    task_id: agent_id.to_owned(),
+                },
+                Some(owns_task.clone()),
+                None,
+            )
             .await;
         let notify = |is_closing| {
             if let Some(hook) = hook
@@ -120,8 +155,14 @@ impl ClaudeRunControls {
                 notify(false);
                 // Claude Code withdraws a stopped helper's held callbacks itself, so the pause is
                 // dropped without answering them.
-                lock(&self.pauses).resume_helper(&session_id, agent_id, None);
+                let mut pauses = lock(&self.pauses);
+                if owns_task() {
+                    pauses.resume_helper(&session_id, agent_id, None);
+                }
                 Ok(HelperStopOutcome::Stopped)
+            }
+            Err(ClaudeSessionError::InputUnwritable(_)) if !owns_task() => {
+                Ok(HelperStopOutcome::AlreadyEnded)
             }
             // A refusal names a task Claude Code no longer holds.
             Err(ClaudeSessionError::ControlRequestRefused { .. }) => {

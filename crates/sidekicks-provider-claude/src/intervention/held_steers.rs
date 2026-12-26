@@ -85,6 +85,21 @@ impl ClaudeHeldSteers {
         self.take_all(session_id)
     }
 
+    /// A delayed interrupt can settle only the rows of its original run.
+    pub(crate) fn take_run(&mut self, session_id: SessionId, run_id: RunId) -> Vec<ClaudeSteer> {
+        let Some(held) = self.by_session.get_mut(&session_id) else {
+            return Vec::new();
+        };
+        let (taken, remaining): (Vec<_>, VecDeque<_>) =
+            held.rows.drain(..).partition(|row| row.run_id == run_id);
+        if remaining.is_empty() {
+            self.by_session.remove(&session_id);
+        } else {
+            held.rows = remaining;
+        }
+        taken
+    }
+
     /// Takes every row the session holds, in order.
     pub(crate) fn take_all(&mut self, session_id: SessionId) -> Vec<ClaudeSteer> {
         self.by_session

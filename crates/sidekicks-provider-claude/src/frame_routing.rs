@@ -215,9 +215,10 @@ impl ClaudeFrameRouting {
         observation: &mut declarations::ClaudeInboundFrameObservation,
         routed: &mut ClaudeRoutedObservation,
     ) -> Vec<(ClaudeStreamFrame, ClaudeRoutedObservation)> {
-        let Some(signal) = observation.subagent_lifecycle.clone() else {
+        let Some(start) = &mut observation.subagent_lifecycle else {
             return Vec::new();
         };
+        let signal = start.clone();
         let id = &signal.subagent_id;
         let known = band.helper_tasks.get(id);
         if !signal.is_declared_helper && known.is_none() {
@@ -306,9 +307,7 @@ impl ClaudeFrameRouting {
         // A resume names the new call on the task but keeps the first parent on messages.
         let original_parent = match task.registered.take() {
             Some(previous) => {
-                if let Some(start) = &mut observation.subagent_lifecycle {
-                    start.prior_outcome = previous.terminal;
-                }
+                start.prior_outcome = previous.terminal;
                 previous.original_parent
             }
             None => normalized
@@ -316,7 +315,12 @@ impl ClaudeFrameRouting {
                 .clone()
                 .filter(|id| !band.message_call_ids.contains(id)),
         };
+        // Only an accepted start gets a new event. The reader sees replacements
+        // before the delivery task can retire their previous child routes.
+        let backgrounded = Arc::default();
+        start.backgrounded = Some(Arc::clone(&backgrounded));
         task.registered = Some(ClaudeRegisteredHelper {
+            backgrounded,
             original_parent: original_parent.clone(),
             launcher,
             run,

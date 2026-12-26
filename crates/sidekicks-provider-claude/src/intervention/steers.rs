@@ -169,6 +169,10 @@ impl ClaudeInterventions {
         let session_id = route.session_id;
         let agent_id = route.agent_id.as_str();
         let start = &self.writer.start;
+        let live = start.live_session(session_id)?;
+        let current = start
+            .helper_control(&live, run_id, route)
+            .ok_or(SteerTurnEndedError { run_id })?;
         let order = self.steer_order_for(session_id);
         let (_place, messages) = futures::join!(
             order.lock_owned(),
@@ -177,11 +181,10 @@ impl ClaudeInterventions {
             }))
         );
         let messages = messages?;
-        let live = start.live_session(session_id)?;
         let (resumed, waiting) = {
             let mut pauses = lock(&self.pauses);
             let mut steers = lock(&self.helper_steers);
-            if start.routes.route_of(run_id).is_none() {
+            if !current() || pauses.helper_stop_reason(&session_id, agent_id).is_some() {
                 return Err(SteerTurnEndedError { run_id }.into());
             }
             let words = steers.push(route, run_id, messages, rank).words();

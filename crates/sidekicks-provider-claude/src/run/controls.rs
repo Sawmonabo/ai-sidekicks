@@ -44,9 +44,10 @@ use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::intervention::{
-    ClaudeInterventions, interrupt_claude_turn, request_claude_background_task, stop_on_cut_write,
+    ClaudeInterventions, interrupt_claude_turn, no_live_run, request_claude_background_task,
+    stop_on_cut_write,
 };
-use crate::run::routes::{ClaudeRunRoute, ClaudeTurnOpener};
+use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoute, ClaudeTurnOpener};
 use crate::run::start::{ClaudeRunStart, claude_attachment_failure, claude_session_unavailable};
 use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, ClaudeUnansweredCause, is_unavailable_for,
@@ -210,29 +211,83 @@ impl ClaudeRunControls {
         if self.start.routes.stop_apart_run(run_id, false) {
             return Ok(());
         }
-        let live = self.start.live_session_for_run(run_id)?;
-        let stream = self.start.streams.get(live.session_id);
-        let hook = live
-            .interrupt_hooks
-            .capture(&self.start, &live, Some(run_id));
-        let settling = ClaudeChoiceSettling::Interrupt;
-        if settle_claude_choice(&self.dialogs, &live, run_id, settling).await? {
+        let route = self.start.routes.route_of(run_id);
+        if let Some(ClaudeRunRoute::Child(child)) = &route {
+            self.interventions.interrupt_helper(run_id, child).await?;
             return Ok(());
         }
-        interrupt_claude_turn(&live, stream.as_deref(), run_id, hook).await?;
+        let live = self.start.live_session_for_run(run_id)?;
+        let Some(target) = self.interventions.prepare_lead_interrupt(&live, run_id)? else {
+            return Ok(());
+        };
+        if !settle_claude_choice(
+            &self.dialogs,
+            &live,
+            run_id,
+            ClaudeChoiceSettling::Interrupt,
+        )
+        .await?
+        {
+            interrupt_claude_turn(&self.start, &live, run_id, target.current.clone()).await?;
+        }
+        self.interventions
+            .clear_interrupted_pause(live.session_id, &target);
         Ok(())
+    }
+
+    // A paused lead can have given up its turn but keeps its binding. A missing
+    // helper binding never confers control over the lead.
+    fn pause_target(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+        run_id: RunId,
+        pauses: &ClaudeRunPauses,
+    ) -> Result<Option<ClaudeChildRunRoute>, DriverError> {
+        let session_id = live.session_id;
+        let routes = &self.start.routes;
+        let paused = pauses.lead_pause(&session_id).map(|id| **id);
+        match routes.route_of(run_id) {
+            Some(ClaudeRunRoute::Lead {
+                session_id: bound, ..
+            }) if bound == session_id
+                && paused.is_none_or(|owner| owner == run_id)
+                && (routes
+                    .lead_run_on(session_id)
+                    .is_some_and(|lead| lead.run_id == run_id)
+                    || (routes.owns_idle_lead(session_id, run_id) && paused == Some(run_id))) =>
+            {
+                Ok(None)
+            }
+            Some(ClaudeRunRoute::Child(route))
+                if self.start.helper_control(live, run_id, &route).is_some()
+                    && pauses
+                        .helper_stop_reason(&session_id, route.agent_id.as_str())
+                        .is_none() =>
+            {
+                Ok(Some(route))
+            }
+            _ => Err(claude_session_unavailable(
+                ClaudeSessionUnavailableReason::NoLiveRun,
+                session_id,
+                Some(run_id),
+            )
+            .into()),
+        }
     }
 
     /// Pauses the lead run or a helper's child run from its next step on; the pause takes effect
     /// at the run's next hook, which reports it. Fails `NoLiveSession` with no live session.
     pub(crate) fn pause_run(&self, params: &PauseRunParams) -> Result<(), DriverError> {
-        self.start.live_session(params.session_id)?;
+        let live = self.start.live_session(params.session_id)?;
         let mut pauses = lock(&self.pauses);
-        match self.start.routes.route_of(params.run_id) {
-            Some(ClaudeRunRoute::Child(route)) => {
+        if !self.start.is_live(&live) {
+            return Err(no_live_run(params.run_id).into());
+        }
+        match self.pause_target(&live, params.run_id, &pauses)? {
+            Some(route) => {
                 pauses.pause_helper(&params.session_id, route.agent_id.as_str());
             }
-            Some(ClaudeRunRoute::Lead { .. } | ClaudeRunRoute::Apart) | None => {
+            None => {
                 pauses.pause_lead(&params.session_id, &params.run_id);
             }
         }
@@ -257,15 +312,33 @@ impl ClaudeRunControls {
         let live = self.start.live_session(params.session_id)?;
         let session_id = params.session_id;
         let attachments = &*self.start.attachments;
-        if let Some(ClaudeRunRoute::Child(route)) = self.start.routes.route_of(params.run_id) {
+        let helper = self.pause_target(&live, params.run_id, &lock(&self.pauses))?;
+        if let Some(route) = helper {
             if !params.messages.is_empty() {
                 return self
                     .interventions
                     .steer_helper(params.run_id, &route, params.messages, SteerRank::NextStep)
                     .await;
             }
-            let resumed =
-                lock(&self.pauses).resume_helper(&session_id, route.agent_id.as_str(), None);
+            let resumed = {
+                let mut pauses = lock(&self.pauses);
+                if self
+                    .start
+                    .helper_control(&live, params.run_id, &route)
+                    .is_none()
+                    || pauses
+                        .helper_stop_reason(&session_id, route.agent_id.as_str())
+                        .is_some()
+                {
+                    return Err(claude_session_unavailable(
+                        ClaudeSessionUnavailableReason::NoLiveRun,
+                        session_id,
+                        Some(params.run_id),
+                    )
+                    .into());
+                }
+                pauses.resume_helper(&session_id, route.agent_id.as_str(), None)
+            };
             answer_released_callbacks(
                 (
                     self.edit_checkpoint.port(),
@@ -321,10 +394,21 @@ impl ClaudeRunControls {
                         Some(params.run_id),
                     ))
                 })?;
-            // A fork or a close that took the slot during the files' read leaves no hold here.
-            self.start.refuse_unless_live(&live, params.run_id)?;
         }
-        let is_hold_lost = lock(&self.pauses).resume_lead(&session_id);
+        // A fork or a close that took the slot during the files' read leaves no hold here.
+        self.start.refuse_unless_live(&live, params.run_id)?;
+        let is_hold_lost = {
+            let mut pauses = lock(&self.pauses);
+            if self.pause_target(&live, params.run_id, &pauses)?.is_some() {
+                return Err(claude_session_unavailable(
+                    ClaudeSessionUnavailableReason::NoLiveRun,
+                    session_id,
+                    Some(params.run_id),
+                )
+                .into());
+            }
+            pauses.resume_lead(&session_id)
+        };
         if params.is_continuation_owed {
             self.write_continuation_words(&live, params.run_id).await?;
         }
@@ -593,7 +677,7 @@ impl ClaudeRunControls {
         if !command.start.can_move_to_background {
             return Ok(false);
         }
-        let moved = request_claude_background_task(&*process, call.as_str()).await;
+        let moved = request_claude_background_task(&*process, call.as_str(), None, None).await;
         confirmed_move(moved, || {
             target().is_some_and(|(current, held)| {
                 Arc::ptr_eq(&process, &current) && command.moved(&held)
@@ -621,17 +705,21 @@ impl ClaudeRunControls {
         let Some(tool_use_id) = self.interventions.awaited_helper_call(session, helper) else {
             return Ok(false);
         };
-        let Some((current_run, current)) = routes.child_route_for(session, helper) else {
+        let Some(current) = self.start.helper_control(&live, child_run, &route) else {
             return Ok(false);
         };
-        if !self.start.is_live(&live)
-            || current_run != child_run
-            || current.parent_run_id != params.run_id
-            || !Arc::ptr_eq(&current.backgrounded, &route.backgrounded)
-        {
-            return Ok(false);
-        }
-        let moved = request_claude_background_task(&*live.channel, &tool_use_id).await;
+        let interventions = Arc::clone(&self.interventions);
+        let target = route.agent_id.clone();
+        let call = tool_use_id.clone();
+        let guard = Arc::new(move || {
+            current()
+                && interventions
+                    .awaited_helper_call(session, target.as_str())
+                    .as_ref()
+                    == Some(&call)
+        });
+        let moved =
+            request_claude_background_task(&*live.channel, &tool_use_id, Some(guard), None).await;
         confirmed_move(moved, || route.backgrounded.get().is_some())
     }
 

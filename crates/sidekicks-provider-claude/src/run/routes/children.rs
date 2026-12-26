@@ -8,7 +8,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use tokio::pin;
 
-use super::{ClaudeChildRunRoute, ClaudeRunRoutes};
+use super::{ClaudeChildRunRoute, ClaudeRunRoutes, RouteTables};
 
 impl ClaudeRunRoutes {
     /// Binds a helper's child run to its session and the agent id Claude Code gave it.
@@ -62,11 +62,18 @@ impl ClaudeRunRoutes {
         session_id: SessionId,
         agent_id: &str,
     ) -> bool {
-        let tables = self.lock();
-        let mut owners = tables.children.iter().filter(|(_, route)| {
-            route.session_id == session_id && route.agent_id.as_str() == agent_id
-        });
-        owners.next().is_some_and(|(owner, _)| *owner == run_id) && owners.next().is_none()
+        self.lock()
+            .unique_child(run_id, session_id, agent_id)
+            .is_some()
+    }
+
+    /// A continued helper can keep both ids while taking a new invocation.
+    pub(crate) fn controls_invocation(&self, run_id: RunId, target: &ClaudeChildRunRoute) -> bool {
+        self.lock()
+            .unique_child(run_id, target.session_id, target.agent_id.as_str())
+            .is_some_and(|route| {
+                !route.is_refused && Arc::ptr_eq(&route.backgrounded, &target.backgrounded)
+            })
     }
 
     /// The child run of the helper Claude Code named `agent_id` on a session, if one is bound.
@@ -109,5 +116,21 @@ impl ClaudeRunRoutes {
         self.lock()
             .children
             .retain(|_, route| route.session_id != session_id);
+    }
+}
+
+impl RouteTables {
+    fn unique_child(
+        &self,
+        run_id: RunId,
+        session: SessionId,
+        agent: &str,
+    ) -> Option<&ClaudeChildRunRoute> {
+        let mut owners = self
+            .children
+            .iter()
+            .filter(|(_, route)| route.session_id == session && route.agent_id.as_str() == agent);
+        let (owner, route) = owners.next()?;
+        (*owner == run_id && owners.next().is_none()).then_some(route)
     }
 }

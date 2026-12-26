@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -52,6 +53,8 @@ pub(crate) struct ClaudeSubagentLifecycleSignal {
     pub(crate) signal: ClaudeSubagentSignal,
     /// The frame itself identifies a local agent. Otherwise a start needs prior evidence.
     pub(crate) is_declared_helper: bool,
+    /// The background event shared by the accepted start and its child route.
+    pub(crate) backgrounded: Option<Arc<OnceLock<()>>>,
     /// A replacement can carry the prior registration's terminal update to delivery.
     pub(crate) prior_outcome: Option<ClaudeHelperOutcome>,
     /// The helper's `task_id`, which its own frames and hook callbacks carry as `agent_id`.
@@ -425,6 +428,7 @@ pub(crate) fn normalize_claude_subagent_lifecycle(
         signal,
         is_declared_helper: _,
         prior_outcome: _,
+        backgrounded: _,
         subagent_id,
         parent_tool_use_id,
         parent_task_id,

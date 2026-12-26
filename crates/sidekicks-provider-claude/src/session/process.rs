@@ -56,7 +56,7 @@ use crate::run::routes::ClaudeRunRoutes;
 use crate::session::control_requests::ClaudeControlRequests;
 use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
-use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::declarations;
 use crate::session::transport::inbound::{
@@ -617,7 +617,8 @@ impl ClaudeCodeProcess {
         &self,
         request: ClaudeControlRequest,
     ) -> Result<ClaudeControlAnswer, ClaudeSessionError> {
-        let answer = self.send_control_request_within(request, CLAUDE_INITIALIZE_TOTAL_DEADLINE);
+        let answer =
+            self.send_control_request_within(request, CLAUDE_INITIALIZE_TOTAL_DEADLINE, None, None);
         tokio::select! {
             answered = answer => answered,
             () = wait_out_startup_deadline(self.startup_hooks.clone()) => {
@@ -711,6 +712,8 @@ impl ClaudeCodeProcess {
         &self,
         request: ClaudeControlRequest,
         deadline: Duration,
+        current: Option<ClaudeControlGuard>,
+        answer_by: Option<Instant>,
     ) -> Result<ClaudeControlAnswer, ClaudeSessionError> {
         let pending = self.requests.open(request.subtype())?;
         let line = compose_line(&ControlRequestLine {
@@ -718,8 +721,14 @@ impl ClaudeCodeProcess {
             request_id: &pending.request_id(),
             request: &request,
         });
-        let written = self.input.write_line(line, deadline, None).await;
-        pending.answer_within(written, deadline).await
+        let guard = current.map(|check| LineGuard::Control(check, Default::default()));
+        let remaining = || {
+            answer_by.map_or(deadline, |end| {
+                end.saturating_duration_since(Instant::now())
+            })
+        };
+        let written = self.input.write_line(line, remaining(), guard).await;
+        pending.answer_within(written, remaining()).await
     }
 }
 
@@ -732,11 +741,13 @@ impl ClaudeProcessChannel for ClaudeCodeProcess {
         self.pinned.clone()
     }
 
-    fn send_control_request(
+    fn send_control_request_if(
         &self,
         request: ClaudeControlRequest,
+        current: Option<ClaudeControlGuard>,
+        answer_by: Option<Instant>,
     ) -> BoxFuture<'_, Result<ClaudeControlAnswer, ClaudeSessionError>> {
-        self.send_control_request_within(request, CLAUDE_REQUEST_DEADLINE)
+        self.send_control_request_within(request, CLAUDE_REQUEST_DEADLINE, current, answer_by)
             .boxed()
     }
 

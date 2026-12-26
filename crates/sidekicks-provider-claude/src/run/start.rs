@@ -37,7 +37,7 @@ use crate::DESCRIPTOR;
 use crate::attachments::{ClaudeAttachmentError, compose_claude_attachment_blocks};
 use crate::delivery::stream::ClaudeSessionStreams;
 use crate::handshake_register::ClaudeHandshakeRegister;
-use crate::intervention::interrupt_claude_turn;
+use crate::intervention::{interrupt_claude_turn, no_live_run};
 use crate::output_speed::{apply_claude_output_speed, resolve_claude_output_speed};
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
@@ -371,11 +371,10 @@ impl ClaudeRunStart {
                 let interrupt = interrupt.clone();
                 async move {
                     let live = interrupt.live_session(session_id)?;
-                    let stream = interrupt.streams.get(session_id);
-                    let hook = live
-                        .interrupt_hooks
-                        .capture(&interrupt, &live, Some(run_id));
-                    interrupt_claude_turn(&live, stream.as_deref(), run_id, hook).await?;
+                    let current = interrupt
+                        .lead_control(&live, Some(run_id))
+                        .ok_or_else(|| no_live_run(run_id))?;
+                    interrupt_claude_turn(&interrupt, &live, run_id, current).await?;
                     Ok(())
                 }
                 .boxed()

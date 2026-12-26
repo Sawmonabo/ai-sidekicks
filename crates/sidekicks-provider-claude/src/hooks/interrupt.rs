@@ -152,10 +152,7 @@ impl ClaudeInterruptHooks {
         let mut helper_event = None;
         if let Some(route) = helper {
             let run = run_id?;
-            if !start
-                .routes
-                .controls_child(run, session, route.agent_id.as_str())
-            {
+            if !start.routes.controls_invocation(run, route) {
                 return None;
             }
             let original = start.streams.get(session)?;
@@ -307,10 +304,12 @@ pub(crate) async fn read_catalog(
     if event == InterruptEvent::Unread {
         let session_id = live.session_id;
         tracing::warn!(%session_id,"could not read Claude Code's hook event catalog after retry");
-        let notice=SessionNoticePostedPayload::Notice(SessionNotice::ProviderWarning{
-            session_id, source: ProviderWarningSource::Warning,
-            text:Some(FreeFormText::new("Could not read Claude Code’s hook events after two attempts. Claude Code will handle its own interrupt hooks.".to_owned()).expect("a fixed warning fits")),
-            details:None
+        let warning = "Claude Code hook list unavailable · Interrupt hook support unknown";
+        let notice = SessionNoticePostedPayload::Notice(SessionNotice::ProviderWarning {
+            session_id,
+            source: ProviderWarningSource::Warning,
+            text: Some(FreeFormText::new(warning.to_owned()).expect("a fixed warning fits")),
+            details: None,
         });
         if let Some(dispatch) = sources.ports.inbound_dispatch.port()
             && let Err(error) = dispatch

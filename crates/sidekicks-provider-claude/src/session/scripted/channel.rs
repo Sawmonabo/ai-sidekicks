@@ -17,7 +17,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
 use crate::session::process::ClaudeProcessListener;
-use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestId};
 use crate::session::transport::user_message::{
@@ -199,10 +199,18 @@ impl ScriptedChannel {
 }
 
 impl ClaudeProcessChannel for ScriptedChannel {
-    fn send_control_request(
+    fn send_control_request_if(
         &self,
         request: ClaudeControlRequest,
+        current: Option<ClaudeControlGuard>,
+        answer_by: Option<tokio::time::Instant>,
     ) -> BoxFuture<'_, Result<ClaudeControlAnswer, ClaudeSessionError>> {
+        if current.is_some_and(|check| !check()) {
+            return std::future::ready(Err(ClaudeSessionError::InputUnwritable(
+                io::ErrorKind::Interrupted.into(),
+            )))
+            .boxed();
+        }
         let wire = serde_json::to_value(&request).expect("a control request serializes");
         let subtype = wire
             .get("subtype")
@@ -224,7 +232,17 @@ impl ClaudeProcessChannel for ScriptedChannel {
         async move {
             if let Some(hold) = hold {
                 // A dropped sender releases the answer too.
-                hold.await.unwrap_or(());
+                if let Some(deadline) = answer_by {
+                    tokio::time::timeout_at(deadline, hold)
+                        .await
+                        .map_err(|_| ClaudeSessionError::Unanswered {
+                            subtype: control_subtype,
+                            cause: ClaudeUnansweredCause::Deadline,
+                        })?
+                        .unwrap_or(());
+                } else {
+                    hold.await.unwrap_or(());
+                }
             }
             match answer {
                 None => Ok(ClaudeControlAnswer::default()),

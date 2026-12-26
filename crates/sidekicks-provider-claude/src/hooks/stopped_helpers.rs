@@ -5,24 +5,59 @@
 //! the same sentence, so it is never woken again.
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::run_control::HelperStopReason;
 
 use crate::hooks::pause::ClaudeHookAnswer;
 
+struct StoppedHelper {
+    reason: HelperStopReason,
+    // A final stop can be retried or overlap another stop after the pause ends.
+    report: Option<Arc<OnceLock<()>>>,
+}
+
 /// The stopped helpers, by session and agent id, each with why it was stopped.
 #[derive(Default)]
 pub(crate) struct ClaudeStoppedHelpers {
-    stopped: HashMap<(SessionId, String), HelperStopReason>,
+    stopped: HashMap<(SessionId, String), StoppedHelper>,
 }
 
 impl ClaudeStoppedHelpers {
-    /// Stops the helper `agent_id` from its next tool use on, for `reason`; a later stop's reason
-    /// replaces an earlier one.
-    pub(crate) fn stop(&mut self, session_id: SessionId, agent_id: &str, reason: HelperStopReason) {
+    /// A delayed token limit or setup refusal must not turn a final stop into
+    /// one that clears when the helper starts again.
+    pub(crate) fn stop(
+        &mut self,
+        session_id: SessionId,
+        agent_id: &str,
+        reason: HelperStopReason,
+        held: Option<&Arc<OnceLock<()>>>,
+    ) {
+        if matches!(
+            self.stop_reason_of(session_id, agent_id),
+            Some(HelperStopReason::StopAll)
+        ) {
+            return;
+        }
+        let report =
+            matches!(reason, HelperStopReason::StopAll).then(|| held.cloned().unwrap_or_default());
+        self.stopped.insert(
+            (session_id, agent_id.to_owned()),
+            StoppedHelper { reason, report },
+        );
+    }
+
+    /// The same report for every attempt at this helper's final stop.
+    pub(crate) fn interrupt_report(
+        &self,
+        session_id: SessionId,
+        agent_id: &str,
+    ) -> Option<Arc<OnceLock<()>>> {
         self.stopped
-            .insert((session_id, agent_id.to_owned()), reason);
+            .get(&(session_id, agent_id.to_owned()))?
+            .report
+            .clone()
     }
 
     /// The denial a stopped helper's tool use gets, `None` for any other helper and the lead.
@@ -34,8 +69,7 @@ impl ClaudeStoppedHelpers {
         agent_id: Option<&str>,
     ) -> Option<ClaudeHookAnswer> {
         let agent_id = agent_id?;
-        self.stopped
-            .get(&(session_id, agent_id.to_owned()))
+        self.stop_reason_of(session_id, agent_id)
             .map(|reason| ClaudeHookAnswer::Deny {
                 reason: reason.sentence(),
             })
@@ -44,13 +78,12 @@ impl ClaudeStoppedHelpers {
     /// Clears the helper `agent_id`'s stop when it is not final, as the helper's new own run
     /// starts; a stop-all stop stays.
     pub(crate) fn release(&mut self, session_id: SessionId, agent_id: &str) {
-        let helper = (session_id, agent_id.to_owned());
-        let is_kept = match self.stopped.get(&helper) {
+        let is_kept = match self.stop_reason_of(session_id, agent_id) {
             Some(HelperStopReason::TokenLimit | HelperStopReason::SetupRefused { .. }) => false,
             Some(HelperStopReason::StopAll) | None => true,
         };
         if !is_kept {
-            self.stopped.remove(&helper);
+            self.stopped.remove(&(session_id, agent_id.to_owned()));
         }
     }
 
@@ -60,7 +93,9 @@ impl ClaudeStoppedHelpers {
         session_id: SessionId,
         agent_id: &str,
     ) -> Option<&HelperStopReason> {
-        self.stopped.get(&(session_id, agent_id.to_owned()))
+        self.stopped
+            .get(&(session_id, agent_id.to_owned()))
+            .map(|stopped| &stopped.reason)
     }
 
     /// Forgets a session whose process is gone, its helpers with it.

@@ -3,6 +3,8 @@
 //! control table and the output reader, and hands each request the process sends to the session's
 //! task by value.
 
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::AgentId;
@@ -12,6 +14,9 @@ use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestId};
 use crate::session::transport::user_message::{ClaudeUserFrame, ClaudeWriteAttempt};
+
+/// Whether the original control target still owns the request at the pipe.
+pub(crate) type ClaudeControlGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// One live Claude Code process, past its `initialize` exchange, as a session writes to it.
 #[cfg_attr(test, mockall::automock)]
@@ -35,6 +40,18 @@ pub(crate) trait ClaudeProcessChannel: Send + Sync {
     fn send_control_request(
         &self,
         request: ClaudeControlRequest,
+    ) -> BoxFuture<'_, Result<ClaudeControlAnswer, ClaudeSessionError>> {
+        self.send_control_request_if(request, None, None)
+    }
+
+    /// A delayed control must still belong to its original target. A withdrawn
+    /// line fails as an unsent write, never as a provider refusal. An interrupt
+    /// shares one `answer_by` deadline across its prerequisites, write and reply.
+    fn send_control_request_if(
+        &self,
+        request: ClaudeControlRequest,
+        current: Option<ClaudeControlGuard>,
+        answer_by: Option<tokio::time::Instant>,
     ) -> BoxFuture<'_, Result<ClaudeControlAnswer, ClaudeSessionError>>;
 
     /// Answers one request the process sent, under its own id, with `answer` as the response's

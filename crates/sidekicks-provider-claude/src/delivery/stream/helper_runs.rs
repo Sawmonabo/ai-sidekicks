@@ -255,7 +255,9 @@ impl ClaudeDeliveryStream {
                     binding_id: carrier.binding_id.clone(),
                     is_refused: refusal.is_some(),
                     is_effort_reported: false,
-                    backgrounded: Default::default(),
+                    backgrounded: signal
+                        .and_then(|start| start.backgrounded.clone())
+                        .unwrap_or_default(),
                 },
             );
             // Its new own run clears a stop that is not final; refused again, it is stopped
