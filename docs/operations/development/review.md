@@ -14,7 +14,7 @@ Use the section for the current step. The [root instructions](../../../AGENTS.md
 
 1. Trace the entry points to the owner of each result and back from each effect to its callers. Check other names and languages, old paths, startup, retries, background work and recovery. Reuse the existing implementation or extend it with its consumers. Decide which differences are real before combining behavior. Keep separate policies or lifetimes where required.
 2. When introducing a common capability, search for older direct paths even outside the diff. Replace them in the same change. Report reserved files to the lead for coordinated edits. Read [removal](changes.md#removal) before deleting an apparently unused path.
-3. Review the proposed result by reading the changed files, callers and effective configuration. Use `git diff --check` and required commit hooks. Fix defects as discovered. During write-first work leave installs for builds, generation, compilation, suite runs, live probes and launches to the combined validation phase. Keep evidence of what remains unverified.
+3. [Format owned changes](../../../CONTRIBUTING.md#hooks) before independent review. Isolate the intended version of a shared file, leaving unrelated edits intact. Review the proposed result by reading the changed files, callers and effective configuration. Use `git diff --check` and required commit hooks. Fix defects as discovered. During write-first work leave installs for builds, generation, compilation, suite runs, live probes and launches to the combined validation phase. Keep evidence of what remains unverified.
 4. Keep useful existing checks compatible with changed contracts. Merge equivalent cases while keeping distinct assertions. Remove obsolete cases with their behavior. No new tests, test-only fixtures or harnesses during writing, including for hypothetical expensive failures.
 
 ## Independent review
@@ -31,7 +31,7 @@ Report every finding with severity and evidence. Fix every confirmed finding, in
 
 ## Integration
 
-For a user-directed integration branch, commit coherent reviewed changes there as they become ready. Keep unrelated edits out. Pause concurrent writes around hooks that can restage files. Inspect the actual commit. Push to the matching branch as authorized and check the remote tip. A pushed checkpoint may still await its combined build and live checks.
+For a user-directed integration branch, commit coherent reviewed changes there as they become ready. Keep unrelated edits out. Compare the exact staged content with the reviewed selection. Pause concurrent writes briefly during the required check-only hooks. Verify the committed tree against that selection and confirm that pending edits survived. On failure, correct the intended files and review the delta before staging again. Push to the matching branch as authorized and check the remote tip. A pushed checkpoint may still await its combined build and live checks.
 
 For an ordinary [pull request](../../../CONTRIBUTING.md#pull-requests), branch off `develop` as `<type>/<topic>`, open a PR and squash-merge. Each PR gets a fresh reviewer subagent and CI results. CI is advisory on `develop`. Only the release branch `main` has required checks. Follow the [commit conventions](../../../CONTRIBUTING.md#commits) in both workflows.
 

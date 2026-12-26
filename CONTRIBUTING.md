@@ -66,7 +66,17 @@ Cut every branch from `develop` as `<type>/<topic>` in kebab-case, where `type` 
 
 ## Hooks
 
-`pnpm install` installs them, and a linked worktree with no `node_modules` of its own runs them from the main checkout's install while its `pnpm-lock.yaml` matches the main checkout's byte for byte; a worktree whose lockfile differs runs `pnpm install` for its own. Pre-commit: lint-staged (ESLint fix and Prettier, `rustfmt` on staged `*.rs`, `tombi format` on staged `*.toml`) then a secret scan (gitleaks); commit-msg: commitlint. Never `--no-verify`. The worktree hook needs `jq` and `python3`; the secret scan uses `gitleaks` and only warns when it is missing; `lychee` is optional locally (CI installs its own); Claude Code's TypeScript code intelligence runs the workspace's own TypeScript 7 server once `pnpm install` has run, and its Rust code intelligence needs the `rust-analyzer` rustup component. When several worktrees commit at once, a repository-wide lock (`tools/lefthook-worktree-lock.mjs`) serializes them.
+`pnpm install` installs Lefthook. A linked worktree without its own dependencies can use the main checkout’s installation when both `pnpm-lock.yaml` files match byte for byte. Otherwise install dependencies in that worktree. The [worktree lock](tools/lefthook-worktree-lock.mjs) serializes pre-commit across checkouts while Lefthook hides and restores unstaged hunks.
+
+Format the files you own before review. Give each command explicit paths. For a file shared with another change, format the intended version separately with the same repository configuration and review the resulting diff.
+
+- Rust under `crates/` uses `rustfmt --config skip_children=true` to leave neighboring modules alone.
+- JavaScript, TypeScript, data, styles and documentation use `pnpm exec prettier --write --`.
+- TOML uses `pnpm exec tombi format --`.
+
+Stage only reviewed changes. [Pre-commit](lefthook.yml) checks formatting and ESLint in parallel with the staged Gitleaks scan. Commitlint checks the message. A failure leaves corrections to the writer. Review the corrections before staging them. Never bypass hooks. Install [Gitleaks](https://github.com/gitleaks/gitleaks) for local scanning. Its absence produces a warning locally and CI runs a separate scan.
+
+The worktree hook needs `jq` and `python3`. `lychee` is optional locally and CI installs its own. Claude Code's TypeScript code intelligence runs the workspace's own TypeScript 7 server after `pnpm install`. Rust code intelligence needs the `rust-analyzer` rustup component.
 
 ## Pull requests
 

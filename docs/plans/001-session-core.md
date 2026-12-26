@@ -67,7 +67,7 @@ Plan-001 owns the daemon-side session lifecycle and the shell spawn's entry-poin
 
 ## Preconditions
 
-- **Phase 1 CI surface**: [ADR-022](../decisions/022-v1-ci-cd-and-release-automation.md) — V1 CI/CD, Pre-Commit Hooks, and Release Automation. The engineering CI surface that lands in Phase 1 (`.github/workflows/ci.yml`, lefthook 2.1.16 pre-commit framework, commitlint 21.2.3, Renovate dependency-update config, Gitleaks 8.30.1 secret scanner, code-signing custody artifacts; the release workflow is [Plan-020](./020-desktop-app-and-renderer.md) T-020r-6-4's) is governed by that ADR.
+- **Phase 1 CI surface**: [ADR-022](../decisions/022-v1-ci-cd-and-release-automation.md) — V1 CI/CD, Pre-Commit Hooks, and Release Automation. The engineering CI surface that lands in Phase 1 (`.github/workflows/ci.yml`, Lefthook pre-commit framework, commitlint 21.2.3, Renovate dependency-update config, Gitleaks 8.30.1 secret scanner, code-signing custody artifacts; the release workflow is [Plan-020](./020-desktop-app-and-renderer.md) T-020r-6-4's) is governed by that ADR.
 
 Target paths below assume the implementation topology defined in [Container Architecture](../architecture/container-architecture.md).
 
@@ -94,7 +94,7 @@ Workspace topology is described in [Container Architecture](../architecture/cont
 - `.nvmrc` — pins Node 24.21, the Node Electron 44 bundles, for the desktop app and the TypeScript packages, per [ADR-021](../decisions/021-v1-toolchain-selection.md)
 - `eslint.config.mjs` and `prettier.config.js` at root for the TypeScript, and `rustfmt.toml`, `clippy.toml`, `deny.toml`, `_typos.toml`, `tombi.toml` and `.config/nextest.toml` for `crates/`
 
-**Engineering CI surface** — `.github/workflows/{ci,release}.yml`, lefthook 2.1.16 pre-commit hook framework + `lefthook.yml`, `lint-staged.config.mjs`, commitlint 21.2.3 config (its type set leaves out `style`), Renovate config (`renovate.json5`), `CODEOWNERS`, Gitleaks 8.30.1 workflow, and code-signing custody artifacts (the self-signed macOS identity, then Apple Developer Individual, and SignPath Foundation for Windows) are owned by [ADR-022](../decisions/022-v1-ci-cd-and-release-automation.md). Phase 1 lands the concrete artifact list per [ADR-022 §Decision](../decisions/022-v1-ci-cd-and-release-automation.md#decision).
+**Engineering CI surface** — `.github/workflows/{ci,release}.yml`, Lefthook pre-commit hook framework + `lefthook.yml`, commitlint 21.2.3 config (its type set leaves out `style`), Renovate config (`renovate.json5`), `CODEOWNERS`, Gitleaks 8.30.1 workflow, and code-signing custody artifacts (the self-signed macOS identity, then Apple Developer Individual, and SignPath Foundation for Windows) are owned by [ADR-022](../decisions/022-v1-ci-cd-and-release-automation.md). Phase 1 lands the concrete artifact list per [ADR-022 §Decision](../decisions/022-v1-ci-cd-and-release-automation.md#decision).
 
 ### Per-Package Scaffolding
 
@@ -200,7 +200,7 @@ Plan-001 implementation lands as a sequence of small PRs. Each PR exercises one 
 - Create root scaffolding (per § Repo Layout And Bootstrap above)
 - Create empty `crates/sidekicks-contracts/`, `crates/sidekicks-client/`, `crates/sidekicks-daemon/` and `crates/sidekicks-control-plane/` skeletons, each a `Cargo.toml` + `src/lib.rs` (no items), the daemon's program a thin `src/main.rs` beside it, and the `crates/sidekicks-contracts/js/` and `crates/sidekicks-client-addon/js/` TypeScript faces with `package.json` + `tsconfig.json`. At Phase 1, `apps/desktop/` is scaffolded as a placeholder workspace package only (single `src/index.ts` with the forward-declaration comment "split into `apps/desktop/src/{main,preload,renderer}/` per the electron-vite zero-config convention"); the substrate split (`apps/desktop/src/{main,preload,renderer}/`) is owned by [Plan-020's partial](./020-desktop-app-and-renderer.md#partial-pr-sequence) and lands as a separate PR before Plan-001 Phase 5.
 - Declare `rusqlite` at exactly `0.40.2` with its `bundled` feature ([Spec-013 §Driver Pin](../specs/013-persistence-and-recovery.md#driver-pin)) on `crates/sidekicks-daemon/` per [ADR-021](../decisions/021-v1-toolchain-selection.md). Even without use, this compiles the bundled SQLite for the daemon target at bootstrap time, surfacing native-build integration risk before behavior PRs land.
-- Wire engineering CI surface per [ADR-022](../decisions/022-v1-ci-cd-and-release-automation.md): `.github/workflows/ci.yml`, lefthook 2.1.16 + `lefthook.yml`, `lint-staged.config.mjs`, commitlint 21.2.3 config, Renovate config, Gitleaks workflow, `CODEOWNERS`; the release workflow is [Plan-020](./020-desktop-app-and-renderer.md) T-020r-6-4's. The literal-file content for `lefthook.yml`, `CODEOWNERS`, `renovate.json5`, `eslint.config.mjs`, `prettier.config.js`, `commitlint.config.mjs`, and the workflow files is the Phase 1 PR's authoring scope; [ADR-022 §Decision](../decisions/022-v1-ci-cd-and-release-automation.md#decision) pins versions and policy choices, the implementer of this Phase materializes the literal artifact contents.
+- Wire engineering CI surface per [ADR-022](../decisions/022-v1-ci-cd-and-release-automation.md): `.github/workflows/ci.yml`, Lefthook + `lefthook.yml`, commitlint 21.2.3 config, Renovate config, Gitleaks workflow, `CODEOWNERS`; the release workflow is [Plan-020](./020-desktop-app-and-renderer.md) T-020r-6-4's. The literal-file content for `lefthook.yml`, `CODEOWNERS`, `renovate.json5`, `eslint.config.mjs`, `prettier.config.js`, `commitlint.config.mjs`, and the workflow files is the Phase 1 PR's authoring scope; [ADR-022 §Decision](../decisions/022-v1-ci-cd-and-release-automation.md#decision) pins versions and policy choices, the implementer of this Phase materializes the literal artifact contents.
 - Verify: `pnpm install`, `pnpm turbo build`, `pnpm turbo typecheck`, and `pnpm turbo lint` all green; CI runs green on this PR; pre-commit hooks active locally
 - CI runs `cargo nextest run --workspace`, which exits 0
 
@@ -224,7 +224,7 @@ Plan-001 implementation lands as a sequence of small PRs. Each PR exercises one 
 
 ##### T1.5 — Engineering CI surface (per ADR-022)
 
-**Files:** `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/workflows/gitleaks.yml`, `lefthook.yml`, `lint-staged.config.mjs`, `commitlint.config.mjs`, `renovate.json5`, `CODEOWNERS` **Acceptance:** `pnpm turbo build`, `pnpm turbo typecheck`, `pnpm turbo lint`, `pnpm turbo test` all green; `cargo nextest run --workspace` exits 0; CI workflow runs green on this PR; pre-commit hooks active locally. **Spec coverage:** none (engineering CI surface) **Verifies invariant:** none
+**Files:** `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/workflows/gitleaks.yml`, `lefthook.yml`, `commitlint.config.mjs`, `renovate.json5`, `CODEOWNERS` **Acceptance:** `pnpm turbo build`, `pnpm turbo typecheck`, `pnpm turbo lint`, `pnpm turbo test` all green; `cargo nextest run --workspace` exits 0; CI workflow runs green on this PR; pre-commit hooks active locally. **Spec coverage:** none (engineering CI surface) **Verifies invariant:** none
 
 ### Phase 2 — Contracts Package
 

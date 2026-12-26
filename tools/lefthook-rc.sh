@@ -4,7 +4,7 @@
 # and closes after its last, so only code that runs on both sides of lefthook can wrap it.
 #
 # The hooks are shared by the main checkout and every linked worktree, and a worktree may have no
-# `node_modules` of its own. Then lefthook and the programs its jobs run (lint-staged, commitlint,
+# `node_modules` of its own. Then lefthook and the programs its jobs run (commitlint,
 # ESLint, Prettier, tombi) come from the main checkout's install, but only while the two
 # `pnpm-lock.yaml` files match, so a branch that moves one of them to another release runs its own
 # install's, after `pnpm install` in the worktree.
@@ -42,7 +42,7 @@ if [ "${0##*/}" = "pre-commit" ] && [ -z "${LEFTHOOK_WORKTREE_BACKUP_LOCK_HELD:-
     # Fail closed: without the lock the commit would share lefthook's backup with other worktrees,
     # and the hooks need node anyway.
     echo "lefthook: node is required to serialize the pre-commit unstaged-changes backup." >&2
-    echo "lefthook: install Node >= 24.21.0 (see .nvmrc), or set LEFTHOOK=0 to skip hooks." >&2
+    echo "lefthook: install Node >= 24.21.0 (see .nvmrc)." >&2
     exit 1
   fi
 

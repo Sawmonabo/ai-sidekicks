@@ -14,7 +14,7 @@
 # events.
 #
 # The full-repo `eslint .` and `prettier --check .` steps close the `git commit --no-verify` bypass.
-# They do not go through lefthook, because lint-staged reads the git index, which is empty in CI.
+# Run them directly because a clean CI checkout has no staged files.
 
 name: CI
 
@@ -213,9 +213,7 @@ jobs:
       - name: Set up Electron on a display
         uses: ./.github/actions/setup-electron-display
 
-      # Full-repo `eslint .` and `prettier --check .` close the `git commit --no-verify` bypass;
-      # lefthook is not used because lint-staged reads the staging index, empty in CI. Gitleaks runs
-      # in `gitleaks.yml`.
+      # Gitleaks runs separately in `gitleaks.yml`.
       - name: Lint (full repo)
         run: pnpm -w exec eslint .
 

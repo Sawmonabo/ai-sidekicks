@@ -1,4 +1,4 @@
-// ESLint flat config. It uses only non-type-aware rules, so lint-staged feedback stays sub-second.
+// ESLint flat config. Staged checks use rules that do not need a TypeScript build.
 import js from "@eslint/js";
 import checkFile from "eslint-plugin-check-file";
 import { defineConfig } from "eslint/config";
@@ -136,7 +136,7 @@ const repositoryConfig = defineConfig(
     },
   },
   // File and folder names. The plugin matches a rule's patterns against the path relative to the
-  // directory ESLint runs in, which is the repository root in CI and lint-staged and each package
+  // directory ESLint runs in, which is the repository root in CI and pre-commit and each package
   // in `pnpm lint`, so no pattern is anchored to the root: a file pattern starts with `**/`, and a
   // folder pattern is tested against every run of consecutive folders in the path. Rust is outside
   // by construction: ESLint never reads a `.rs` file.
