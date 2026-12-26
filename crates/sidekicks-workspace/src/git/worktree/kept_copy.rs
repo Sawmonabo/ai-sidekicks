@@ -115,6 +115,13 @@ pub(super) fn omitted_record_name(folder: &Path, name: &OsStr) -> io::Result<Opt
     Ok(None)
 }
 
+/// Whether a direct record child belongs to Git's live watcher.
+/// Blocks and fails on an uncertain case-insensitive match.
+pub(super) fn is_watch_entry(parent: &Path, name: &OsStr) -> io::Result<bool> {
+    Ok(matches!(omitted_record_name(parent, name)?,
+        Some(name) if !matches!(name, RECORD_GITDIR_FILE_NAME | RECORD_COMMONDIR_FILE_NAME)))
+}
+
 const KEEPING_THE_WORKTREE: &str = "keeping the worktree";
 
 /// A row write's own failure, kept whole.
@@ -413,7 +420,7 @@ pub(crate) async fn move_worktree_aside(
 enum MoveStep {
     Moved,
     CrossesVolumes,
-    VerifyOriginal,
+    VerifyOriginal(Box<CopyIdentity>),
 }
 
 // Never hold Git's lock over a recursive copy or removal. A copy remains under its temporary
@@ -430,20 +437,24 @@ async fn move_with_kept_index(
         match place_under_lock(tools, aside, saved, staged, cleanup_failures).await? {
             MoveStep::Moved => return Ok(()),
             MoveStep::CrossesVolumes => {
-                let copy = prepare_copy(
+                let identity = saved.identity;
+                let kept = aside.kept_folder.to_owned();
+                let (copy, identity) = prepare_copy(
                     tools.folder_moves,
                     aside.tree_folder,
                     &aside.kept_folder.join(KEPT_TREE_ENTRY),
                     aside.copy.clone(),
+                    *aside.removed_worktree_id,
+                    move |stage| identity.staging(&kept, stage),
                 )
                 .await?;
-                let identity = saved.identity;
                 let path = copy.path.clone();
                 let task = tokio::task::spawn_blocking(move || identity.with_copy(&path));
                 saved.identity = joined(task.await).map_err(KeepFailure::Index)?;
                 staged = Some(copy);
             }
-            MoveStep::VerifyOriginal => {
+            MoveStep::VerifyOriginal(published) => {
+                saved.identity = *published;
                 return saved
                     .original
                     .finish_copy(tools, aside, saved, returns)
@@ -510,7 +521,10 @@ async fn place_under_lock(
                     .map_err(FolderMoveError::Incomplete)?;
                 lock.require_owned().map_err(FolderMoveError::Incomplete)?;
                 rename_without_replacing(&from, &pending).map_err(FolderMoveError::Incomplete)?;
-                Ok(MoveStep::VerifyOriginal)
+                let published = identity
+                    .published(&folder, &to)
+                    .map_err(KeepFailure::Unresolved)?;
+                Ok(MoveStep::VerifyOriginal(Box::new(published)))
             } else if did_rename(rename_without_replacing(&from, &to))? {
                 identity
                     .require_copy(&folder, &to, &live)
@@ -713,7 +727,7 @@ async fn keep_saved_state(
         check_record_copy(&copied)?;
         let mut captured = identity;
         if let Some((path, refs)) = ref_store {
-            if identity::RefStoreIdentity::read(&path).map_err(KeepStepError::RecordListing)?
+            if identity::ChildFolderIdentity::read(&path).map_err(KeepStepError::RecordListing)?
                 != refs
             {
                 return Err(KeepStepError::InvalidRecord);

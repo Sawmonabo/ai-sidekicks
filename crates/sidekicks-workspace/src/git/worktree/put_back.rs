@@ -3,12 +3,11 @@
 //! no prune takes it half written; then it has the caller mark the kept copy's row with what it is
 //! doing, so one a crash cut short is undone from that mark; the names a crash before the mark
 //! leaves are the cleanup's to remove. A new branch is made next, git refusing a name another
-//! branch took; a folder or branch name taken this way moves to the next number. Its steps then run
-//! side by side and all settle: the tree by one rename (across volumes a copy, which leaves the
-//! kept tree whole) and its `.git` file; the record copied from the kept one, its `commondir`, the
-//! refs a repository keeps apart, its `gitdir` and, on a new branch, its HEAD put on that branch
-//! through git; and the pack and the LFS objects back into the repository. After a copy the index
-//! is refreshed, the record's lock goes unless the tree was locked, and everything written is
+//! branch took; a folder or branch name taken this way moves to the next number.
+//! Restore Git's record and objects before releasing the tree's name. Keep
+//! the index under Git's lock while refreshing it against an unpublished
+//! cross-volume copy. After placement the record's lock goes unless the
+//! tree was locked, and everything written is
 //! flushed to disk before the caller records the tree. Nothing here runs `git worktree add`,
 //! `unlock`, `prune` or `repair`.
 
@@ -21,7 +20,7 @@ use std::path::{Path, PathBuf};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
-use sidekicks_platforms::EntryIdentity;
+use sidekicks_platforms::{EntryIdentity, FileFacts};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::TreeCopyError;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
@@ -29,6 +28,7 @@ use tokio::task::JoinError;
 
 use self::flush::{PutBackFlushError, PutBackWrites, flush_put_back_writes};
 use self::objects::{RestoredObjects, remove_restored_objects, restore_objects};
+use self::placement::PlacementWriter;
 use self::record::{
     LinkingFiles, LinkingFilesError, LinkingSettings, TakenRecord, prepare_linking_files,
     read_linking_settings, take_record_folder, write_record,
@@ -55,6 +55,7 @@ use crate::git::worktree::tree_records::ownership::{
 pub(crate) mod branch;
 mod flush;
 mod objects;
+mod placement;
 mod record;
 pub(crate) mod undo;
 pub(crate) mod unmarked_names;
@@ -249,9 +250,6 @@ pub(crate) enum PutBackFailure {
     /// A side-by-side step failed.
     #[error(transparent)]
     Steps(Box<SettleFailures<PutBackStepError>>),
-    /// The copied tree's index could not be refreshed.
-    #[error("the copied tree's index could not be refreshed")]
-    Refresh(#[source] GitError),
     /// The record's lock could not be removed.
     #[error("the put-back record's lock could not be removed")]
     Unlock(#[source] io::Error),
@@ -450,7 +448,7 @@ enum MarkState {
 struct PutBackProgress {
     mark: PutBackMark,
     state: MarkState,
-    is_branch_made: bool,
+    unrecorded_branch: bool,
     restored: RestoredObjects,
 }
 
@@ -463,26 +461,14 @@ impl PutBackProgress {
         marks: &impl PutBackMarks,
         copy: &WorktreeCopy,
     ) -> Vec<PutBackUndoError> {
-        // A branch of that name this put-back did not make is someone's, whatever it points at.
-        let mut mark = self.mark.clone();
-        if !self.is_branch_made {
-            mark.new_branch = None;
+        // The objects may still serve a checkout we could not safely undo.
+        if let Err(failure) = undo_put_back(tools, &self.mark, copy, self.unrecorded_branch).await {
+            return vec![failure];
         }
-        let restored_files = std::mem::take(&mut self.restored.files);
-        let (placement, objects) = tokio::join!(
-            undo_put_back(tools, &mark, copy),
-            remove_restored_objects(restored_files)
-        );
-        let mut failures: Vec<PutBackUndoError> = match placement {
-            Ok(()) => Vec::new(),
-            Err(SettleFailures::One(failure)) => vec![failure],
-            Err(SettleFailures::Many { failures, .. }) => failures,
-        };
-        failures.extend(objects);
+        let mut failures = remove_restored_objects(std::mem::take(&mut self.restored.files)).await;
         if !failures.is_empty() {
             return failures;
         }
-        self.is_branch_made = false;
         if self.state == MarkState::Placing {
             match marks.clear().await {
                 Ok(()) => self.state = MarkState::Unmarked,
@@ -571,7 +557,7 @@ async fn put_worktree_back(
             new_branch: input.new_branch.clone(),
         },
         state: MarkState::Unmarked,
-        is_branch_made: false,
+        unrecorded_branch: false,
         restored: RestoredObjects::default(),
     };
     let placed = place_tree_back(
@@ -649,15 +635,20 @@ async fn place_tree_back(
         .write(&progress.mark)
         .await
         .map_err(PutBackFailure::Mark)?;
-    reservation
-        .finish(None)
+    let writer = reservation
+        .begin(record_folder, temporary_lock)
         .await
         .map_err(PutBackFailure::TargetFolder)?;
     progress.state = MarkState::Placing;
     // Before anything moves: git refuses a name another branch has taken since it was chosen.
     if let Some(new_branch) = &input.new_branch {
         make_branch(tools, input.canonical_root, new_branch).await?;
-        progress.is_branch_made = true;
+        progress.unrecorded_branch = true;
+        reservation.copy = writer
+            .made_branch()
+            .await
+            .map_err(PutBackFailure::TargetFolder)?;
+        progress.unrecorded_branch = false;
     }
     let linking = prepare_linking_files(
         tools,
@@ -668,14 +659,10 @@ async fn place_tree_back(
     )
     .await?;
 
-    let (source, reserved_record) = reservation
-        .release_target(input.target_folder, record_folder)
-        .await
-        .map_err(PutBackFailure::TargetFolder)?;
-    let (placement, record_written, (restored, objects_restored)) = tokio::join!(
-        place_tree(tools, input, &linking, source),
+    let (record_written, (restored, objects_restored)) = tokio::join!(
         write_record(
             tools,
+            writer.clone(),
             input.kept_folder,
             record_folder,
             &linking,
@@ -685,26 +672,30 @@ async fn place_tree_back(
         restore_objects(input.kept_folder, input.common_folder, stores.lfs_store)
     );
     progress.restored = restored;
-    let ((placement, landed), (), ()) = settle_all(
-        (placement, record_written, objects_restored),
+    let (refs, ()) = settle_all(
+        (record_written, objects_restored),
         PUTTING_THE_WORKTREE_BACK,
     )
     .map_err(|failures| PutBackFailure::Steps(Box::new(failures)))?;
-    // A copy gives every file a new inode and change time, so the index is refreshed to save the
-    // next read a rehash; a rename keeps both, and the index it carried is still fresh.
-    if placement == FolderPlacement::Copied {
-        tools
-            .git()
-            .run(
-                tools.place(),
-                GitCall::write(in_folder(
-                    input.target_folder,
-                    &["update-index", "-q", "--refresh"],
-                )),
-            )
-            .await
-            .map_err(PutBackFailure::Refresh)?;
-    }
+    let record = record::WrittenRecord {
+        folder: record_folder,
+        refs: refs.as_deref(),
+    };
+    reservation.copy = writer
+        .verify(record)
+        .await
+        .map_err(PutBackFailure::TargetFolder)?;
+    let source = reservation
+        .release_target(input.target_folder, record_folder)
+        .await
+        .map_err(PutBackFailure::TargetFolder)?;
+    let (placement, pointer) = place_tree(tools, input, &linking, source, writer.clone(), record)
+        .await
+        .map_err(|failure| PutBackFailure::Steps(Box::new(SettleFailures::One(failure))))?;
+    let selected = writer
+        .ready(input.target_folder, record, pointer)
+        .await
+        .map_err(PutBackFailure::TargetFolder)?;
     if temporary_lock {
         reservation
             .unlock(record_folder)
@@ -712,8 +703,12 @@ async fn place_tree_back(
             .map_err(PutBackFailure::Unlock)?;
     }
     flush_put_back_writes(PutBackWrites {
+        kept_folder: input.kept_folder,
         target_folder: input.target_folder,
+        landed: selected.tree,
+        pointer,
         record: stores.record,
+        reserved_record: selected.record,
         placement,
         restored: &progress.restored,
         common_folder: input.common_folder,
@@ -721,7 +716,7 @@ async fn place_tree_back(
     })
     .await
     .map_err(|failures| PutBackFailure::Flush(Box::new(failures)))?;
-    read_registration(
+    let owner = read_registration(
         tools.git(),
         tools.place(),
         input.target_folder,
@@ -729,8 +724,18 @@ async fn place_tree_back(
     )
     .await
     .map_err(|error| PutBackFailure::TargetFolder(io::Error::other(error)))?
-    .filter(|owner| owner.was_placed(landed, reserved_record))
-    .ok_or_else(|| PutBackFailure::TargetFolder(io::Error::other("the restored worktree changed")))
+    .ok_or_else(|| {
+        PutBackFailure::TargetFolder(io::Error::other("the restored worktree changed"))
+    })?;
+    owner
+        .require_placed(input.target_folder, selected.tree, selected.record, pointer)
+        .await
+        .map_err(PutBackFailure::TargetFolder)?;
+    selected
+        .finish(record_folder)
+        .await
+        .map_err(PutBackFailure::TargetFolder)?;
+    Ok(owner)
 }
 
 // Makes `branch` at its commit in the repository; git's taken line is `NameTaken`.
@@ -764,26 +769,38 @@ async fn place_tree(
     input: &PutBackInput<'_>,
     linking: &LinkingFiles,
     expected: EntryIdentity,
-) -> Result<(FolderPlacement, EntryIdentity), PutBackStepError> {
+    writer: PlacementWriter,
+    record: record::WrittenRecord<'_>,
+) -> Result<(FolderPlacement, FileFacts), PutBackStepError> {
+    let reserve = writer.clone();
+    let staged = writer.clone();
     let placement = rename_or_copy_folder(
         tools.kept.folder_moves,
         &input.kept_folder.join(KEPT_TREE_ENTRY),
         input.target_folder,
         input.copy.clone(),
         expected,
+        move |stage| reserve.stage(stage),
+        async move |path, identity| record.refresh(tools, &staged, path, identity).await,
     )
     .await
     .map_err(PutBackStepError::Move)?;
     let git_file = input.target_folder.join(GIT_ENTRY_NAME);
     let folder = input.target_folder.to_owned();
     let contents = linking.tree_git_file.clone();
-    tokio::task::spawn_blocking(move || {
-        super::tree_records::links::relink_checkout(&folder, placement.1, &contents)
+    let pointer = tokio::task::spawn_blocking(move || {
+        writer.landed(&folder)?;
+        super::tree_records::links::relink_checkout(
+            &folder,
+            placement.1,
+            &contents,
+            |before, staged| writer.issue(&folder, before, staged, &contents),
+        )
     })
     .await
     .map_err(PutBackStepError::Interrupted)?
     .map_err(at(&git_file))?;
-    Ok(placement)
+    Ok((placement.0, pointer))
 }
 
 /// Why a tree put back does not stand sound.

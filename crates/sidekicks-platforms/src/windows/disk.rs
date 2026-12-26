@@ -5,7 +5,7 @@
 //! on disk when it returns.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -18,10 +18,13 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
 use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
+use crate::windows::entry_identity::reopen_with_access;
+use crate::windows::file_facts::open_for_attributes;
 use crate::windows::real_path::verbatim_path;
 use crate::windows::volume::{is_remote_root, read_volume_root};
 
@@ -102,19 +105,27 @@ pub fn is_on_network_file_system(path: &Path) -> io::Result<bool> {
 /// wraps a [`FlushFailure`] (reached with `get_ref` or `into_inner`), whose source is the flush's
 /// failure. A failure clearing or setting back the attribute alone is its own error.
 pub fn flush_file(path: &Path) -> io::Result<()> {
-    let original_permissions = fs::metadata(path)?.permissions();
+    flush_selected_file(&open_for_attributes(path)?)
+}
+
+/// Flush the selected file. Keep the attribute updates on the same handle
+/// through a rename, including on a failed write open or flush.
+pub(crate) fn flush_selected_file(file: &File) -> io::Result<()> {
+    let flush = || flush_open_file(&reopen_with_access(file, FILE_GENERIC_WRITE)?);
+    let original_permissions = file.metadata()?.permissions();
     if !original_permissions.readonly() {
-        return flush_opened(path);
+        return flush();
     }
+    let attributes = reopen_with_access(file, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
     let mut writable_permissions = original_permissions.clone();
     #[expect(
         clippy::permissions_set_readonly_false,
         reason = "Windows clears only the read-only attribute"
     )]
     writable_permissions.set_readonly(false);
-    fs::set_permissions(path, writable_permissions)?;
-    let flushed = flush_opened(path);
-    let restored = fs::set_permissions(path, original_permissions);
+    attributes.set_permissions(writable_permissions)?;
+    let flushed = flush();
+    let restored = attributes.set_permissions(original_permissions);
     match (flushed, restored) {
         (Ok(()), restored) => restored,
         (Err(flush), Ok(())) => Err(flush),
@@ -160,9 +171,4 @@ pub fn windows_drive_mounts() -> io::Result<Vec<PathBuf>> {
 /// Fails with the flush's error.
 pub fn flush_open_file(opened: &File) -> io::Result<()> {
     opened.sync_all()
-}
-
-// A file is closed when dropped; a failure a close could report is one the flush already reported.
-fn flush_opened(path: &Path) -> io::Result<()> {
-    flush_open_file(&OpenOptions::new().write(true).open(path)?)
 }

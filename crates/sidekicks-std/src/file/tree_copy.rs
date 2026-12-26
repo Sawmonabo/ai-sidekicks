@@ -76,16 +76,19 @@ pub fn copy_tree(
         path: destination.to_owned(),
         source: io::ErrorKind::InvalidInput.into(),
     })?;
-    copy_tree_beneath((from, source), (to, destination), policy, follower)
+    copy_tree_beneath((from, source), (to, destination), policy, follower, None)
 }
 
 /// Copy as in [`copy_tree`], with the trusted root of each path supplied by
 /// the caller. A nested file must remain under its root through publication.
+/// Supplying a reservation selects an exclusively created directory by
+/// its creation handle before any child is copied.
 pub fn copy_tree_beneath(
     (source_root, source): (&Path, &Path),
     (destination_root, destination): (&Path, &Path),
     policy: TreeCopyPolicy,
     follower: Option<&dyn TreeCopyFollower>,
+    mut reserve: Option<&mut dyn FnMut(&HeldFolder) -> io::Result<()>>,
 ) -> Result<(), TreeCopyError> {
     let select = |path: &Path| {
         CopyRoot::open(path).map_err(|source| TreeCopyError::Entry {
@@ -98,6 +101,28 @@ pub fn copy_tree_beneath(
     let mut made_folders = Vec::new();
     let mut roots: Option<(HeldFolder, HeldFolder)> = None;
     copy_entries(source, destination, |path, target, entry| {
+        if path == source
+            && let Some(select) = reserve.take()
+        {
+            if !entry.is_folder || policy != TreeCopyPolicy::IntoEmpty {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let held = from.folder(source)?;
+            if entry_identity(source)?.identity != entry.identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            let name = destination.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            let landing = to.folder(parent)?.create_held_private_child(parent, name)?;
+            select(&landing)?;
+            made_folders.push((destination.to_owned(), entry.metadata.permissions()));
+            roots = Some((held, landing));
+            return Ok(EntryCopy::Copied);
+        }
+        if let Some((from, to)) = &roots {
+            from.require_named_entry(source)?;
+            to.require_named_entry(destination)?;
+        }
         let action = copy_entry(
             (&from, path),
             (&to, target),
@@ -118,13 +143,20 @@ pub fn copy_tree_beneath(
             if entry_identity(source)?.identity != entry.identity {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            roots = Some((held, to.folder(destination)?));
+            let landing = to.folder(destination)?;
+            roots = Some((held, landing));
         }
         Ok(action)
     })?;
     // Apply folder modes deepest first so a read-only parent never blocks a child.
     for (folder, permissions) in made_folders.into_iter().rev() {
-        fs::set_permissions(&folder, permissions).map_err(|source| TreeCopyError::Entry {
+        let apply = || {
+            if let Some((_, to)) = &roots {
+                to.require_named_entry(destination)?;
+            }
+            fs::set_permissions(&folder, permissions)
+        };
+        apply().map_err(|source| TreeCopyError::Entry {
             path: folder,
             source,
         })?;

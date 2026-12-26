@@ -12,11 +12,12 @@ use sidekicks_contracts::worktree::lifecycle::{RemovedWorktreeId, WorktreeState}
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::file::remove_tree_awaited;
 
 use super::claims::KeptCopyClaims;
 use super::copy_progress::WorktreeCopiesUnderWay;
-use super::kept_copy::folder_move::{FolderMoveError, FolderMoveTools, list_leftover_copies};
+use super::kept_copy::folder_move::{
+    FolderMoveError, FolderMoveTools, list_leftover_copies, remove_interrupted_copy,
+};
 use super::kept_copy::original::{DiscardLocation, WorktreeSource, recover_discard};
 use super::kept_copy::{
     KeepFailure, KeptCopyTools, KeptDeletion, MoveAsideError, MovedAsideWorktree, WorktreeAside,
@@ -292,29 +293,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 .await
         }
         Task::RemoveLeftover(folder) => {
-            let parent = folder
-                .parent()
-                .ok_or_else(|| io::Error::other("a leftover folder has no parent"))?;
-            let allowed = parent.strip_prefix(&root).is_ok_and(|relative| {
-                let mut components = relative.components();
-                matches!(
-                    (components.next(), components.next()),
-                    (Some(std::path::Component::Normal(name)), None)
-                        if !name.to_string_lossy().starts_with('.')
-                )
-            }) || is_kept_folder(&root, parent);
-            if allowed
-                && !NAMES.is_held(&folder)
-                && folder.file_name().is_some_and(|name| {
-                    super::leftover_name::is_leftover_name(
-                        name,
-                        None,
-                        super::leftover_name::LeftoverKind::Copying,
-                    )
-                })
-            {
-                remove_tree_awaited(&folder).await?;
-            }
+            remove_interrupted_copy(&NAMES, &root, &folder).await?;
             stream.reply(&()).await
         }
         Task::LockedPair(tree, old, common, reason) => {
@@ -499,7 +478,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                         kept: tools(&git, &copies),
                         claims: &claims,
                     };
-                    undo_put_back(tools, &mark, &copy)
+                    undo_put_back(tools, &mark, &copy, false)
                         .await
                         .map_err(io::Error::other)
                 })

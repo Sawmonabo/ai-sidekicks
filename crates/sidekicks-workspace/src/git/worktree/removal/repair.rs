@@ -10,12 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
-use sidekicks_std::file::remove_tree_awaited;
 use tokio_util::sync::CancellationToken;
 
 use super::{RemovalShared, WorktreeRemoval, WorktreeRemovalError};
 use crate::git::worktree::copies::{self, Task};
-use crate::git::worktree::kept_copy::folder_move::list_leftover_copies;
+use crate::git::worktree::kept_copy::folder_move::{list_leftover_copies, remove_interrupted_copy};
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
 use crate::git::worktree::kept_copy::original::DiscardLocation;
 use crate::git::worktree::removed_store::RemovedWorktreeStoreError;
@@ -424,7 +423,14 @@ impl RemovalShared {
                 )
                 .await
             }
-            None => remove_tree_awaited(folder).await,
+            None => {
+                remove_interrupted_copy(
+                    self.deps.removed_worktrees.folder_move_tools().names_in_use,
+                    &self.deps.worktrees_folder,
+                    folder,
+                )
+                .await
+            }
         }
         .map_err(WorktreeRemovalError::Folder)
     }

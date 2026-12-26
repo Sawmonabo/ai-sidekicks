@@ -527,6 +527,7 @@ impl RemovedWorktreeStore {
                 self.put_back_tools(kept.place.as_ref()),
                 mark,
                 &put_back_copy(kept),
+                false,
             )
             .await
             .map_err(RemovedWorktreeStoreError::failed)?;

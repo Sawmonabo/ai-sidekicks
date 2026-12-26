@@ -235,7 +235,7 @@ async fn retire_record(
             name: payload.tree_refs_folder(name),
             saved: kept.join(KEPT_REF_STORE_ENTRY),
             copy,
-            identity: identity.folder,
+            identity: identity.folder.identity,
             links: None,
         };
         let parent = refs

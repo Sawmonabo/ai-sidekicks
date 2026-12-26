@@ -1,23 +1,24 @@
-//! Undoing a put-back from its mark, so the kept copy stands whole again: the tree's placement and
-//! the put-back's own record settle together, then its own branch goes. Only what the put-back
-//! made is undone: a record a later tree took, a branch moved, held or claimed since, and a folder
-//! holding no copy of the kept tree are left as they are.
+//! Restore the kept checkout before removing this attempt's records and branch.
+//! Retain the mark when the placement cannot be proved or cleanup fails.
 
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
+use sidekicks_platforms::{HeldFolder, entry_identity, rename_without_replacing};
 use sidekicks_std::missing_entry::MissingEntry;
-use sidekicks_std::settle_all::{SettleFailures, settle_all};
 
-use super::unmarked_names::undo_before_placement;
+use super::placement::Placement;
+use super::unmarked_names::{Reservation, changed, recover_placement};
 use super::{PutBackBranch, PutBackMark, PutBackTools};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{GitCall, GitError, in_folder};
+use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::claims::KeptCopyClaimsReadError;
-use crate::git::worktree::kept_copy::folder_move::{
-    FolderMoveError, LeftoverRemovalError, move_folder, remove_folder_as_leftover,
+use crate::git::worktree::kept_copy::identity::{CopyIdentity, folder_identity};
+use crate::git::worktree::kept_copy::original::{
+    pending_original, remove_copied_children, verify_copied_checkout,
 };
 use crate::git::worktree::kept_copy::saved_state::{RepositoryStoreSettings, SavedStateError};
 use crate::git::worktree::kept_copy::{KEPT_TREE_ENTRY, RowWriteError};
@@ -25,9 +26,8 @@ use crate::git::worktree::reads::{
     BRANCH_REF_PREFIX, LINKED_RECORDS_FOLDER_NAME, UpstreamDistanceRead, common_folder_of_record,
     read_ref_heads,
 };
-use crate::git::worktree::stale_record::{
-    StaleRecordError, is_record_named_by, is_same_git_file, read_named_git_file,
-};
+use crate::git::worktree::stale_record::{StaleRecordError, is_same_git_file, read_named_git_file};
+use crate::git::worktree::tree_records::hold_records;
 
 /// One step of undoing a put-back that failed; the mark stays for the next try.
 #[derive(Debug, thiserror::Error)]
@@ -40,18 +40,6 @@ pub(crate) enum PutBackUndoError {
         /// The failure.
         #[source]
         source: io::Error,
-    },
-    /// The tree could not be moved back into the kept folder.
-    #[error("the put-back's tree could not be moved back")]
-    Move(#[source] FolderMoveError),
-    /// The put-back's copy of the tree could not be removed.
-    #[error("the put-back's copy of the tree could not be removed")]
-    Leftover(#[source] LeftoverRemovalError),
-    /// The tree is neither in the kept folder nor where it went.
-    #[error("the put-back's tree is neither in {} nor where it went", kept_folder.display())]
-    TreeLost {
-        /// The kept copy's folder.
-        kept_folder: PathBuf,
     },
     /// The stored record folder is no worktree record, so nothing is removed there.
     #[error(
@@ -84,139 +72,245 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> PutBackUndoError {
     move |source| PutBackUndoError::File { path, source }
 }
 
-/// Undoes the put-back `mark` names: the tree's placement and the put-back's own record together,
-/// then its own branch, reporting a copy back as `copy`. Fails with every step's failure once all
-/// have settled.
+/// Recover a marked attempt on its owning disk. The record and branch
+/// must stay in place until the checkout is safely back in its kept folder.
+/// A failure leaves the mark for the next attempt.
 pub(crate) async fn undo_put_back(
     tools: PutBackTools<'_>,
     mark: &PutBackMark,
-    copy: &WorktreeCopy,
-) -> Result<(), SettleFailures<PutBackUndoError>> {
-    if undo_before_placement(tools.stale_record(), mark, copy)
-        .await
-        .map_err(at(&mark.kept_folder))
-        .map_err(SettleFailures::One)?
-    {
-        return Ok(());
-    }
-    settle_all(
-        tokio::join!(
-            undo_tree_placement(tools, mark, copy),
-            remove_own_record(tools, mark)
-        ),
-        "undoing the put-back",
-    )?;
-    if let Some(branch) = &mark.new_branch {
-        delete_own_branch(tools, &mark.record_folder, branch)
-            .await
-            .map_err(SettleFailures::One)?;
-    }
-    Ok(())
-}
-
-// Puts the tree back in the kept folder, or removes the put-back's own copy of it.
-async fn undo_tree_placement(
-    tools: PutBackTools<'_>,
-    mark: &PutBackMark,
-    copy: &WorktreeCopy,
-) -> Result<(), PutBackUndoError> {
-    let kept_tree = mark.kept_folder.join(KEPT_TREE_ENTRY);
-    let target = &mark.target_folder;
-    let (has_kept_tree, has_target) = tokio::join!(
-        tokio::fs::try_exists(&kept_tree),
-        tokio::fs::try_exists(target)
-    );
-    let has_kept_tree = has_kept_tree.map_err(at(&kept_tree))?;
-    match (has_target.map_err(at(target))?, has_kept_tree) {
-        (true, true) => {
-            // The tree never moved, so the folder is the empty one that took the name.
-            let mut entries = tokio::fs::read_dir(target).await.map_err(at(target))?;
-            if entries.next_entry().await.map_err(at(target))?.is_none() {
-                return tokio::fs::remove_dir(target).await.map_err(at(target));
-            }
-            // The kept tree is whole, so only the put-back's own copy goes: it carries the kept
-            // tree's `.git` file or the one the put-back wrote, which names the put-back's record.
-            let target_git_file = target.join(GIT_ENTRY_NAME);
-            let kept_git_file = kept_tree.join(GIT_ENTRY_NAME);
-            let (target_git_text, kept_git_text) = tokio::join!(
-                tokio::fs::read(&target_git_file),
-                tokio::fs::read(&kept_git_file)
-            );
-            let target_git_text = target_git_text
-                .none_if_missing()
-                .map_err(at(&target_git_file))?;
-            let kept_git_text = kept_git_text
-                .none_if_missing()
-                .map_err(at(&kept_git_file))?;
-            if target_git_text == kept_git_text
-                || is_record_named_by(&target_git_file, &mark.record_folder)
-                    .await
-                    .map_err(PutBackUndoError::Record)?
-            {
-                return remove_folder_as_leftover(tools.kept.folder_moves.names_in_use, target)
-                    .await
-                    .map_err(PutBackUndoError::Leftover);
-            }
-            tracing::warn!(
-                kept_folder = %mark.kept_folder.display(),
-                target_folder = %target.display(),
-                "the put-back's folder holds no copy of the kept tree, so it is left as it is; \
-                 the kept tree is whole"
-            );
-            Ok(())
-        }
-        (true, false) => move_folder(tools.kept.folder_moves, target, &kept_tree, copy.clone())
-            .await
-            .map_err(PutBackUndoError::Move),
-        (false, false) => Err(PutBackUndoError::TreeLost {
-            kept_folder: mark.kept_folder.clone(),
-        }),
-        (false, true) => Ok(()),
-    }
-}
-
-// Removes the put-back's record, with the refs a repository keeps apart under its name. The record
-// is the put-back's own only while it names the put-back's tree or nothing yet; one a later tree
-// took after an earlier undo removed it is left alone.
-async fn remove_own_record(
-    tools: PutBackTools<'_>,
-    mark: &PutBackMark,
+    progress: &WorktreeCopy,
+    unrecorded_branch: bool,
 ) -> Result<(), PutBackUndoError> {
     let record = &mark.record_folder;
-    // The stored folder comes from the database, so a recursive delete reaches only a record.
-    let common_folder = common_folder_of_record(record).filter(|_| {
-        record.is_absolute()
-            && record.parent().and_then(Path::file_name)
-                == Some(OsStr::new(LINKED_RECORDS_FOLDER_NAME))
-    });
-    let (Some(common_folder), Some(record_name)) = (common_folder, record.file_name()) else {
-        return Err(PutBackUndoError::NotARecord {
+    let common = common_folder_of_record(record)
+        .filter(|_| {
+            record.is_absolute()
+                && record.parent().and_then(Path::file_name)
+                    == Some(OsStr::new(LINKED_RECORDS_FOLDER_NAME))
+        })
+        .ok_or_else(|| PutBackUndoError::NotARecord {
             record_folder: record.clone(),
-        });
+        })?;
+    let hold = hold_records(common).await.map_err(at(record))?;
+    let kept = &mark.kept_folder;
+    let Some((copy, placement)) = recover_placement(tools.stale_record(), mark, progress, &hold)
+        .await
+        .map_err(at(kept))?
+    else {
+        return Ok(());
     };
-    let named_git_file = read_named_git_file(record)
+    let copy = undo_placement(tools, mark, common, copy, placement).await?;
+    if (placement.made_branch || unrecorded_branch)
+        && let Some(branch) = &mark.new_branch
+    {
+        delete_own_branch(tools, record, branch).await?;
+    }
+    Reservation {
+        kept: kept.clone(),
+        copy,
+    }
+    .finish(None)
+    .await
+    .map_err(at(kept))
+}
+
+// A later use of either record name blocks cleanup. Resolve separate refs
+// from Git's settings only if this attempt actually created that folder.
+async fn undo_placement(
+    tools: PutBackTools<'_>,
+    mark: &PutBackMark,
+    common: &Path,
+    copy: CopyIdentity,
+    placement: Placement,
+) -> Result<CopyIdentity, PutBackUndoError> {
+    let record = &mark.record_folder;
+    let named = read_named_git_file(record)
         .await
         .map_err(PutBackUndoError::Record)?;
-    let target_git_file = mark.target_folder.join(GIT_ENTRY_NAME);
-    if named_git_file.is_some()
-        && !is_same_git_file(named_git_file.as_deref(), Some(target_git_file.as_path()))
+    let target = mark.target_folder.join(GIT_ENTRY_NAME);
+    if named.is_some()
+        && !is_same_git_file(named.as_deref(), Some(&target))
             .await
             .map_err(PutBackUndoError::Record)?
     {
-        return Ok(());
+        return Err(at(record)(changed()));
     }
-    let store_settings = RepositoryStoreSettings::read(tools.git(), tools.place(), common_folder)
-        .await
-        .map_err(PutBackUndoError::StoreSettings)?;
-    let refs_folder = store_settings
-        .ref_store_payload(common_folder)
-        .map(|payload| payload.tree_refs_folder(&record_name.to_string_lossy()));
-    for folder in [Some(record.clone()), refs_folder].into_iter().flatten() {
-        sidekicks_std::file::remove_tree_awaited(&folder)
+    let refs = if let Some(identity) = placement.refs {
+        let settings = RepositoryStoreSettings::read(tools.git(), tools.place(), common)
             .await
-            .map_err(at(&folder))?;
+            .map_err(PutBackUndoError::StoreSettings)?;
+        let payload = settings
+            .ref_store_payload(common)
+            .ok_or_else(|| at(record)(changed()))?;
+        let name = record
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| at(record)(changed()))?;
+        Some((payload.tree_refs_folder(name), identity))
+    } else {
+        None
+    };
+    let saved = mark.clone();
+    joined(
+        tokio::task::spawn_blocking(move || {
+            let record = &saved.record_folder;
+            let target = &saved.target_folder;
+            let kept = &saved.kept_folder;
+            let tree = kept.join(KEPT_TREE_ENTRY);
+            let copy = copy.resolve_stage(kept, target)?;
+            let names = copy.names.ok_or_else(changed)?;
+            let has_kept = entry_identity(&tree).none_if_missing()?.is_some();
+            if has_kept {
+                copy.require_captured_tree(kept)?;
+                names.remove_empty_target(target)?;
+            }
+            let live = entry_identity(target).none_if_missing()?.is_some();
+            let retiring = pending_original(target, copy.id);
+            let copied = placement.tree.identity != copy.copy;
+            let pending = copied && entry_identity(&retiring).none_if_missing()?.is_some();
+            if live && pending || !has_kept && (!live || copied) {
+                return Err(changed());
+            }
+            // Missing names are acceptable after an interrupted deletion,
+            // never as authority to remove an extant checkout.
+            let inspect = || {
+                let selected = if entry_identity(record).none_if_missing()?.is_some() {
+                    Some(placement.check_record(kept, record, names)?)
+                } else {
+                    None
+                };
+                let payload = if let Some((path, identity)) = &refs {
+                    if folder_identity(path.parent().ok_or_else(changed)?)? != identity.parent {
+                        return Err(changed());
+                    }
+                    if entry_identity(path).none_if_missing()?.is_some() {
+                        Some((path, placement.check_refs(kept, path)?))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok((selected, payload))
+            };
+            let authorize = || {
+                let (selected, payload) = inspect()?;
+                if !placement.can_return_tree()
+                    || selected.is_none()
+                    || (refs.is_some() && payload.is_none())
+                {
+                    return Err(changed());
+                }
+                Ok(())
+            };
+            let mut copy = copy;
+            if live || pending {
+                if copied {
+                    undo_copied_tree(&saved, copy, placement, &retiring, pending, authorize)?;
+                } else {
+                    if has_kept {
+                        return Err(changed());
+                    }
+                    let selected = HeldFolder::open_stored(target, target)?;
+                    selected.require_identity(target, placement.tree)?;
+                    let pointer = placement.pointer(target)?;
+                    copy.require_tree(kept, target)?;
+                    authorize()?;
+                    // The stamp must be durable before the exclusive return.
+                    // A restart on either side can verify the publication.
+                    if pointer != copy.pointer {
+                        let previous = copy;
+                        copy.pointer = pointer;
+                        copy.update(kept, &previous)?;
+                    }
+                    if placement.pointer(target)? != pointer {
+                        return Err(changed());
+                    }
+                    selected.require_identity(target, placement.tree)?;
+                    rename_without_replacing(target, &tree)?;
+                    selected.require_identity(&tree, placement.tree)?;
+                }
+            }
+            copy.require_captured_tree(kept)?;
+            let (record_files, payload) = inspect()?;
+            let check = |copy: &CopyIdentity| {
+                copy.require_captured_tree(kept)?;
+                if entry_identity(target).none_if_missing()?.is_some() {
+                    return Err(changed());
+                }
+                Ok(())
+            };
+            if let Some((path, files)) = payload {
+                check(&copy)?;
+                files.remove(path, kept, &mut copy, true)?;
+            }
+            check(&copy)?;
+            if let Some(files) = record_files {
+                files.remove(record, kept, &mut copy, false)?;
+            }
+            Ok(copy)
+        })
+        .await,
+    )
+    .map_err(at(record))
+}
+
+// Move the checked copy off the public name. It never enters the
+// unpublished-stage sweep. Only verified children may be removed.
+fn undo_copied_tree(
+    mark: &PutBackMark,
+    copy: CopyIdentity,
+    placement: Placement,
+    retiring: &Path,
+    pending: bool,
+    authorize: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let live = if pending {
+        retiring
+    } else {
+        &mark.target_folder
+    };
+    let selected = HeldFolder::open_stored(live, live)?;
+    selected.require_identity(live, placement.tree)?;
+    let name = Path::new(GIT_ENTRY_NAME);
+    if pending
+        && !placement.tree.is_ambiguous()
+        && entry_identity(&live.join(name))
+            .none_if_missing()?
+            .is_none()
+    {
+        authorize()?;
+        return selected.remove_empty(live);
     }
-    Ok(())
+    let pointer = placement.pointer(live)?;
+    let tree = mark.kept_folder.join(KEPT_TREE_ENTRY);
+    let entries = verify_copied_checkout(live, &tree, pending)?;
+    copy.require_captured_tree(&mark.kept_folder)?;
+    authorize()?;
+    if placement.pointer(live)? != pointer {
+        return Err(changed());
+    }
+    selected.require_identity(live, placement.tree)?;
+    if !pending {
+        rename_without_replacing(live, retiring)?;
+    }
+    selected.require_identity(retiring, placement.tree)?;
+    if placement.pointer(retiring)? != pointer {
+        return Err(changed());
+    }
+    remove_copied_children(retiring, &tree, entries)?;
+    copy.require_captured_tree(&mark.kept_folder)?;
+    let (file, facts) = selected
+        .open_isolated_file(retiring, name)?
+        .ok_or_else(changed)?;
+    if facts.identity != pointer.identity
+        || !selected.remove_regular_file_while(retiring, name, &file, || {
+            Ok(placement.pointer(retiring)? == pointer)
+        })?
+    {
+        return Err(changed());
+    }
+    selected.remove_empty(retiring)
 }
 
 // Runs once the put-back's record is gone, so a tree git still lists on the branch is another's.

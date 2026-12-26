@@ -440,7 +440,7 @@ impl Original {
 }
 
 /// The name of an original awaiting verification. This name is never a sweepable leftover.
-pub(super) fn pending_original(tree: &Path, id: RemovedWorktreeId) -> PathBuf {
+pub(in super::super) fn pending_original(tree: &Path, id: RemovedWorktreeId) -> PathBuf {
     tree.with_file_name(format!(".retiring-{id}"))
 }
 
@@ -482,7 +482,16 @@ pub(crate) async fn recover_discard(
         .none_if_missing()?;
     let has_tree = occupant.is_some();
     let has_original = residual.is_some();
-    let identity = CopyIdentity::recover(kept, id).await?;
+    let mut identity = CopyIdentity::recover(kept, id).await?;
+    if let Some(claim) = identity
+        && claim.stage.is_some()
+    {
+        let folder = kept.to_owned();
+        let target = tree.to_owned();
+        identity = Some(joined(
+            tokio::task::spawn_blocking(move || claim.resolve_stage(&folder, &target)).await,
+        )?);
+    }
     if record.is_none() {
         // The move cannot begin until the record and HEAD are committed.
         // A lost checkout does not turn this incomplete state into a copy.
@@ -668,6 +677,68 @@ pub(in super::super) fn compare_entry(
 /// Compares sorted walks of both trees, including empty directories and ignored
 /// files. Blocks and fails on changed bytes or file facts, including a later save.
 pub(super) fn verify_tree(original: &Path, copy: &Path) -> io::Result<Vec<VerifiedEntry>> {
+    compare_trees(original, copy, false)
+}
+
+/// Check a put-back copy before retiring it. The caller verifies the
+/// rewritten checkout pointer separately against its publication.
+/// Blocks and fails on a changed, extra or unreadable entry.
+pub(in super::super) fn verify_copied_checkout(
+    tree: &Path,
+    kept: &Path,
+    retiring: bool,
+) -> io::Result<Vec<VerifiedEntry>> {
+    if !retiring {
+        return compare_trees(tree, kept, true);
+    }
+    // An interrupted removal can leave a subset. Require every survivor
+    // to agree with the saved copy before touching another entry.
+    let mut entries = Vec::new();
+    for item in WalkBuilder::new(tree)
+        .standard_filters(false)
+        .follow_links(false)
+        .build()
+    {
+        let item = item.map_err(io::Error::other)?;
+        let relative = item.path().strip_prefix(tree).map_err(io::Error::other)?;
+        if relative != Path::new(GIT_ENTRY_NAME) {
+            entries.push(compare_entry(tree, kept, relative)?);
+        }
+    }
+    Ok(entries)
+}
+
+/// Remove compared children from the private retirement slot. The caller
+/// retains the Git pointer and removes it separately after its last check.
+/// Blocks and fails on a changed entry or an unexpected child.
+pub(in super::super) fn remove_copied_children(
+    tree: &Path,
+    kept: &Path,
+    entries: Vec<VerifiedEntry>,
+) -> io::Result<()> {
+    let mut entries = entries.into_iter();
+    let root = entries.next().ok_or_else(changed)?;
+    if !root.relative.as_os_str().is_empty() {
+        return Err(changed());
+    }
+    for entry in entries.rev() {
+        if folder_identity(tree)? != root.original.identity
+            || folder_identity(kept)? != root.copy.identity
+        {
+            return Err(changed());
+        }
+        entry.remove(tree, kept)?;
+    }
+    let mut names = HeldFolder::open_stored(tree, tree)?.entry_names()?;
+    if names.next().transpose()?.as_deref() != Some(OsStr::new(GIT_ENTRY_NAME))
+        || names.next().transpose()?.is_some()
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+fn compare_trees(original: &Path, copy: &Path, relinked: bool) -> io::Result<Vec<VerifiedEntry>> {
     folder_identity(original)?;
     folder_identity(copy)?;
     let walk = |folder: &Path| {
@@ -676,6 +747,10 @@ pub(super) fn verify_tree(original: &Path, copy: &Path) -> io::Result<Vec<Verifi
             .follow_links(false)
             .sort_by_file_name(OsStr::cmp)
             .build()
+            .filter(move |entry| {
+                !matches!(entry, Ok(item)
+                    if relinked && item.depth() == 1 && item.file_name() == GIT_ENTRY_NAME)
+            })
     };
     let mut copied = walk(copy);
     let mut stamps = Vec::new();
@@ -758,6 +833,10 @@ impl VerifiedEntry {
     pub(in super::super) fn remove(self, original: &Path, copy: &Path) -> io::Result<()> {
         // Unlinking another name for the same inode changes its status time. Compare
         // bytes, modes and link targets again, then check neither changed during that read.
+        if let Some(parent) = self.relative.parent() {
+            HeldFolder::open_stored(original, &original.join(parent))?;
+            HeldFolder::open_stored(copy, &copy.join(parent))?;
+        }
         let current = compare_entry(original, copy, &self.relative)?;
         let path = original.join(&self.relative);
         let saved = entry_identity(&copy.join(&self.relative))?;
@@ -774,7 +853,18 @@ impl VerifiedEntry {
         } else if live.metadata.file_type().is_symlink() {
             remove_link(&path)?;
         } else {
-            remove_regular_file(original, &self.relative)?;
+            let parent = path.parent().ok_or_else(changed)?;
+            let held = HeldFolder::open_stored(original, parent)?;
+            let name = Path::new(path.file_name().ok_or_else(changed)?);
+            let (file, facts) = held.open_regular_file(parent, name)?.ok_or_else(changed)?;
+            if facts.identity != current.original.identity
+                || !held.remove_regular_file_while(parent, name, &file, || {
+                    Ok(EntryStamp::regular(&path)? == current.original
+                        && EntryStamp::regular(&copy.join(&self.relative))? == current.copy)
+                })?
+            {
+                return Err(changed());
+            }
         }
         Ok(())
     }

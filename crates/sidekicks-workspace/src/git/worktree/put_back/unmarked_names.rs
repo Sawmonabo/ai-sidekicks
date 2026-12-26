@@ -15,6 +15,7 @@ use sidekicks_platforms::{
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
+use super::placement::Placement;
 use super::record::{numbered_record_name, sanitize_record_name};
 use super::undo::PutBackUndoError;
 use super::{PutBackMark, restored_folder};
@@ -22,11 +23,8 @@ use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::kept_copy::identity::{CopyIdentity, folder_identity};
 use crate::git::worktree::kept_copy::original::{EntryStamp, same_file};
 use crate::git::worktree::kept_copy::{KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY};
-use crate::git::worktree::reads::{
-    INITIALIZING_LOCK, LINKED_RECORDS_FOLDER_NAME, RECORD_LOCK_FILE_NAME, common_folder_of_record,
-};
+use crate::git::worktree::reads::{INITIALIZING_LOCK, RECORD_LOCK_FILE_NAME};
 use crate::git::worktree::stale_record::{KeptRecord, StaleRecordError, StaleRecordTools, at};
-use crate::git::worktree::tree_records::hold_records;
 
 // The lock has a private name until its identity is durable.
 const STAGED_LOCK: &str = ".put-back-lock";
@@ -35,6 +33,7 @@ const STAGED_LOCK: &str = ".put-back-lock";
 /// both parents, so the evidence contains no paths a later deletion could follow.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) struct NameClaims {
+    pub(super) placement: Option<Placement>,
     target: EntryStamp,
     target_number: u32,
     record: Option<RecordClaim>,
@@ -53,13 +52,13 @@ struct ClaimedLock {
     temporary: bool,
 }
 
-/// One in-progress put-back, up to the acknowledgment of its mark.
+/// The name reservation retained by a single put-back.
 pub(in super::super) struct Reservation {
-    kept: PathBuf,
-    copy: CopyIdentity,
+    pub(super) kept: PathBuf,
+    pub(super) copy: CopyIdentity,
 }
 
-fn changed() -> io::Error {
+pub(super) fn changed() -> io::Error {
     io::Error::other("the put-back's folder or Git record changed")
 }
 
@@ -82,11 +81,14 @@ impl Reservation {
         joined(
             tokio::task::spawn_blocking(move || {
                 let copy = CopyIdentity::read(&kept, id)?;
-                copy.require_tree(&kept, &kept.join(KEPT_TREE_ENTRY))?;
-                if copy.names.is_some() {
+                copy.require_captured_tree(&kept)?;
+                // The row owner settled any marked attempt before retrying
+                // a retained copy from a completed, now unreadable put-back.
+                if copy.names.is_some_and(|names| names.placement.is_none()) {
                     return Err(changed());
                 }
                 let names = NameClaims {
+                    placement: None,
                     target: create_folder(&target)?,
                     target_number: number,
                     record: None,
@@ -223,14 +225,14 @@ impl Reservation {
     }
 
     /// Opens the name for exclusive placement only after the mark is durable.
-    /// Returns the expected tree and record. Fails on replaced reservations.
+    /// Returns the expected tree. Fails on replaced reservations.
     pub(super) async fn release_target(
         &self,
         target: &Path,
         record: &Path,
-    ) -> io::Result<(EntryIdentity, EntryIdentity)> {
-        let mut copy = self.copy;
-        let names = copy.names.take().ok_or_else(changed)?;
+    ) -> io::Result<EntryIdentity> {
+        let copy = self.copy;
+        let names = copy.names.ok_or_else(changed)?;
         let kept = self.kept.clone();
         let target = target.to_owned();
         let record = record.to_owned();
@@ -243,7 +245,7 @@ impl Reservation {
                     return Err(changed());
                 }
                 fs::remove_dir(target)?;
-                Ok((copy.copy, claim.folder.identity))
+                Ok(copy.copy)
             })
             .await,
         )
@@ -288,7 +290,7 @@ impl Reservation {
             .collect()
     }
 
-    /// Releases the reservation after the mark. Before the mark, removes the exact
+    /// Releases an unmarked reservation. Before the mark, removes the exact
     /// empty directories and lock this attempt created. Fails on a filesystem error.
     pub(super) async fn finish(&self, abandoned: Option<(&Path, Option<&Path>)>) -> io::Result<()> {
         let names =
@@ -297,7 +299,7 @@ impl Reservation {
         let kept = self.kept.clone();
         joined(
             tokio::task::spawn_blocking(move || {
-                copy.require_tree(&kept, &kept.join(KEPT_TREE_ENTRY))?;
+                copy.require_captured_tree(&kept)?;
                 if let Some((target, record)) = names {
                     copy.names
                         .ok_or_else(changed)?
@@ -324,14 +326,38 @@ fn directory_stamp(path: &Path) -> io::Result<Option<EntryStamp>> {
 }
 
 impl NameClaims {
+    pub(super) fn owns_record(&self, identity: EntryIdentity) -> bool {
+        self.record
+            .is_some_and(|record| record.folder.identity == identity)
+    }
+
+    pub(super) fn require_lock(&self, record: &Path) -> io::Result<()> {
+        let claim = self.record.ok_or_else(changed)?;
+        let lock = claim.lock.ok_or_else(changed)?;
+        let before = claim.require_lock(record, RECORD_LOCK_FILE_NAME)?;
+        if lock.temporary && !initializing_lock(record)?
+            || claim.require_lock(record, RECORD_LOCK_FILE_NAME)? != before
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_empty_target(&self, target: &Path) -> io::Result<()> {
+        if directory_stamp(target)? == Some(self.target) {
+            let held = sidekicks_platforms::HeldFolder::open_stored(target, target)?;
+            if directory_stamp(target)? == Some(self.target) {
+                held.remove_empty(target)?;
+            }
+        }
+        Ok(())
+    }
+
     fn remove(self, kept: &Path, target: &Path, record: Option<&Path>) -> io::Result<()> {
         if let (Some(record), Some(claim)) = (record, self.record) {
             claim.remove(kept, record)?;
         }
-        if directory_stamp(target)? == Some(self.target) {
-            fs::remove_dir(target)?;
-        }
-        Ok(())
+        self.remove_empty_target(target)
     }
 }
 
@@ -420,11 +446,12 @@ impl RecordClaim {
 /// A committed database mark can outlive its acknowledgment. Undo only reservations
 /// while the put-back has not entered placement, leaving their evidence until the mark
 /// is cleared. Fails if the claim or any name cannot be checked or removed.
-pub(super) async fn undo_before_placement(
+pub(super) async fn recover_placement(
     tools: StaleRecordTools<'_>,
     mark: &PutBackMark,
     progress: &WorktreeCopy,
-) -> io::Result<bool> {
+    _records: &KeyHold<'static, PathBuf>,
+) -> io::Result<Option<(CopyIdentity, Placement)>> {
     let WorktreeCopy::PuttingBack {
         removed_worktree_id,
         ..
@@ -436,40 +463,38 @@ pub(super) async fn undo_before_placement(
     let copy = CopyIdentity::recover(&mark.kept_folder, id)
         .await?
         .ok_or_else(changed)?;
-    let Some(names) = copy.names else {
-        return Ok(false);
-    };
     let record = &mark.record_folder;
-    let common = common_folder_of_record(record).ok_or_else(changed)?;
-    if !record.is_absolute()
-        || record.parent().and_then(Path::file_name)
-            != Some(std::ffi::OsStr::new(LINKED_RECORDS_FOLDER_NAME))
-    {
-        return Err(changed());
-    }
-    let _records = hold_records(common).await?;
-    if tools.names_in_use.is_held(&mark.target_folder)
-        || tools.names_in_use.is_held(record)
-        || tools
-            .claims
-            .is_live_tree_at(&mark.target_folder)
-            .await
-            .map_err(io::Error::other)?
+    if tools
+        .claims
+        .is_live_tree_at(&mark.target_folder)
+        .await
+        .map_err(io::Error::other)?
         || tools
             .claims
             .is_record_being_restored(record, Some(id))
             .await
             .map_err(io::Error::other)?
     {
-        return Ok(true);
+        return Err(changed());
+    }
+    if let Some(placement) = copy.names.and_then(|names| names.placement) {
+        return Ok(Some((copy, placement)));
+    }
+    if tools.names_in_use.is_held(&mark.target_folder) || tools.names_in_use.is_held(record) {
+        return Err(changed());
     }
     let mark = mark.clone();
     joined(
         tokio::task::spawn_blocking(move || {
             let kept = &mark.kept_folder;
-            copy.require_tree(kept, &kept.join(KEPT_TREE_ENTRY))?;
-            names.remove(kept, &mark.target_folder, Some(&mark.record_folder))?;
-            Ok(true)
+            copy.require_captured_tree(kept)?;
+            if let Some(names) = copy.names {
+                names.remove(kept, &mark.target_folder, Some(&mark.record_folder))?;
+                let mut next = copy;
+                next.names = None;
+                next.update(kept, &copy)?;
+            }
+            Ok(None)
         })
         .await,
     )
@@ -493,6 +518,10 @@ pub(crate) async fn remove_unmarked_names(
     let Some(claims) = copy.names else {
         return Ok(true);
     };
+    if claims.placement.is_some() {
+        // A database mark or a completed put-back owns this placement.
+        return Ok(true);
+    }
     let checkout = if claims.target_number == 0 {
         target.original.to_path_buf()
     } else {

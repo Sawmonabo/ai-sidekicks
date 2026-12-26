@@ -91,17 +91,17 @@ impl IssuedLink {
         };
         same_move && self.lock.as_deref() == lock && self.owner.same_moved_tree(owner)
     }
+}
 
-    /// A rename can advance change time. It preserves the file's identity,
-    /// bytes, size, modification time, link count and the reciprocal link.
-    pub(super) fn staged_matches(&self, file: FileFacts) -> bool {
-        self.staged.changed <= file.changed
-            && self.staged
-                == FileFacts {
-                    changed: self.staged.changed,
-                    ..file
-                }
-    }
+/// A rename can advance change time. Compare the other facts unchanged.
+/// The owner also checks the intended bytes and destination.
+pub(in super::super) fn staged_matches(staged: FileFacts, file: FileFacts) -> bool {
+    staged.changed <= file.changed
+        && staged
+            == FileFacts {
+                changed: staged.changed,
+                ..file
+            }
 }
 
 #[derive(Serialize, Deserialize)]

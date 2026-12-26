@@ -194,9 +194,28 @@ impl TreeRegistration {
         Ok(record)
     }
 
-    /// Whether the registered folders are the ones exclusively placed by the put-back.
-    pub(crate) fn was_placed(&self, checkout: EntryIdentity, record: EntryIdentity) -> bool {
-        self.checkout.identity == checkout && self.record.folder.identity == record
+    /// Recheck the published pointer even when a durable directory identity
+    /// suffices for later registration reads. Fail on either changed endpoint.
+    pub(crate) async fn require_placed(
+        &self,
+        tree: &Path,
+        checkout: DirectoryIdentity,
+        record: DirectoryIdentity,
+        pointer: FileFacts,
+    ) -> io::Result<()> {
+        let selected = self.checkout;
+        if selected != checkout || self.record.folder != record {
+            return Err(changed());
+        }
+        read_within_ceiling(tree, move |tree| {
+            if link_facts(tree, GIT_ENTRY_NAME)? != Some(pointer)
+                || DirectoryIdentity::read(tree)? != selected
+            {
+                return Err(changed());
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Whether a checkout was returned to the same registered Git record.

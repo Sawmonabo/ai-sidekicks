@@ -7,8 +7,9 @@ use std::path::Path;
 
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::{
-    EntryIdentity, LeftoverSweep, RegularFileOpen, atomic_write_target_of, create_file_atomically,
-    entry_identity, open_regular_file, remove_regular_file, remove_tree, rename_without_replacing,
+    DirectoryIdentity, EntryIdentity, HeldFolder, LeftoverSweep, RegularFileOpen,
+    atomic_write_target_of, create_file_atomically, entry_identity, open_regular_file,
+    remove_regular_file, remove_tree, rename_without_replacing,
 };
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -25,6 +26,8 @@ use crate::git::worktree::put_back::unmarked_names::NameClaims;
 use crate::git::worktree::reads::read_pointer;
 
 const COPY_IDENTITY: &str = "copy-identity";
+// Fixed-size stamps for the kept tree, reservations and in-flight publications.
+const CLAIM_BYTES: usize = 8 * 1024;
 
 /// What may be removed on behalf of a kept row.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
@@ -51,21 +54,20 @@ pub(in super::super) fn folder_identity(path: &Path) -> io::Result<EntryIdentity
     Ok(entry.identity)
 }
 
-/// The payload directory and its parent, so a change of configuration cannot make
-/// the original refs look absent when Git now points somewhere else.
+/// A private copy stage or separate Git refs store and the parent it belongs to.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub(in super::super) struct RefStoreIdentity {
-    /// The payload's directory of worktree records.
+pub(in super::super) struct ChildFolderIdentity {
+    /// The directory containing the selected folder.
     pub(in super::super) parent: EntryIdentity,
-    /// This tree's directory in that payload.
-    pub(in super::super) folder: EntryIdentity,
+    /// The selected folder itself.
+    pub(in super::super) folder: DirectoryIdentity,
 }
 
-impl RefStoreIdentity {
+impl ChildFolderIdentity {
     /// Identifies both directories. Blocks and fails on a link or a missing directory.
-    pub(super) fn read(path: &Path) -> io::Result<Self> {
+    pub(in super::super) fn read(path: &Path) -> io::Result<Self> {
         Ok(Self {
-            folder: folder_identity(path)?,
+            folder: DirectoryIdentity::read(path)?,
             parent: folder_identity(path.parent().ok_or_else(changed)?)?,
         })
     }
@@ -75,7 +77,9 @@ impl RefStoreIdentity {
 /// unrelated folder that later took one of those names, even if only a partial tree remains.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) struct CopyIdentity {
-    id: RemovedWorktreeId,
+    pub(in super::super) id: RemovedWorktreeId,
+    /// The private unpublished tree and the parent in which it was created.
+    pub(in super::super) stage: Option<ChildFolderIdentity>,
     /// The exclusively claimed directory.
     pub(in super::super) folder: EntryIdentity,
     /// The original checkout, or the copy that reclaimed its slot during rollback.
@@ -83,16 +87,16 @@ pub(in super::super) struct CopyIdentity {
     /// The tree in the kept folder.
     pub(in super::super) copy: EntryIdentity,
     /// The captured tree's own pointer, retained until Git's old record is gone.
-    pointer: EntryStamp,
+    pub(in super::super) pointer: EntryStamp,
     /// Git's record at the time of capture.
     pub(in super::super) record: EntryIdentity,
     /// The two links to the worktree and repository, which are rewritten on put-back.
     pub(in super::super) links: RecordLinks,
     /// The captured refs directory if Git keeps this tree's refs in a separate store.
-    pub(in super::super) refs: Option<RefStoreIdentity>,
+    pub(in super::super) refs: Option<ChildFolderIdentity>,
     /// The cleanup already finished. Later occupants can reuse both names and inode numbers.
     pub(in super::super) retired: bool,
-    /// Reservations made before the put-back's database mark was acknowledged.
+    /// Reservations and publications belonging to one put-back attempt.
     pub(in super::super) names: Option<NameClaims>,
 }
 
@@ -121,6 +125,7 @@ impl CopyIdentity {
                 fs::create_dir(&kept)?;
                 let claim = Self {
                     id,
+                    stage: None,
                     folder: folder_identity(&kept)?,
                     original,
                     copy: original,
@@ -131,7 +136,7 @@ impl CopyIdentity {
                     retired: false,
                     names: None,
                 };
-                let bytes = serde_json::to_vec(&claim).map_err(io::Error::other)?;
+                let bytes = claim.bytes()?;
                 let write = create_file_atomically(
                     &kept.join(COPY_IDENTITY),
                     &bytes,
@@ -150,13 +155,91 @@ impl CopyIdentity {
         )
     }
 
+    /// Record the copy's creation handle before the first descendant. Blocks
+    /// and fails if the existing claim or its parent changed.
+    pub(in super::super) fn staging(
+        mut self,
+        kept: &Path,
+        selected: ChildFolderIdentity,
+    ) -> io::Result<Self> {
+        let old = self;
+        self.stage = Some(selected);
+        self.update(kept, &old)?;
+        Ok(self)
+    }
+
+    /// Remove only an unpublished copy bearing this kept row's exact stage
+    /// identity. Blocks and refuses a missing generation or changed claim.
+    pub(super) fn remove_stage(self, kept: &Path, path: &Path) -> io::Result<()> {
+        let name = super::folder_move::stage_name(self.id);
+        let parent = path.parent().ok_or_else(changed)?;
+        let expected = self.stage.ok_or_else(changed)?;
+        if path.file_name() != Some(std::ffi::OsStr::new(&name))
+            || expected.folder.is_ambiguous()
+            || ChildFolderIdentity::read(path)? != expected
+        {
+            return Err(changed());
+        }
+        let held = HeldFolder::open_stored(parent, path)?;
+        held.require_identity(path, expected.folder)?;
+        if Self::read(kept, self.id)? != self {
+            return Err(changed());
+        }
+        held.remove_tree(path, None)
+    }
+
     /// Records the staged tree's separate identity before a cross-volume publication.
     /// Blocks and fails on a changed claim or if the update cannot be made durable.
     pub(in super::super) fn with_copy(mut self, staged: &Path) -> io::Result<Self> {
         let kept = staged.parent().ok_or_else(changed)?;
         let old = self;
-        self.copy = folder_identity(staged)?;
+        let selected = self.stage.ok_or_else(changed)?;
+        if ChildFolderIdentity::read(staged)? != selected {
+            return Err(changed());
+        }
+        self.copy = selected.folder.identity;
         self.pointer = EntryStamp::regular(&staged.join(GIT_ENTRY_NAME))?;
+        self.update(kept, &old)?;
+        Ok(self)
+    }
+
+    /// Close a successful move at its selected destination. Blocks and
+    /// refuses a changed folder or parent, or a failed claim update.
+    pub(in super::super) fn published(mut self, kept: &Path, target: &Path) -> io::Result<Self> {
+        let old = self;
+        if self.stage.take() != Some(ChildFolderIdentity::read(target)?) {
+            return Err(changed());
+        }
+        self.update(kept, &old)?;
+        Ok(self)
+    }
+
+    /// On recovery, settle the landing or remove only the original stage.
+    /// Blocks and refuses any change to the parent or an occupied slot.
+    pub(in super::super) fn resolve_stage(mut self, kept: &Path, tree: &Path) -> io::Result<Self> {
+        let Some(selected) = self.stage else {
+            return Ok(self);
+        };
+        let target = if selected.parent == self.folder {
+            kept.join(KEPT_TREE_ENTRY)
+        } else {
+            tree.to_owned()
+        };
+        let parent = target.parent().ok_or_else(changed)?;
+        if folder_identity(parent)? != selected.parent {
+            return Err(changed());
+        }
+        let path = parent.join(super::folder_move::stage_name(self.id));
+        if entry_identity(&path).none_if_missing()?.is_some() {
+            if entry_identity(&target).none_if_missing()?.is_some() {
+                return Err(changed());
+            }
+            self.remove_stage(kept, &path)?;
+        } else if entry_identity(&target).none_if_missing()?.is_some() {
+            return self.published(kept, &target);
+        }
+        let old = self;
+        self.stage = None;
         self.update(kept, &old)?;
         Ok(self)
     }
@@ -166,8 +249,16 @@ impl CopyIdentity {
         if Self::read(kept, self.id)? != *old {
             return Err(changed());
         }
-        let bytes = serde_json::to_vec(&self).map_err(io::Error::other)?;
+        let bytes = self.bytes()?;
         write_and_flush(&kept.join(COPY_IDENTITY), &bytes, 0o600).map_err(io::Error::other)
+    }
+
+    fn bytes(&self) -> io::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        if bytes.len() > CLAIM_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
     }
 
     /// Reads a bounded claim, refusing a foreign id or a changed folder. Blocks on its file.
@@ -177,11 +268,13 @@ impl CopyIdentity {
         else {
             return Err(changed());
         };
-        // The fixed-width file identities, sizes and times fit in less than 4 KiB.
         let mut bytes = Vec::new();
-        file.take(4097).read_to_end(&mut bytes)?;
+        file.take(CLAIM_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > CLAIM_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let expected: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        if bytes.len() > 4096 || expected.id != id || expected.folder != folder {
+        if expected.id != id || expected.folder != folder {
             return Err(changed());
         }
         Ok(expected)
@@ -374,19 +467,21 @@ impl CopyIdentity {
                     if name == COPY_IDENTITY {
                         continue;
                     }
-                    let is_owned =
-                        matches!(
-                            name.to_str(),
-                            Some(
-                                KEPT_RECORD_ENTRY
-                                    | KEPT_REF_STORE_ENTRY
-                                    | KEPT_LFS_ENTRY
-                                    | KEPT_OBJECTS_ENTRY
-                                    | KEPT_TREE_DELETING_ENTRY
-                            )
-                        ) || is_leftover_name(&name, Some(KEPT_TREE_ENTRY), LeftoverKind::Copying)
-                            || name.to_str().and_then(atomic_write_target_of)
-                                == Some(COPY_IDENTITY);
+                    if is_leftover_name(&name, Some(KEPT_TREE_ENTRY), LeftoverKind::Copying) {
+                        self.remove_stage(&kept, &entry.path())?;
+                        continue;
+                    }
+                    let is_owned = matches!(
+                        name.to_str(),
+                        Some(
+                            KEPT_RECORD_ENTRY
+                                | KEPT_REF_STORE_ENTRY
+                                | KEPT_LFS_ENTRY
+                                | KEPT_OBJECTS_ENTRY
+                                | KEPT_TREE_DELETING_ENTRY
+                        )
+                    ) || name.to_str().and_then(atomic_write_target_of)
+                        == Some(COPY_IDENTITY);
                     if !is_owned
                         || folder_identity(&kept)? != self.folder
                         || (name == KEPT_TREE_DELETING_ENTRY

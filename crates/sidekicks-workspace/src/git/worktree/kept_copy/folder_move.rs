@@ -1,9 +1,6 @@
-//! The folder moves a kept copy and its put-back share: one rename on one volume, and across
-//! volumes a copy with its progress that takes the real name only once whole, the original removed
-//! after it only by a move. A copy in flight sits beside its destination under a leftover's name,
-//! `<name>.copying-<32 hex>`, so a crash partway never leaves a partial copy under the real name;
-//! the names this daemon is using now are held in one [`PathHolds`], so the leftover sweep never
-//! takes a copy in flight for one a crash cut short.
+//! A kept tree moves by rename or by copy to a private sibling on another volume.
+//! [`stage_name`] identifies the kept row for an interrupted copy. The sweep
+//! skips live holds and requires that row's claim on the stage and its parent.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -14,19 +11,27 @@ use std::sync::{Arc, Mutex};
 use ignore::WalkBuilder;
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
+use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::{
-    EntryIdentity, entry_identity, is_held_file_error, rename_without_replacing,
+    DirectoryIdentity, EntryIdentity, HeldFolder, entry_identity, is_held_file_error,
+    rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyFollower, TreeCopyPolicy, copy_tree};
+use sidekicks_std::file::tree_copy::{
+    TreeCopyError, TreeCopyFollower, TreeCopyPolicy, copy_tree_beneath,
+};
 use sidekicks_std::mutex_lock::lock;
 use tokio::task::JoinError;
 
+use super::KEPT_TREE_ENTRY;
+use super::identity::{ChildFolderIdentity, CopyIdentity};
+use crate::git::process::GitError;
 use crate::git::worktree::copy_progress::{WorktreeCopiesUnderWay, WorktreeCopyReport};
 use crate::git::worktree::folder_names::read_folder_names;
-use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name, leftover_name};
+use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name};
 use crate::git::worktree::naming::REMOVED_WORKTREES_FOLDER_NAME;
 use crate::git::worktree::path_holds::{PathHold, PathHolds};
+use crate::git::worktree::removed_store::is_kept_folder;
 
 /// Where a copy across volumes reports, and the names in use it holds while it runs.
 #[derive(Clone, Copy)]
@@ -46,28 +51,33 @@ pub(crate) enum FolderPlacement {
     Copied,
 }
 
-/// A copy or original held under a name the sweep recognizes after an interruption.
+/// An unpublished copy held from exclusive creation through rename or discard.
 pub(super) struct HeldLeftover {
     /// The temporary name, beside the final one.
     pub(super) path: PathBuf,
+    selected: Option<(DirectoryIdentity, HeldFolder)>,
     _hold: PathHold,
 }
 
 impl HeldLeftover {
-    /// Reserves a new temporary name. Fails when the system gives no random bytes.
-    pub(super) fn new(names: &Arc<PathHolds>, folder: &Path) -> Result<Self, getrandom::Error> {
-        let path = leftover_name(folder, LeftoverKind::Copying)?;
-        let hold = names.hold(&path);
-        Ok(Self { path, _hold: hold })
+    async fn remove(self) -> io::Result<()> {
+        let Some((identity, held)) = self.selected else {
+            // The exclusive creation never selected a folder. A competing
+            // creation or an occupant of this name cannot be discarded.
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || {
+            let _hold = self._hold;
+            held.require_identity(&self.path, identity)?;
+            held.remove_tree(&self.path, None)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// Removes a failed copy, preserving the original error and any cleanup failure.
     pub(super) async fn discard(self, failure: FolderCopyError) -> FolderMoveError {
-        let cleanup_failures = sidekicks_std::file::remove_tree_awaited(&self.path)
-            .await
-            .err()
-            .into_iter()
-            .collect();
+        let cleanup_failures = self.remove().await.err().into_iter().collect();
         CleanupFailures::new(failure, cleanup_failures, "copying the folder").into()
     }
 }
@@ -84,6 +94,9 @@ pub(crate) enum FolderCopyError {
     /// A copied tree disagreed with its source or could not be verified.
     #[error("the folder's copy could not be verified")]
     Verification(#[source] io::Error),
+    /// Git could not refresh the staged index against the private copy.
+    #[error("the copied tree's index could not be refreshed")]
+    Refresh(#[source] GitError),
     /// The whole copy could not take its destination's name.
     #[error("the folder's copy could not take its place")]
     Place(#[source] io::Error),
@@ -99,9 +112,6 @@ pub(crate) enum FolderMoveError {
     /// The rename failed for another reason; nothing moved.
     #[error("the folder could not be renamed")]
     Rename(#[source] io::Error),
-    /// The system gave no random bytes for the copy's leftover name; nothing moved.
-    #[error("the folder's copy could not be named")]
-    LeftoverName(#[source] getrandom::Error),
     /// The copy across volumes failed and was removed, or its removal failed too.
     #[error(transparent)]
     Copy(#[from] CleanupFailures<FolderCopyError, io::Error>),
@@ -112,20 +122,6 @@ pub(crate) enum FolderMoveError {
          completely; both are kept"
     )]
     Incomplete(#[source] io::Error),
-}
-
-/// Why a folder renamed aside as a leftover was not removed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum LeftoverRemovalError {
-    /// The system gave no random bytes for the leftover's name; nothing moved.
-    #[error("the folder's leftover name could not be made")]
-    Name(#[source] getrandom::Error),
-    /// The folder could not be renamed aside; nothing moved.
-    #[error("the folder could not be renamed aside")]
-    Rename(#[source] io::Error),
-    /// The folder renamed aside could not be removed; the sweep finishes it.
-    #[error("the folder renamed aside could not be removed")]
-    Remove(#[source] io::Error),
 }
 
 /// Why a folder's file sizes could not be summed.
@@ -220,25 +216,6 @@ pub(crate) fn sum_file_sizes(
     Ok(total)
 }
 
-/// Moves `from` to `to` as [`rename_or_copy_folder`] does, then, after a copy, removes the
-/// original; the complete copy is never deleted. Fails as that does, and with
-/// [`FolderMoveError::Incomplete`] when the original could not be removed completely.
-pub(crate) async fn move_folder(
-    tools: FolderMoveTools<'_>,
-    from: &Path,
-    to: &Path,
-    copy: WorktreeCopy,
-) -> Result<(), FolderMoveError> {
-    let identity = folder_at(from).await?;
-    let (placed, _) = rename_or_copy_folder(tools, from, to, copy, identity).await?;
-    match placed {
-        FolderPlacement::Renamed => Ok(()),
-        FolderPlacement::Copied => sidekicks_std::file::remove_tree_awaited(from)
-            .await
-            .map_err(FolderMoveError::Incomplete),
-    }
-}
-
 async fn folder_at(path: &Path) -> Result<EntryIdentity, FolderMoveError> {
     sidekicks_std::file::bounded_read::read_within_ceiling(path, super::identity::folder_identity)
         .await
@@ -248,27 +225,42 @@ async fn folder_at(path: &Path) -> Result<EntryIdentity, FolderMoveError> {
 /// Transfers the verified folder to an unused name. A copy keeps the original
 /// and takes its new name only once the copy is complete. Returns the landed
 /// identity for the caller's registration. Fails on replacement or a failed copy.
-pub(crate) async fn rename_or_copy_folder(
+pub(in super::super) async fn rename_or_copy_folder(
     tools: FolderMoveTools<'_>,
     from: &Path,
     to: &Path,
     copy: WorktreeCopy,
     expected: EntryIdentity,
+    reserve: impl FnOnce(ChildFolderIdentity) -> io::Result<()> + Send + 'static,
+    authorize_copy: impl AsyncFnOnce(&Path, EntryIdentity) -> Result<(), FolderCopyError>,
 ) -> Result<(FolderPlacement, EntryIdentity), FolderMoveError> {
     if did_rename(take_folder_name(from, to, expected).await)? {
         return Ok((FolderPlacement::Renamed, expected));
     }
-    let staged = prepare_copy(tools, from, to, copy).await?;
-    let identity = folder_at(&staged.path).await?;
+    let WorktreeCopy::PuttingBack {
+        removed_worktree_id,
+        ..
+    } = copy
+    else {
+        return Err(FolderMoveError::Rename(io::ErrorKind::InvalidInput.into()));
+    };
+    let (staged, ()) = prepare_copy(tools, from, to, copy, removed_worktree_id, reserve).await?;
+    let (identity, _) = *staged
+        .selected
+        .as_ref()
+        .ok_or_else(|| FolderMoveError::Rename(io::ErrorKind::InvalidData.into()))?;
+    if let Err(error) = authorize_copy(&staged.path, identity.identity).await {
+        return Err(staged.discard(error).await);
+    }
     if folder_at(from).await? != expected {
         return Err(FolderMoveError::Rename(io::Error::other(
             "the source folder changed",
         )));
     }
-    if let Err(error) = take_folder_name(&staged.path, to, identity).await {
+    if let Err(error) = take_folder_name(&staged.path, to, identity.identity).await {
         return Err(staged.discard(FolderCopyError::Place(error)).await);
     }
-    Ok((FolderPlacement::Copied, identity))
+    Ok((FolderPlacement::Copied, identity.identity))
 }
 
 /// Reads a folder rename result. Only a volume boundary calls for a copy. A held folder
@@ -282,26 +274,76 @@ pub(super) fn did_rename(result: io::Result<()>) -> Result<bool, FolderMoveError
     }
 }
 
-/// Removes `folder` after renaming it to a copy's leftover name beside it, so a removal cut short
-/// leaves a leftover the sweep removes, never part of the folder under its own name. Fails as each
-/// step does.
-pub(crate) async fn remove_folder_as_leftover(
-    names_in_use: &Arc<PathHolds>,
-    folder: &Path,
-) -> Result<(), LeftoverRemovalError> {
-    let leftover = HeldLeftover::new(names_in_use, folder).map_err(LeftoverRemovalError::Name)?;
-    let identity = sidekicks_std::file::bounded_read::read_within_ceiling(
-        folder,
-        super::identity::folder_identity,
+/// The suffix names a kept row. The name alone is never deletion authority.
+pub(super) fn stage_name(id: RemovedWorktreeId) -> String {
+    format!(
+        "{KEPT_TREE_ENTRY}.copying-{}",
+        uuid::Uuid::from(id).simple()
     )
+}
+
+/// Resolve a candidate on its own disk. Require the exact stage recorded
+/// in the corresponding kept directory. Fails on a changed or ambiguous claim.
+pub(crate) async fn remove_interrupted_copy(
+    names: &Arc<PathHolds>,
+    root: &Path,
+    path: &Path,
+) -> io::Result<()> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    if !is_leftover_name(name.as_ref(), Some(KEPT_TREE_ENTRY), LeftoverKind::Copying) {
+        return Ok(());
+    }
+    let Some(id) = name
+        .rsplit_once('-')
+        .and_then(|(_, suffix)| uuid::Uuid::parse_str(suffix).ok())
+        .and_then(|id| RemovedWorktreeId::try_from(id).ok())
+    else {
+        return Ok(());
+    };
+    let suffix = format!("-{id}");
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let kept = if is_kept_folder(root, parent) {
+        parent.to_owned()
+    } else if parent.parent() == Some(root)
+        && parent
+            .file_name()
+            .is_some_and(|part| !part.to_string_lossy().starts_with('.'))
+    {
+        let removed = parent.join(REMOVED_WORKTREES_FOLDER_NAME);
+        let mut candidates = read_folder_names(&removed)
+            .await?
+            .into_iter()
+            .filter(|name| name.to_string_lossy().ends_with(&suffix));
+        let Some(candidate) = candidates.next() else {
+            return Ok(());
+        };
+        if candidates.next().is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        removed.join(candidate)
+    } else {
+        return Ok(());
+    };
+    if !kept
+        .file_name()
+        .is_some_and(|part| part.to_string_lossy().ends_with(&suffix))
+        || names.is_held(path)
+    {
+        return Ok(());
+    }
+    let names = Arc::clone(names);
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let claim = CopyIdentity::read(&kept, id)?;
+        if names.is_held(&path) {
+            return Ok(());
+        }
+        claim.remove_stage(&kept, &path)
+    })
     .await
-    .map_err(LeftoverRemovalError::Rename)?;
-    take_folder_name(folder, &leftover.path, identity)
-        .await
-        .map_err(LeftoverRemovalError::Rename)?;
-    sidekicks_std::file::remove_tree_awaited(&leftover.path)
-        .await
-        .map_err(LeftoverRemovalError::Remove)
+    .map_err(io::Error::other)?
 }
 
 /// The copies a crash cut short: those in each project folder of `worktrees_folder`, where a
@@ -344,34 +386,65 @@ async fn list_leftover_copies_in(
 
 /// Copies `from` beside `to` without publishing it, reporting progress as `copy`. Removes a
 /// failed copy and reports both failures. The caller places or discards the complete copy.
-pub(super) async fn prepare_copy(
+pub(super) async fn prepare_copy<Proof: Send + 'static>(
     tools: FolderMoveTools<'_>,
     from: &Path,
     to: &Path,
     copy: WorktreeCopy,
-) -> Result<HeldLeftover, FolderMoveError> {
-    let staged =
-        HeldLeftover::new(tools.names_in_use, to).map_err(FolderMoveError::LeftoverName)?;
+    id: RemovedWorktreeId,
+    reserve: impl FnOnce(ChildFolderIdentity) -> io::Result<Proof> + Send + 'static,
+) -> Result<(HeldLeftover, Proof), FolderMoveError> {
+    let path = to.with_file_name(stage_name(id));
+    let mut staged = HeldLeftover {
+        _hold: tools.names_in_use.hold(&path),
+        path,
+        selected: None,
+    };
     let in_flight: Arc<Mutex<Option<PathBuf>>> = Arc::default();
     let report = begin_report(tools.copies, from, copy, Arc::clone(&in_flight)).await;
     let follower = CopyProgress { report, in_flight };
     let (from, copy_folder) = (from.to_path_buf(), staged.path.clone());
-    // After cancellation the worker still owns its report and a hold until it stops writing.
-    let writing = tools.names_in_use.hold(&copy_folder);
-    let copied = tokio::task::spawn_blocking(move || {
-        let _writing = writing;
-        copy_tree(
-            &from,
-            &copy_folder,
+    // The worker retains the original hold even if the caller leaves.
+    let (staged, copied) = tokio::task::spawn_blocking(move || {
+        let mut reserve = Some(reserve);
+        let mut proof = None;
+        let result = copy_tree_beneath(
+            (from.parent().expect("a checkout has a parent"), &from),
+            (
+                copy_folder.parent().expect("a staged name has a parent"),
+                &copy_folder,
+            ),
             TreeCopyPolicy::IntoEmpty,
             Some(&follower),
+            Some(&mut |held| {
+                let selected = ChildFolderIdentity::read(&copy_folder)?;
+                let held_stage = HeldFolder::open_stored(&copy_folder, &copy_folder)?;
+                held.require_identity(&copy_folder, selected.folder)?;
+                held_stage.require_identity(&copy_folder, selected.folder)?;
+                staged.selected = Some((selected.folder, held_stage));
+                let save = reserve.take().ok_or(io::ErrorKind::InvalidInput)?;
+                proof = Some(save(selected)?);
+                Ok(())
+            }),
+        );
+        (
+            staged,
+            result.map_err(FolderCopyError::Copy).and_then(|()| {
+                proof
+                    .ok_or_else(|| FolderCopyError::Verification(io::ErrorKind::InvalidData.into()))
+            }),
         )
     })
     .await
-    .map_err(FolderCopyError::Interrupted)
-    .and_then(|result| result.map_err(FolderCopyError::Copy));
+    .map_err(|error| {
+        CleanupFailures::new(
+            FolderCopyError::Interrupted(error),
+            Vec::new(),
+            "copying the folder",
+        )
+    })?;
     match copied {
-        Ok(()) => Ok(staged),
+        Ok(proof) => Ok((staged, proof)),
         Err(error) => Err(staged.discard(error).await),
     }
 }

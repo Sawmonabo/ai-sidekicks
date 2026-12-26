@@ -190,7 +190,16 @@ async fn undo_move(
             .map_err(FolderMoveError::Incomplete)?;
         return Ok(UndoPlacement::Returned);
     }
-    let staged = prepare_copy(tools, &kept, tree, moved.copy.clone()).await?;
+    let destination = folder.to_owned();
+    let (staged, identity) = prepare_copy(
+        tools,
+        &kept,
+        tree,
+        moved.copy.clone(),
+        identity.id,
+        move |stage| identity.staging(&destination, stage),
+    )
+    .await?;
     let from = kept.clone();
     let to = staged.path.clone();
     let live = tree.clone();
@@ -199,6 +208,10 @@ async fn undo_move(
     let placed = joined(
         tokio::task::spawn_blocking(move || {
             let mut restored = identity;
+            let selected = restored.stage.ok_or_else(changed)?;
+            if super::identity::ChildFolderIdentity::read(&to)? != selected {
+                return Err(changed());
+            }
             restored.original = folder_identity(&to)?;
             verify_tree(&from, &to)?;
             identity.require_copy(&root, &from, &record_path)?;
@@ -228,12 +241,13 @@ async fn undo_move(
                     return Err(changed());
                 }
                 restored.update(&root, &identity)?;
-                restore_original(&to, &live, restored.original)
+                restore_original(&to, &live, restored.original)?;
+                restored.published(&root, &live)
             })
             .await,
         )
     };
-    publish.await.map_err(FolderMoveError::Incomplete)?;
+    let restored = publish.await.map_err(FolderMoveError::Incomplete)?;
     require_owner(tree, tree, record)
         .await
         .map_err(FolderMoveError::Incomplete)?;

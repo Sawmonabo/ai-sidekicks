@@ -17,7 +17,7 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use super::ownership::{
     RegisteredWorktree, RegistrationRead, TreeRegistration, changed, open_link, sample_pair,
 };
-use super::publication::{IssuedLink, Link, Permit, Publication, publish};
+use super::publication::{IssuedLink, Link, Permit, Publication, publish, staged_matches};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::GitRunner;
 use crate::git::worktree::copies::{self, Task};
@@ -41,8 +41,8 @@ impl LinkingFiles {
     pub(crate) fn new(rules: PathRules, tree: &str, record: &str, relative: bool) -> Self {
         if relative {
             Self {
-                tree_git_file: format!("gitdir: {}\n", relative_path(rules, record, tree),),
-                record_gitdir: format!("{}/{GIT_ENTRY_NAME}\n", relative_path(rules, tree, record),),
+                tree_git_file: format!("gitdir: {}\n", relative_path(rules, record, tree)),
+                record_gitdir: format!("{}/{GIT_ENTRY_NAME}\n", relative_path(rules, tree, record)),
             }
         } else {
             Self {
@@ -53,8 +53,8 @@ impl LinkingFiles {
     }
 }
 
-// Read the contents and both stamps from the same open regular file.
-fn read_link(folder: &Path, name: &str) -> io::Result<(FileFacts, Vec<u8>)> {
+/// Read the contents and both stamps from one file. Fail on a changed name or contents.
+pub(in super::super) fn read_link(folder: &Path, name: &str) -> io::Result<(FileFacts, Vec<u8>)> {
     let (file, facts) = open_link(folder, name)?.ok_or_else(changed)?;
     let contents = pointer_bytes(&file)?;
     if file_facts_of(&file)? != facts
@@ -65,13 +65,15 @@ fn read_link(folder: &Path, name: &str) -> io::Result<(FileFacts, Vec<u8>)> {
     Ok((facts, contents))
 }
 
-/// Replaces the landed checkout's pointer only while its folder, pointer
-/// and bytes still match. Blocks and fails on replacement or write failure.
+/// Replace the landed checkout's pointer only while its folder, pointer
+/// and bytes still match. Return the flushed pointer's facts. Blocks and
+/// fails on replacement or write failure.
 pub(crate) fn relink_checkout(
     folder: &Path,
     expected: EntryIdentity,
     contents: &str,
-) -> io::Result<()> {
+    authorize: impl FnOnce(FileFacts, FileFacts) -> io::Result<()>,
+) -> io::Result<FileFacts> {
     let check = || {
         if entry_identity(folder)?.identity != expected {
             return Err(changed());
@@ -83,15 +85,14 @@ pub(crate) fn relink_checkout(
         folder,
         GIT_ENTRY_NAME,
         contents,
-        |_| Ok(()),
+        |staged| authorize(original.0, staged),
         || {
             if check()? != original {
                 return Err(changed());
             }
             Ok(())
         },
-    )?;
-    Ok(())
+    )
 }
 
 /// Two Git linking files read together, with both identities and bytes.
@@ -241,7 +242,7 @@ impl IssuedLink {
             (Some(last), None) => published && matches!(last.link, Link::Backlink),
             (Some(last), Some(file)) => match last.link {
                 Link::Pointer => {
-                    last.staged_matches(file) || (!published && last.before.pointer == file)
+                    staged_matches(last.staged, file) || (!published && last.before.pointer == file)
                 }
                 Link::Backlink => last.before.pointer == file,
             },
@@ -263,12 +264,12 @@ impl IssuedLink {
             Link::Backlink => {
                 self.before.pointer == pair.pointer
                     && self.before.named == pair.named
-                    && self.staged_matches(pair.backlink)
+                    && staged_matches(self.staged, pair.backlink)
                     && self.target.as_bytes() == pair.back
             }
             Link::Pointer => {
                 self.before.same_backlink(pair)
-                    && self.staged_matches(pair.pointer)
+                    && staged_matches(self.staged, pair.pointer)
                     && self.target.as_bytes() == pair.named
             }
         }

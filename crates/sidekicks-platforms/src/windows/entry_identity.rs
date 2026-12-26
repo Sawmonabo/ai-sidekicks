@@ -28,11 +28,17 @@ const NAME_SURROGATE_TAG_BIT: u32 = 0x2000_0000;
 /// Attribute access is independent of data sharing. Share all existing rights
 /// so even an exclusive writer can settle its timestamps on close.
 pub(crate) fn retain_attributes(file: &File) -> io::Result<File> {
+    reopen_with_access(file, FILE_READ_ATTRIBUTES)
+}
+
+/// Request different rights on this file, even if its name changed. Share
+/// the existing opens and return the system error if the request is refused.
+pub(crate) fn reopen_with_access(file: &File, access: u32) -> io::Result<File> {
     // SAFETY: the source handle is live throughout the synchronous reopen.
     let handle = unsafe {
         ReOpenFile(
             file.as_raw_handle(),
-            FILE_READ_ATTRIBUTES,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             0,
         )

@@ -8,16 +8,24 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
-use sidekicks_platforms::{PathRules, create_new_file, real_path};
+use sidekicks_platforms::{
+    DirectoryIdentity, EntryIdentity, HeldFolder, PathRules, create_new_file, open_file_identity,
+    real_path, rename_without_replacing,
+};
+use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 use sidekicks_std::file::tree_copy::{TreeCopyPolicy, copy_tree};
 use tokio::task::JoinError;
 
+use super::placement::PlacementWriter;
 use super::unmarked_names::Reservation;
 use super::{PutBackBranch, PutBackFailure, PutBackStepError, PutBackTools, at};
 use crate::git::process::{
     CONFIG_UNSET_EXIT_CODE, GitCall, GitError, GitRunner, background_read, in_folder,
 };
+use crate::git::turn_snapshot::capture::INDEX_COPY_GUARDS;
+use crate::git::turn_snapshot::capture_steps::{index_lock_path, joined};
 use crate::git::worktree::kept_copy::KEPT_RECORD_ENTRY;
+use crate::git::worktree::kept_copy::folder_move::FolderCopyError;
 use crate::git::worktree::kept_copy::saved_state::{
     RefStorePayload, read_rebase_folder, write_back_ref_store,
 };
@@ -25,11 +33,11 @@ use crate::git::worktree::reads::{
     BRANCH_REF_PREFIX, LINKED_RECORDS_FOLDER_NAME, RECORD_COMMONDIR_FILE_NAME,
     RECORD_GITDIR_FILE_NAME, RECORD_LOCK_FILE_NAME,
 };
-use crate::git::worktree::tree_records::hold_records;
 pub(super) use crate::git::worktree::tree_records::links::LinkingFiles;
+use crate::git::worktree::tree_records::{INDEX_FILE_NAME, hold_records};
 
 // What a record's `commondir` holds: the repository's git common folder, two folders up.
-const COMMONDIR_TEXT: &[u8] = b"../..\n";
+pub(super) const COMMONDIR_TEXT: &[u8] = b"../..\n";
 // A rebase's file naming the branch being rebased.
 const REBASE_HEAD_NAME_FILE_NAME: &str = "head-name";
 
@@ -113,6 +121,103 @@ pub(super) struct TakenRecord {
     pub(super) record_folder: PathBuf,
     /// Whether the put-back made `<common folder>/worktrees/` itself.
     pub(super) is_records_folder_made: bool,
+}
+
+/// The record and optional separate refs written before releasing the tree name.
+#[derive(Clone, Copy)]
+pub(super) struct WrittenRecord<'a> {
+    pub(super) folder: &'a Path,
+    pub(super) refs: Option<&'a Path>,
+}
+
+impl WrittenRecord<'_> {
+    /// Publish the claimed lock without replacing a concurrent index.
+    /// A read-only flush can update the attribute change time, so flush
+    /// the selected file before the caller records its final facts.
+    /// Blocks and fails on a changed parent or file, or any flush failure.
+    pub(super) fn publish_index(
+        self,
+        record: DirectoryIdentity,
+        index: EntryIdentity,
+    ) -> io::Result<()> {
+        let target = self.folder.join(INDEX_FILE_NAME);
+        let held = HeldFolder::open_stored(self.folder, self.folder)?;
+        held.require_identity(self.folder, record)?;
+        rename_without_replacing(&index_lock_path(&target), &target)?;
+        held.flush_regular_file(self.folder, Path::new(INDEX_FILE_NAME), index)
+    }
+
+    /// Run a blocking operation with this record's paths and claim owner.
+    /// Propagate the worker or operation error.
+    pub(super) async fn run<T: Send + 'static>(
+        self,
+        writer: &PlacementWriter,
+        work: impl FnOnce(PlacementWriter, WrittenRecord<'_>) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let writer = writer.clone();
+        let refs = self.refs.map(Path::to_owned);
+        let folder = self.folder.to_owned();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                work(
+                    writer,
+                    WrittenRecord {
+                        folder: &folder,
+                        refs: refs.as_deref(),
+                    },
+                )
+            })
+            .await,
+        )
+    }
+
+    /// Refresh only the staged index, against the unpublished copy. Git
+    /// writers using this record must still acquire the occupied index lock.
+    pub(super) async fn refresh(
+        self,
+        tools: PutBackTools<'_>,
+        writer: &PlacementWriter,
+        path: &Path,
+        identity: EntryIdentity,
+    ) -> Result<(), FolderCopyError> {
+        let staged = writer.clone();
+        let tree = path.to_owned();
+        joined(tokio::task::spawn_blocking(move || staged.copied(&tree, identity)).await)
+            .map_err(FolderCopyError::Verification)?;
+        let current = writer
+            .verify(self)
+            .await
+            .map_err(FolderCopyError::Verification)?;
+        if current
+            .names
+            .and_then(|names| names.placement)
+            .is_some_and(|state| state.has_index())
+        {
+            let mut args = Vec::from(INDEX_COPY_GUARDS.map(OsString::from));
+            args.extend([
+                "--git-dir".into(),
+                self.folder.as_os_str().to_owned(),
+                "--work-tree".into(),
+                path.into(),
+                "update-index".into(),
+                "-q".into(),
+                "--refresh".into(),
+            ]);
+            let lock = index_lock_path(&self.folder.join(INDEX_FILE_NAME));
+            tools
+                .git()
+                .run(
+                    tools.place(),
+                    GitCall::read(args).with_environment("GIT_INDEX_FILE", lock),
+                )
+                .await
+                .map_err(FolderCopyError::Refresh)?;
+        }
+        writer
+            .refreshed(self)
+            .await
+            .map_err(FolderCopyError::Verification)
+    }
 }
 
 /// The name Git uses for a sanitized base at the given counter.
@@ -288,53 +393,87 @@ pub(super) async fn prepare_linking_files(
 // branch its HEAD, once `commondir` names the repository so git can open the record.
 pub(super) async fn write_record(
     tools: PutBackTools<'_>,
+    writer: PlacementWriter,
     kept_folder: &Path,
     record_folder: &Path,
     linking: &LinkingFiles,
     payload: Option<&RefStorePayload>,
     new_branch: Option<&PutBackBranch>,
-) -> Result<(), PutBackStepError> {
-    copy_kept_record(&kept_folder.join(KEPT_RECORD_ENTRY), record_folder).await?;
-    let commondir = record_folder.join(RECORD_COMMONDIR_FILE_NAME);
-    write_new_link(&commondir, COMMONDIR_TEXT).await?;
-    if let Some(payload) = payload {
-        write_back_ref_store(payload, kept_folder, record_folder)
+) -> Result<Option<PathBuf>, PutBackStepError> {
+    let common = copy_kept_record(
+        &kept_folder.join(KEPT_RECORD_ENTRY),
+        record_folder,
+        writer.clone(),
+    )
+    .await?;
+    let refs = if let Some(payload) = payload {
+        let claim = writer.clone();
+        Some(
+            write_back_ref_store(payload, kept_folder, record_folder, move |identity| {
+                claim.refs(identity)
+            })
             .await
-            .map_err(PutBackStepError::SavedState)?;
-    }
-    let gitdir = record_folder.join(RECORD_GITDIR_FILE_NAME);
-    write_new_link(&gitdir, linking.record_gitdir.as_bytes()).await?;
+            .map_err(PutBackStepError::SavedState)?,
+        )
+    } else {
+        None
+    };
+    let written = WrittenRecord {
+        folder: record_folder,
+        refs: refs.as_deref(),
+    };
+    writer
+        .links(written, linking, common)
+        .await
+        .map_err(at(record_folder))?;
     if let Some(new_branch) = new_branch {
         point_record_at_branch(tools, record_folder, &new_branch.name).await?;
     }
-    Ok(())
+    writer.seal(written).await.map_err(at(record_folder))?;
+    Ok(refs)
 }
 
-async fn write_new_link(path: &Path, contents: &[u8]) -> Result<(), PutBackStepError> {
-    let name = path.to_owned();
-    let contents = contents.to_vec();
-    tokio::task::spawn_blocking(move || create_new_file(&name, 0o644)?.write_all(&contents))
-        .await
-        .map_err(PutBackStepError::Interrupted)?
-        .map_err(at(path))
+/// Create a single link file exclusively. Return its creation identity.
+/// Blocks and fails on an occupant or any write error.
+pub(super) fn write_new_link(path: &Path, contents: &[u8]) -> io::Result<EntryIdentity> {
+    let mut file = create_new_file(path, 0o644)?;
+    file.write_all(contents)?;
+    open_file_identity(&file)
 }
 
-// Copies each entry of the kept record into `record_folder` but its lock, cloned where the volume
-// can.
+// Copy the saved payload before creating the commondir link. Return that link's identity.
 async fn copy_kept_record(
     kept_record: &Path,
     record_folder: &Path,
-) -> Result<(), PutBackStepError> {
+    writer: PlacementWriter,
+) -> Result<EntryIdentity, PutBackStepError> {
     let (kept_record, record_folder) = (kept_record.to_path_buf(), record_folder.to_path_buf());
     tokio::task::spawn_blocking(move || {
+        let from = CopyRoot::open(&kept_record).map_err(at(&kept_record))?;
+        let to = CopyRoot::open(&record_folder).map_err(at(&record_folder))?;
+        let index = kept_record.join(INDEX_FILE_NAME);
+        if let Some(source) = from.source_if_present(&index).map_err(at(&index))? {
+            let lock = index_lock_path(&record_folder.join(INDEX_FILE_NAME));
+            let copy = source
+                .clone_or_copy(&to, &lock, CopyPolicy::Create, || {
+                    writer.require_record(&record_folder)
+                })
+                .map_err(at(&lock))?;
+            let facts = copy.into_readable_facts(&to).map_err(at(&lock))?;
+            writer.index(&record_folder, facts).map_err(at(&lock))?;
+        }
         for entry in fs::read_dir(&kept_record).map_err(at(&kept_record))? {
             let name = entry.map_err(at(&kept_record))?.file_name();
             if name == RECORD_LOCK_FILE_NAME
+                || name == INDEX_FILE_NAME
                 || name == RECORD_COMMONDIR_FILE_NAME
                 || name == RECORD_GITDIR_FILE_NAME
             {
                 continue;
             }
+            writer
+                .require_record(&record_folder)
+                .map_err(at(&record_folder))?;
             copy_tree(
                 &kept_record.join(&name),
                 &record_folder.join(&name),
@@ -343,7 +482,11 @@ async fn copy_kept_record(
             )
             .map_err(PutBackStepError::RecordCopy)?;
         }
-        Ok(())
+        writer
+            .require_record(&record_folder)
+            .map_err(at(&record_folder))?;
+        let commondir = record_folder.join(RECORD_COMMONDIR_FILE_NAME);
+        write_new_link(&commondir, COMMONDIR_TEXT).map_err(at(&commondir))
     })
     .await
     .map_err(PutBackStepError::Interrupted)?

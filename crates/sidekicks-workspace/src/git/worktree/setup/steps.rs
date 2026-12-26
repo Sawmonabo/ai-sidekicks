@@ -307,6 +307,7 @@ pub(super) async fn copy_setup_file(
             (&to, &destination),
             TreeCopyPolicy::KeepExisting,
             None,
+            None,
         )
     })
     .await;

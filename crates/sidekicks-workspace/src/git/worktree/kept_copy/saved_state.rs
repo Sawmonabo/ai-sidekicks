@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_platforms::path_from_program_output;
+use sidekicks_platforms::{HeldFolder, path_from_program_output};
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
-use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyPolicy, copy_tree};
+use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyPolicy, copy_tree, copy_tree_beneath};
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use tokio::task::JoinError;
@@ -35,7 +35,7 @@ use crate::git::turn_snapshot::capture::INDEX_COPY_GUARDS;
 use crate::git::turn_snapshot::capture_steps::DiffTreeReadError;
 use crate::git::turn_snapshot::command_capture::{RawChange, TreeChange, read_raw_change};
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
-use crate::git::worktree::kept_copy::identity::RefStoreIdentity;
+use crate::git::worktree::kept_copy::identity::ChildFolderIdentity;
 use crate::git::worktree::kept_copy::pins::{KeptPin, KeptWorktreePins};
 use crate::git::worktree::kept_copy::{KEPT_LFS_ENTRY, KEPT_REF_STORE_ENTRY};
 use crate::git::worktree::reads::{LINKED_RECORDS_FOLDER_NAME, read_current_branch};
@@ -421,18 +421,18 @@ pub(super) async fn keep_ref_store(
     payload: &RefStorePayload,
     record_folder: &Path,
     kept_folder: &Path,
-) -> Result<Option<(PathBuf, RefStoreIdentity)>, SavedStateError> {
+) -> Result<Option<(PathBuf, ChildFolderIdentity)>, SavedStateError> {
     let source = payload.tree_refs_folder(record_name_of(record_folder)?);
     let kept = kept_folder.join(KEPT_REF_STORE_ENTRY);
     on_blocking_thread(move || {
-        let Some(identity) = RefStoreIdentity::read(&source)
+        let Some(identity) = ChildFolderIdentity::read(&source)
             .none_if_missing()
             .map_err(at(&source))?
         else {
             return Ok(None);
         };
         copy_tree(&source, &kept, TreeCopyPolicy::IntoEmpty, None)?;
-        if identity != RefStoreIdentity::read(&source).map_err(at(&source))? {
+        if identity != ChildFolderIdentity::read(&source).map_err(at(&source))? {
             return Err(SavedStateError::Unexpected(
                 "git's worktree refs changed while copying them",
             ));
@@ -447,24 +447,56 @@ pub(super) async fn keep_ref_store(
 /// as git writes them, its `HEAD` and `refs/heads` replacing the kept ones. Answers the refs folder
 /// written, which the put-back's undo removes. Fails with `AlreadyExists` when that folder is
 /// there, the record's name that is not text, or a write's failure.
-pub(crate) async fn write_back_ref_store(
+pub(in super::super) async fn write_back_ref_store(
     payload: &RefStorePayload,
     kept_folder: &Path,
     record_folder: &Path,
+    mut claim: impl FnMut(ChildFolderIdentity) -> io::Result<()> + Send + 'static,
 ) -> Result<PathBuf, SavedStateError> {
     let record_name = record_name_of(record_folder)?;
     let destination = payload.tree_refs_folder(record_name);
     let heads_stub = payload.heads_stub(record_name);
+    let kept_folder = kept_folder.to_path_buf();
     let kept = kept_folder.join(KEPT_REF_STORE_ENTRY);
     let record_folder = record_folder.to_path_buf();
     on_blocking_thread(move || {
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(at(parent))?;
-        }
+        let parent = destination
+            .parent()
+            .expect("a refs folder has a record name");
+        fs::create_dir_all(parent).map_err(at(parent))?;
+        let mut selected = None;
+        let mut reserve = |folder: &HeldFolder| {
+            let identity = ChildFolderIdentity::read(&destination)?;
+            folder.require_named_entry(&destination)?;
+            claim(identity)?;
+            selected = Some(identity);
+            Ok(())
+        };
         if kept.try_exists().map_err(at(&kept))? {
-            copy_tree(&kept, &destination, TreeCopyPolicy::IntoEmpty, None)?;
+            let source = HeldFolder::open_stored(&kept_folder, &kept).map_err(at(&kept))?;
+            copy_tree_beneath(
+                (&kept_folder, &kept),
+                (parent, &destination),
+                TreeCopyPolicy::IntoEmpty,
+                None,
+                Some(&mut reserve),
+            )?;
+            source.require_named_entry(&kept).map_err(at(&kept))?;
         } else {
-            fs::create_dir(&destination).map_err(at(&destination))?;
+            let held = HeldFolder::open_stored(parent, parent)
+                .and_then(|root| {
+                    root.create_held_private_child(
+                        parent,
+                        destination.file_name().expect("a record name"),
+                    )
+                })
+                .map_err(at(&destination))?;
+            reserve(&held).map_err(at(&destination))?;
+        }
+        if selected != Some(ChildFolderIdentity::read(&destination).map_err(at(&destination))?) {
+            return Err(SavedStateError::Unexpected(
+                "the restored refs folder changed",
+            ));
         }
         let head = record_folder.join(HEAD_FILE_NAME);
         fs::write(&head, REF_STORE_HEAD_STUB).map_err(at(&head))?;
@@ -815,7 +847,7 @@ mod tests {
         fs::create_dir_all(new_record.join("refs")).expect("the new record is made");
         fs::write(new_record.join("refs/heads"), b"stale stub\n").expect("the kept stub is there");
 
-        let written = write_back_ref_store(&payload, &kept_folder, &new_record)
+        let written = write_back_ref_store(&payload, &kept_folder, &new_record, |_| Ok(()))
             .await
             .expect("the refs are written back");
 

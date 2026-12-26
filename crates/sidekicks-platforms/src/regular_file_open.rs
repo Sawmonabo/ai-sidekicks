@@ -6,11 +6,15 @@ use std::io;
 use std::path::{Component, Path};
 
 #[cfg(unix)]
+use crate::flush_open_file as flush_selected_file;
+#[cfg(unix)]
 use crate::posix::file_system::open_selected_child;
 #[cfg(unix)]
 use crate::posix::private_folder::{
     log_needs_protection, open_log_child, protect_log, verify_private_file, verify_record_access,
 };
+#[cfg(target_os = "windows")]
+use crate::windows::disk::flush_selected_file;
 #[cfg(target_os = "windows")]
 use crate::windows::file_system::children::open_log_child;
 #[cfg(target_os = "windows")]
@@ -19,7 +23,7 @@ use crate::windows::file_system::open_selected_child;
 use crate::windows::folder_security::FolderSecurity;
 #[cfg(target_os = "windows")]
 use crate::windows::private_folder::verify_record_access;
-use crate::{DirectoryIdentity, FileFacts, HeldFolder};
+use crate::{DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder};
 
 /// Access to a single log entry relative to its retained directory.
 #[derive(Clone, Copy)]
@@ -174,6 +178,28 @@ impl HeldFolder {
         isolated_file(self.open_regular_file(folder, name)?, || {
             io::ErrorKind::InvalidData.into()
         })
+    }
+
+    /// Flush one listed regular file by handle. Refuse a second name, a
+    /// replacement or a displaced directory and propagate any flush error.
+    pub fn flush_regular_file(
+        &self,
+        folder: &Path,
+        name: &Path,
+        expected: EntryIdentity,
+    ) -> io::Result<()> {
+        let (file, facts) = self
+            .open_isolated_file(folder, name)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if facts.identity != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        flush_selected_file(&file)?;
+        if crate::file_facts_of(&file)?.link_count != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.require_named_entry(folder)?;
+        crate::entry_identity::require_named_entry(&folder.join(name), &file)
     }
 
     /// Open a regular child on this folder's mount without following links.

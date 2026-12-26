@@ -1,13 +1,15 @@
-//! Flushing everything a put-back wrote, so the tree it records survives a power loss: the new
-//! branch first, while the rest is listed, then the tree's `.git` file, the record, the restored
-//! objects and, after a copy, the tree, each with the folders that name it.
+//! Flush the new branch while listing the worktree and its record. Copied
+//! payloads and the checkout pointer were flushed before publication. Git
+//! can still have rewritten the record, including its index, in the meantime.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ignore::WalkBuilder;
-use sidekicks_platforms::{flush_file, flush_folder};
+use sidekicks_platforms::{DirectoryIdentity, FileFacts, entry_identity, flush_file, flush_folder};
+use sidekicks_std::file::clone_or_copy::CopyRoot;
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use tokio::task::JoinError;
@@ -15,9 +17,14 @@ use tokio::task::JoinError;
 use super::objects::RestoredObjects;
 use super::record::TakenRecord;
 use crate::git::GIT_ENTRY_NAME;
-use crate::git::worktree::flush::{DiskFlushError, flush_to_disk};
+use crate::git::worktree::flush::{DiskFlushError, DiskWrite, flush_to_disk};
 use crate::git::worktree::kept_copy::folder_move::FolderPlacement;
-use crate::git::worktree::reads::BRANCH_REF_PREFIX;
+use crate::git::worktree::kept_copy::original::compare_entry;
+use crate::git::worktree::kept_copy::{KEPT_RECORD_ENTRY, is_watch_entry};
+use crate::git::worktree::reads::{
+    BRANCH_REF_PREFIX, RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME, RECORD_LOCK_FILE_NAME,
+};
+use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 
 // A reftable repository keeps every ref in the tables under this folder, which no other ref store
 // makes; the list names the tables in order.
@@ -65,17 +72,25 @@ pub(crate) enum PutBackFlushError {
     Interrupted(#[source] JoinError),
 }
 
-fn at(path: &Path) -> impl FnOnce(io::Error) -> PutBackFlushError {
-    let path = path.to_path_buf();
-    move |source| PutBackFlushError::File { path, source }
+enum Selection {
+    Record(PathBuf),
+    Tree(FolderPlacement, FileFacts),
 }
 
 /// What a put-back wrote, which it flushes before the caller records the tree.
 pub(super) struct PutBackWrites<'a> {
+    /// The source of the copied record, including any legitimate symlinks.
+    pub(super) kept_folder: &'a Path,
     /// The folder the tree went to.
     pub(super) target_folder: &'a Path,
+    /// The placed tree, before Git refreshed the index.
+    pub(super) landed: DirectoryIdentity,
+    /// The flushed and verified checkout pointer.
+    pub(super) pointer: FileFacts,
     /// The record the put-back took.
     pub(super) record: &'a TakenRecord,
+    /// The reserved record directory, independent of Git's edits inside it.
+    pub(super) reserved_record: DirectoryIdentity,
     /// Whether the tree was renamed or copied into its folder.
     pub(super) placement: FolderPlacement,
     /// The objects copied into the repository.
@@ -93,15 +108,18 @@ pub(super) async fn flush_put_back_writes(
 ) -> Result<(), SettleFailures<PutBackFlushError>> {
     // The branch is flushed while the rest is listed, so a ref write elsewhere in the repository
     // has the least time to move it.
-    let (record, copied_tree, ()) = settle_all(
+    let (record, tree, ()) = settle_all(
         tokio::join!(
-            list_folder_entries(&writes.record.record_folder),
-            async {
-                match writes.placement {
-                    FolderPlacement::Copied => list_folder_entries(writes.target_folder).await,
-                    FolderPlacement::Renamed => Ok(FolderEntries::default()),
-                }
-            },
+            list_folder_entries(
+                &writes.record.record_folder,
+                writes.reserved_record,
+                Selection::Record(writes.kept_folder.join(KEPT_RECORD_ENTRY)),
+            ),
+            list_folder_entries(
+                writes.target_folder,
+                writes.landed,
+                Selection::Tree(writes.placement, writes.pointer),
+            ),
             async {
                 match writes.new_branch {
                     Some(branch) => flush_new_branch(writes.common_folder, branch).await,
@@ -111,23 +129,17 @@ pub(super) async fn flush_put_back_writes(
         ),
         "flushing the put-back",
     )?;
-    let restored = writes.restored;
-    let files = [writes.target_folder.join(GIT_ENTRY_NAME)]
-        .into_iter()
-        .chain(record.files)
-        .chain(copied_tree.files);
-    // The object copies were already flushed through their selected handles.
-    // A folder names what it holds: each restored object's folder and each folder made for one.
-    let object_folders = restored
-        .files
+    // Object bytes were flushed on publication. Their directory entries
+    // still need the same parents, including externally configured stores.
+    let object_folders = writes
+        .restored
+        .folders
         .iter()
-        .map(|file| &file.path)
-        .chain(&restored.made_folders)
-        .filter_map(|path| path.parent().map(Path::to_path_buf))
-        .collect::<Vec<_>>();
+        .map(|(path, (root, identity))| {
+            (path.clone(), DiskWrite::Folder(Arc::clone(root), *identity))
+        });
     let folders = [
         writes.target_folder.parent().map(Path::to_path_buf),
-        Some(writes.target_folder.to_path_buf()),
         writes.record.record_folder.parent().map(Path::to_path_buf),
         writes
             .record
@@ -135,46 +147,158 @@ pub(super) async fn flush_put_back_writes(
             .then(|| writes.common_folder.to_path_buf()),
     ]
     .into_iter()
-    .flatten()
-    .chain(record.folders)
-    .chain(copied_tree.folders)
-    .chain(object_folders);
-    flush_to_disk(files, folders)
-        .await
-        .map_err(|failure| SettleFailures::One(PutBackFlushError::Disk(failure)))
+    .flatten();
+    flush_to_disk(
+        record.into_iter().chain(tree).chain(object_folders),
+        folders,
+    )
+    .await
+    .map_err(|failure| SettleFailures::One(PutBackFlushError::Disk(failure)))
 }
 
-// The files and folders a flush reaches.
-#[derive(Debug, Default)]
-struct FolderEntries {
-    files: Vec<PathBuf>,
-    folders: Vec<PathBuf>,
+fn at(path: &Path) -> impl FnOnce(io::Error) -> PutBackFlushError {
+    let path = path.to_path_buf();
+    move |source| PutBackFlushError::File { path, source }
 }
 
-// `folder` and every file and folder under it; a link or any other entry is left out.
-async fn list_folder_entries(folder: &Path) -> Result<FolderEntries, PutBackFlushError> {
+// Pin the expected root before listing. A renamed tree only needs its own
+// directory flushed. A copied tree also needs each newly made directory.
+async fn list_folder_entries(
+    folder: &Path,
+    expected: DirectoryIdentity,
+    selection: Selection,
+) -> Result<Vec<(PathBuf, DiskWrite)>, PutBackFlushError> {
     let folder = folder.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let mut entries = FolderEntries::default();
+        let root = Arc::new(CopyRoot::open(&folder).map_err(at(&folder))?);
+        let selected = DirectoryIdentity::read(&folder).map_err(at(&folder))?;
+        if selected != expected {
+            return Err(at(&folder)(io::ErrorKind::InvalidData.into()));
+        }
+        let mut entries = vec![(
+            folder.clone(),
+            DiskWrite::Folder(Arc::clone(&root), selected),
+        )];
+        if let Selection::Tree(placement, pointer) = selection {
+            let path = folder.join(GIT_ENTRY_NAME);
+            let held = root.folder(&folder).map_err(at(&folder))?;
+            let (_, current) = held
+                .open_isolated_file(&folder, Path::new(GIT_ENTRY_NAME))
+                .map_err(at(&path))?
+                .ok_or_else(|| at(&path)(io::ErrorKind::NotFound.into()))?;
+            if current != pointer {
+                return Err(at(&path)(io::ErrorKind::InvalidData.into()));
+            }
+            if placement == FolderPlacement::Renamed {
+                return Ok(entries);
+            }
+        }
+        let saved = match &selection {
+            Selection::Tree(..) => None,
+            Selection::Record(kept) => Some((kept, CopyRoot::open(kept).map_err(at(kept))?)),
+        };
+        let records = saved.is_some();
         let walk = WalkBuilder::new(&folder)
             .standard_filters(false)
             .follow_links(false)
+            .filter_entry(move |entry| {
+                if !records || entry.depth() != 1 {
+                    return true;
+                }
+                // The live watch socket and cookies belong to Git's watcher.
+                let Some(parent) = entry.path().parent() else {
+                    return true;
+                };
+                !matches!(is_watch_entry(parent, entry.file_name()), Ok(true))
+            })
             .build();
         for entry in walk {
             let entry = entry.map_err(|source| PutBackFlushError::List {
                 folder: folder.clone(),
                 source,
             })?;
-            match entry.file_type() {
-                Some(kind) if kind.is_file() => entries.files.push(entry.into_path()),
-                Some(kind) if kind.is_dir() => entries.folders.push(entry.into_path()),
-                Some(_) | None => {}
+            if entry.depth() == 0 {
+                continue;
+            }
+            let path = entry.path();
+            let Some(kind) = entry.file_type() else {
+                return Err(at(path)(io::ErrorKind::InvalidData.into()));
+            };
+            if let Some((kept, source)) = &saved {
+                let live = entry_identity(path).map_err(at(path))?;
+                if kind != live.metadata.file_type() {
+                    return Err(at(path)(io::ErrorKind::InvalidData.into()));
+                }
+                if kind.is_file() {
+                    // The index was flushed by identity before its final
+                    // stamp was recorded. A second flush could change it.
+                    if entry.depth() == 1 && entry.file_name() == INDEX_FILE_NAME {
+                        continue;
+                    }
+                    let write = DiskWrite::File(Arc::clone(&root), live.identity);
+                    entries.push((entry.into_path(), write));
+                    continue;
+                }
+                let relative = path
+                    .strip_prefix(&folder)
+                    .expect("a record entry is under its root");
+                check_nonfile(&folder, &root, kept, source, relative, live.is_folder)
+                    .map_err(at(path))?;
+            }
+            if kind.is_dir() {
+                let directory = DirectoryIdentity::read(path).map_err(at(path))?;
+                entries.push((
+                    entry.into_path(),
+                    DiskWrite::Folder(Arc::clone(&root), directory),
+                ));
             }
         }
+        root.folder(&folder).map_err(at(&folder))?;
         Ok(entries)
     })
     .await
     .map_err(PutBackFlushError::Interrupted)?
+}
+
+// Git can add folders. It cannot replace a regular record with a folder
+// or a special entry. Only an unchanged symlink from the saved record is
+// carried through, without opening its target.
+fn check_nonfile(
+    record: &Path,
+    root: &CopyRoot,
+    kept: &Path,
+    source: &CopyRoot,
+    relative: &Path,
+    directory: bool,
+) -> io::Result<()> {
+    if matches!(
+        relative.to_str(),
+        Some(
+            INDEX_FILE_NAME
+                | RECORD_GITDIR_FILE_NAME
+                | RECORD_COMMONDIR_FILE_NAME
+                | RECORD_LOCK_FILE_NAME
+        )
+    ) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let parent = relative.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let current = root.folder(&record.join(parent))?;
+    let previous = source.folder_if_present(&kept.join(parent))?;
+    if directory {
+        if previous.is_some()
+            && entry_identity(&kept.join(relative))
+                .none_if_missing()?
+                .is_some_and(|entry| !entry.is_folder)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    } else {
+        let held = previous.ok_or(io::ErrorKind::InvalidData)?;
+        compare_entry(record, kept, relative)?;
+        held.require_named_entry(&kept.join(parent))?;
+    }
+    current.require_named_entry(&record.join(parent))
 }
 
 // Flushes where git wrote the new branch: the ref tables of a reftable repository, else the
