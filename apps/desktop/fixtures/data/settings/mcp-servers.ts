@@ -75,6 +75,7 @@ const MCP_INVENTORY: readonly McpServerInventoryEntry[] = [
     tools: [
       {
         toolName: "read_file",
+        toolWord: "ReadFile",
         isListed: true,
         enabled: { value: true, source: "server" },
         approvalMode: { value: "auto", source: "server" },
@@ -86,6 +87,7 @@ const MCP_INVENTORY: readonly McpServerInventoryEntry[] = [
       },
       {
         toolName: "write_file",
+        toolWord: "WriteFile",
         isListed: true,
         enabled: { value: true, source: "server" },
         approvalMode: { value: "prompt", source: "override", serverValue: "auto" },
@@ -134,6 +136,7 @@ const MCP_INVENTORY: readonly McpServerInventoryEntry[] = [
     tools: [
       {
         toolName: "create_issue",
+        toolWord: "CreateIssue",
         isListed: true,
         enabled: { value: true, source: "server" },
         approvalMode: { value: "writes", source: "server" },

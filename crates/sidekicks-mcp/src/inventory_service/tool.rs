@@ -11,6 +11,7 @@ use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, Mcp
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
 use sidekicks_provider::driver::mcp_server::status::{McpBindingLifetime, McpListedTool};
+use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::engine::ports::tool_call::StepToolTarget;
@@ -403,6 +404,8 @@ fn tool_reading(
         .find(|tool_override| tool_override.tool_name == *tool_name);
     McpToolReading {
         tool_name: tool_name.clone(),
+        tool_word: tool_word(tool_name.as_str()),
+        title: listing.and_then(|tool| tool.title.clone()),
         is_listed: listing.is_some(),
         description: listing.and_then(|tool| tool.description.clone()),
         enabled: setting(

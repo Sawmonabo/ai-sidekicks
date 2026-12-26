@@ -235,6 +235,7 @@ fn listed(name: &str, description: Option<&str>) -> McpListedTool {
     McpListedTool {
         annotations: Default::default(),
         name: tool(name),
+        title: None,
         description: description.map(tool_description),
     }
 }
@@ -324,6 +325,8 @@ fn answered_status_and_tools(
 fn server_tool(tool_name: &str, description: Option<&str>) -> McpToolReading {
     McpToolReading {
         tool_name: tool(tool_name),
+        tool_word: sidekicks_provider::tool_call_action::tool_word(tool_name),
+        title: None,
         is_listed: true,
         description: description.map(tool_description),
         enabled: McpToolSetting::Server { value: true },

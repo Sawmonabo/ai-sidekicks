@@ -5,7 +5,6 @@ import type { WorkflowToolBinding } from "@ai-sidekicks/contracts/workflow/defin
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { bindingOf, mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
 import { originName, placedOrigins, serverPolicy } from "#renderer/lib/mcp/override-origins.js";
 import { isProjectRoot } from "#renderer/lib/mcp/project-roots.js";
@@ -149,7 +148,8 @@ export function McpToolField(props: {
           <option value="">{listed?.length === 0 ? "No tools listed" : "Choose a tool"}</option>
           {name !== "" && !tool?.isListed && (
             <option value={name} disabled>
-              {callbackToolLabel(name)}
+              {tool?.toolWord ?? "Tool"}
+              {tool?.toolWord !== name && ` · ${name}`}
               {tools && " · Not listed"}
             </option>
           )}
@@ -161,7 +161,12 @@ export function McpToolField(props: {
           ))}
         </select>
       </label>
-      {tool?.description && <small>{tool.description}</small>}
+      {tool?.title && tool.title !== tool.toolWord && (
+        <small>
+          <bdi>{tool.title}</bdi>
+        </small>
+      )}
+      {tool?.description && tool.description !== tool.title && <small>{tool.description}</small>}
       {state.kind === "loaded" && (
         <div className="meridian-workflow-line">
           <ActionButton disabled={probing} onClick={probe}>

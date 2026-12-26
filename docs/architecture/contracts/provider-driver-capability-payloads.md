@@ -159,37 +159,36 @@ type CallbackToolResult =
   | { status: "denied"; output?: never; error?: string }
   | { status: "failed"; output?: never; error?: string };
 
-// MCP server-status producer seam (Plan-003 T1.7 / T3.13). Producer-only: the daemon injects
-// `onMcpServerStatus` at spawn (CreateSessionParams in provider-driver-payloads.md); the driver
-// emits the per-session MCP SERVER inventory (name + status) at init plus status-change updates
-// through it — never an untyped record. Servers only, never a per-server tool-list assumption
-// (support is not visibility, Spec-004 §Per-Driver Capability Matrix). Driver telemetry surface:
-// nothing is persisted, so no table is created. The consumer is Plan-022's status normalizer
-// (Spec-024 — mcp-governance-payloads.md §Plan-022 — MCP Governance Contract Surfaces); consumer
-// semantics live there.
+// The daemon injects onMcpServerStatus at spawn and binds it to this session and runtime binding.
+// A driver reports its initial census and subsequent updates through this sink. The daemon keeps
+// each leg's latest listing in memory. A report without a tool list leaves that listing intact.
 type McpServerStatus = "unknown" | "starting" | "connected" | "needsAuth" | "failed";
-// Driver-emitted shape: serverName + status ONLY. The driver NEVER supplies leg identity — the
-// daemon pre-binds the injected producer closure to the leg at spawn (sessionId + the store-minted
-// bindingId, pre-minted before the spawn per the relaunch write-seam pattern), so a driver cannot
-// misattribute — or spoof — another leg's rows, and the init census emitted DURING createSession
-// needs no id the driver does not have. `serverName` is untrusted provider/CLI output —
-// `FreeFormText<MAX>`- bounded at the driver normalization seam (the string enumeration at the head
-// of provider-driver-payloads.md) before it reaches the producer.
+// The driver bounds untrusted server and tool names before reporting them.
+// Keep the first usable MCP title (title, then annotations.title) separate from the tool name.
+// Title and description keep their spelling up to PROVIDER_TOOL_DESCRIPTION_MAX_LEN code points.
+// Display text never authorizes a tool call.
+interface McpListedTool {
+  name: string;
+  title?: string;
+  description?: string;
+  annotations: { readOnlyHint?: boolean; destructiveHint?: boolean; openWorldHint?: boolean };
+}
 interface McpServerStatusEmission {
   serverName: string;
-  status: McpServerStatus;
+  reading: { observed: McpServerStatus } | "switchedOff";
+  failureText?: string;
+  tools?: McpListedTool[];
 }
 // Daemon-stamped consumer-facing record (what the Plan-022 status normalizer reads): the pre-bound
 // producer closure stamps the leg identity onto every emission.
-interface McpServerStatusUpdate {
+interface McpServerStatusUpdate extends McpServerStatusEmission {
   sessionId: SessionId;
   // leg key — daemon-stamped from the injection context, never driver-supplied; run→bindings is
   // 1:many (a posture relaunch mints a new binding for the same run), so statuses key per (binding,
   // server): a relaunched leg's fresh census supersedes its OWN predecessor without clobbering a
   // concurrent live leg's rows
   bindingId: string;
-  serverName: string;
-  status: McpServerStatus;
+  failedReason?: McpServerLegStatus["failedReason"];
 }
 type McpServerStatusProducer = (emission: McpServerStatusEmission) => void;
 

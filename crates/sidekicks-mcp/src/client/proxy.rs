@@ -656,18 +656,20 @@ impl ConfiguredServer {
             .iter()
             .filter(|tool| self.allows(&tool.name))
             .filter_map(|tool| {
-                let mut listed = McpListedTool::bound(
+                let annotations = tool.annotations.as_ref();
+                McpListedTool::bound(
                     tool.name.to_string(),
-                    tool.description.as_deref().map(str::to_owned),
-                )?;
-                if let Some(hints) = &tool.annotations {
-                    listed.annotations = McpToolAnnotations {
-                        read_only_hint: hints.read_only_hint,
-                        destructive_hint: hints.destructive_hint,
-                        open_world_hint: hints.open_world_hint,
-                    };
-                }
-                Some(listed)
+                    tool.title.as_deref(),
+                    annotations.and_then(|hints| hints.title.as_deref()),
+                    tool.description.as_deref(),
+                    annotations
+                        .map(|hints| McpToolAnnotations {
+                            read_only_hint: hints.read_only_hint,
+                            destructive_hint: hints.destructive_hint,
+                            open_world_hint: hints.open_world_hint,
+                        })
+                        .unwrap_or_default(),
+                )
             })
             .collect()
     }

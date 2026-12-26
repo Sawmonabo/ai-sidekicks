@@ -170,8 +170,7 @@ pub(crate) fn codex_tool_metadata() -> Vec<ProviderToolMetadata> {
 /// one rejection, and each row that is not an object another. A `null` `runtimeStatus` reads
 /// `NeedsAuth` only for `authStatus` `notLoggedIn`, else `Unknown`. A row carries no error text
 /// for its status (its `toolsError` is about its tools); its `tools` map, where it sends one, gives
-/// its tools, each whose name passes the wire bound, with its description where that passes its
-/// own.
+/// its tools, each with its own name, title, description and approval hints.
 pub(crate) fn normalize_codex_mcp_server_status_list(
     raw_rows: &Value,
 ) -> McpServerStatusIngestResult {
@@ -218,14 +217,18 @@ pub(crate) fn server_reading(row: &serde_json::Map<String, Value>) -> McpServerR
 /// Binds a tool listing to the wire limits, retaining the provider's approval hints.
 pub(crate) fn listed_tool(tool: &Value) -> Option<McpListedTool> {
     let text_of = |member: &str| tool.get(member).and_then(Value::as_str);
-    let mut listed = McpListedTool::bound(
+    let annotations = tool.get("annotations").filter(|hints| hints.is_object());
+    McpListedTool::bound(
         text_of("name")?.to_owned(),
-        text_of("description").map(str::to_owned),
-    )?;
-    if let Some(annotations) = tool.get("annotations") {
-        listed.annotations = serde_json::from_value(annotations.clone()).unwrap_or_default();
-    }
-    Some(listed)
+        text_of("title"),
+        annotations
+            .and_then(|hints| hints.get("title"))
+            .and_then(Value::as_str),
+        text_of("description"),
+        annotations
+            .and_then(|hints| serde::Deserialize::deserialize(hints).ok())
+            .unwrap_or_default(),
+    )
 }
 
 /// Reads one `mcpServer/startupStatus/updated` notification into a bounded reading with its

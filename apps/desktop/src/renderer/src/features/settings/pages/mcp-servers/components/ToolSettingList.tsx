@@ -64,8 +64,16 @@ export function ToolSettingList(props: {
             outcomeFor(tool.toolName, facet).kind === "sending";
           return (
             <li key={tool.toolName} className="meridian-mcp__tool">
-              <WireFigure value={tool.toolName} />
-              {tool.description && (
+              <div>
+                <WireFigure value={tool.toolName} />
+                {tool.title && tool.title !== tool.toolName && (
+                  <>
+                    {" · "}
+                    <bdi>{tool.title}</bdi>
+                  </>
+                )}
+              </div>
+              {tool.description && tool.description !== tool.title && (
                 <span className="meridian-settings-page__aside">{tool.description}</span>
               )}
               <div className="meridian-mcp__tool-setting">

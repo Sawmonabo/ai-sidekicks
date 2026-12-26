@@ -7,10 +7,11 @@ use serde_json::json;
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::error::ERROR_MESSAGE_MAX_LEN;
+use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::mcp::server::config::McpServerConfigView;
 use crate::mcp::server::{
     McpApprovalMode, McpServerBindingId, McpServerStatus, McpToolDescription, McpToolName,
-    binding_addressed,
+    McpToolTitle, binding_addressed,
 };
 use crate::place::PlacedPath;
 use crate::provider::account::record::ProviderAccountId;
@@ -288,8 +289,24 @@ pub enum McpToolSetting<OverrideValue, ServerValue> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpToolReading {
-    /// The tool.
+    /// The original name used for dispatch and overrides.
     pub tool_name: McpToolName,
+    /// The same PascalCase word a call uses when the tool's own name yields one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+    pub tool_word: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The server's title for this tool, in its original casing, when listed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpToolTitle")]
+    pub title: Option<McpToolTitle>,
     /// Whether the server's latest tool list includes this tool. Settings retains unlisted tools
     /// with a saved override so the person can still clear it.
     pub is_listed: bool,

@@ -58,22 +58,34 @@ pub(crate) struct ClaudeMcpServerStatusRow {
     /// The server's configuration, its address stripped and folded as it is read.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) config: Option<ClaudeMcpServerStatusConfig>,
-    /// The server's tools, each by name with its description; sent while it is connected.
+    /// The server's tools, sent while it is connected.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) tools: Option<LenientList<ClaudeMcpServerTool>>,
 }
 
-/// A tool's own name, description and safety hints.
+/// A tool's own name, display text and safety hints.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeMcpServerTool {
     /// The tool's name.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) name: Option<String>,
+    // Claude does not guarantee a title in its status response.
+    #[serde(default, deserialize_with = "read_lenient")]
+    title: Option<String>,
     /// The server's description of the tool, as sent.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) description: Option<String>,
     #[serde(default)]
     annotations: Option<Box<RawValue>>,
+}
+
+// The annotation title is a display fallback. Only the safety fields go to policy.
+#[derive(Default, Deserialize)]
+struct ClaudeToolAnnotations {
+    #[serde(default, deserialize_with = "read_lenient")]
+    title: Option<String>,
+    #[serde(flatten)]
+    safety: Option<McpToolAnnotations>,
 }
 
 /// A row's `config` as read: its transport word, a connector's id, a remote server's address
@@ -168,21 +180,24 @@ impl ClaudeMcpServerStatusRow {
         self.source.as_deref().or(self.scope.as_deref())
     }
 
-    /// The row's tools whose names pass the wire bound, each with its description where it passes
-    /// its own; empty where the row sends none.
+    /// Only a bad name excludes a tool. Optional display text cannot change approval hints.
     pub(crate) fn listed_tools(&self) -> Vec<McpListedTool> {
         self.tools
             .iter()
             .flat_map(|tools| &tools.0)
             .filter_map(|tool| {
-                let mut listed =
-                    McpListedTool::bound(tool.name.clone()?, tool.description.clone())?;
-                listed.annotations = tool
+                let annotations = tool
                     .annotations
-                    .as_ref()
-                    .and_then(|hints| serde_json::from_str::<McpToolAnnotations>(hints.get()).ok())
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<ClaudeToolAnnotations>(raw.get()).ok())
                     .unwrap_or_default();
-                Some(listed)
+                McpListedTool::bound(
+                    tool.name.clone()?,
+                    tool.title.as_deref(),
+                    annotations.title.as_deref(),
+                    tool.description.as_deref(),
+                    annotations.safety.unwrap_or_default(),
+                )
             })
             .collect()
     }

@@ -284,7 +284,9 @@ type McpToolSetting<OverrideValue, ServerValue = OverrideValue> =
 type McpToolSettingSource = McpToolSetting<unknown>["source"];
 type McpAssignableIdempotencyClass = "idempotent" | "compensable"; // the classes a person assigns; manualReconcileOnly is the floor a clear returns to, never set
 interface McpToolReading {
-  toolName: string;
+  toolName: string; // original name for the selected binding, dispatch and overrides
+  toolWord?: string; // shared PascalCase word from toolName alone, when available
+  title?: string; // display text from the current listing, preserving the server's spelling
   isListed: boolean; // only listed tools appear as workflow choices. Settings keeps unlisted tools so a person can clear the override
   description?: string; // the server's own text from its newest tool list (a live session's, else the machine probe's), cut to PROVIDER_TOOL_DESCRIPTION_MAX_LEN code points; absent where the server gives none or only blank text, or where that list does not name the tool
   enabled: McpToolSetting<boolean>; // with no override: the provider config (for Codex, the preserved native baseline)

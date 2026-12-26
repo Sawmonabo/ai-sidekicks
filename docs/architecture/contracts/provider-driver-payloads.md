@@ -35,7 +35,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 // `DriverResumeResult.bindingId`/`.providerFailureDetail`,
 // `MoveSessionToForkResult.fallbackAction`, `DriverGoalResult.fallbackAction`,
 // `CallbackToolInvocation.toolName`/`.toolCallId`,
-// `McpServerStatusEmission.serverName`
+// `McpServerStatusEmission.serverName`, `McpListedTool.name`/`.title`/`.description`
 // and `ProviderCommandEntry.name`/`.description`/`.scope`/`.argumentHint`/`.server` plus
 // `ProviderOutputSpeedState.declared`/`.reason`, the ones that reach a client: both shapes are
 // built from provider-, skill- or tool-server-authored metadata at the driver's own normalize

@@ -12,14 +12,13 @@ use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_contracts::mcp::server::{
     McpServerBindingRef, McpServerName, McpServerStatus, McpToolDescription, McpToolName,
+    McpToolTitle,
 };
 use sidekicks_contracts::place::PlacedPath;
-use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_DESCRIPTION_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, is_ecmascript_whitespace};
 use sidekicks_ipc::redaction::sanitize_failure_reason;
-use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::driver::mcp_server::project_servers::ReportedToolServer;
 
@@ -51,12 +50,13 @@ pub struct McpToolSettings {
     pub lifetimes: HashMap<McpServerName, McpBindingLifetime>,
 }
 
-/// One tool as a server lists it: its name, and its description in the server's words where the
-/// server gives one.
+/// A server's listing keeps display text separate from the name used to call the tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpListedTool {
     /// The tool's name.
     pub name: McpToolName,
+    /// The server's own title for this tool, when supplied.
+    pub title: Option<McpToolTitle>,
     /// The server's description of the tool, as sent; `None` where it gives none.
     pub description: Option<McpToolDescription>,
     /// What the server says about the call for approval purposes.
@@ -226,21 +226,29 @@ pub struct McpServerStatusIngestResult {
 }
 
 impl McpListedTool {
-    /// Bounds one tool a provider's report lists: `None` where its name is blank, holds a NUL or
-    /// passes its cap. Its description is the server's text cut to its cap at a whole character,
-    /// with any NUL, which wire text cannot hold, left out; a blank one reads none.
-    pub fn bound(name: String, description: Option<String>) -> Option<Self> {
+    /// Reject an invalid name. Keep the first usable title in MCP precedence order.
+    pub fn bound(
+        name: String,
+        title: Option<&str>,
+        annotation_title: Option<&str>,
+        description: Option<&str>,
+        annotations: McpToolAnnotations,
+    ) -> Option<Self> {
         Some(Self {
             name: McpToolName::new(name).ok()?,
-            annotations: McpToolAnnotations::default(),
-            description: description.and_then(|text| {
-                let text = text.replace('\0', "");
-                let cut = cut_to_code_points(&text, PROVIDER_TOOL_DESCRIPTION_MAX_LEN);
-                // Past the NUL and the cut, only a blank text is refused.
-                McpToolDescription::new(cut.to_owned()).ok()
-            }),
+            title: title
+                .and_then(tool_text)
+                .or_else(|| annotation_title.and_then(tool_text)),
+            description: description.and_then(tool_text),
+            annotations,
         })
     }
+}
+
+// Leave out NULs and cut at a whole code point. A blank field leaves the listing intact.
+fn tool_text<const MAX: usize>(text: &str) -> Option<FreeFormText<MAX>> {
+    let bounded = text.chars().filter(|&c| c != '\0').take(MAX).collect();
+    FreeFormText::new(bounded).ok()
 }
 
 impl McpServerStatusEmission {
