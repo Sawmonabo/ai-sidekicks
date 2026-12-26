@@ -596,7 +596,12 @@ pub async fn request<T: DeserializeOwned>(
 ) -> io::Result<T> {
     let channel = connect(spawner, place, LaunchPolicy::AllowBoot, None).await?;
     channel
-        .call(operation, false, Instant::now() + super::CALL_DEADLINE)
+        .call(
+            operation,
+            false,
+            Instant::now() + super::CALL_DEADLINE,
+            WslStream::read_reply,
+        )
         .await
 }
 
@@ -614,7 +619,12 @@ pub async fn request_for_check<T: DeserializeOwned>(
         return Err(io::ErrorKind::TimedOut.into());
     }
     channel
-        .call(operation, policy == LaunchPolicy::RunningOnly, deadline)
+        .call(
+            operation,
+            policy == LaunchPolicy::RunningOnly,
+            deadline,
+            WslStream::read_reply,
+        )
         .await
 }
 
@@ -624,11 +634,22 @@ pub async fn request_if_running<T: DeserializeOwned>(
     place: &WslPlace,
     operation: &impl Operation,
 ) -> io::Result<Option<T>> {
+    request_if_running_with(spawner, place, operation, WslStream::read_reply).await
+}
+
+/// Read a complete response, including any binary frames, under one channel deadline.
+/// Return none without starting a guest and propagate channel and decoding failures.
+pub async fn request_if_running_with<T>(
+    spawner: &Spawner,
+    place: &WslPlace,
+    operation: &impl Operation,
+    read: impl AsyncFnOnce(&mut WslStream) -> io::Result<T>,
+) -> io::Result<Option<T>> {
     let Some(channel) = live_channel(spawner, place) else {
         return Ok(None);
     };
     channel
-        .call(operation, true, Instant::now() + super::CALL_DEADLINE)
+        .call(operation, true, Instant::now() + super::CALL_DEADLINE, read)
         .await
         .map(Some)
 }

@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::AgentDefinitionId;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
-use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
     ConditionalWrite, EntryIdentity, HeldFolder, file_facts_of, open_file_identity,
 };
@@ -15,11 +14,10 @@ use sidekicks_std::file::atomic_write::write_failure;
 use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_std::missing_entry::is_missing_entry;
 
-use super::internal;
 use super::recovery::{Backup, Evidence, Receipt, Staged, access, backup_path, private_copy};
 use crate::definition::file::NEW_AGENT_FILE_MODE;
-use crate::wsl::{self, Descriptors, Work};
 
+/// One definition on its owning disk, under the registry's selected root.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Read(
     pub(in crate::definition) PathBuf,
@@ -27,17 +25,17 @@ pub(crate) struct Read(
     pub(in crate::definition) PathBuf,
 );
 
-#[derive(Serialize, Deserialize)]
+/// A selected source retains its revision even if its bytes are not UTF-8.
 pub(crate) struct Source {
-    pub(in crate::definition) revision: String,
-    pub(super) text: Option<String>,
+    /// Fingerprint of the selected entry, parent, access and exact bytes.
+    pub(crate) revision: String,
+    /// Decoded contents, absent only when the bytes are invalid UTF-8.
+    pub(crate) text: Option<String>,
 }
 
-impl Work for Read {
-    const KIND: wsl::Kind = wsl::Kind::ReadDefinition;
-    type Output = Option<Source>;
-
-    async fn run(self, _: Descriptors) -> Result<Self::Output, HandlerError> {
+impl Read {
+    /// Return no source for a changed selection and propagate disk failures.
+    pub(crate) async fn run(self) -> io::Result<Option<Source>> {
         tokio::task::spawn_blocking(move || {
             let Self(base, folder, path) = self;
             let Ok(relative) = path.strip_prefix(&folder) else {
@@ -56,9 +54,7 @@ impl Work for Read {
                 text: String::from_utf8(file.bytes).ok(),
             }))
         })
-        .await
-        .map_err(internal)?
-        .map_err(|error: io::Error| internal(error))
+        .await?
     }
 }
 
@@ -78,11 +74,14 @@ fn select(base: &Path, path: &Path) -> io::Result<Option<(HeldFolder, FileSnapsh
     }
 }
 
+/// The checked edit control frame. A publication always requires a binary body.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum Edit {
     Publish {
         base: PathBuf,
         path: PathBuf,
+        #[serde(skip)]
         text: String,
         expected: Option<String>,
         id: String,
@@ -92,6 +91,8 @@ pub(crate) enum Edit {
 }
 
 impl Edit {
+    /// Apply the selected change, returning no receipt if selection or approval fails
+    /// before publication. Propagate disk and recovery failures for reconciliation.
     pub(crate) fn apply(
         self,
         mut ready: impl FnMut(Option<Evidence>) -> bool,
@@ -114,7 +115,10 @@ impl Edit {
                     (parent, Some(file))
                 } else {
                     let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-                    (create_parent(&base, folder, || ready(None))?, None)
+                    let Some(parent) = create_parent(&base, folder, || ready(None))? else {
+                        return Ok(None);
+                    };
+                    (parent, None)
                 };
                 publish(&base, &path, &parent, &text, previous.as_ref(), &id, ready)
                     .map(|result| result.map(Receipt::Published))
@@ -304,7 +308,7 @@ fn create_parent(
     base: &Path,
     folder: &Path,
     mut ready: impl FnMut() -> bool,
-) -> io::Result<HeldFolder> {
+) -> io::Result<Option<HeldFolder>> {
     let mut current = base.to_owned();
     let mut held = HeldFolder::open_stored(base, base)?;
     for component in folder
@@ -317,7 +321,7 @@ fn create_parent(
             Ok(existing) => existing,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if !ready() {
-                    return Err(io::ErrorKind::Interrupted.into());
+                    return Ok(None);
                 }
                 let created = held.create_held_private_child(&current, component.as_os_str())?;
                 held.flush(&current)?;
@@ -327,5 +331,5 @@ fn create_parent(
         };
         current = child;
     }
-    Ok(held)
+    Ok(Some(held))
 }

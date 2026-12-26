@@ -1,9 +1,11 @@
 //! A caller can abandon a guest write before the guest finishes. Keep its
 //! owner protected until the final reply or that exact server's retirement.
 
+use std::future::poll_fn;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::task::Poll;
 
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::place::WslPlace;
@@ -12,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Channel, GuestWrites, LaunchPolicy, connect, host, live_channel, lock, stopping};
 use crate::Spawner;
-use crate::wsl::{CALL_DEADLINE, Operation, WslStream};
+use crate::wsl::{CALL_DEADLINE, Operation, WslSender, WslStream};
 
 /// A relocation needs the existing server and exclusive access to its owner.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,7 +218,7 @@ pub async fn write_request<T: DeserializeOwned + Send + 'static>(
         place,
         owner,
         operation,
-        payload,
+        payload.map(|control| (control, None)),
         policy,
         |stream, _| async move {
             let (mut reader, _sender) = stream.split();
@@ -238,14 +240,15 @@ pub enum WriteStep<Q, T> {
     Finished(Result<T, String>),
 }
 
-/// A write with host checks on the same stream. After the call deadline
-/// refuse new checks and keep observing the terminal reply under the original receipt.
+/// Send a control frame and its optional bounded binary body before any host checks.
+/// After the call deadline refuse new checks and keep observing the terminal reply
+/// under the original receipt. A partial send discards the stream.
 pub async fn write_with_checks<T, Q, Answer>(
     spawner: &Spawner,
     place: &WslPlace,
     owner: &Path,
     operation: &impl Operation,
-    payload: &(impl serde::Serialize + Sync),
+    payload: (&(impl serde::Serialize + Sync), Option<&[u8]>),
     policy: WritePolicy,
     mut check: impl FnMut(Q) -> Answer + Send + 'static,
 ) -> io::Result<T>
@@ -274,12 +277,7 @@ where
                             && tokio::time::timeout_at(deadline, check(question))
                                 .await
                                 .unwrap_or(false);
-                        if let Err(error) =
-                            tokio::time::timeout(CALL_DEADLINE, sender.reply(&allowed))
-                                .await
-                                .map_err(io::Error::from)
-                                .and_then(|result| result)
-                        {
+                        if let Err(error) = answer_check(&mut sender, allowed, deadline).await {
                             return (false, Err(error));
                         }
                     }
@@ -301,12 +299,31 @@ where
     .await
 }
 
+async fn answer_check(sender: &mut WslSender, allowed: bool, deadline: Instant) -> io::Result<()> {
+    if !allowed || Instant::now() >= deadline {
+        return tokio::time::timeout(CALL_DEADLINE, sender.reply(&false)).await?;
+    }
+    // A timeout can poll its inner future first when credit and the timer wake together.
+    // Never resume a positive answer after expiry or append a denial to a partial frame.
+    let mut reply = std::pin::pin!(sender.reply(&true));
+    tokio::time::timeout_at(
+        deadline,
+        poll_fn(|cx| {
+            if Instant::now() >= deadline {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            reply.as_mut().poll(cx)
+        }),
+    )
+    .await?
+}
+
 async fn send_write<T, Read>(
     spawner: &Spawner,
     place: &WslPlace,
     owner: &Path,
     operation: &impl Operation,
-    payload: Option<&(impl serde::Serialize + Sync)>,
+    payload: Option<(&(impl serde::Serialize + Sync), Option<&[u8]>)>,
     policy: WritePolicy,
     read: impl FnOnce(WslStream, Instant) -> Read + Send + 'static,
 ) -> io::Result<T>
@@ -323,8 +340,16 @@ where
     let mut receipt = Receipt::reserve(spawner, &channel, owner, policy == WritePolicy::Relocate)?;
     let deadline = Instant::now() + CALL_DEADLINE;
     let mut stream = channel.open(operation, observing).await?;
-    if let Some(payload) = payload {
-        channel.checked(deadline, stream.reply(payload)).await?;
+    if let Some((control, body)) = payload {
+        channel
+            .checked(deadline, async {
+                stream.reply(control).await?;
+                if let Some(bytes) = body {
+                    stream.reply_bytes(bytes).await?;
+                }
+                Ok(())
+            })
+            .await?;
     }
     // The final frame was handed straight to h2. Continue reading that same
     // stream past any caller deadline, including through a long pack or fold.

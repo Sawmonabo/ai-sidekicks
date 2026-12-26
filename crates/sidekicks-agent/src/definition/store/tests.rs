@@ -10,6 +10,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 use super::Commit;
 use super::{
@@ -19,8 +20,6 @@ use super::{
 use crate::definition::registry::recovery::Approval;
 use crate::definition::registry::source::Read;
 use crate::errors::AgentDefinitionRefusal;
-use crate::wsl::Work as _;
-use tokio_util::sync::CancellationToken;
 
 const AT: &str = "2026-12-10T21:00:00.000Z";
 
@@ -369,7 +368,7 @@ async fn a_moved_provider_file_reattaches_once_and_only_its_current_path_is_dele
         .expect("the old record becomes an orphan");
     let folder = harness.files.path().to_owned();
     let revision = Read(folder.clone(), folder, moved.clone())
-        .run(vec![])
+        .run()
         .await
         .expect("the moved file reads")
         .expect("the moved file still exists")

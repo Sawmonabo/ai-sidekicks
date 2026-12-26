@@ -98,10 +98,9 @@ impl DefinitionRegistry {
         path: &Path,
         place: &DefinitionPlace,
     ) -> Result<Option<Source>, HandlerError> {
-        wsl::execute(
+        wsl::read_definition(
             &self.library.spawner,
             place.distribution.as_ref(),
-            vec![],
             Read(base.to_owned(), folder.to_owned(), path.to_owned()),
         )
         .await

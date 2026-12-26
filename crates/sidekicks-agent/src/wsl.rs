@@ -3,9 +3,11 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_ipc::domain_error::DomainError;
@@ -14,10 +16,11 @@ use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_platforms::{Spawner, distribution_of};
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_workspace::wsl::join;
+use tokio::sync::Mutex;
 
 use crate::definition::registry;
 use crate::definition::registry::recovery::{Approval, Evidence, Receipt};
-use crate::definition::registry::source::Edit;
+use crate::definition::registry::source::{Edit, Read, Source};
 use crate::skill;
 
 /// One registry operation on a distribution's private channel.
@@ -28,6 +31,7 @@ impl<T: Serialize> Operation for Request<T> {
     const SERVICE: &'static str = "registry";
 }
 
+/// Selects the registry operation and the frame sequence for its reply.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Kind {
     Watch,
@@ -52,18 +56,31 @@ struct Refusal {
     detail: Option<Box<Map<String, Value>>>,
 }
 
+// Only Text is followed by a binary body, even when that body is empty.
+#[derive(Serialize, Deserialize)]
+enum SourceHeader {
+    Missing,
+    InvalidUtf8(String),
+    Text(String),
+}
+
+/// The providers registered on the machine serving a library operation.
 pub(crate) type Descriptors = Vec<&'static ProviderDescriptor>;
 
 /// A file operation shared by a native library and the guest serving the same request.
 pub(crate) trait Work: Serialize + DeserializeOwned + Send + Sync {
+    /// Dispatcher entry for this operation.
     const KIND: Kind;
+    /// The value encoded in one successful reply.
     type Output: Serialize + DeserializeOwned + Send + Sync;
+    /// Run on the owning disk and propagate any refusal or local failure.
     fn run(
         self,
         providers: Descriptors,
     ) -> impl Future<Output = Result<Self::Output, HandlerError>> + Send;
 }
 
+/// Run locally or in a live guest, preserving refusals and reporting channel failures.
 pub(crate) async fn execute<T: Work>(
     spawner: &Spawner,
     place: Option<&WslPlace>,
@@ -77,7 +94,7 @@ pub(crate) async fn execute<T: Work>(
         wsl::request_if_running(spawner, place, &Request(T::KIND, task))
             .await
             .map_err(internal)?
-            .ok_or_else(|| internal(format!("{} is no longer running.", place.distro.as_str())))?;
+            .ok_or_else(|| internal(not_running(place)))?;
     answer.map_err(|failure| {
         DomainError {
             message: failure.message,
@@ -89,70 +106,127 @@ pub(crate) async fn execute<T: Work>(
     })
 }
 
-// The operation id stays the same for the original request and every recovery.
+fn not_running(place: &WslPlace) -> io::Error {
+    io::Error::other(format!("{} is no longer running.", place.distro.as_str()))
+}
+
+/// Read a saved definition without waking a guest. Discard a partial or
+/// oversized reply and propagate failures from the disk or channel.
+pub(crate) async fn read_definition(
+    spawner: &Spawner,
+    place: Option<&WslPlace>,
+    task: Read,
+) -> Result<Option<Source>, HandlerError> {
+    let Some(place) = place else {
+        return task.run().await.map_err(internal);
+    };
+    wsl::request_if_running_with(
+        spawner,
+        place,
+        &Request(Kind::ReadDefinition, task),
+        read_source,
+    )
+    .await
+    .map_err(internal)?
+    .ok_or_else(|| internal(not_running(place)))
+}
+
+async fn read_source(stream: &mut WslStream) -> io::Result<Option<Source>> {
+    let (revision, text) = match stream.read_reply::<SourceHeader>().await? {
+        SourceHeader::Missing => return Ok(None),
+        SourceHeader::InvalidUtf8(revision) => (revision, None),
+        SourceHeader::Text(revision) => (revision, Some(read_text(stream).await?)),
+    };
+    Ok(Some(Source { revision, text }))
+}
+
+async fn serve_read(task: Read, mut stream: WslStream) -> io::Result<()> {
+    let Some(Source { revision, text }) = task.run().await? else {
+        return stream.reply(&SourceHeader::Missing).await;
+    };
+    let Some(text) = text else {
+        return stream.reply(&SourceHeader::InvalidUtf8(revision)).await;
+    };
+    stream.reply(&SourceHeader::Text(revision)).await?;
+    stream.reply_bytes(text.as_bytes()).await
+}
+
+async fn read_text(stream: &mut WslStream) -> io::Result<String> {
+    let bytes = stream.read_bytes_reply().await?;
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    String::from_utf8(bytes.into())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+}
+
+/// The operation id stays the same for the original request and every recovery.
 pub(crate) fn definition_owner(id: &str) -> PathBuf {
     std::path::Path::new("agent_definitions").join(id)
 }
 
+/// Check a file change on the host and wait for its receipt. Report a canceled
+/// denial separately from host failures and uncertain disk or channel results.
 pub(crate) async fn edit(
     spawner: &Spawner,
     place: Option<&WslPlace>,
     task: Edit,
     approval: Approval,
 ) -> Result<Option<Receipt>, HandlerError> {
-    let check = approval.clone();
+    // A guest receives only permission or denial. Keep the host's original cause
+    // until a terminal reply confirms that the denied edit did not commit.
+    let failure = Arc::new(Mutex::new(None));
+    let check = {
+        let approval = approval.clone();
+        let failure = Arc::clone(&failure);
+        move |evidence| {
+            let approval = approval.clone();
+            let failure = Arc::clone(&failure);
+            async move {
+                match approval.check(evidence).await {
+                    Ok(allowed) => allowed,
+                    Err(error) => {
+                        *failure.lock().await = Some(error);
+                        false
+                    }
+                }
+            }
+        }
+    };
     let result = if let Some(place) = place {
-        let owner = match &task {
-            Edit::Recover(_, _, id, ..) => definition_owner(id),
-            Edit::Publish { .. } | Edit::Remove(..) => approval.reserve().await?,
+        let (owner, body) = match &task {
+            Edit::Recover(_, _, id, ..) => (definition_owner(id), None),
+            Edit::Publish { text, .. } => (approval.reserve().await?, Some(text.as_bytes())),
+            Edit::Remove(..) => (approval.reserve().await?, None),
         };
         wsl::write_with_checks(
             spawner,
             place,
             &owner,
             &Request(Kind::Write, ()),
-            &task,
+            (&task, body),
             wsl::WritePolicy::RunningOnly,
-            move |evidence| {
-                let check = check.clone();
-                async move {
-                    match check.check(evidence).await {
-                        Ok(allowed) => allowed,
-                        Err(error) => {
-                            tracing::error!(
-                                error = &error as &(dyn std::error::Error + 'static),
-                                "Failed to authorize a guest definition write"
-                            );
-                            false
-                        }
-                    }
-                }
-            },
+            check,
         )
         .await
     } else {
         tokio::task::spawn_blocking(move || {
-            let mut failure = None;
-            let result = task.apply(|evidence| {
-                match tokio::runtime::Handle::current().block_on(check.check(evidence)) {
-                    Ok(allowed) => allowed,
-                    Err(error) => {
-                        failure = Some(io::Error::other(error));
-                        false
-                    }
-                }
-            });
-            failure.map_or(result, Err)
+            let handle = tokio::runtime::Handle::current();
+            task.apply(|evidence| handle.block_on(check(evidence)))
         })
         .await
         .map_err(internal)?
     };
-    if approval.canceled() && matches!(result, Ok(None))
-        || approval.canceled()
-            && result
-                .as_ref()
-                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
-    {
+    if let Some(error) = failure.lock().await.take() {
+        if matches!(result, Ok(None)) {
+            return Err(error);
+        }
+        tracing::error!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "Failed to authorize a definition write without a confirmed denial"
+        );
+    }
+    if matches!(result, Ok(None)) && approval.canceled() {
         return Err(HandlerError::Canceled);
     }
     result.map_err(internal)
@@ -160,7 +234,10 @@ pub(crate) async fn edit(
 
 async fn serve_edit(mut stream: WslStream) -> io::Result<()> {
     type Step = wsl::WriteStep<Option<Evidence>, Option<Receipt>>;
-    let task = stream.read_reply::<Edit>().await?;
+    let mut task = stream.read_reply::<Edit>().await?;
+    if let Edit::Publish { text, .. } = &mut task {
+        *text = read_text(&mut stream).await?;
+    }
     tokio::task::spawn_blocking(move || {
         let handle = tokio::runtime::Handle::current();
         let mut failure = None;
@@ -188,10 +265,12 @@ async fn serve_edit(mut stream: WslStream) -> io::Result<()> {
     .await?
 }
 
+/// Start the guest if needed and return its login home or the launch or request error.
 pub(crate) async fn activate(spawner: &Spawner, place: &WslPlace) -> io::Result<PathBuf> {
     wsl::request(spawner, place, &Request(Kind::Home, ())).await
 }
 
+/// Open a watch in a live guest, returning none when stopped or an error on channel failure.
 pub(crate) async fn observe<T: Serialize>(
     spawner: &Spawner,
     place: &WslPlace,
@@ -222,7 +301,7 @@ pub async fn serve(
         Kind::Finish => reply::<skill::save::Finish>(args, stream, providers).await,
         Kind::Exists => reply::<Exists>(args, stream, providers).await,
         Kind::Definitions => reply::<registry::scan::Collect>(args, stream, providers).await,
-        Kind::ReadDefinition => reply::<registry::source::Read>(args, stream, providers).await,
+        Kind::ReadDefinition => serve_read(serde_json::from_value(args)?, stream).await,
         Kind::Write => serve_edit(stream).await,
         Kind::Pack => reply::<skill::pack::Build>(args, stream, providers).await,
     }
@@ -248,8 +327,12 @@ async fn reply<T: Work>(
     stream.reply(&answer).await
 }
 
+/// Check a path on its owning disk, propagating errors from the file system.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Exists(pub(crate) PathBuf);
+pub(crate) struct Exists(
+    /// Path in the owning machine's spelling.
+    pub(crate) PathBuf,
+);
 
 impl Work for Exists {
     const KIND: Kind = Kind::Exists;
@@ -259,6 +342,7 @@ impl Work for Exists {
     }
 }
 
+/// Append a child using the folder's native or guest spelling.
 pub(crate) fn child(place: Option<&WslPlace>, folder: &std::path::Path, name: &str) -> PathBuf {
     join(place.cloned().map(Place::Wsl).as_ref(), folder, name)
 }

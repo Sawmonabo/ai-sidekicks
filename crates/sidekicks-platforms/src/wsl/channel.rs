@@ -9,7 +9,6 @@ use bytes::Bytes;
 use h2::client::{Builder, SendRequest};
 use h2::{Ping, PingPong};
 use http::Request;
-use serde::de::DeserializeOwned;
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
@@ -328,27 +327,30 @@ impl Channel {
         deadline: Instant,
         work: impl Future<Output = io::Result<T>>,
     ) -> io::Result<T> {
-        tokio::select! {
-            result = timeout_at(deadline, work) => match result {
-                Ok(result) => result,
-                Err(elapsed) => {
-                    // One probe covers concurrent timeouts. Keep it alive even if the caller
-                    // cancels, since h2 allows only one outstanding ping.
-                    if let Ok(mut ping) = Arc::clone(&self.ping).try_lock_owned() {
-                        let disconnect = self.disconnected.clone();
-                        tokio::spawn(async move {
-                            let limit = deadline + PING_DEADLINE;
-                            let probe = timeout_at(limit, ping.ping(Ping::opaque()));
-                            if !matches!(probe.await, Ok(Ok(_))) {
-                                disconnect.cancel();
-                            }
-                        });
-                    }
-                    Err(io::Error::new(io::ErrorKind::TimedOut, elapsed))
-                }
-            },
+        let result = tokio::select! {
+            result = timeout_at(deadline, work) => result
+                .map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))
+                .and_then(|result| result),
             () = self.disconnected.cancelled() => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        // A frame timeout can win the same wake as the call deadline. Keep one
+        // probe alive across cancellations since h2 allows one outstanding ping.
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+            && Instant::now() >= deadline
+            && let Ok(mut ping) = Arc::clone(&self.ping).try_lock_owned()
+        {
+            let disconnect = self.disconnected.clone();
+            tokio::spawn(async move {
+                let limit = deadline + PING_DEADLINE;
+                let probe = timeout_at(limit, ping.ping(Ping::opaque()));
+                if !matches!(probe.await, Ok(Ok(_))) {
+                    disconnect.cancel();
+                }
+            });
         }
+        result
     }
 
     pub(super) async fn open<R: Operation>(
@@ -369,16 +371,17 @@ impl Channel {
         Ok(stream)
     }
 
-    pub(super) async fn call<T: DeserializeOwned>(
+    pub(super) async fn call<T>(
         &self,
         operation: &impl Operation,
         observing: bool,
         deadline: Instant,
+        read: impl AsyncFnOnce(&mut WslStream) -> io::Result<T>,
     ) -> io::Result<T> {
         self.checked(deadline, async {
             let mut stream = self.send(operation, observing).await?;
             stream.shutdown().await?;
-            stream.read_reply().await
+            read(&mut stream).await
         })
         .await
     }

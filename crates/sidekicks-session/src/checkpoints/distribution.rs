@@ -173,7 +173,7 @@ pub(super) async fn take(
         place,
         &session_storage_folder(Path::new(""), &session),
         &Request(Work::Take(session)),
-        &(folders, update),
+        (&(folders, update), None),
         wsl::WritePolicy::AllowBoot,
         move |folder: VolumeFolder| {
             let writer = Arc::clone(&writer);

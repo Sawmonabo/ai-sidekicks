@@ -295,7 +295,7 @@ impl CapturePacking {
             distribution,
             &relative,
             &Request(Work::Snapshot(Task::Prune(location))),
-            &run,
+            (&run, None),
             wsl::WritePolicy::AllowBoot,
             move |()| confirm_owner(work.clone(), owner.clone()),
         )
@@ -365,7 +365,7 @@ impl CapturePacking {
             distribution,
             &relative,
             &Request(Work::Snapshot(Task::Sweep(location))),
-            &pass,
+            (&pass, None),
             wsl::WritePolicy::RunningOnly,
             move |()| confirm_owner(work.clone(), owner.clone()),
         )
