@@ -58,6 +58,7 @@ export function createFixtureComposition(scenarioId: string): BridgeComposition 
         ...(installed && {
           applicationMenu: {
             subscribeToWindowAction: installed.window.subscribeToWindowAction,
+            markLayoutReady: installed.window.markLayoutReady,
             ...(installed.app.drawsWindowTitle && {
               showApplicationMenu: installed.window.showApplicationMenu,
             }),

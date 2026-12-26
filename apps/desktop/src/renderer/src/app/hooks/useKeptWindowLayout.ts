@@ -160,13 +160,12 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     windowStores,
   ]);
 
-  // A link that launched the app waits for the kept windows, so a run already open comes
-  // forward and a late restore cannot replace the address requested by the person.
+  // Subscribe before releasing New windows, so a launch link reaches its own destination
+  // before a picker becomes current. A fixture can finish its layout without taking a link.
+  const layoutReady = sizesReady && (isLayoutKept || isSafeStart || didRestoreFail);
   useEffect(() => {
-    if (!sizesReady || (!isLayoutKept && !isSafeStart && !didRestoreFail)) {
-      return undefined;
-    }
-    return bridge.window.subscribeToNavigationRequest((request) => {
+    if (!layoutReady) return undefined;
+    const unsubscribe = bridge.window.subscribeToNavigationRequest((request) => {
       const destination = windowStores.lastConsole();
       if (!destination) {
         openAt(openWindows, bridge.window.lastUsedWindowId, navigationRoute(request), "address");
@@ -182,7 +181,11 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
         },
       });
     });
-  }, [bridge, sizesReady, isLayoutKept, isSafeStart, didRestoreFail, openWindows, windowStores]);
+    void bridge.window.markLayoutReady().catch((failure: unknown) => {
+      recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "layout-ready-failed", failure);
+    });
+    return unsubscribe;
+  }, [bridge, layoutReady, openWindows, windowStores]);
 
   // The kept layout follows the open windows and their addresses, dropping a closed window only
   // while another stays open, so the last window closed comes back on the next start.

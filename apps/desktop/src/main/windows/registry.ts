@@ -1,22 +1,8 @@
-// Main's registry of windows. Every window a person sees is alike and none is the main one: at
-// start main builds the hidden window, which loads the renderer's console document and is kept
-// until quit, and that document opens every window a person sees through `window.open`, which main
-// answers by building its own window around the handed document. The registry keeps the windows a
-// person sees in the order they were last used, the console window (a window of session views)
-// used last and each window's kept place (read before the hidden window is built, written whole
-// when one closes, and kept for the console windows open now, the last one closed and one place per
-// pane kind), and the app's answers to the platform's window events. The hidden window never
-// closes, so Electron's `window-all-closed` never fires: the registry counts the windows a person
-// sees, and the last of them closing drives the platform's last-window behavior. A Dock click, a
-// click on the menu-bar icon (held here for the app's life) or a second launch with none open
-// asks the console document to reopen the console window used last; the renderer's process going
-// away builds the hidden window again, the third loss in a row as a safe start that leaves every
-// kept place as it is until the console document ends it. The registry carries the `window`
-// pushes to the console document, the one document with the bridge, and holds the latest navigation
-// request (a link or a notification click) until that document reads it, pushing every later one.
-// While a navigation replaces the console document, the outgoing document may still ask: its read
-// takes nothing, and the request stays held until the navigation commits, for the new document, or
-// ends without committing, for the document that stays.
+// The hidden console document owns the renderer and opens every visible window. Main keeps
+// their order and places, routes requests and handles the platform's last-window behavior.
+// During startup and document replacement a link keeps its latest destination, while each
+// New window request opens its own picker once the surviving document can receive actions.
+// Close and pane returns address only the current document.
 
 import { randomUUID } from "node:crypto";
 
@@ -43,7 +29,7 @@ import {
   REOPEN_WINDOW_CHANNEL,
   WINDOW_ACTION_CHANNEL,
 } from "#shared/bridge-channels.js";
-import type { NavigationRequest, WindowAction, WindowSaveAction } from "#shared/preload-api.js";
+import type { NavigationRequest } from "#shared/preload-api.js";
 import { consoleWindowId, isConsoleWindowId, isTornOffWindow } from "#shared/window/frame-name.js";
 import { lastUsedWindowIdSwitch } from "#shared/window/last-used.js";
 import type { WindowDefaultSizes } from "#shared/window/size.js";
@@ -68,6 +54,7 @@ import {
 } from "./factory.js";
 import type { ChildWindowOpener } from "./navigation.js";
 import { applyWindowMode, bringWindowForward, type RevealState } from "./reveal.js";
+import { WindowActions, type WindowCommand } from "./actions.js";
 import { saveDocument } from "./saving.js";
 import { reportLoadFailure } from "./load-failure/recovery.js";
 
@@ -143,18 +130,23 @@ export class OpenWindows {
   #consoleWindowUsedLast: string;
   /** Set once a quit begins, so focus moving as the windows close keeps the window used last. */
   #isQuitting = false;
+  #quitPending: (() => boolean) | undefined;
+  /** Menu and pane requests for the console that survives startup or replacement. */
+  public readonly windowActions = new WindowActions((action) => {
+    if (!this.#canDeliver) return false;
+    if (action === "new" && this.#navigationSubscribed && this.#heldNavigationRequest) return false;
+    return this.#sendToConsoleDocument(WINDOW_ACTION_CHANNEL, action);
+  });
   /** The renderer's window floors and pane opening widths at the current text size. */
   #defaultSizes: WindowDefaultSizes | undefined;
   /** The menu-bar icon, held for the app's life: a collected `Tray` leaves the menu bar. */
   #menuBarIcon: Pick<Tray, "on"> | undefined;
   /** The latest navigation request the console document has not read; one at most. */
   #heldNavigationRequest: NavigationRequest | undefined;
-  /** Whether the console document loaded now has read its held request and hears the pushes. */
-  #isConsoleDocumentListening = false;
+  /** A held link waits for the document's own subscriber, independently of its window layout. */
+  #navigationSubscribed = false;
   /** Set from a main-frame navigation's start in the console document until it commits or ends. */
   #isConsoleDocumentBeingReplaced = false;
-  /** Whether the outgoing document asked for its request while being replaced, answered none. */
-  #wasReadDeferred = false;
 
   /** Reads the kept places, so every window opens where it was. Safe before `ready`. */
   public constructor(options: OpenWindowsOptions) {
@@ -174,12 +166,7 @@ export class OpenWindows {
     });
   }
 
-  /**
-   * Builds the hidden window at start, loading the console document handed the console window used
-   * last, which it opens first. The registry builds it again after the renderer's process went,
-   * and on a Dock click, a menu-bar icon click, a second launch or a navigation request once a
-   * person closed it showing the load-failure page.
-   */
+  /** Keep the launch arguments for recovery and load the first console document. */
   public openHiddenWindow(options: HiddenWindowStart): RendererWindow {
     this.#hiddenWindowArguments = options.additionalArguments;
     return this.#buildHiddenWindow(options.beforeLoad);
@@ -196,16 +183,15 @@ export class OpenWindows {
   }
 
   /**
-   * Installs the app's window lifecycle; call it before `ready`, so a second launch that arrives
-   * while the app starts is heard. Closing the last window a person sees quits, or, on a system
-   * where an app keeps running with no window, leaves it running, where a Dock click or a menu-bar
-   * icon click opens a window again; a menu-bar icon click brings the window used last forward. A
-   * quit closes the hidden window first and the windows a person sees once its document is gone,
-   * so the console document never hears them close one by one as a person would close them.
-   * During a quit, and before start has built the hidden window, no Dock click or menu-bar icon
-   * click opens a window.
+   * Install after the quit flush. Close the hidden window first so the console document never
+   * counts synthetic closes as changes to the kept layout. Activation can reopen a closed console.
    */
-  public installLifecycle(app: Pick<App, "on" | "quit">, reloadWaitMs?: () => number): void {
+  public installLifecycle(
+    app: Pick<App, "on" | "quit">,
+    reloadWaitMs?: () => number,
+    quitPending?: () => boolean,
+  ): void {
+    this.#quitPending = quitPending;
     this.#app = app;
     if (import.meta.env.DEV) this.#reloadWaitMs = reloadWaitMs;
     app.on("before-quit", (event) => {
@@ -294,37 +280,56 @@ export class OpenWindows {
    * where the request opens is the console document's call. During a quit nothing opens.
    */
   public requestNavigation(request: NavigationRequest): void {
-    if (this.#isQuitting) {
-      return;
-    }
+    if (this.#isQuitting || this.#quitPending?.()) return;
+    this.#heldNavigationRequest = request;
     const hiddenWindow = this.#hiddenWindow;
     if (hiddenWindow === undefined) {
-      this.#heldNavigationRequest = request;
       this.#rebuildHiddenWindow();
-    } else if (this.#isConsoleDocumentListening && !this.#isConsoleDocumentBeingReplaced) {
-      this.#sendToConsoleDocument(NAVIGATION_REQUEST_CHANNEL, request);
-    } else {
-      this.#heldNavigationRequest = request;
-      if (hiddenWindow.baseWindow.isVisible()) {
-        bringWindowForward(hiddenWindow.baseWindow, this.#operatingSystem);
-      }
+    } else if (this.#navigationSubscribed) {
+      this.#deliverOpeningRequests();
+    } else if (hiddenWindow.baseWindow.isVisible()) {
+      bringWindowForward(hiddenWindow.baseWindow, this.#operatingSystem);
     }
   }
 
   /**
-   * The request held for the console document, handed over once, or `null` with none held. From
-   * then on the document listens, and every request is pushed until another document loads.
+   * The console subscribed. A pending replacement holds requests until the surviving
+   * document is known. Otherwise deliver the held link before any waiting New windows.
    */
   public readNavigationRequest(): NavigationRequest | null {
-    if (this.#isConsoleDocumentBeingReplaced) {
-      // The asker may be the outgoing document: the request waits for the document that remains.
-      this.#wasReadDeferred = true;
+    this.#navigationSubscribed = true;
+    if (!this.#canDeliver) return null;
+    if (this.windowActions.hasPendingNewWindow) {
+      // Use two ordered pushes. A New push could otherwise overtake the read's IPC response.
+      this.#deliverOpeningRequests();
       return null;
     }
-    this.#isConsoleDocumentListening = true;
     const held = this.#heldNavigationRequest ?? null;
     this.#heldNavigationRequest = undefined;
     return held;
+  }
+
+  get #canDeliver(): boolean {
+    return (
+      !this.#isQuitting &&
+      !this.#quitPending?.() &&
+      !this.#isRecoveryPending &&
+      !this.#isConsoleDocumentBeingReplaced &&
+      !(import.meta.env.DEV && this.#pendingReload)
+    );
+  }
+
+  #deliverOpeningRequests(): void {
+    if (!this.#canDeliver) return;
+    const held = this.#heldNavigationRequest;
+    if (
+      this.#navigationSubscribed &&
+      held &&
+      this.#sendToConsoleDocument(NAVIGATION_REQUEST_CHANNEL, held)
+    ) {
+      this.#heldNavigationRequest = undefined;
+    }
+    this.windowActions.deliver();
   }
 
   /** Tools belong to the chosen window. Only the shared document can restore its windows. */
@@ -385,18 +390,21 @@ export class OpenWindows {
         if (!window.isDestroyed()) window.setEnabled(true);
       }
       if (interrupted && !this.#isRecoveryPending && !document.isDestroyed()) document.stop();
+      this.#deliverOpeningRequests();
     }
   }
 
-  /** The File menu and the window's native close both act through the renderer's view owner. */
-  public requestWindowAction(action: Exclude<WindowAction, WindowSaveAction>): void {
-    this.#sendToConsoleDocument(WINDOW_ACTION_CHANNEL, action);
+  /** File > New window can also reopen the app after its load-failure page was closed. */
+  public requestWindowAction(action: WindowCommand): void {
+    if (this.#isQuitting || this.#quitPending?.()) return;
+    if (action === "new" && !this.#hiddenWindow) this.#rebuildHiddenWindow();
+    this.windowActions.deliver(action);
   }
 
   /** Ask the shared renderer to commit all window and draft writes before it goes away. */
   public async flushRenderer(): Promise<void> {
     const document = this.#hiddenWindow?.view.webContents;
-    if (!document || document.isDestroyed() || !this.#isConsoleDocumentListening) return;
+    if (!document || document.isDestroyed() || !this.windowActions.ready) return;
     await saveDocument(document, "flush");
   }
 
@@ -421,12 +429,7 @@ export class OpenWindows {
     }
   }
 
-  /**
-   * A Dock click, a menu-bar icon click or a second launch with no window a person sees: the
-   * console document, kept since start, opens the console window used last again. The hidden window
-   * is built again only when a person closed it, and when it shows the load-failure page that page
-   * comes forward instead.
-   */
+  /** Activation with no windows reopens the last console or raises its load-failure page. */
   #reopenWindowUsedLast(): void {
     const hiddenWindow = this.#hiddenWindow;
     if (hiddenWindow === undefined) {
@@ -456,9 +459,9 @@ export class OpenWindows {
 
   #buildHiddenWindow(beforeLoad: HiddenWindowOptions["beforeLoad"]): RendererWindow {
     // A new console document has asked for nothing yet.
-    this.#isConsoleDocumentListening = false;
+    this.windowActions.reset();
+    this.#navigationSubscribed = false;
     this.#isConsoleDocumentBeingReplaced = false;
-    this.#wasReadDeferred = false;
     const hiddenWindow = openHiddenWindow({
       ...this.#windowOptions(),
       additionalArguments: [
@@ -493,7 +496,8 @@ export class OpenWindows {
           this.#isRecoveryPending = true;
           if (import.meta.env.DEV) this.#pendingReload?.abort();
           // A push to the lost document would go nowhere; a request is held for the next one.
-          this.#isConsoleDocumentListening = false;
+          this.windowActions.reset();
+          this.#navigationSubscribed = false;
           // Answered on a later task: a reload started inside this handler re-enters the lost
           // process's start and can crash the main process.
           setTimeout(() => {
@@ -541,13 +545,7 @@ export class OpenWindows {
       if (this.#hiddenWindow === hiddenWindow && this.#isConsoleDocumentBeingReplaced) {
         if (import.meta.env.DEV) this.#finishReload?.();
         this.#isConsoleDocumentBeingReplaced = false;
-        this.#isConsoleDocumentListening ||= this.#wasReadDeferred;
-        this.#wasReadDeferred = false;
-        const held = this.#heldNavigationRequest;
-        if (this.#isConsoleDocumentListening && held !== undefined) {
-          this.#heldNavigationRequest = undefined;
-          this.#sendToConsoleDocument(NAVIGATION_REQUEST_CHANNEL, held);
-        }
+        this.#deliverOpeningRequests();
       }
     });
     return hiddenWindow;
@@ -559,10 +557,10 @@ export class OpenWindows {
       this.#finishReload?.();
       this.#finishReload = undefined;
     }
+    this.windowActions.reset();
     this.#closeWindowsOfReplacedDocument();
     this.#isConsoleDocumentBeingReplaced = false;
-    this.#wasReadDeferred = false;
-    this.#isConsoleDocumentListening = false;
+    this.#navigationSubscribed = false;
   }
 
   /**
@@ -675,7 +673,7 @@ export class OpenWindows {
       // Closing the last detached pane must open its session before this native window goes.
       if (
         !isConsoleWindowId(windowId) &&
-        this.#isConsoleDocumentListening &&
+        this.windowActions.ready &&
         !this.#isQuitting &&
         !this.#closingWithTheirDocument.has(openWindow) &&
         !openWindow.rendererWindow.view.webContents.isDestroyed()
@@ -834,12 +832,12 @@ export class OpenWindows {
     this.#sendToConsoleDocument(PREVIEW_CHORD_CHANNEL, chord);
   }
 
-  #sendToConsoleDocument(channel: string, value: unknown): void {
+  #sendToConsoleDocument(channel: string, value: unknown): boolean {
     const consoleDocument = this.#hiddenWindow?.view.webContents;
     // A quit or a reload destroys the document a moment before its window goes.
-    if (consoleDocument !== undefined && !consoleDocument.isDestroyed()) {
-      consoleDocument.send(channel, value);
-    }
+    if (consoleDocument === undefined || consoleDocument.isDestroyed()) return false;
+    consoleDocument.send(channel, value);
+    return true;
   }
 
   #captionColors() {

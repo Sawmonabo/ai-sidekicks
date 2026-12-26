@@ -6,7 +6,7 @@ import * as z from "zod/mini";
 
 import { isConsoleWindowId } from "#shared/window/frame-name.js";
 import type { PaintedAppearance } from "#shared/appearance.js";
-import { BRIDGE_CHANNELS } from "#shared/bridge-channels.js";
+import { BRIDGE_CHANNELS, WindowActionSignal } from "#shared/bridge-channels.js";
 import type { NavigationRequest } from "#shared/preload-api.js";
 import {
   WINDOW_CAPTION_HEIGHT,
@@ -33,7 +33,7 @@ export interface WindowHandlerContext {
     | "setDefaultSizes"
     | "endSafeStart"
     | "readNavigationRequest"
-  >;
+  > & { readonly windowActions: Pick<OpenWindows["windowActions"], "setReady"> };
 }
 
 /** One bridge channel's answer, given the asking event and the one request it carried. */
@@ -44,6 +44,7 @@ type WindowChannel =
   | typeof BRIDGE_CHANNELS.setAppearance
   | typeof BRIDGE_CHANNELS.readAppearance
   | typeof BRIDGE_CHANNELS.readNavigationRequest
+  | typeof BRIDGE_CHANNELS.setWindowActionsReady
   | typeof BRIDGE_CHANNELS.setMinimumSize
   | typeof BRIDGE_CHANNELS.trackViewDrag
   | typeof BRIDGE_CHANNELS.bringWindowForward
@@ -101,6 +102,11 @@ export function windowAnswers(
       throw new Error("Only the console document asks about a window.");
     }
   };
+  // A navigation can replace the subscribed frame while keeping the same WebContents.
+  const isCurrentConsoleFrame = (event: IpcMainInvokeEvent): boolean => {
+    requireConsoleDocument(event);
+    return Boolean(event.senderFrame) && event.senderFrame === event.sender.mainFrame;
+  };
   return {
     [BRIDGE_CHANNELS.setAppearance]: (event, request) => {
       requireConsoleDocument(event);
@@ -112,8 +118,12 @@ export function windowAnswers(
       return context.appearance.painted;
     },
     [BRIDGE_CHANNELS.readNavigationRequest]: (event): NavigationRequest | null => {
-      requireConsoleDocument(event);
+      if (!isCurrentConsoleFrame(event)) return null;
       return context.openWindows.readNavigationRequest();
+    },
+    [BRIDGE_CHANNELS.setWindowActionsReady]: (event, request) => {
+      if (!isCurrentConsoleFrame(event)) return;
+      context.openWindows.windowActions.setReady(z.enum(WindowActionSignal).parse(request));
     },
     [BRIDGE_CHANNELS.setMinimumSize]: (event, request) => {
       requireConsoleDocument(event);

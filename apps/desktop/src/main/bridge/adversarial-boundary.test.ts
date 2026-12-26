@@ -210,6 +210,7 @@ async function openBoundary(): Promise<BoundarySubject> {
       },
       endSafeStart: () => undefined,
       readNavigationRequest: () => null,
+      windowActions: { setReady: () => undefined },
     },
   };
   const filePathRefs = new FilePathRefs();

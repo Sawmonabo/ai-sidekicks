@@ -245,6 +245,7 @@ export function idleWindowContext(): WindowHandlerContext {
       setDefaultSizes: vi.fn(),
       endSafeStart: vi.fn(),
       readNavigationRequest: vi.fn(),
+      windowActions: { setReady: vi.fn() },
     },
   };
 }

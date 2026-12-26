@@ -52,6 +52,7 @@ export interface FixtureBridgeOptions {
   /** Every Electron fixture receives native actions. Only a custom title bar opens the menu. */
   readonly applicationMenu?: {
     readonly subscribeToWindowAction: PlatformBridge["window"]["subscribeToWindowAction"];
+    readonly markLayoutReady: PlatformBridge["window"]["markLayoutReady"];
     readonly showApplicationMenu?: PlatformBridge["window"]["showApplicationMenu"];
   };
 }
@@ -258,8 +259,9 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
       },
       subscribeToWindowAction:
         options.applicationMenu?.subscribeToWindowAction ?? ((): Unsubscribe => () => undefined),
+      markLayoutReady: options.applicationMenu?.markLayoutReady ?? (() => Promise.resolve()),
       subscribeToReopenRequest: (): Unsubscribe => () => undefined,
-      // A fixture launch has no link to open.
+      // A scenario routes itself. A native link remains available to the preload subscriber.
       subscribeToNavigationRequest: (): Unsubscribe => () => undefined,
     },
     app,

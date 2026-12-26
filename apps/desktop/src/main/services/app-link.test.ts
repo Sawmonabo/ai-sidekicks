@@ -109,8 +109,15 @@ async function startLinkHandler(commandLine: readonly string[] = []) {
     log,
     openWindows,
     /** The console document reads the request held for it, as its first subscription does. */
-    readFromConsoleDocument: () =>
-      readHeld({ sender: latestHiddenWindow().contentView.children[0]?.webContents } as never, {}),
+    readFromConsoleDocument: () => {
+      const sender = latestHiddenWindow().contentView.children[0]?.webContents;
+      if (!sender) return expect.fail("a console document was loaded");
+      const senderFrame = { url: INDEX_URL };
+      return readHeld(
+        { sender: Object.assign(sender, { mainFrame: senderFrame }), senderFrame } as never,
+        {},
+      );
+    },
   };
 }
 

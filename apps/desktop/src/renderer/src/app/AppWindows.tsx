@@ -7,7 +7,7 @@
 // layout and leaves it as it was, and says so in a toast whose `Restore windows` reopens the kept
 // windows and ends the safe start.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { BlockCopyRendererContext } from "#renderer/components/Markdown/block-copy-offer.js";
 import {
@@ -173,52 +173,40 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     windowStores,
     consoleDocument,
   });
-  // A menu request during launch still opens its own picker once the first frame is prepared.
-  const pendingNewWindows = useRef(0);
   useEffect(() => {
-    if (!sizesReady) return;
-    while (pendingNewWindows.current > 0) {
-      pendingNewWindows.current -= 1;
-      windowStores.newWindow();
-    }
-  }, [sizesReady, windowStores]);
-  useEffect(
-    () =>
-      bridge.window.subscribeToWindowAction(async (action) => {
-        try {
-          if (action === "new") {
-            if (sizesReady) windowStores.newWindow();
-            else pendingNewWindows.current += 1;
-          } else if (action === "close") windowStores.closeCurrent();
-          else if (typeof action === "object") {
-            const current = windowStores
-              .list()
-              .find(({ openWindow }) => openWindow.windowId === action.returnPane);
-            if (current) windowStores.returnPane(current);
-          } else {
-            await pendingSaves.flush(action);
-            if (import.meta.env.DEV && action === "flushForReload") {
-              // A safe start skips the kept layout but still has the same editors and leave guards.
-              if (
-                windowStores.drag ||
-                windowStores
-                  .list()
-                  .some(({ store }) => !store.leaveGuard.canLeaveNow(DEFAULT_ROUTE)) ||
-                draftStore.hasTemporaryInput() ||
-                sessionStoreRegistry.openSessionIds.some((id) =>
-                  sessionStoreRegistry.peek(id)?.hasTemporaryInput(),
-                )
+    if (!sizesReady) return undefined;
+    return bridge.window.subscribeToWindowAction(async (action) => {
+      try {
+        if (action === "new") windowStores.newWindow();
+        else if (action === "close") windowStores.closeCurrent();
+        else if (typeof action === "object") {
+          const current = windowStores
+            .list()
+            .find(({ openWindow }) => openWindow.windowId === action.returnPane);
+          if (current) windowStores.returnPane(current);
+        } else {
+          await pendingSaves.flush(action);
+          if (import.meta.env.DEV && action === "flushForReload") {
+            // A safe start skips the kept layout but still has the same editors and leave guards.
+            if (
+              windowStores.drag ||
+              windowStores
+                .list()
+                .some(({ store }) => !store.leaveGuard.canLeaveNow(DEFAULT_ROUTE)) ||
+              draftStore.hasTemporaryInput() ||
+              sessionStoreRegistry.openSessionIds.some((id) =>
+                sessionStoreRegistry.peek(id)?.hasTemporaryInput(),
               )
-                throw new Error("The desktop has unsaved input.");
-            }
+            )
+              throw new Error("The desktop has unsaved input.");
           }
-        } catch (failure) {
-          recordRejectedRequest("app/AppWindows", "window-action-failed", failure);
-          throw failure;
         }
-      }),
-    [bridge, windowStores, draftStore, sessionStoreRegistry, sizesReady],
-  );
+      } catch (failure) {
+        recordRejectedRequest("app/AppWindows", "window-action-failed", failure);
+        throw failure;
+      }
+    });
+  }, [bridge, windowStores, draftStore, sessionStoreRegistry, sizesReady]);
   useSafeStartToast(windowStores.toasts, layout);
   useSettingsFileToasts(windowStores.toasts, machineSettings, appearance);
 

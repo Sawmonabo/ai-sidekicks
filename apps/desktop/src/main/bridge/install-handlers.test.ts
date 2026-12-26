@@ -80,6 +80,7 @@ beforeEach(async () => {
         setDefaultSizes: vi.fn(),
         endSafeStart: vi.fn(),
         readNavigationRequest: vi.fn(),
+        windowActions: { setReady: vi.fn() },
       },
     },
     // The host's own module, as the handlers write to this machine's disk.

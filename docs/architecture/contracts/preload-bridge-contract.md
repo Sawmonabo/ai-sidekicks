@@ -14,6 +14,9 @@ type NavigationRequest =
   | { kind: "session"; sessionId: SessionId }
   | { kind: "workflowRun"; workflowRunId: WorkflowRunId };
 
+type WindowSaveAction = "flush" | "flushForReload";
+type WindowAction = "new" | "close" | WindowSaveAction | { readonly returnPane: string };
+
 // a Preview pane, named by its session; main maps it to that session's open page
 type PaneRef = { sessionId: SessionId };
 
@@ -173,6 +176,16 @@ interface PlatformBridge {
     endSafeStart(): Promise<void>;
     // main's ask, by window id, to open the window used last again when no window a person sees is open: a Dock click or a second launch carrying no link
     subscribeToReopenRequest(handler: (windowId: string) => void): Unsubscribe;
+    // Subscribe once the first window is prepared. Close and pane returns apply only to the
+    // current document. Main holds each New window request until the initial layout is ready.
+    // The handler's promise acknowledges a quit flush or a development reload flush.
+    // Preload reports failure if a flush arrives without a handler or the promise rejects.
+    // Main never replays a flush.
+    subscribeToWindowAction(handler: (action: WindowAction) => Promise<void>): Unsubscribe;
+    // Report that the initial layout opened, failed or was skipped. A console that routes
+    // app links subscribes to them first so the held link arrives before any waiting picker.
+    // Reporting layout readiness alone leaves a held link for its subscriber.
+    markLayoutReady(): Promise<void>;
     // a session view dragged by its title past its window's edge: the id of the app's window under a point on the screen, hit-tested by main against its registry's window bounds, never the hidden console window; null over the desktop or another app
     findWindowAt(point: { x: number; y: number }): Promise<string | null>;
     // the drag passed every window: main starts moving the window the renderer opened for the torn-off view, keeping the point the title was grabbed at under the pointer

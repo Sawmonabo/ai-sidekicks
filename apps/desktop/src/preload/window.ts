@@ -10,6 +10,7 @@ import {
   NAVIGATION_REQUEST_CHANNEL,
   REOPEN_WINDOW_CHANNEL,
   WINDOW_ACTION_CHANNEL,
+  WindowActionSignal,
 } from "#shared/bridge-channels.js";
 import type { NavigationRequest, PreloadApi, WindowAction } from "#shared/preload-api.js";
 import { MainPushes } from "./main-pushes.js";
@@ -88,10 +89,17 @@ export function createWindowBridge(
       await ipc.invoke(BRIDGE_CHANNELS.endSafeStart);
     },
     subscribeToWindowAction: (handler) => {
-      handle = handler;
+      const subscription = (action: WindowAction): Promise<void> => handler(action);
+      handle = subscription;
+      void ipc.invoke(BRIDGE_CHANNELS.setWindowActionsReady, WindowActionSignal.Subscribed);
       return () => {
-        if (handler === handle) handle = undefined;
+        if (handle !== subscription) return;
+        handle = undefined;
+        void ipc.invoke(BRIDGE_CHANNELS.setWindowActionsReady, WindowActionSignal.Unsubscribed);
       };
+    },
+    markLayoutReady: async () => {
+      await ipc.invoke(BRIDGE_CHANNELS.setWindowActionsReady, WindowActionSignal.LayoutReady);
     },
     subscribeToReopenRequest: (handler) => reopenRequests.subscribe(handler),
     subscribeToNavigationRequest: (handler) => navigationRequests.subscribe(handler),

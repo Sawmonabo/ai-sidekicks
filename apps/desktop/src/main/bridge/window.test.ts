@@ -156,6 +156,7 @@ async function connectWindowBridge() {
               : undefined,
           windowUsedLast: () => undefined,
           setDefaultSizes: () => undefined,
+          windowActions: { setReady: () => undefined },
           endSafeStart: () => {
             main.safeStartEnds += 1;
           },
@@ -355,6 +356,9 @@ describe("the window members", () => {
       ipcRenderer: { invoke(channel: string): Promise<unknown> };
     };
     await expect(ipcRenderer.invoke(BRIDGE_CHANNELS.readAppearance)).rejects.toThrow(refusal);
+    await expect(ipcRenderer.invoke(BRIDGE_CHANNELS.setWindowActionsReady)).rejects.toThrow(
+      refusal,
+    );
     await expect(ipcRenderer.invoke(BRIDGE_CHANNELS.readNavigationRequest)).rejects.toThrow(
       refusal,
     );

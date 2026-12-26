@@ -40,6 +40,7 @@ export const BRIDGE_CHANNELS = {
   setAppearance: "window.setAppearance",
   readAppearance: "window.readAppearance",
   readNavigationRequest: "window.readNavigationRequest",
+  setWindowActionsReady: "window.setWindowActionsReady",
   setMinimumSize: "window.setMinimumSize",
   bringWindowForward: "window.bringForward",
   showApplicationMenu: "window.showApplicationMenu",
@@ -87,6 +88,16 @@ export const REOPEN_WINDOW_CHANNEL = "window.reopen";
 
 /** Main's menu actions and quit request, which carries its own acknowledgment port. */
 export const WINDOW_ACTION_CHANNEL = "window.action";
+
+/** The action handler and the initial window layout become ready independently. */
+export const WindowActionSignal = {
+  Subscribed: "subscribed",
+  Unsubscribed: "unsubscribed",
+  LayoutReady: "layoutReady",
+} as const;
+
+/** One change in what the current console document can receive. */
+export type WindowActionSignal = (typeof WindowActionSignal)[keyof typeof WindowActionSignal];
 
 /**
  * The channel main pushes each navigation request on, to the console document, once it has read
@@ -181,7 +192,8 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
   "window.endSafeStart": [BRIDGE_CHANNELS.endSafeStart],
   // Pushed by main alone, on `REOPEN_WINDOW_CHANNEL`: the page asks nothing.
   "window.subscribeToReopenRequest": [],
-  "window.subscribeToWindowAction": [],
+  "window.subscribeToWindowAction": [BRIDGE_CHANNELS.setWindowActionsReady],
+  "window.markLayoutReady": [BRIDGE_CHANNELS.setWindowActionsReady],
   // The request main held reads first; every later one is pushed on `NAVIGATION_REQUEST_CHANNEL`.
   "window.subscribeToNavigationRequest": [BRIDGE_CHANNELS.readNavigationRequest],
   // Pushed by main alone, on `MACHINE_CLOCK_CHANNEL`: the first delivery is the preload's newest.

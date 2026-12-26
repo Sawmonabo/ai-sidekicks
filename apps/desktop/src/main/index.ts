@@ -331,7 +331,21 @@ function startApplication(): void {
         },
         log,
       );
-      installApplicationMenu(appearance, log, openWindows, installLocation, operatingSystem);
+      let quitPending: (() => boolean) | undefined;
+      installApplicationMenu(
+        appearance,
+        log,
+        {
+          runDevelopmentAction: openWindows.runDevelopmentAction.bind(openWindows),
+          requestWindowAction: (action) => {
+            // New window promotes a banner-only launch just like opening a link.
+            if (action === "new" && !quitPending?.()) openConsole();
+            openWindows.requestWindowAction(action);
+          },
+        },
+        installLocation,
+        operatingSystem,
+      );
       // A development run is the stock Electron app, whose bundle shows Electron's icon in the
       // Dock; an installed app's bundle carries its own. Electron has a `dock` only on macOS,
       // and the image is read only there.
@@ -507,7 +521,6 @@ function startApplication(): void {
       // A fixture launch uses the fixture bridge. A live launch connects to the service and
       // starts it when main manages its lifecycle. At quit, main waits for a bounded flush and
       // leaves the service, runs and shells running.
-      let quitPending: (() => boolean) | undefined;
       if (fixtureLaunch === undefined) {
         const stopRetention = followLogRetention(daemonLink, log);
         supervisor.start();
@@ -548,6 +561,7 @@ function startApplication(): void {
               return helperProcess.flushWaitMs || 5_000;
             }
           : undefined,
+        quitPending,
       );
       if (!isBannerOnly || fixtureLaunch !== undefined) openConsole();
 

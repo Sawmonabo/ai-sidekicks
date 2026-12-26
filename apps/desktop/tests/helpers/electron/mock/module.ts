@@ -338,6 +338,7 @@ class ElectronMockImpl implements ElectronMock {
     // down here, so main's own listeners on it are never called.
     const rendererPage = {
       id: 1,
+      mainFrame: { url: INDEX_URL },
       send: (channel: string, ...args: unknown[]): void => {
         for (const listener of this.#rendererListeners.get(channel) ?? []) {
           listener({}, ...structuredClone(args));
@@ -348,7 +349,7 @@ class ElectronMockImpl implements ElectronMock {
       on: vi.fn(),
     };
     const rendererEvent = (): MockIpcMainEvent => ({
-      senderFrame: { url: INDEX_URL },
+      senderFrame: rendererPage.mainFrame,
       sender: rendererPage,
       returnValue: undefined,
     });

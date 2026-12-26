@@ -763,8 +763,13 @@ export interface PreloadApi {
      * or a second launch.
      */
     subscribeToReopenRequest(handler: (windowId: string) => void): Unsubscribe;
-    /** A quit or a development reload waits on the handler's promise. */
+    /**
+     * Subscribe after preparing the first window. New windows wait for the initial layout
+     * and any held link. A quit or development reload needs the current handler's acknowledgment.
+     */
     subscribeToWindowAction(handler: (action: WindowAction) => Promise<void>): Unsubscribe;
+    /** Allow New windows after the initial layout opens, fails or is skipped. */
+    markLayoutReady(): Promise<void>;
     /**
      * Main's ask to bring a session or a workflow run forward. A request that came before the
      * subscription, a link that launched the app among them, is the first delivery.
@@ -878,6 +883,7 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
       setDefaultSizes: () => stubThrow("window.setDefaultSizes"),
       endSafeStart: () => stubThrow("window.endSafeStart"),
       subscribeToWindowAction: () => stubThrow("window.subscribeToWindowAction"),
+      markLayoutReady: () => stubThrow("window.markLayoutReady"),
       subscribeToReopenRequest: () => stubThrow("window.subscribeToReopenRequest"),
       subscribeToNavigationRequest: () => stubThrow("window.subscribeToNavigationRequest"),
     },
