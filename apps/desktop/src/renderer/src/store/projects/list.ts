@@ -15,7 +15,11 @@ import { SharedFeeds, type Feed, type FeedFold } from "../shared-feed.js";
  */
 export type ProjectListState =
   | { readonly status: "reading" }
-  | { readonly status: "served"; readonly projects: readonly ProjectListEntry[] }
+  | {
+      readonly status: "served";
+      readonly projects: readonly ProjectListEntry[];
+      readonly isCurrent?: () => boolean;
+    }
   | { readonly status: "failed"; readonly retryStanding: RetryStanding };
 
 /**
@@ -23,7 +27,11 @@ export type ProjectListState =
  * where the feed's own re-opens stand.
  */
 export type ProjectListFrame =
-  | { readonly kind: "list"; readonly projects: readonly ProjectListEntry[] }
+  | {
+      readonly kind: "list";
+      readonly projects: readonly ProjectListEntry[];
+      readonly isCurrent?: () => boolean;
+    }
   | { readonly kind: "lost"; readonly retryStanding: RetryStanding };
 
 /**
@@ -75,7 +83,11 @@ const PROJECT_LIST_FOLD: FeedFold<ProjectListFrame, ProjectListState> = {
   initial: { status: "reading" },
   open: () => (_state, frame) =>
     frame.kind === "list"
-      ? { status: "served", projects: frame.projects }
+      ? {
+          status: "served",
+          projects: frame.projects,
+          ...(frame.isCurrent && { isCurrent: frame.isCurrent }),
+        }
       : { status: "failed", retryStanding: frame.retryStanding },
 };
 

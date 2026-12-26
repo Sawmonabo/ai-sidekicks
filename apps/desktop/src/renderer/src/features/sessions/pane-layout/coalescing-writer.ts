@@ -18,9 +18,9 @@ export type PersistedLayoutRecord = Record<string, Record<string, number | boole
 export interface CoalescingLayoutWriterOptions<TRecord extends PersistedLayoutRecord> {
   /**
    * Performs one durable write, under the partition the request named. A refusal
-   * is the caller's to render.
+   * is the caller's to render and returns false to keep reload from accepting stale data.
    */
-  readonly write: (partition: string, snapshot: TRecord) => Promise<void>;
+  readonly write: (partition: string, snapshot: TRecord) => Promise<void | boolean>;
   /**
    * A write that rejected outright, as opposed to one the store refused, with the
    * partition it was written under.
@@ -30,10 +30,12 @@ export interface CoalescingLayoutWriterOptions<TRecord extends PersistedLayoutRe
 
 /** Writes at most one record at a time, coalescing later requests into one pending snapshot. */
 export class CoalescingLayoutWriter<TRecord extends PersistedLayoutRecord> {
-  readonly #write: (partition: string, snapshot: TRecord) => Promise<void>;
+  readonly #write: CoalescingLayoutWriterOptions<TRecord>["write"];
   readonly #onFailed: (error: unknown, partition: string) => void;
   #pending: PendingLayoutWrite<TRecord> | undefined;
-  #inFlight = false;
+  #inFlight: Promise<void> | undefined;
+  #saved = true;
+  #unregister: (() => void) | undefined;
   #writeCount = 0;
   #isRetired = false;
 
@@ -67,44 +69,72 @@ export class CoalescingLayoutWriter<TRecord extends PersistedLayoutRecord> {
    * disk. The partition travels with the snapshot because the caller's idea of the current
    * session may move on before the write settles.
    */
-  public request(partition: string, snapshot: TRecord): void {
+  public request(
+    partition: string,
+    snapshot: TRecord,
+    afterRead?: Promise<TRecord | undefined>,
+  ): void {
     if (this.#isRetired) {
       // Dropped: this writer's store was replaced and the pane layout holds the live one's.
       return;
     }
-    this.#pending = { partition, snapshot };
-    this.#pump();
+    this.#pending = { partition, snapshot, afterRead };
+    if (import.meta.env.DEV) {
+      this.#unregister ??= pendingSaves.register(
+        async (action) => {
+          if (action !== "flushForReload") return;
+          await this.#inFlight;
+          if (!this.#saved) throw new Error("The pane arrangement was not saved.");
+        },
+        () => this.isIdle && this.#saved,
+      );
+    }
+    if (!this.#inFlight) {
+      this.#inFlight = pendingSaves.writing(this.#drain(afterRead), partition);
+    }
   }
 
   /**
    * Send what is waiting, then stop accepting requests. Terminal and total. It flushes because
-   * the pending request holds the newest arrangement. With a write in flight the pump's own
-   * `finally` sends the pending one, so no `await` is needed.
+   * the pending request holds the newest arrangement. Its registered write drains the queue.
    */
   public flushAndClose(): void {
-    this.#pump();
     this.#isRetired = true;
+    if (this.isIdle) this.#unregister?.();
   }
 
-  #pump(): void {
-    if (this.#inFlight || this.#pending === undefined) {
-      return;
+  async #drain(afterRead?: Promise<TRecord | undefined>): Promise<void> {
+    // Register an early edit immediately. The record still supplies placement if its
+    // read lands before navigation, and the next view waits for the complete write.
+    if (afterRead) {
+      try {
+        const completed = await afterRead;
+        if (completed && this.#pending?.afterRead === afterRead) {
+          this.#pending = { ...this.#pending, snapshot: completed };
+        }
+      } catch (error) {
+        const pending = this.#pending;
+        this.#pending = undefined;
+        this.#saved = false;
+        if (pending) this.#onFailed(error, pending.partition);
+      }
     }
-    const { partition, snapshot } = this.#pending;
-    this.#pending = undefined;
-    this.#inFlight = true;
-    this.#writeCount += 1;
-    void pendingSaves.writing(
-      this.#write(partition, snapshot)
-        .catch((error: unknown) => {
-          this.#onFailed(error, partition);
-        })
-        .finally(() => {
-          this.#inFlight = false;
-          this.#pump();
-        }),
-      partition,
-    );
+    while (this.#pending) {
+      const { partition, snapshot } = this.#pending;
+      this.#pending = undefined;
+      this.#writeCount += 1;
+      try {
+        this.#saved = (await this.#write(partition, snapshot)) !== false;
+      } catch (error) {
+        this.#saved = false;
+        this.#onFailed(error, partition);
+      }
+    }
+    this.#inFlight = undefined;
+    if (this.#isRetired || this.#saved) {
+      this.#unregister?.();
+      this.#unregister = undefined;
+    }
   }
 }
 
@@ -112,6 +142,7 @@ export class CoalescingLayoutWriter<TRecord extends PersistedLayoutRecord> {
 interface PendingLayoutWrite<TRecord extends PersistedLayoutRecord> {
   readonly partition: string;
   readonly snapshot: TRecord;
+  readonly afterRead: Promise<TRecord | undefined> | undefined;
 }
 
 function flushAndCloseWriter(writer: CoalescingLayoutWriter<PersistedLayoutRecord>): void {

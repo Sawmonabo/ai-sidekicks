@@ -294,6 +294,7 @@ function mountPane(wire: RecordedShellWire): ReturnType<typeof render> {
   });
   return render(
     <SessionTerminalPane
+      isPassive={false}
       bridge={wire.bridge}
       sessionStore={new SessionStore({ sessionId: SESSION_ID })}
       frameStore={frameStore}

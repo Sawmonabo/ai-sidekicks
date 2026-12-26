@@ -35,6 +35,7 @@ import { app, shell, type WebContents } from "electron";
 
 import type { MainOperatingSystem } from "../operating-system/contract.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
+import { INACTIVE_PANE_FEATURE } from "#shared/window/frame-name.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { RENDERER_HOST, RENDERER_SCHEME } from "../services/renderer/scheme.js";
 
@@ -197,6 +198,7 @@ function decideNavigation(
  */
 export type ChildWindowOpener = (
   frameName: string,
+  inactive?: boolean,
 ) => ((handedWebContents: WebContents) => WebContents) | undefined;
 
 /** The document a child window starts on: blank, written into by the renderer that opened it. */
@@ -220,8 +222,13 @@ export function installNavigationPolicy(
     decideNavigation(event, targetUrl, "redirect", log);
   });
 
-  webContents.setWindowOpenHandler(({ url, frameName }) => {
-    const createWindow = url === BLANK_DOCUMENT_URL ? openChildWindow(frameName) : undefined;
+  webContents.setWindowOpenHandler(({ url, frameName, features }) => {
+    const createWindow =
+      url !== BLANK_DOCUMENT_URL
+        ? undefined
+        : features === INACTIVE_PANE_FEATURE
+          ? openChildWindow(frameName, true)
+          : openChildWindow(frameName);
     if (createWindow !== undefined) {
       // Electron hands the child's `webContents` in the options; main's own window adopts it.
       return {

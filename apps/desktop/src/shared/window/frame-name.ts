@@ -7,6 +7,9 @@
 /** The identifier characters every part of a frame name is drawn from. */
 export const FRAME_NAME_IDENTIFIER = "[A-Za-z0-9_-]{1,128}";
 
+/** A saved pane can finish opening after focus has moved to another app. */
+export const INACTIVE_PANE_FEATURE = "inactive=1";
+
 const CONSOLE_WINDOW_ID = new RegExp(`^window/${FRAME_NAME_IDENTIFIER}$`);
 
 /** The id of a new window of session views, from a fresh `key` (a UUID). */

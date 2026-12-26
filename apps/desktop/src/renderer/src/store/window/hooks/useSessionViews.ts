@@ -20,7 +20,9 @@ export interface SessionViewActions {
   readonly paneWindows?: {
     readonly registerDetach: (action: () => void) => () => void;
     readonly detach: (address: BlockPaneAddress) => boolean;
-    readonly raise: (address: BlockPaneAddress) => boolean;
+    /** Every open supersedes saved panes, even an inspector refusal without a destination. */
+    readonly raise: (address: BlockPaneAddress | undefined) => boolean;
+    readonly isRestoring: (kind: BlockPaneKind) => boolean;
     readonly detachedAddress: (kind: BlockPaneKind) => BlockPaneAddress | undefined;
     readonly setFloor: (paneFloorRem: number) => void;
   };

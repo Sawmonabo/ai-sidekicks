@@ -75,12 +75,6 @@ export const PANE_LAYOUT_REFUSAL_ORIGIN = "pane-layout";
 /** The shared refusal shape, narrowed to the restore codes. */
 export type PaneLayoutRestoreRefusal = NarrowedRefusal<PaneLayoutRestoreRefusalCode>;
 
-/** What one restore did, and everything it refused. Recorded, never swallowed. */
-export interface PaneLayoutRestoreReport {
-  readonly restoredPaneCount: number;
-  readonly refusals: readonly PaneLayoutRestoreRefusal[];
-}
-
 /** A decoded snapshot: the panes to adopt, the header's choices, and the drops. */
 export interface DecodedPaneLayoutSnapshot {
   readonly panes: readonly SessionPane[];
@@ -88,6 +82,18 @@ export interface DecodedPaneLayoutSnapshot {
   readonly side: PaneBlockSide;
   readonly terminalPlace: TerminalPlace;
   readonly refusals: readonly PaneLayoutRestoreRefusal[];
+}
+
+/** An early move, including moving back, wins over the saved placement. */
+export function restoredPlacement(
+  current: PaneLayoutState,
+  saved: DecodedPaneLayoutSnapshot,
+  moved: { side: boolean; terminalPlace: boolean },
+): Pick<PaneLayoutState, "side" | "terminalPlace"> {
+  return {
+    side: moved.side ? current.side : saved.side,
+    terminalPlace: moved.terminalPlace ? current.terminalPlace : saved.terminalPlace,
+  };
 }
 
 /** Writes a state out: the open panes in order, the block's side and the terminal's place. */
@@ -294,6 +300,7 @@ function decodePane(
   }
   return {
     paneId,
+    isPassive: true,
     kind: address.kind,
     entity: "entity" in address ? address.entity : undefined,
     returnFocusPaneId: undefined,

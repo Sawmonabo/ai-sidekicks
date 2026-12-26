@@ -11,6 +11,14 @@ import {
   createFixtureBridge,
   type FixtureBridge,
 } from "#renderer/services/platform/bridge.fixture.js";
+import { withDaemonSubscribe } from "#test/helpers/fixture/bridge.js";
+import {
+  FIX_LOGIN_SESSION_ID,
+  SESSION_LIST_OPENING_NOTICES,
+  TOKEN_EXPIRY_SESSION_ID,
+} from "#fixtures/data/session-list.js";
+import { TERMINAL_LEASE_SCENARIO } from "#fixtures/scenarios/terminal-lease.js";
+import { TRANSCRIPT_STATES_SCENARIO } from "#fixtures/scenarios/transcript-states.js";
 import type { Scenario } from "#fixtures/scenario.js";
 import type { StoredRecord } from "#renderer/store/persistence/adapter.js";
 import { WindowAttentionContext } from "#renderer/store/attention/hooks/useAttention.js";
@@ -32,7 +40,7 @@ import { PANE_LAYOUT_RECORD_KEY } from "./pane-layout/persistence.js";
 import { SessionScreen } from "./SessionScreen.js";
 
 /** The fixture session's id. */
-export const SESSION_ID = "session-screen";
+export const SESSION_ID: string = FIX_LOGIN_SESSION_ID;
 
 /** The fixture scenario the screen is mounted against. */
 export const SCENARIO: Scenario = {
@@ -42,13 +50,26 @@ export const SCENARIO: Scenario = {
   sessionId: SESSION_ID,
   startedAtIso: "2026-01-01T09:00:00.000Z",
   beats: [],
-  replies: [],
+  openingNotices: SESSION_LIST_OPENING_NOTICES,
+  shells: TERMINAL_LEASE_SCENARIO.shells ?? [],
+  replies: TRANSCRIPT_STATES_SCENARIO.replies.filter((reply) => reply.call === "git.diff.read"),
 };
 
 /** One session the session screen can be pointed at, with the store it renders. */
 export interface SessionWithStore {
   readonly sessionId: string;
   readonly store: SessionStore;
+}
+
+/** The arrangement's Preview had a discovered server in either session. */
+export function sessionScreenFixture(): FixtureBridge {
+  const fixture = createFixtureBridge({ scenario: SCENARIO });
+  const bridge = withDaemonSubscribe(fixture.bridge, (pass, deliver, _request, _end, event) => {
+    if (event !== "preview.devServer.subscribe") return pass();
+    deliver([{ port: 3000, framework: null, name: null, startedHere: true }]);
+    return () => undefined;
+  });
+  return { ...fixture, bridge };
 }
 
 /**
@@ -91,7 +112,7 @@ function TestPaneBody(props: {
 }
 
 /** A second session's id. */
-export const SESSION_B_ID = "session-screen-b";
+export const SESSION_B_ID: string = TOKEN_EXPIRY_SESSION_ID;
 
 /** One gate a test opens and closes. Open by default, so nothing waits by accident. */
 class SettlementGate {
@@ -190,7 +211,7 @@ export function otherSession(): SessionWithStore {
 export function workspaceFor(
   session: SessionWithStore,
   uiStateStore: UiStateStore,
-  fixture: FixtureBridge = createFixtureBridge({ scenario: SCENARIO }),
+  fixture: FixtureBridge = sessionScreenFixture(),
   frameStore: WindowStore = new WindowStore({
     initialRoute: { kind: "session", sessionId: session.sessionId },
   }),

@@ -77,7 +77,12 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
     entity.kind === "artifact" ? undefined : context.sessionStore,
     context.uiStateStore,
   );
-  const view = { store: context.uiStateStore, history, bridge: context.bridge };
+  const view = {
+    store: context.uiStateStore,
+    history,
+    bridge: context.bridge,
+    restoredReview: context.restoredReview,
+  };
 
   return (
     <PaneFrame

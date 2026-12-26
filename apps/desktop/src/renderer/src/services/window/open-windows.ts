@@ -7,6 +7,7 @@
 // is not published.
 
 import type { Unsubscribe } from "#shared/preload-api.js";
+import { paneWindowSubject } from "#shared/window/frame-name.js";
 import type { OpenWindowFrames } from "#renderer/lib/open-window-frames.js";
 import {
   documentReportsWindowFocus,
@@ -18,7 +19,7 @@ import { StylesheetMirror } from "./stylesheet-mirror.js";
  * Opens a window under a frame name, as `window.open("about:blank", windowId)` does; `null` when
  * none was opened.
  */
-export type WindowOpener = (windowId: string) => Window | null;
+export type WindowOpener = (windowId: string, inactive?: boolean) => Window | null;
 
 /** One window the console document opened. */
 export interface OpenWindow {
@@ -98,15 +99,19 @@ export class OpenWindows {
    * it forward.
    */
   public open(windowId: string, address?: WindowOpeningAddress): OpenWindow {
+    const passive = address?.cause === "kept-layout" && !!paneWindowSubject(windowId);
     const held = this.#held.get(windowId);
     if (held !== undefined) {
+      if (passive) return held.openWindow;
       if (this.#askMainToBringForward === undefined) {
         throw new Error("A window is brought forward only once the bridge is registered.");
       }
       this.#askMainToBringForward(windowId);
       return held.openWindow;
     }
-    const opened = this.#options.openWindow(windowId);
+    const opened = passive
+      ? this.#options.openWindow(windowId, true)
+      : this.#options.openWindow(windowId);
     if (opened === null) {
       throw new WindowNotOpenedError(windowId);
     }

@@ -25,13 +25,10 @@ class PendingSaves {
 
   /** A view moving between windows waits for its previous writer's coalesced tail. */
   public async beforeLayoutRead(partition: string): Promise<void> {
-    for (;;) {
-      const pending = [...this.#writes].flatMap(([write, key]) =>
-        key === partition ? [write] : [],
-      );
-      if (pending.length === 0) return;
-      await Promise.all(pending);
-    }
+    // Each writer includes its coalesced tail. A new edit can wait on this read, so
+    // only join writers that were already present when the read began.
+    const pending = [...this.#writes].flatMap(([write, key]) => (key === partition ? [write] : []));
+    if (pending.length) await Promise.all(pending);
   }
 
   public async flush(action: WindowSaveAction): Promise<void> {

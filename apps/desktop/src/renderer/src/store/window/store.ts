@@ -15,7 +15,16 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import type { ExtendedRefusal, RefusalExtensions } from "#renderer/lib/refusal/extensions.js";
 import { isViewRoute, showRoute, type SessionViews, type SessionView } from "./layout/views.js";
-import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
+import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
+import type { ProjectBranchListResponse } from "@ai-sidekicks/contracts/repo/git-reads";
+import type {
+  GitBranchContextReadResponse,
+  GitDiffReadRequest,
+  GitDiffReadResponse,
+} from "@ai-sidekicks/contracts/git/local";
+import type { CloudTaskDiffReadResponse } from "@ai-sidekicks/contracts/cloud";
+import type { ServedDaemonCall } from "#shared/preload-api.js";
+import type { BlockPaneAddress, CloudTaskComparisonRef } from "#renderer/routing/panes/address.js";
 import { ModalDialogClaims } from "./modal-dialog-claims.js";
 import { PaneOpenRequests } from "./pane-open-requests.js";
 import { ToastQueue } from "./toasts.js";
@@ -97,6 +106,31 @@ export interface RouteMove {
   readonly fromNotifications?: boolean;
 }
 
+/** Moving or restoring a pane preserves its contents. Raising it is an explicit open. */
+export type DetachedPaneAction = "detach" | "restore" | "raise";
+
+/** Only the first read of this pane can adopt the comparison that proved its subject. */
+export interface RestoredReview {
+  readonly repoMountId?: RepoMountId;
+  readonly takeBranches?: (
+    connection: symbol,
+    mount: RepoMountId,
+  ) => ProjectBranchListResponse | undefined;
+  readonly takeContext?: (
+    connection: symbol,
+    sessionId: string,
+  ) => GitBranchContextReadResponse | undefined;
+  readonly takeGit?: (
+    connection: symbol,
+    request: GitDiffReadRequest,
+  ) => ServedDaemonCall<GitDiffReadResponse> | undefined;
+  readonly takeCloud?: (
+    connection: symbol,
+    sessionId: string,
+    task: CloudTaskComparisonRef,
+  ) => CloudTaskDiffReadResponse | undefined;
+}
+
 /** A list the sessions track beside the rail can hold: the sessions list or the notifications. */
 export type SessionsTrackList = "sessions" | "notifications";
 
@@ -108,6 +142,8 @@ export interface WindowStoreState {
   readonly layout: SessionViews;
   readonly isReturningPane: boolean;
   readonly detachedPane: BlockPaneAddress | undefined;
+  readonly detachedReview?: RestoredReview | undefined;
+  readonly detachedAction?: DetachedPaneAction;
   readonly route: AppRoute;
   /** How the current route is written to the window's history. */
   readonly routeHistoryWrite: RouteHistoryWrite;
@@ -243,11 +279,20 @@ export class WindowStore {
   }
 
   /** Make this window the independent host for a pane of the session it opened on. */
-  public showDetachedPane(address: BlockPaneAddress, wasRestored = false): void {
+  public showDetachedPane(
+    address: BlockPaneAddress,
+    detachedAction: DetachedPaneAction,
+    detachedReview?: RestoredReview,
+  ): void {
     const { layout } = this.getState();
     this.#store.setState({
       detachedPane: address,
-      layout: { ...layout, views: layout.views.map((view) => ({ ...view, wasRestored })) },
+      detachedReview,
+      detachedAction,
+      layout: {
+        ...layout,
+        views: layout.views.map((view) => ({ ...view, wasRestored: detachedAction === "restore" })),
+      },
     });
   }
 

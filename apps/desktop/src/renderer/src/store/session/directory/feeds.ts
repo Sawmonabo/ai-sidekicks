@@ -26,6 +26,7 @@ export class SessionDirectoryFeeds extends SharedFeeds<
 
 /** A list arriving in pages: the entries so far and the chat count the latest page carried. */
 interface IncomingSessionList {
+  readonly isCurrent?: () => boolean;
   readonly sessions: SessionListEntry[];
   chatCount: number;
 }
@@ -51,14 +52,18 @@ function openSessionDirectoryFold(): (
       return state;
     }
     incoming = undefined;
-    return { status: "served", sessions: list.sessions, chatCount: list.chatCount };
+    return { status: "served", ...list };
   };
   return (state, frame) => {
     switch (frame.kind) {
       case "list":
         return receive(
           state,
-          { sessions: [...frame.sessions], chatCount: frame.chatCount },
+          {
+            ...(frame.isCurrent && { isCurrent: frame.isCurrent }),
+            sessions: [...frame.sessions],
+            chatCount: frame.chatCount,
+          },
           frame.isComplete,
         );
       case "lost":
@@ -102,7 +107,7 @@ function changedState(
     return state;
   }
   return {
-    status: "served",
+    ...state,
     sessions:
       change.kind === "upsert"
         ? upsertInPlace(state.sessions, change.entry)

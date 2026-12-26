@@ -22,6 +22,8 @@ export type SessionDirectoryState =
   | { readonly status: "reading" }
   | {
       readonly status: "served";
+      /** Whether the connection that supplied the whole list still holds. */
+      readonly isCurrent?: () => boolean;
       readonly sessions: readonly SessionListEntry[];
       readonly chatCount: number;
     }
@@ -40,6 +42,8 @@ export type SessionDirectoryState =
 export type SessionDirectoryFrame =
   | {
       readonly kind: "list";
+      /** Whether the connection that supplied the whole list still holds. */
+      readonly isCurrent?: () => boolean;
       readonly sessions: readonly SessionListEntry[];
       readonly chatCount: number;
       readonly isComplete: boolean;
@@ -68,6 +72,11 @@ export function listedSessionOf(
   return directory.status === "served"
     ? directory.sessions.find((session) => session.sessionId === sessionId)
     : undefined;
+}
+
+/** A kept window can return only to a session still open and readable. */
+export function canRestoreSession(row: SessionListEntry | undefined): boolean {
+  return !!row && row.state !== "archived" && row.state !== "closed" && canOpenSession(row);
 }
 
 /** Only sessions with readable history may be opened from a row, command or result. */

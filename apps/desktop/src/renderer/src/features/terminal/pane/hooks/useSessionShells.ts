@@ -63,7 +63,7 @@ export interface SessionShells {
 }
 
 /**
- * Follow the session's shells while the pane shows it, opening one when the first read has none.
+ * Follow the session's shells. Only a deliberate open starts one on an empty first read.
  * `thisDeviceId` tells another device's hold from this device's; until it is known a close is sent
  * unasked and a refusal for another device's hold asks then.
  */
@@ -72,6 +72,7 @@ export function useSessionShells(
   sessionId: SessionId,
   thisDeviceId: string | undefined,
   history: ShellHistory,
+  isPassive: boolean,
 ): SessionShells {
   const { value, publish: publishState } = useSubjectScopedState<SessionShellsState>(
     bridge,
@@ -79,7 +80,7 @@ export function useSessionShells(
     () => ({
       ...UNREAD_SESSION_SHELLS,
       activeTerminalId: history.active,
-      openedTerminalId: history.active,
+      openedTerminalId: isPassive ? undefined : history.active,
       split: history.split,
       shownTerminalIds: history.split ?? [],
     }),
@@ -159,20 +160,21 @@ export function useSessionShells(
         sessionId,
         frame.terminals.map((shell) => shell.terminalId),
       );
+      const deliberateOpen = isFirstRead && !isPassive;
       publish((current) => ({
         ...current,
-        ...activeShellAfter(current, frame.terminals),
+        ...activeShellAfter(current, frame.terminals, deliberateOpen),
         terminals: frame.terminals,
         heldTerminalIdsAsked: current.heldTerminalIdsAsked.filter((asked) =>
           frame.terminals.some((shell) => shell.terminalId === asked),
         ),
       }));
-      if (isFirstRead && frame.terminals.length === 0) {
+      if (deliberateOpen && frame.terminals.length === 0) {
         openShell();
       }
       isFirstRead = false;
     });
-  }, [bridge, openShell, publish, sessionId]);
+  }, [bridge, openShell, publish, sessionId, isPassive]);
 
   const selectShell = useCallback(
     (terminalId: TerminalId, focusBody = true) => {
@@ -386,6 +388,7 @@ function shownAfterOpen(
 function activeShellAfter(
   current: SessionShellsState,
   terminals: readonly TerminalListEntry[],
+  deliberateOpen: boolean,
 ): Partial<SessionShellsState> {
   const isListed = (terminalId: TerminalId | undefined): boolean =>
     terminals.some((shell) => shell.terminalId === terminalId);
@@ -394,7 +397,11 @@ function activeShellAfter(
     return shownAfterOpen(awaitedTerminalId, current.splitFrom);
   }
   if (isListed(activeTerminalId)) {
-    return { activeTerminalId, awaitedTerminalId, openedTerminalId };
+    return {
+      activeTerminalId,
+      awaitedTerminalId,
+      openedTerminalId: deliberateOpen ? activeTerminalId : openedTerminalId,
+    };
   }
   const closedIndex =
     current.terminals?.findIndex((shell) => shell.terminalId === activeTerminalId) ?? -1;
@@ -404,6 +411,10 @@ function activeShellAfter(
   return {
     activeTerminalId: neighbor?.terminalId,
     awaitedTerminalId,
-    openedTerminalId: neighbor?.terminalId,
+    openedTerminalId:
+      deliberateOpen ||
+      (closedIndex >= 0 && (current.hasClosedHere || openedTerminalId === activeTerminalId))
+        ? neighbor?.terminalId
+        : undefined,
   };
 }

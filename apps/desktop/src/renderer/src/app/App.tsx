@@ -1,5 +1,6 @@
 // The renderer's root component.
 
+import { INACTIVE_PANE_FEATURE } from "#shared/window/frame-name.js";
 import type { BridgeComposition } from "#renderer/services/platform/bridge-context.js";
 import { composeFixtureLaunch } from "./fixture/composition.js";
 import { OpenWindowFrames } from "#renderer/lib/open-window-frames.js";
@@ -36,6 +37,6 @@ export function App(): React.JSX.Element {
 }
 
 /** A window a person sees, opened blank under its id; main builds the native window around it. */
-function openBlankWindow(windowId: string): Window | null {
-  return window.open("about:blank", windowId);
+function openBlankWindow(windowId: string, inactive = false): Window | null {
+  return window.open("about:blank", windowId, inactive ? INACTIVE_PANE_FEATURE : undefined);
 }

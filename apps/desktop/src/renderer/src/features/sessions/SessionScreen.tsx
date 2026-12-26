@@ -105,6 +105,8 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   });
 
   usePaneLayoutPersistence({
+    bridge: props.bridge,
+    clock,
     layout,
     uiStateStore: props.uiStateStore,
     sessionId,
@@ -125,6 +127,8 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       return {
         ...address,
         paneId: pane.paneId,
+        isPassive: pane.isPassive === true,
+        restoredReview: pane.restoredReview,
         bridge: props.bridge,
         frameStore: props.frameStore,
         sessionStore: props.sessionStore,

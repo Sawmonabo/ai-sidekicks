@@ -42,6 +42,7 @@ import { ShellBody } from "./ShellBody.js";
 /** The bridge the shells' streams ride, the session's store, and the window's, for this device. */
 export interface SessionTerminalPaneProps {
   readonly bridge: PlatformBridge;
+  readonly isPassive: boolean;
   readonly sessionStore: SessionStore;
   readonly frameStore: WindowStore;
 }
@@ -54,7 +55,7 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
   const thisDeviceId = useMainProcessState(frameStore).negotiation?.deviceId;
   const { isFocused } = useSessionViews();
   const history = sessionStore.heldValues.valueOf(SHELL_HISTORY, () => new ShellHistory());
-  const shells = useSessionShells(bridge, sessionId, thisDeviceId, history);
+  const shells = useSessionShells(bridge, sessionId, thisDeviceId, history, props.isPassive);
   const projectTreeLine = useProjectTreeLine(bridge, sessionId);
   const clock = useClock();
   const { terminals, activeTerminalId, shownTerminalIds, refusal, openShell, closeShells } = shells;

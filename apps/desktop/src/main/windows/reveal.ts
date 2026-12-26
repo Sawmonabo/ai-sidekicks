@@ -76,6 +76,14 @@ export function revealWindow(
     return;
   }
   baseWindow.show();
+  applyWindowMode(baseWindow, state);
+}
+
+/** Apply a saved mode only when the window can activate. Both operations can raise it. */
+export function applyWindowMode(
+  baseWindow: Pick<BaseWindow, "maximize" | "setFullScreen">,
+  state: RevealState,
+): void {
   if (state.isFullScreen) {
     baseWindow.setFullScreen(true);
   } else if (state.isMaximized) {

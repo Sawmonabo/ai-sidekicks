@@ -1,6 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 
-import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import type { PaneLayoutStore } from "../store.js";
@@ -27,7 +26,6 @@ export function usePaneOpenRequests({
   readonly inspector: SessionInspector | undefined;
 } {
   const views = useSessionViews();
-  const paneWindows = useLatestRef(views.paneWindows);
   const restored = useRef<string | undefined>(undefined);
   const receive = useRef<PaneLayoutActs["openInspector"] | undefined>(undefined);
   const inspector = useMemo<SessionInspector | undefined>(
@@ -66,7 +64,9 @@ export function usePaneOpenRequests({
       // fills the row, but it must not supersede a press waiting for that row.
       if (
         (before.lastOpened !== state.lastOpened ||
-          (restored.current === sessionId && focusedPaneId !== before.focusedPaneId)) &&
+          (restored.current === sessionId &&
+            panes.length <= before.panes.length &&
+            focusedPaneId !== before.focusedPaneId)) &&
         !panes.some((pane) => pane.kind === "inspector" && pane.paneId === focusedPaneId)
       )
         requests.retireInspector(sessionId);
@@ -105,13 +105,10 @@ export function usePaneOpenRequests({
 
   const onRestored = useCallback(
     (id: string) => {
-      for (const pane of layout.snapshot().panes) {
-        if (paneWindows.current?.detachedAddress(pane.kind)) layout.close(pane.paneId);
-      }
       restored.current = id;
       openHeldPane(layout, requests, id, views.isFocused ? receive.current : undefined);
     },
-    [layout, requests, paneWindows, views.isFocused],
+    [layout, requests, views.isFocused],
   );
   return { onRestored, inspector };
 }
@@ -130,6 +127,8 @@ function openHeldPane(
     const docked = layout.snapshot().panes.find((pane) => pane.kind === "inspector");
     if (action === "close" || (action === "toggle" && docked)) {
       if (docked) layout.close(docked.paneId);
+      const pending = layout.pendingPanes.find((pane) => pane.kind === "inspector");
+      if (pending) layout.confirmSubject(pending, false);
       return;
     }
     inspect({
@@ -141,7 +140,11 @@ function openHeldPane(
     });
     return;
   }
-  const id = layout.open(request.address, { restoreFocus: request.restoreFocus });
+  const id = layout.open(
+    request.address,
+    { restoreFocus: request.restoreFocus },
+    request.returnToEnd,
+  );
   if (request.returnToEnd) {
     if (request.address.kind === "terminal") layout.placeTerminal("below");
     else layout.reorderPane(id, layout.snapshot().panes.length);

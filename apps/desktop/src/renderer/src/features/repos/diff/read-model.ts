@@ -18,6 +18,7 @@ import type { FilePathRef } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import type { DiffFile, DiffFileChange, DiffModel } from "./model.js";
@@ -28,15 +29,19 @@ export function createComparisonRead(
   bridge: PlatformBridge,
   clock: Clock,
   request: GitDiffReadRequest,
+  restoredReview?: RestoredReview,
 ): PushDrivenRead<DiffModel> {
   let previous: DiffModel | undefined;
   return new PushDrivenRead({
     clock,
     origin: "review",
-    read: async (signal) => {
-      const response = unwrapDaemonReply(
-        await callDaemon(bridge, "git.diff.read", request, { signal }),
-      );
+    read: async (signal, reasons) => {
+      const saved = reasons.includes("subscribe")
+        ? restoredReview?.takeGit?.(bridge.transportReconnect.connection, request)
+        : undefined;
+      const response =
+        saved?.value ??
+        unwrapDaemonReply(await callDaemon(bridge, "git.diff.read", request, { signal }));
       const model = diffModelFromRead(response, undefined, previous);
       if (!isReadAbandoned(signal)) previous = model;
       return model;

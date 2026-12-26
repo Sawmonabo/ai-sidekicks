@@ -21,7 +21,11 @@ export interface WorkflowRunReviewProps {
  * files`, or the change set with each file marked by the step that changed it.
  */
 export function WorkflowRunReview(props: WorkflowRunReviewProps): React.JSX.Element {
-  const { state, readAgain } = useWorkflowRunDiff(props.view.bridge, props.request);
+  const { state, readAgain } = useWorkflowRunDiff(
+    props.view.bridge,
+    props.request,
+    props.view.restoredReview,
+  );
   return (
     <ComparisonChanges
       state={state}

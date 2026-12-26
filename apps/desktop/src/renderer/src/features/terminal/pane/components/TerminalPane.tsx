@@ -21,6 +21,7 @@ export function TerminalPane(context: PaneContextOf<"terminal">): React.JSX.Elem
         {sessionStore === undefined ? null : (
           <SessionTerminalPane
             bridge={bridge}
+            isPassive={context.isPassive === true}
             sessionStore={sessionStore}
             frameStore={frameStore}
           />

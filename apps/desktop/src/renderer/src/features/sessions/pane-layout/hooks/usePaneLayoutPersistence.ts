@@ -7,14 +7,22 @@
 
 import { useEffect, useState } from "react";
 
+import type { Clock } from "#renderer/lib/clock.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { type UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
-import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
+import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
+import { watchPaneSubject } from "#renderer/services/daemon/session/pane-subject.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
+import {
+  decodePaneLayoutSnapshot,
+  encodePaneLayoutSnapshot,
+  restoredPlacement,
+} from "../snapshot.js";
 import { type PaneLayoutStore } from "../store.js";
-import { type PaneLayoutRestoreReport } from "../snapshot.js";
 import {
   CoalescingLayoutWriter,
   WRITER_RETIREMENT,
@@ -25,6 +33,8 @@ import { PANE_LAYOUT_RECORD_KEY, RestoreProgress, refusePaneLayoutSave } from ".
 /** What the persistence hook binds: the layout, its store, the session, the refusal sinks. */
 export interface PaneLayoutPersistenceOptions {
   readonly layout: PaneLayoutStore;
+  readonly bridge: PlatformBridge;
+  readonly clock: Clock;
   readonly uiStateStore: UiStateStore;
   readonly sessionId: string | undefined;
   /** A save failed: the refusal, and the session whose arrangement it carried. */
@@ -43,7 +53,8 @@ export interface PaneLayoutPersistenceOptions {
  * record it was about to read.
  */
 export function usePaneLayoutPersistence(options: PaneLayoutPersistenceOptions): void {
-  const { layout, uiStateStore, sessionId, onSaveRefused } = options;
+  const { bridge, clock, layout, uiStateStore, sessionId, onSaveRefused } = options;
+  const paneWindows = useLatestRef(useSessionViews().paneWindows);
   // Read when a restore lands, so a caller's fresh function does not re-run the restore effect,
   // whose cleanup would abandon a read in flight.
   const restoreRefusedRef = useLatestRef(options.onRestoreRefused);
@@ -69,6 +80,7 @@ export function usePaneLayoutPersistence(options: PaneLayoutPersistenceOptions):
           if (result.outcome === "refused") {
             onSaveRefused(result.refusal, partition);
           }
+          return result.outcome === "written";
         },
         // A rejected write is surfaced as a refusal; a layout the person can redraw must
         // not become an unhandled rejection.
@@ -94,102 +106,103 @@ export function usePaneLayoutPersistence(options: PaneLayoutPersistenceOptions):
   const [restore] = useState(() => new RestoreProgress());
 
   useEffect(() => {
-    if (sessionId === undefined || !restore.isUnstarted) {
-      return;
-    }
-    restore.start();
-    let superseded = false;
-    void (async () => {
-      // Where the layout stood when the read started, to tell the person's edits made while the
-      // read is in flight (the store is across a process boundary) from the record being read.
-      const revisionBeforeRead = layout.snapshot().revision;
-
-      // Every kind opened while the read ran, kept even once closed again: a close leaves
-      // nothing in the snapshot, so comparing before with after would let the record put the
-      // closed pane back. The layout is empty until the restore, so every pane was opened here.
-      const openedDuringRead = new Set<BlockPaneKind>();
-      // A side or terminal place the person set during the read stands, even one set back to
-      // where it began.
-      const placedDuringRead = { side: false, terminalPlace: false };
-      let placedBefore = layout.snapshot();
-      const watchActsDuringRead = layout.subscribe((state) => {
-        for (const pane of state.panes) {
-          openedDuringRead.add(pane.kind);
+    if (sessionId === undefined) return;
+    const release: (() => void)[] = [];
+    const stopWatching = (): void => {
+      for (const stop of release.splice(0)) stop();
+    };
+    const watchSubjects = (): void => {
+      for (const pane of layout.pendingPanes) {
+        const detached = (): boolean =>
+          Boolean(
+            paneWindows.current?.detachedAddress(pane.kind) ||
+            paneWindows.current?.isRestoring(pane.kind),
+          );
+        const address = parsePaneAddress(pane.kind, pane.entity);
+        if ("code" in address || address.kind === "transcript" || detached()) {
+          layout.confirmSubject(pane, false);
+          continue;
         }
-        placedDuringRead.side ||= state.side !== placedBefore.side;
-        placedDuringRead.terminalPlace ||= state.terminalPlace !== placedBefore.terminalPlace;
-        placedBefore = state;
-      });
-      await pendingSaves.beforeLayoutRead(sessionId);
-      if (superseded) {
-        watchActsDuringRead();
-        return;
-      }
-      const readOutcome = await uiStateStore.readOutcome(sessionId, PANE_LAYOUT_RECORD_KEY);
-      watchActsDuringRead();
-      if (superseded) {
-        return;
-      }
-      // `absent` and `failed` both leave nothing to adopt; they differ at the write below.
-      const record = readOutcome.outcome === "present" ? readOutcome.record : undefined;
-
-      // An untouched layout takes the record wholesale. A layout the person arranged during the
-      // read is newer: it wins for every kind it holds, and `adoptBeneath` fills in the rest,
-      // honoring closes.
-      const actedDuringRead = layout.snapshot().revision !== revisionBeforeRead;
-      let report: PaneLayoutRestoreReport | undefined;
-      if (!actedDuringRead) {
-        report = record === undefined ? undefined : layout.restore(record.value);
-      } else {
-        const liveKinds = new Set(layout.snapshot().panes.map((pane) => pane.kind));
-        const closedDuringRead = new Set(
-          [...openedDuringRead].filter((kind) => !liveKinds.has(kind)),
+        release.push(
+          watchPaneSubject(bridge, uiStateStore, clock, sessionId, address, (present, review) =>
+            layout.confirmSubject(pane, present && !detached(), review),
+          ),
         );
-        report =
-          record === undefined
-            ? undefined
-            : layout.adoptBeneath(record.value, {
-                retiredKinds: closedDuringRead,
-                isSideSet: placedDuringRead.side,
-                isTerminalPlaceSet: placedDuringRead.terminalPlace,
-              });
       }
-      for (const refusal of report?.refusals ?? []) {
-        restoreRefusedRef.current(refusal, sessionId);
+    };
+    let reading: Promise<PersistedLayoutRecord | undefined> | undefined;
+    const unsubscribe = layout.subscribe(() => {
+      if (!layout.pendingPanes.length) stopWatching();
+      if (restore.hasSettled || reading) writer.request(sessionId, layout.toSnapshot(), reading);
+    });
+    let superseded = false;
+    let previous = layout.snapshot();
+    const placed = { side: false, terminalPlace: false };
+    const watchPlacement = layout.subscribe((state) => {
+      placed.side ||= state.side !== previous.side;
+      placed.terminalPlace ||= state.terminalPlace !== previous.terminalPlace;
+      previous = state;
+    });
+    const read = async (): Promise<PersistedLayoutRecord | undefined> => {
+      await pendingSaves.beforeLayoutRead(sessionId);
+      if (superseded && !previous.revision) return;
+      const outcome = await uiStateStore.readOutcome(sessionId, PANE_LAYOUT_RECORD_KEY);
+      if (superseded) {
+        // The last immutable state belongs to the departing view. Complete its queued
+        // save with the same placement choices, without publishing to the next view.
+        if (!previous.revision || outcome.outcome !== "present") return;
+        const saved = decodePaneLayoutSnapshot(outcome.record.value);
+        return encodePaneLayoutSnapshot({
+          ...previous,
+          ...restoredPlacement(previous, saved, placed),
+        });
       }
+      reading = undefined;
+      watchPlacement();
+      const acted = layout.snapshot().revision !== 0;
+      const decoded =
+        outcome.outcome === "present" ? layout.restore(outcome.record.value, placed) : undefined;
+      for (const refusal of decoded?.refusals ?? []) restoreRefusedRef.current(refusal, sessionId);
 
-      // Opened only now, so no save fired during the commits above.
+      // Pending identities are kept in the record but not rendered. A held request can open
+      // immediately over the subjects already confirmed, and retires every unanswered one.
+      watchSubjects();
       restore.settle();
-      restoredRef.current?.(sessionId);
-      if (readOutcome.outcome === "failed") {
-        // Nothing is filed over a record this read could not reach: the layout on screen is not
-        // an arrangement the person asked to save. The subscription below still files their next
-        // deliberate change.
-        return;
-      }
-      if (actedDuringRead || (report?.restoredPaneCount ?? 0) === 0) {
-        // Filed once, and only where the layout on screen differs from the record.
+      const kept = layout.pendingPanes.length + layout.snapshot().panes.length;
+      if (
+        acted ||
+        outcome.outcome === "absent" ||
+        (decoded && (kept !== decoded.panes.length || !kept || decoded.refusals.length))
+      ) {
         writer.request(sessionId, layout.toSnapshot());
       }
-    })();
+      restoredRef.current?.(sessionId);
+    };
+    if (restore.isUnstarted) {
+      restore.start();
+      reading = read();
+      if (layout.snapshot().revision !== 0) writer.request(sessionId, layout.toSnapshot(), reading);
+    } else {
+      watchPlacement();
+      watchSubjects();
+    }
     return () => {
       superseded = true;
-      // Abandoned before it landed: this pass adopted nothing, so the gate goes back.
+      unsubscribe();
+      watchPlacement();
+      stopWatching();
       restore.abandon();
     };
-  }, [layout, restore, restoreRefusedRef, restoredRef, sessionId, uiStateStore, writer]);
-
-  useEffect(() => {
-    if (sessionId === undefined) {
-      return;
-    }
-    return layout.subscribe(() => {
-      // Nothing is written before the restore lands; a write would replace the record still
-      // being read.
-      if (!restore.hasSettled) {
-        return;
-      }
-      writer.request(sessionId, layout.toSnapshot());
-    });
-  }, [layout, restore, writer, sessionId]);
+  }, [
+    bridge,
+    clock,
+    layout,
+    paneWindows,
+    restore,
+    restoreRefusedRef,
+    restoredRef,
+    sessionId,
+    uiStateStore,
+    writer,
+  ]);
 }

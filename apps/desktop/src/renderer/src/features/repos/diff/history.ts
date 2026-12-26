@@ -1,5 +1,9 @@
 import type { GitDiffReadRequest } from "@ai-sidekicks/contracts/git/local";
-import { isSingleNameIdentifierShaped } from "#renderer/lib/identifier-grammar.js";
+import {
+  isReviewKey as isKey,
+  reviewOpening,
+  REVIEW_RECORD as RECORD,
+} from "#renderer/services/daemon/session/review-opening.js";
 import { KeyBoundHolder } from "#renderer/lib/key-bound-holder.js";
 import { wideHashOf } from "#renderer/lib/text/hash.js";
 import { isWireRecord } from "#renderer/lib/wire/record.js";
@@ -8,6 +12,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { PERSISTENCE_RECORD_BYTE_CAP } from "#renderer/store/persistence/caps.js";
 import { DurableViewState } from "#renderer/store/persistence/durable-view-state.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
+import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { measureRecordByteLength } from "#renderer/store/persistence/value-classes.js";
 import type { DiffModel } from "./model.js";
@@ -33,7 +38,6 @@ export const preferencesHolder = new KeyBoundHolder(
     }),
 );
 
-const RECORD = "review";
 // A boolean is the session's one choice for a path. A second comparison that saw
 // that path needs only a membership marker to recognize a later removal.
 const ALSO_PRESENT = 0;
@@ -45,6 +49,7 @@ export type ReviewLayout = Readonly<Record<string, string | number | boolean>>;
 export interface ReviewView {
   readonly store: UiStateStore;
   readonly history: ReviewHistory | undefined;
+  readonly restoredReview?: RestoredReview | undefined;
   readonly bridge: PlatformBridge;
 }
 
@@ -70,21 +75,19 @@ export class ReviewHistory {
         const history: Record<string, ReviewLayout> = {};
         for (const [key, entry] of Object.entries(raw)) {
           if (!isWireRecord(entry) || (key !== "opening" && !isKey(key))) continue;
+          if (key === "opening") {
+            history[key] = reviewOpening(entry);
+            continue;
+          }
           const values: Record<string, string | number | boolean> = {};
           for (const [name, field] of Object.entries(entry)) {
             if (
-              (name === "scope" &&
-                (field === "changes" || field === "branch" || field === "changeRequest")) ||
               (typeof field === "string" &&
                 isKey(field) &&
-                (name === "base" ||
-                  name === "requestKey" ||
-                  name === "selected" ||
-                  name === "anchor")) ||
+                (name === "selected" || name === "anchor")) ||
               (typeof field === "number" &&
                 Number.isSafeInteger(field) &&
-                (name === "request" ||
-                  name === "line" ||
+                (name === "line" ||
                   name === "hunk" ||
                   (field >= 0 && (name === "within" || name === "piece" || name === "gapStart")) ||
                   (field > 0 && gapAddress(name)))) ||
@@ -344,8 +347,4 @@ function gapAddress(field: string): { start: number; key: string } | undefined {
   const start = Number(field.slice(4, split));
   const key = field.slice(split + 1);
   if (Number.isSafeInteger(start) && start >= 0 && isKey(key)) return { start, key };
-}
-
-function isKey(value: string): boolean {
-  return isSingleNameIdentifierShaped(value) && value.includes(":");
 }

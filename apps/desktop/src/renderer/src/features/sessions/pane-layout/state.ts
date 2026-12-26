@@ -1,6 +1,7 @@
 // The pane block's shapes and the pure reading of them. Stateless and free of React. Imports run
 // one way: `store` → `snapshot` → `state`.
 
+import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { EntityRef } from "#renderer/lib/entity-kinds.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
@@ -31,6 +32,9 @@ export interface SessionPane {
   readonly kind: BlockPaneKind;
   /** The entity this pane is a view of, or `undefined` for a session-scoped pane. */
   readonly entity: EntityRef | undefined;
+  /** A restored or transferred terminal may only display shells that already exist. */
+  readonly isPassive?: boolean;
+  readonly restoredReview?: RestoredReview | undefined;
   /** An open that could not resolve a subject. Only the live pane may carry its line. */
   readonly openRefusal?: Refusal | undefined;
   /** The pane focused when this one opened, which takes focus back when this one closes. */

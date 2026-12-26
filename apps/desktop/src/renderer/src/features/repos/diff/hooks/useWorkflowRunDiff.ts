@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
@@ -25,13 +26,14 @@ export interface WorkflowRunDiffHold {
 export function useWorkflowRunDiff(
   bridge: PlatformBridge,
   request: WorkflowRunDiffRequest,
+  restoredReview?: RestoredReview,
 ): WorkflowRunDiffHold {
   const clock = useClock();
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
     JSON.stringify(request),
-    () => createComparisonRead(bridge, clock, request),
+    () => createComparisonRead(bridge, clock, request, restoredReview),
   );
   const readAgain = useCallback(() => {
     read?.refresh("user-request");

@@ -149,8 +149,14 @@ function View({
       : {
           setFloor,
           registerDetach: (act: () => void) => windows.registerDetach(frameStore, act),
-          detach: (address: BlockPaneAddress) => windows.showPane(sessionId, address, true),
-          raise: (address: BlockPaneAddress) => windows.showPane(sessionId, address, false),
+          detach: (address: BlockPaneAddress) => windows.showPane(sessionId, address, "detach"),
+          raise: (address: BlockPaneAddress | undefined) => {
+            if (address) return windows.showPane(sessionId, address, "raise");
+            windows.savedPanes.opened(sessionId);
+            return false;
+          },
+          isRestoring: (kind: BlockPaneKind) =>
+            windows.savedPanes.has(paneWindowId(kind, sessionId)),
           detachedAddress: (kind: BlockPaneKind) =>
             windows
               .list()

@@ -14,6 +14,7 @@ import {
 } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import type { ReadTriggerTarget } from "#renderer/store/reads/triggers.js";
+import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
 /** Refresh the branch from checkout and session events without replacing the displayed diff. */
@@ -22,6 +23,7 @@ export function useBranchContext(
   session: SessionStore,
   sessionId: SessionId,
   enabled: boolean,
+  takeContext?: RestoredReview["takeContext"],
 ): WindowTriggeredReadHold<GitBranchContextReadResponse> & {
   readonly change: WorkingTreeChange | undefined;
 } {
@@ -37,10 +39,17 @@ export function useBranchContext(
         : new PushDrivenRead<GitBranchContextReadResponse>({
             clock,
             origin: "git-status",
-            read: async (signal) =>
-              unwrapDaemonReply(
-                await callDaemon(bridge, "git.branchContext.read", { sessionId }, { signal }),
-              ),
+            read: async (signal, reasons) => {
+              const saved = reasons.includes("subscribe")
+                ? takeContext?.(bridge.transportReconnect.connection, sessionId)
+                : undefined;
+              return (
+                saved ??
+                unwrapDaemonReply(
+                  await callDaemon(bridge, "git.branchContext.read", { sessionId }, { signal }),
+                )
+              );
+            },
             shouldRetryFailedReads: true,
             subscribe: () => () => undefined,
           }),

@@ -6,40 +6,26 @@
 import type { ProjectList } from "@ai-sidekicks/contracts/project";
 
 import { PROJECT_LIST_STREAM } from "#shared/daemon/streams.js";
-import { RealClock } from "#renderer/lib/clock.js";
-import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
-import type { ProjectListFeed } from "#renderer/store/projects/list.js";
+import {
+  projectLists,
+  type ProjectListFeed,
+  type ProjectListFrame,
+} from "#renderer/store/projects/list.js";
 import type { PlatformBridge } from "../platform/bridge.js";
-import { openReopeningSubscription } from "../transport/reopening-subscription.js";
-import { BridgeFeeds } from "./bridge-feeds.js";
+import { BridgeFeeds, currentListFeed } from "./bridge-feeds.js";
 
 /** The project list shared by readers of this bridge. */
 export const projectListFeedFor: (bridge: PlatformBridge) => ProjectListFeed = new BridgeFeeds(
-  projectListFeedOver,
+  (bridge) =>
+    currentListFeed<ProjectListFrame>(
+      bridge,
+      PROJECT_LIST_STREAM,
+      projectLists,
+      (payload, isCurrent) => ({
+        kind: "list",
+        isCurrent,
+        projects: (payload as ProjectList).projects,
+      }),
+      (_refusal, retryStanding) => ({ kind: "lost", retryStanding }),
+    ),
 ).feedFor;
-
-function projectListFeedOver(bridge: PlatformBridge): ProjectListFeed {
-  const clock = new RealClock();
-  // One count for the feed across its opens, so a reader's read-again after the retries are spent
-  // does not start them over; only a delivery does.
-  const retries = new ReadRetries(clock);
-  return (onFrame) =>
-    openReopeningSubscription({
-      signal: bridge.transportReconnect,
-      subject: PROJECT_LIST_STREAM,
-      firstOpenFailure: "refuseAndRetry",
-      clock,
-      retries,
-      open: (deliver, onEnded) =>
-        bridge.daemon.subscribe(PROJECT_LIST_STREAM, {}, deliver, onEnded),
-      onFrame: (payload) => {
-        onFrame({ kind: "list", projects: (payload as ProjectList).projects });
-      },
-      onReopenRefusal: (refusal) => {
-        if (refusal !== undefined) {
-          // The retries note each refusal before it arrives here, so a refusal has a standing.
-          onFrame({ kind: "lost", retryStanding: retries.standing! });
-        }
-      },
-    });
-}

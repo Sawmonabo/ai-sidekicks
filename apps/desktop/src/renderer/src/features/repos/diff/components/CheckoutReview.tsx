@@ -8,7 +8,10 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { requestWords } from "#renderer/lib/change-request.js";
-import { wideHashOf } from "#renderer/lib/text/hash.js";
+import {
+  resolveReviewOpening,
+  reviewMountId,
+} from "#renderer/services/daemon/session/review-opening.js";
 import { useBranchList } from "#renderer/services/daemon/hooks/useBranchList.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useChangeRequests } from "#renderer/services/daemon/session/hooks/useChangeRequests.js";
@@ -22,7 +25,6 @@ import {
 } from "#renderer/services/daemon/wire/identifiers.js";
 import type { ReviewView } from "../history.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
-import { canUseProjectFolder } from "#renderer/store/projects/list.js";
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
@@ -66,13 +68,7 @@ export function CheckoutReview({
     reading,
     retry: retryProject,
   } = useSessionProject(sessionDirectoryFeedFor(bridge), projectListFeedFor(bridge), sessionId);
-  const repoMountId =
-    entry?.shape === "project" &&
-    entry.workflowDefinitionId === undefined &&
-    project?.vcsType === "git" &&
-    canUseProjectFolder(project)
-      ? project.repoMountId
-      : undefined;
+  const repoMountId = reviewMountId(entry, project);
   const runs = useSessionPartition(session, "run");
   const isLive =
     entry?.workStartedAt !== undefined ||
@@ -82,7 +78,15 @@ export function CheckoutReview({
     });
   const held = useReviewNotes(session, bridge);
   const review: ReviewSession = { bridge, session, sessionId, isLive, held };
-  const branch = useBranchContext(bridge, session, sessionId, Boolean(repoMountId));
+  const restored =
+    view.restoredReview?.repoMountId === repoMountId ? view.restoredReview : undefined;
+  const branch = useBranchContext(
+    bridge,
+    session,
+    sessionId,
+    Boolean(repoMountId),
+    restored?.takeContext,
+  );
   const context = branch.state.kind === "loaded" ? branch.state.value : undefined;
   const { notes, pendingReviews } = held;
   const { value: recovered, publish: record } = useSubjectScopedState<RecoveredReview | undefined>(
@@ -92,28 +96,24 @@ export function CheckoutReview({
   );
   const cancelPendingOpen = (): void => paneRequests.cancelFileOpen(sessionId);
   const savedBase = opening?.["base"];
-  const branches = useBranchList(bridge, savedBase ? repoMountId : undefined);
-  const restoredBase = branches.listing?.branches.find(
-    (item) => wideHashOf([item.name]) === savedBase,
-  )?.name;
+  const branches = useBranchList(
+    bridge,
+    savedBase ? repoMountId : undefined,
+    restored?.takeBranches,
+  );
   const scope = opening?.["scope"];
   const restoringBranch = scope === "branch" || scope === "changeRequest";
-  const savedRequest = opening?.["request"];
-  const requestKey = opening?.["requestKey"];
-  const restoredRequest = context?.changeRequests.find(
-    (item) =>
-      item.number === savedRequest &&
-      (!requestKey || (item.url && wideHashOf([item.url]) === requestKey)),
-  );
+  const {
+    restoredBase,
+    comparison: openingComparison,
+    missingHost,
+  } = resolveReviewOpening(sessionId, opening, repoMountId, branches.listing, context);
   const retryOpening = !restoringBranch
     ? undefined
     : (retryProject ??
       (scope === "branch"
         ? branches.retry
-        : context?.hasRemote &&
-            context.headBranch !== "HEAD" &&
-            !context.hostKind &&
-            !restoredRequest
+        : missingHost
           ? () => branch.read?.refresh("user-request")
           : undefined));
   const waiting =
@@ -126,13 +126,8 @@ export function CheckoutReview({
     review,
     branch.change,
     cancelPendingOpen,
-    waiting
-      ? undefined
-      : scope === "branch" && repoMountId
-        ? { scope, sessionId, ...(restoredBase && { base: restoredBase }) }
-        : scope === "changeRequest" && restoredRequest
-          ? { scope, sessionId, changeRequestNumber: restoredRequest.number }
-          : { scope: "changes", sessionId },
+    waiting ? undefined : openingComparison,
+    restored,
   );
   const { select, comparison, state, showNotes } = checkout;
   const diff = state.kind === "loaded" ? state.value : undefined;

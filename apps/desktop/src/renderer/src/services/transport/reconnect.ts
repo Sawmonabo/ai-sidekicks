@@ -40,6 +40,12 @@ export class TransportReconnectSignal implements TransportReconnectObservable {
   readonly #reconnects = new Emitter<void>("transport reconnect");
   #reachability: TransportReachability = "unknown";
   #isServiceDown = false;
+  #connection = Symbol();
+
+  /** Invalidates answers from a lost connection before its replacement can deliver frames. */
+  public get connection(): symbol {
+    return this.#connection;
+  }
 
   /** A port accepting an outgoing request cannot overrule a disconnect reported by main. */
   public reportService(reachability: Exclude<TransportReachability, "unknown">): void {
@@ -59,6 +65,7 @@ export class TransportReconnectSignal implements TransportReconnectObservable {
   public observe(reachability: Exclude<TransportReachability, "unknown">): void {
     if (this.#isServiceDown && reachability === "reachable") return;
     const wasUnreachable = this.#reachability === "unreachable";
+    if (!wasUnreachable && reachability === "unreachable") this.#connection = Symbol();
     this.#reachability = reachability;
     if (wasUnreachable && reachability === "reachable") {
       this.#reconnects.emit();

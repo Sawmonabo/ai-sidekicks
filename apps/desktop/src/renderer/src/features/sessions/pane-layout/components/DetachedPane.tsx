@@ -44,6 +44,9 @@ export function DetachedPane({
   const { directory } = useAttention();
   const entry = sessionStore && listedSessionOf(directory, sessionStore.sessionId);
   const showCommands = address.kind === "agents" && (!entry || canEditSession(entry));
+
+  const isPassive = useWindowStore(frameStore, (state) => state.detachedAction !== "raise");
+  const restoredReview = useWindowStore(frameStore, (state) => state.detachedReview);
   const returning = useWindowStore(frameStore, (state) => state.isReturningPane);
   const sizes = useKeptPaneSizes(uiStateStore);
   const pane = useRef<HTMLDivElement>(null);
@@ -100,6 +103,8 @@ export function DetachedPane({
                 context={{
                   ...address,
                   paneId: windowId,
+                  isPassive,
+                  restoredReview,
                   bridge,
                   frameStore,
                   sessionStore,

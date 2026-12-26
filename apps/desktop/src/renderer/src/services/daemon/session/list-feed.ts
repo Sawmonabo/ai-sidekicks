@@ -12,49 +12,33 @@ import type {
 } from "@ai-sidekicks/contracts/session/directory";
 
 import { SESSION_LIST_STREAM } from "#shared/daemon/streams.js";
-import { RealClock } from "#renderer/lib/clock.js";
-import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
-import type { SessionDirectoryFeed } from "#renderer/store/session/directory/state.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
+import type {
+  SessionDirectoryFeed,
+  SessionDirectoryFrame,
+} from "#renderer/store/session/directory/state.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
-import { openReopeningSubscription } from "../../transport/reopening-subscription.js";
-import { BridgeFeeds } from "../bridge-feeds.js";
+import { BridgeFeeds, currentListFeed } from "../bridge-feeds.js";
 
 /** The session list shared by readers of this bridge. */
 export const sessionDirectoryFeedFor: (bridge: PlatformBridge) => SessionDirectoryFeed =
-  new BridgeFeeds(sessionListFeedOver).feedFor;
-
-function sessionListFeedOver(bridge: PlatformBridge): SessionDirectoryFeed {
-  const clock = new RealClock();
-  // One count for the feed across its opens, so a reader's read-again after the retries are spent
-  // does not start them over; only a delivery does.
-  const retries = new ReadRetries(clock);
-  return (onFrame) =>
-    openReopeningSubscription({
-      signal: bridge.transportReconnect,
-      subject: SESSION_LIST_STREAM,
-      firstOpenFailure: "refuseAndRetry",
-      clock,
-      retries,
-      open: (deliver, onEnded) =>
-        bridge.daemon.subscribe(SESSION_LIST_STREAM, {}, deliver, onEnded),
-      onFrame: (payload) => {
+  new BridgeFeeds((bridge) =>
+    currentListFeed<SessionDirectoryFrame>(
+      bridge,
+      SESSION_LIST_STREAM,
+      sessionDirectoryFeeds,
+      (payload, isCurrent) => {
         const delivery = payload as SessionSubscribeResponse | SessionListChange;
-        onFrame(
-          "subscriptionId" in delivery
-            ? {
-                kind: "list",
-                sessions: delivery.sessions,
-                chatCount: delivery.chatCount,
-                isComplete: delivery.isComplete,
-              }
-            : { kind: "change", change: delivery },
-        );
+        return "subscriptionId" in delivery
+          ? {
+              kind: "list",
+              isCurrent,
+              sessions: delivery.sessions,
+              chatCount: delivery.chatCount,
+              isComplete: delivery.isComplete,
+            }
+          : { kind: "change", change: delivery };
       },
-      onReopenRefusal: (refusal) => {
-        if (refusal !== undefined) {
-          // The retries note each refusal before it arrives here, so a refusal has a standing.
-          onFrame({ kind: "lost", refusal, retryStanding: retries.standing! });
-        }
-      },
-    });
-}
+      (refusal, retryStanding) => ({ kind: "lost", refusal, retryStanding }),
+    ),
+  ).feedFor;

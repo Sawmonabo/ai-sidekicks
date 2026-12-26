@@ -10,12 +10,13 @@ import { expect } from "vitest";
 
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { type UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
+import {
+  SESSION_ID as RESTORE_SESSION_ID,
+  sessionScreenFixture,
+} from "../../SessionScreen.test-support.js";
 import { PaneLayoutStore } from "../store.js";
 import { PANE_LAYOUT_RECORD_KEY } from "../persistence.js";
 import { usePaneLayoutPersistence } from "./usePaneLayoutPersistence.js";
-
-/** The one session every case here arranges, saves, and restores. */
-const RESTORE_SESSION_ID = "session-restore";
 
 /**
  * A saved arrangement, written through the grammar that reads it back: the kinds opened in order,
@@ -50,8 +51,11 @@ export function mountPersistence(
   store: UiStateStore,
   options: { readonly underStrictMode?: boolean } = {},
 ): void {
+  const { bridge, scenarioEngine } = sessionScreenFixture();
   function Harness(): React.JSX.Element {
     usePaneLayoutPersistence({
+      bridge,
+      clock: scenarioEngine.clock,
       layout,
       uiStateStore: store,
       sessionId: RESTORE_SESSION_ID,

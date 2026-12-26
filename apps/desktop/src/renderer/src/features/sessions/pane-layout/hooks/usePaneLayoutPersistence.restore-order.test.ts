@@ -29,7 +29,7 @@ function blockLeftTerminalAbove(layout: PaneLayoutStore): void {
 }
 
 describe("usePaneLayoutPersistence — an arrangement made while the record was being read", () => {
-  it("keeps the saved panes and the one opened during the read, and files the merge", async () => {
+  it("drops the late saved panes and files the arrangement opened during the read", async () => {
     const store = memoryStore();
     await savePaneLayout(store, ["browser", "terminal"]);
     const layout = new PaneLayoutStore();
@@ -42,9 +42,8 @@ describe("usePaneLayoutPersistence — an arrangement made while the record was 
     });
     await drain();
 
-    // The record's panes were open first, so they stand in front; the terminal stays last.
-    expect(paneKinds(layout)).toStrictEqual(["browser", "agents", "terminal"]);
-    expect(await savedPaneCount(store)).toBe(3);
+    expect(paneKinds(layout)).toStrictEqual(["agents", "terminal"]);
+    expect(await savedPaneCount(store)).toBe(2);
   });
 
   it("leaves a pane the person closed during the read closed", async () => {
@@ -61,8 +60,8 @@ describe("usePaneLayoutPersistence — an arrangement made while the record was 
     });
     await drain();
 
-    expect(paneKinds(layout)).toStrictEqual(["browser"]);
-    expect(await savedPaneCount(store)).toBe(1);
+    expect(paneKinds(layout)).toStrictEqual([]);
+    expect(await savedPaneCount(store)).toBe(0);
   });
 
   it("keeps the person's order from during the read, and the record's side and place", async () => {

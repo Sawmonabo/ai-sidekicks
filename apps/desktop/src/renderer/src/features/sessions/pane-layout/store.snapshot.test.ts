@@ -49,9 +49,10 @@ describe("what a restore refuses", () => {
     header["terminalPlace"] = "beside";
 
     const restored = new PaneLayoutStore();
-    const report = restored.restore(snapshot);
+    const report = restored.restore(snapshot, { side: false, terminalPlace: false });
+    for (const pane of restored.pendingPanes) restored.confirmSubject(pane, true);
 
-    expect(report.restoredPaneCount).toBe(4);
+    expect(restored.snapshot().panes.length).toBe(4);
     expect(restored.snapshot().panes.map((pane) => pane.paneId)).not.toContain("pane-94");
     expect(restored.snapshot().panes.map((pane) => pane.kind)).not.toContain("agents");
     expect(restored.snapshot().side).toBe("right");

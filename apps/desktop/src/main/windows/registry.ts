@@ -67,7 +67,8 @@ import {
   type RendererWindow,
   type WindowFrame,
 } from "./factory.js";
-import { bringWindowForward } from "./reveal.js";
+import type { ChildWindowOpener } from "./navigation.js";
+import { applyWindowMode, bringWindowForward, type RevealState } from "./reveal.js";
 import { saveDocument } from "./saving.js";
 import { reportLoadFailure } from "./load-failure/recovery.js";
 
@@ -100,14 +101,12 @@ export interface OpenWindowsOptions {
  */
 export type HiddenWindowStart = Pick<HiddenWindowOptions, "additionalArguments" | "beforeLoad">;
 
-/**
- * One window a person sees: its id (the frame name it was opened under), its place key and its
- * window.
- */
+/** A window and the mode still owed at its first activation. */
 interface OpenWindow {
   readonly windowId: string;
   readonly placeKey: string;
   readonly rendererWindow: RendererWindow;
+  pendingMode: RevealState | undefined;
 }
 
 /** The open windows, their focus order and kept places, and the app's window lifecycle. */
@@ -602,14 +601,15 @@ export class OpenWindows {
   }
 
   /** Main's answer to the console document's `window.open` under one frame name. */
-  #openChildWindow = (frameName: string): ((handed: WebContents) => WebContents) | undefined => {
+  #openChildWindow: ChildWindowOpener = (frameName, inactive = false) => {
     const placeKey = placeKeyForFrameName(frameName);
-    if (placeKey === undefined) {
-      return undefined;
-    }
+    if (placeKey === undefined) return undefined;
     return (handedWebContents) => {
-      const rendererWindow = adoptRendererChild(this.#frameFor(placeKey), handedWebContents);
-      this.#track({ windowId: frameName, placeKey, rendererWindow });
+      const passive = inactive && paneKindOfPlaceKey(placeKey) !== undefined;
+      const frame = this.#frameFor(placeKey, passive);
+      const rendererWindow = adoptRendererChild(frame, handedWebContents);
+      const pendingMode = passive ? frame.reveal : undefined;
+      this.#track({ windowId: frameName, placeKey, rendererWindow, pendingMode });
       return rendererWindow.view.webContents;
     };
   };
@@ -618,12 +618,12 @@ export class OpenWindows {
    * The frame a window under `placeKey` opens in: its kept place on screen, or, with none, centered
    * or cascaded off the window used last.
    */
-  #frameFor(placeKey: string): WindowFrame {
+  #frameFor(placeKey: string, passive: boolean): WindowFrame {
     const place = this.#places.get(placeKey);
     return {
       bounds: place === undefined ? this.#newWindowBounds(placeKey) : this.#onScreen(place),
       reveal: {
-        isInactive: !place && isTornOffWindow(placeKey),
+        isInactive: passive || (!place && isTornOffWindow(placeKey)),
         isMaximized: place?.isMaximized ?? false,
         isFullScreen: place?.isFullScreen ?? false,
       },
@@ -664,15 +664,19 @@ export class OpenWindows {
 
   #track(openWindow: OpenWindow): void {
     if (import.meta.env.DEV) this.#pendingReload?.abort();
-    this.#windows.unshift(openWindow);
+    if (openWindow.pendingMode) this.#windows.push(openWindow);
+    else this.#windows.unshift(openWindow);
     const { baseWindow } = openWindow.rendererWindow;
     if (this.#overlay !== undefined) {
       baseWindow.setOverlayIcon(this.#overlay.icon, this.#overlay.description);
     }
     const { windowId } = openWindow;
     baseWindow.on("focus", () => {
-      if (this.#closingWithTheirDocument.has(openWindow)) {
-        return;
+      if (this.#closingWithTheirDocument.has(openWindow)) return;
+      if (openWindow.pendingMode && !this.#isQuitting) {
+        const mode = openWindow.pendingMode;
+        openWindow.pendingMode = undefined;
+        applyWindowMode(baseWindow, mode);
       }
       this.#appearance.refreshSystemScheme();
       this.#moveToFront(openWindow);
@@ -787,8 +791,8 @@ export class OpenWindows {
     const { baseWindow } = openWindow.rendererWindow;
     this.#places.set(openWindow.placeKey, {
       ...baseWindow.getNormalBounds(),
-      isMaximized: baseWindow.isMaximized(),
-      isFullScreen: baseWindow.isFullScreen(),
+      isMaximized: openWindow.pendingMode?.isMaximized ?? baseWindow.isMaximized(),
+      isFullScreen: openWindow.pendingMode?.isFullScreen ?? baseWindow.isFullScreen(),
     });
   }
 

@@ -6,6 +6,7 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { ReviewFile } from "#renderer/store/session/composer-requests.js";
 import type { DiffModel } from "../model.js";
 import { diffModelFromRead } from "../read-model.js";
@@ -22,6 +23,7 @@ export function useCheckoutDiff(
   change: WorkingTreeChange | undefined,
   cancelPendingOpen: () => void,
   opening: CheckoutComparison | undefined,
+  restoredReview?: RestoredReview,
 ): Reading & {
   readonly isCurrent: boolean;
   readonly filePath: string | undefined;
@@ -97,6 +99,13 @@ export function useCheckoutDiff(
     (_key, signal) => {
       if (!selection) return undefined;
       if (selection.supplied) return Promise.resolve(selection.supplied);
+      if (selection.revision === 0) {
+        const saved = restoredReview?.takeGit?.(
+          bridge.transportReconnect.connection,
+          selection.comparison,
+        );
+        if (saved) return Promise.resolve({ status: "served" as const, ...saved });
+      }
       return callDaemon(bridge, "git.diff.read", selection.comparison, { signal });
     },
     {

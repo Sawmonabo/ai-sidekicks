@@ -5,6 +5,8 @@ import type {
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { PREVIEW_PAGE_STREAM, PREVIEW_SERVER_STREAM } from "#shared/daemon/streams.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
+import { SharedFeed } from "#renderer/store/shared-feed.js";
+import { BridgeFeeds } from "../bridge-feeds.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { openReopeningSubscription } from "../../transport/reopening-subscription.js";
 
@@ -14,8 +16,42 @@ export interface PreviewReading {
   readonly servers?: PreviewDevServerListFrame | null;
 }
 
-/** Both the session header and the pane follow these readings, including after reconnects. */
-export function followPreview(
+const WAITING: PreviewReading = {};
+const feeds = new BridgeFeeds(
+  () => new Map<SessionId, SharedFeed<PreviewReading, PreviewReading>>(),
+);
+
+/** Restore can precede the session store, so share by the same bridge and session address. */
+export function currentPreview(
+  bridge: PlatformBridge,
+  sessionId: SessionId | undefined,
+): PreviewReading {
+  return sessionId ? (feeds.feedFor(bridge).get(sessionId)?.state ?? WAITING) : WAITING;
+}
+
+/** Share the page and server catalogs until the last reader leaves this session. */
+export function watchPreview(
+  bridge: PlatformBridge,
+  sessionId: SessionId,
+  notify: () => void,
+): Unsubscribe {
+  const held = feeds.feedFor(bridge);
+  let feed = held.get(sessionId);
+  if (!feed) {
+    feed = new SharedFeed<PreviewReading, PreviewReading>(
+      (receive) => followPreview(bridge, sessionId, receive),
+      { initial: WAITING, open: () => (previous, next) => ({ ...previous, ...next }) },
+    );
+    held.set(sessionId, feed);
+  }
+  const release = feed.watch(notify);
+  return () => {
+    release();
+    if (!feed.hasReaders) held.delete(sessionId);
+  };
+}
+
+function followPreview(
   bridge: PlatformBridge,
   sessionId: SessionId,
   update: (reading: PreviewReading) => void,
@@ -28,7 +64,11 @@ export function followPreview(
       signal: bridge.transportReconnect,
       subject,
       firstOpenFailure: "refuseAndRetry",
-      open: (deliver, ended) => bridge.daemon.subscribe(subject, { sessionId }, deliver, ended),
+      open: (deliver, ended) =>
+        bridge.daemon.subscribe(subject, { sessionId }, deliver, (end) => {
+          update(read(null));
+          ended(end);
+        }),
       onFrame: (payload) => {
         update(read(payload));
       },

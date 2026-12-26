@@ -22,7 +22,7 @@ import { useWindowRestore } from "#renderer/services/window/hooks/useWindowResto
 import type { OpenWindows } from "#renderer/services/window/open-windows.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
-import type { WindowOpeningCause } from "#renderer/store/window/store.js";
+import type { WindowOpeningCause, WindowStore } from "#renderer/store/window/store.js";
 import {
   keepWindows,
   readKeptWindows,
@@ -65,8 +65,11 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
   );
   const [launchHash] = useState(() => (isSafeStart ? "" : consoleDocument.location.hash));
   const restoredIds = useRef<Set<string> | undefined>(undefined);
+  // A layout of detached panes alone still needs a console until one can actually open.
+  const provisional = useRef<WindowStore | undefined>(undefined);
   // Whether the kept layout follows the windows: once its read settled, or once restored.
-  const [isLayoutKept, setLayoutKept] = useState(false);
+  const [keptFor, setLayoutKept] = useState<UiStateStore>();
+  const isLayoutKept = keptFor === uiStateStore;
   const [restoreFailures, setRestoreFailures] = useState(0);
   const didRestoreFail = restoreFailures > 0;
   const [isRestoring, setRestoring] = useState(false);
@@ -88,6 +91,14 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
         launchHash,
         restored,
       );
+      provisional.current =
+        !launchHash && kept.length > 0 && kept.every((item) => item.pane)
+          ? windowStores
+              .list()
+              .find(({ openWindow }) => openWindow.windowId === bridge.window.lastUsedWindowId)
+              ?.store
+          : undefined;
+      windowStores.savedPanes.hold(kept, restored);
       restoredIds.current = undefined;
     },
     [bridge, launchHash, openWindows, uiStateStore, windowStores],
@@ -100,6 +111,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     const windowUsedLast = bridge.window.lastUsedWindowId;
     const consoleLocation = consoleDocument.location;
     restoredIds.current = new Set();
+    windowStores.savedPanes.begin();
     if (isSafeStart) {
       openAt(openWindows, windowUsedLast, DEFAULT_ROUTE);
     } else {
@@ -109,7 +121,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
       const openKeptWindows = async (): Promise<void> => {
         try {
           await applySaved(() => isOpening);
-          if (isOpening) setLayoutKept(true);
+          if (isOpening) setLayoutKept(uiStateStore);
         } catch (failure) {
           if (!isOpening) return;
           recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "restore-windows-failed", failure);
@@ -133,7 +145,17 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
       stopPreparing();
       openWindows.closeAll();
     };
-  }, [openWindows, bridge, isSafeStart, applySaved, consoleDocument, clock, launchHash]);
+  }, [
+    openWindows,
+    bridge,
+    isSafeStart,
+    applySaved,
+    consoleDocument,
+    clock,
+    launchHash,
+    uiStateStore,
+    windowStores,
+  ]);
 
   // A link that launched the app waits for the kept windows, so a run already open comes
   // forward and a late restore cannot replace the address requested by the person.
@@ -176,6 +198,10 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     let stopped = false;
     let latest: ReturnType<typeof keepWindows> | undefined;
     let saved: typeof latest;
+    const untouched = (store: WindowStore): boolean =>
+      store === provisional.current &&
+      !store.getState().routeWriteCount &&
+      store.leaveGuard.canLeaveNow(DEFAULT_ROUTE);
     const write = (): void => {
       queued = false;
       if (stopped) return;
@@ -185,14 +211,18 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
       if (open.length > 0) {
         latest = keepWindows(
           uiStateStore,
-          open.map(({ openWindow, store }) => {
-            const { route, layout, detachedPane } = store.getState();
-            return {
-              windowId: openWindow.windowId,
-              route,
-              ...(detachedPane ? { pane: detachedPane } : { layout }),
-            };
-          }),
+          windowStores.savedPanes.includePending(
+            open
+              .filter(({ store }) => !windowStores.savedPanes.isPending || !untouched(store))
+              .map(({ openWindow, store }) => {
+                const { route, layout, detachedPane } = store.getState();
+                return {
+                  windowId: openWindow.windowId,
+                  route,
+                  ...(detachedPane ? { pane: detachedPane } : { layout }),
+                };
+              }),
+          ),
         );
       }
     };
@@ -204,6 +234,26 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     };
     keep();
     const unsubscribe = windowStores.subscribe(keep);
+    const stopWatching = windowStores.savedPanes.watch(
+      bridge,
+      uiStateStore,
+      clock,
+      ({ sessionId, address }, review) => {
+        if (!windowStores.list().length) return false;
+        try {
+          if (!windowStores.showPane(sessionId, address, "restore", review)) return false;
+        } catch (failure) {
+          recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "restore-windows-failed", failure);
+          return false;
+        }
+        const placeholder = windowStores.list().find(({ store }) => untouched(store));
+        if (placeholder) {
+          provisional.current = undefined;
+          openWindows.close(placeholder.openWindow.windowId);
+        }
+        return true;
+      },
+    );
     // A refused write resolves normally. Reopening must use the layout still on screen.
     const release = import.meta.env.DEV
       ? pendingSaves.register(
@@ -224,9 +274,10 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     return () => {
       stopped = true;
       release?.();
+      stopWatching();
       unsubscribe();
     };
-  }, [isLayoutKept, isSafeStart, uiStateStore, windowStores]);
+  }, [bridge, clock, isLayoutKept, isSafeStart, openWindows, uiStateStore, windowStores]);
 
   const reopenWindow = useCallback(
     (windowId: string) => {
@@ -246,7 +297,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
         await applySaved(() => claim.isCurrent);
         if (!claim.isCurrent) return;
         if (isSafeStart) await endSafeStart();
-        claim.settle(() => setLayoutKept(true));
+        claim.settle(() => setLayoutKept(uiStateStore));
       } catch (failure) {
         recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "restore-windows-failed", failure);
         claim.settle(() => setRestoreFailures((total) => total + 1));
@@ -256,7 +307,15 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
       }
     };
     void reopen();
-  }, [applySaved, endSafeStart, windowStores, isLayoutKept, restorations, isSafeStart]);
+  }, [
+    applySaved,
+    endSafeStart,
+    windowStores,
+    isLayoutKept,
+    restorations,
+    isSafeStart,
+    uiStateStore,
+  ]);
 
   return {
     isRestoreOffered: (isSafeStart || didRestoreFail) && !isLayoutKept,
@@ -326,13 +385,7 @@ function restoreLayout(
   const launchRail = railDestinationFor(launch);
   for (const item of kept) {
     if (restoredIds.has(item.windowId)) continue;
-    if (item.pane) {
-      if (item.route.kind === "session") {
-        stores.showPane(item.route.sessionId, item.pane, true, true);
-        restoredIds.add(item.windowId);
-      }
-      continue;
-    }
+    if (item.pane) continue;
     if (item.windowId === lastId && (changed || !first)) continue;
     const selected = item.layout?.views[item.layout.focused];
     const views = (item.layout?.views ?? []).filter(({ route }) => {

@@ -1,3 +1,9 @@
+import type { PROJECT_LIST_STREAM, SESSION_LIST_STREAM } from "#shared/daemon/streams.js";
+import { RealClock } from "#renderer/lib/clock.js";
+import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { Feed as ListFeed } from "#renderer/store/shared-feed.js";
+import { openReopeningSubscription } from "../transport/reopening-subscription.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 
 /** Every view of a bridge shares the same feed identity, including across a manual retry. */
@@ -19,4 +25,66 @@ export class BridgeFeeds<Feed> {
   public constructor(create: (bridge: PlatformBridge) => Feed) {
     this.#create = create;
   }
+}
+
+/** A list may stay visible during a reconnect, but only its replacement can authorize restore. */
+export function currentListFeed<Frame>(
+  bridge: PlatformBridge,
+  subject: typeof PROJECT_LIST_STREAM | typeof SESSION_LIST_STREAM,
+  readers: { reread(feed: ListFeed<Frame>): void },
+  received: (payload: unknown, isCurrent: () => boolean) => Frame,
+  lost: (refusal: Refusal, retryStanding: RetryStanding) => Frame,
+): ListFeed<Frame> {
+  const clock = new RealClock();
+  // A manual retry doesn't start another retry budget. Only a delivery resets it.
+  const retries = new ReadRetries(clock);
+  const signal = bridge.transportReconnect;
+  const feed: ListFeed<Frame> = (onFrame) => {
+    let connection = signal.connection;
+    let current: (() => boolean) | undefined;
+    const stop = signal.subscribe(() => {
+      if (connection !== signal.connection) readers.reread(feed);
+    });
+    const close = openReopeningSubscription({
+      signal,
+      subject,
+      firstOpenFailure: "refuseAndRetry",
+      clock,
+      retries,
+      open: (deliver, onEnded) => {
+        const opening = signal.connection;
+        connection = opening;
+        // An ended stream can reopen before the transport reports a disconnect.
+        const isCurrent = (): boolean =>
+          current === isCurrent &&
+          opening === signal.connection &&
+          signal.reachability !== "unreachable";
+        current = isCurrent;
+        return bridge.daemon.subscribe(
+          subject,
+          {},
+          (payload) => {
+            if (current === isCurrent && opening === signal.connection) deliver(payload);
+          },
+          (end) => {
+            if (current !== isCurrent) return;
+            current = undefined;
+            onEnded(end);
+          },
+        );
+      },
+      onFrame: (payload) => {
+        if (current) onFrame(received(payload, current));
+      },
+      onReopenRefusal: (refusal) => {
+        if (refusal) onFrame(lost(refusal, retries.standing!));
+      },
+    });
+    return () => {
+      current = undefined;
+      stop();
+      close();
+    };
+  };
+  return feed;
 }

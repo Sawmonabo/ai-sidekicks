@@ -15,7 +15,6 @@ import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { clampedRowIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
-import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
 import type { BlockPaneAddress, PaneLink } from "#renderer/routing/panes/address.js";
 import { paneEntitiesAreEqual } from "#renderer/routing/panes/entity-record.js";
 import {
@@ -32,17 +31,10 @@ import {
 import {
   decodePaneLayoutSnapshot,
   encodePaneLayoutSnapshot,
-  type PaneLayoutRestoreReport,
+  restoredPlacement,
+  type DecodedPaneLayoutSnapshot,
   type PaneLayoutSnapshotRecord,
 } from "./snapshot.js";
-
-/** What the person did to a layout while its saved arrangement was being read. */
-export interface PaneLayoutActsDuringRead {
-  /** The kinds opened and closed again during the read, which the record must not reopen. */
-  readonly retiredKinds: ReadonlySet<BlockPaneKind>;
-  readonly isSideSet: boolean;
-  readonly isTerminalPlaceSet: boolean;
-}
 
 /** The live pane block of one session view; every mutation publishes one new state. */
 export class PaneLayoutStore {
@@ -58,9 +50,12 @@ export class PaneLayoutStore {
   };
   #nextPaneOrdinal = 1;
   #openSerial = 0;
-  readonly #raise: ((address: BlockPaneAddress) => boolean) | undefined;
+  // A pane whose subject is still unknown belongs in the saved record only.
+  readonly #pending = new Map<SessionPane, number>();
+  #savedFocus: string | undefined;
+  readonly #raise: ((address: BlockPaneAddress | undefined) => boolean) | undefined;
 
-  public constructor(raise?: (address: BlockPaneAddress) => boolean) {
+  public constructor(raise?: (address: BlockPaneAddress | undefined) => boolean) {
     this.#raise = raise;
   }
 
@@ -83,8 +78,15 @@ export class PaneLayoutStore {
   public open(
     address: BlockPaneAddress | { readonly kind: "inspector"; readonly refusal: Refusal },
     link?: PaneLink,
+    isPassive = false,
   ): string {
-    if (!("refusal" in address) && this.#raise?.(address)) return address.kind;
+    this.#pending.clear();
+    this.#savedFocus = undefined;
+    if (this.#raise?.("refusal" in address ? undefined : address)) {
+      // Raising a detached pane also supersedes a restore in progress.
+      this.#commit({});
+      return address.kind;
+    }
     const openRefusal = "refusal" in address ? address.refusal : undefined;
     const entity = "entity" in address ? address.entity : undefined;
     const { panes, focusedPaneId } = this.#state;
@@ -96,6 +98,7 @@ export class PaneLayoutStore {
           : existing.returnFocusPaneId;
       this.#commit({
         panes:
+          (existing.isPassive === true) === isPassive &&
           paneEntitiesAreEqual(existing.entity, entity) &&
           existing.openRefusal === openRefusal &&
           existing.returnFocusPaneId === returnFocusPaneId &&
@@ -105,6 +108,8 @@ export class PaneLayoutStore {
                 pane.paneId === existing.paneId
                   ? {
                       ...pane,
+                      isPassive,
+                      restoredReview: undefined,
                       entity,
                       openRefusal,
                       returnFocusPaneId,
@@ -124,6 +129,7 @@ export class PaneLayoutStore {
     const pane: SessionPane = {
       paneId,
       kind: address.kind,
+      ...(isPassive ? { isPassive } : {}),
       entity,
       ...(openRefusal ? { openRefusal } : {}),
       returnFocusPaneId: focusedPaneId,
@@ -162,6 +168,12 @@ export class PaneLayoutStore {
     if (closing === undefined) {
       return;
     }
+    this.#savedFocus = undefined;
+    let position = panes.indexOf(closing);
+    for (const [pending, at] of this.#pending) {
+      if (at <= position) position++;
+      else this.#pending.set(pending, at - 1);
+    }
     const survivors = panes.filter((pane) => pane !== closing);
     const isOpen = (candidate: string | undefined): candidate is string =>
       survivors.some((pane) => pane.paneId === candidate);
@@ -177,11 +189,12 @@ export class PaneLayoutStore {
   /** Focuses a pane. A pane id the layout does not hold changes nothing. */
   public focus(paneId: string): void {
     if (
-      this.#state.focusedPaneId === paneId ||
+      (this.#state.focusedPaneId === paneId && !this.#savedFocus) ||
       !this.#state.panes.some((pane) => pane.paneId === paneId)
     ) {
       return;
     }
+    this.#savedFocus = undefined;
     this.#commit({ focusedPaneId: paneId });
   }
 
@@ -265,62 +278,59 @@ export class PaneLayoutStore {
     this.#commit({ fullWidthPaneId: paneId });
   }
 
-  /** The record stored under the `layout` value class. */
+  /** Pending panes retain their places across writes, even if another pane moves or closes. */
   public toSnapshot(): PaneLayoutSnapshotRecord {
-    return encodePaneLayoutSnapshot(this.#state);
-  }
-
-  /**
-   * Adopts a snapshot wholesale, dropping what this build cannot interpret. For a layout the
-   * person has not touched; one arranged during a slow read uses {@link adoptBeneath}.
-   */
-  public restore(snapshot: unknown): PaneLayoutRestoreReport {
-    const decoded = decodePaneLayoutSnapshot(snapshot);
-    this.#nextPaneOrdinal = highestOrdinal(decoded.panes) + 1;
-    this.#commit({
-      panes: terminalLast(decoded.panes),
-      focusedPaneId: decoded.focusedPaneId,
-      side: decoded.side,
-      terminalPlace: decoded.terminalPlace,
-      fullWidthPaneId: undefined,
+    const panes = [...this.#state.panes];
+    for (const [pane, index] of this.#pending) panes.splice(index, 0, pane);
+    return encodePaneLayoutSnapshot({
+      ...this.#state,
+      panes: terminalLast(panes),
+      focusedPaneId: this.#savedFocus ?? this.#state.focusedPaneId,
     });
-    return { restoredPaneCount: decoded.panes.length, refusals: decoded.refusals };
   }
 
-  /**
-   * Adopts a snapshot beneath an arrangement the person already made while a slow read ran.
-   *
-   * The layout on screen wins for every kind it holds (ids, order). The record adds only the
-   * kinds the layout lacks, minus the retired kinds, those closed during the read, since a close
-   * leaves nothing in a snapshot; they get fresh ids, since the record's collide with the live
-   * ones, and land in front, since they were open first. A side or terminal place the person set
-   * during the read stands, wherever they left it; otherwise the record's is taken. A layout
-   * focusing nothing takes the first adopted pane.
-   */
-  public adoptBeneath(
+  public get pendingPanes(): readonly SessionPane[] {
+    return [...this.#pending.keys()];
+  }
+
+  /** Restore the block's placement before letting any of its subjects onto the screen. */
+  public restore(
     snapshot: unknown,
-    during: PaneLayoutActsDuringRead,
-  ): PaneLayoutRestoreReport {
+    placement: { side: boolean; terminalPlace: boolean },
+  ): DecodedPaneLayoutSnapshot {
     const decoded = decodePaneLayoutSnapshot(snapshot);
-    const live = this.#state;
-    const adopted = decoded.panes
-      .filter(
-        (pane) =>
-          !during.retiredKinds.has(pane.kind) &&
-          !live.panes.some((each) => each.kind === pane.kind),
-      )
-      .map((pane) => ({ ...pane, paneId: this.#mintPaneId() }));
-    const side = during.isSideSet ? live.side : decoded.side;
-    const terminalPlace = during.isTerminalPlaceSet ? live.terminalPlace : decoded.terminalPlace;
-    if (adopted.length > 0 || side !== live.side || terminalPlace !== live.terminalPlace) {
-      this.#commit({
-        panes: terminalLast([...adopted, ...live.panes]),
-        focusedPaneId: live.focusedPaneId ?? adopted[0]?.paneId,
-        side,
-        terminalPlace,
-      });
+    if (this.#state.revision === 0) {
+      this.#nextPaneOrdinal = highestOrdinal(decoded.panes) + 1;
+      this.#savedFocus = decoded.focusedPaneId;
+      terminalLast(decoded.panes).forEach((pane, index) => this.#pending.set(pane, index));
     }
-    return { restoredPaneCount: adopted.length, refusals: decoded.refusals };
+    this.#commit(restoredPlacement(this.#state, decoded, placement));
+    return decoded;
+  }
+
+  /** A later open retires the pending identities, including when that pane closed again. */
+  public confirmSubject(
+    pane: SessionPane,
+    present: boolean,
+    restoredReview?: SessionPane["restoredReview"],
+  ): void {
+    const index = this.#pending.get(pane);
+    if (index === undefined) return;
+    this.#pending.delete(pane);
+    const panes = [...this.#state.panes];
+    let position = index;
+    for (const [other, at] of this.#pending) {
+      if (at < index) position--;
+      else if (!present) this.#pending.set(other, at - 1);
+    }
+    if (present) panes.splice(position, 0, restoredReview ? { ...pane, restoredReview } : pane);
+    const selected = this.#savedFocus === pane.paneId;
+    if (selected || !this.#pending.size) this.#savedFocus = undefined;
+    this.#commit({
+      panes: terminalLast(panes),
+      focusedPaneId:
+        selected && present ? pane.paneId : (this.#state.focusedPaneId ?? panes[0]?.paneId),
+    });
   }
 
   /** The next pane id this layout has not used. */
