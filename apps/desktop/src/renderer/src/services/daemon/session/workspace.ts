@@ -123,6 +123,7 @@ export function watchWorkingFolder(
   sessionId: SessionId,
   clock: Clock,
   notify: (change: WorkingTreeChange | undefined) => void,
+  onMode?: (mode: WorkingTreeChange["mode"] | undefined) => void,
 ): Unsubscribe {
   const feed = session.heldValues.valueOf(
     FOLDER_NOTICES,
@@ -144,5 +145,13 @@ export function watchWorkingFolder(
         { initial: undefined, open: () => (_previous, frame) => frame },
       ),
   );
-  return feed.watch(() => notify(feed.state?.change));
+  const release = feed.watch(() => {
+    const frame = feed.state?.change;
+    onMode?.(frame?.mode);
+    if (!frame || frame.changedAt !== undefined) notify(frame);
+  });
+  // Another reader may already hold this watch. Its mode still applies, its old
+  // change doesn't invalidate a comparison opened after the change.
+  onMode?.(feed.state?.change?.mode);
+  return release;
 }

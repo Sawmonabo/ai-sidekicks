@@ -566,7 +566,7 @@ impl<'repo> GitHosting<'repo> {
                 BranchPair {
                     request_url: Some(request.web_url),
                     head: ComparisonEnd {
-                        name: request.source_branch,
+                        name: request.source_branch.into_string(),
                         commit: refs.head_sha,
                     },
                     base: ComparisonEnd {

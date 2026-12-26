@@ -1,5 +1,5 @@
 import "./CheckoutReview.css";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -28,7 +28,7 @@ import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProj
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
-import { BasePicker } from "../../acts/components/BasePicker.js";
+import { BasePicker } from "#renderer/components/BasePicker/BasePicker.js";
 import { ShipStrip } from "../../acts/components/ShipStrip.js";
 import { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
 import { useCheckoutDiff } from "../hooks/useCheckoutDiff.js";
@@ -95,33 +95,30 @@ export function CheckoutReview({
     () => undefined,
   );
   const cancelPendingOpen = (): void => paneRequests.cancelFileOpen(sessionId);
-  const savedBase = opening?.["base"];
-  const branches = useBranchList(
-    bridge,
-    savedBase ? repoMountId : undefined,
-    restored?.takeBranches,
-  );
+  const [base, setBase] = useState<string>();
+  const branches = useBranchList(bridge, repoMountId, restored?.takeBranches, branch.change);
   const scope = opening?.["scope"];
   const restoringBranch = scope === "branch" || scope === "changeRequest";
   const {
-    restoredBase,
+    restoredBase: selectedBase,
     comparison: openingComparison,
     missingHost,
-  } = resolveReviewOpening(sessionId, opening, repoMountId, branches.listing, context);
+  } = useMemo(
+    () => resolveReviewOpening(sessionId, opening, repoMountId, branches.listing, context, base),
+    [sessionId, opening, repoMountId, branches.listing, context, base],
+  );
   const retryOpening = !restoringBranch
     ? undefined
     : (retryProject ??
-      (scope === "branch"
-        ? branches.retry
-        : missingHost
-          ? () => branch.read?.refresh("user-request")
-          : undefined));
+      (scope === "branch" ? branches.retry : undefined) ??
+      (missingHost || branch.state.kind === "failed"
+        ? () => branch.read?.refresh("user-request")
+        : undefined));
   const waiting =
     restoringBranch &&
     (retryOpening ||
       reading ||
-      (repoMountId &&
-        (scope === "branch" ? savedBase && !branches.listing : branch.state.kind !== "loaded")));
+      (repoMountId && ((scope === "branch" && !branches.listing) || !context)));
   const checkout = useCheckoutDiff(
     review,
     branch.change,
@@ -136,7 +133,11 @@ export function CheckoutReview({
     if (comparison && diff && checkout.isCurrent) history?.rememberScope(comparison, diff);
   }, [history, comparison, diff, checkout.isCurrent]);
   const showingRequest = comparison?.scope === "changeRequest";
-  const [base, setBase] = useState<string>();
+  const showingBranch = comparison?.scope === "branch";
+  const noOtherBranch = context && branches.listing && !selectedBase;
+  const branchCount =
+    (showingBranch ? diff?.commits?.count : undefined) ??
+    (selectedBase === context?.baseBranch ? context?.aheadOfBase : undefined);
   const host = useChangeRequests(
     bridge,
     sessionId,
@@ -232,17 +233,26 @@ export function CheckoutReview({
     : !showNotes && branch.change && branch.change !== checkout.change
       ? "Tree changed — reload"
       : undefined;
+  const reloadTitle =
+    branch.mode === "slowTick"
+      ? [reason, "Checked every few minutes on this repo"].filter(Boolean).join(" · ")
+      : reason;
   const counts = diff?.totals;
   function openRequest(changeRequestNumber: number): void {
     select({ scope: "changeRequest", changeRequestNumber, sessionId });
   }
   function reload(): void {
     if (request) pin(reviewTarget(request));
+    if (!showNotes && showingBranch && selectedBase && selectedBase !== comparison.base) {
+      openBranch();
+      return;
+    }
     checkout.reload(showNotes ? number : undefined);
   }
-  function openBranch(selected = base ?? restoredBase): void {
+  function openBranch(selected = selectedBase): void {
+    if (selected === undefined) return;
     setBase(selected);
-    select({ scope: "branch", sessionId, ...(selected === undefined ? {} : { base: selected }) });
+    select({ scope: "branch", sessionId, base: selected });
   }
   return (
     <div className="meridian-diff-pane meridian-review">
@@ -262,10 +272,11 @@ export function CheckoutReview({
             <button
               type="button"
               className="meridian-diff-pane__toggle"
-              aria-pressed={!showNotes && comparison?.scope === "branch"}
+              disabled={!selectedBase}
+              aria-pressed={!showNotes && showingBranch}
               onClick={() => openBranch()}
             >
-              Branch {context?.aheadOfBase}
+              {noOtherBranch ? "No other branches" : <>Branch {branchCount}</>}
             </button>
             <button
               type="button"
@@ -295,17 +306,27 @@ export function CheckoutReview({
           </button>
         )}
         {!showNotes && <span ref={setFoldSlot} />}
-        {!showNotes && repoMountId && comparison?.scope === "branch" && context && (
+        {!showNotes && repoMountId && showingBranch && context && selectedBase && (
           <BasePicker
-            base={comparison.base ?? context.baseBranch}
-            bridge={bridge}
-            repoMountId={repoMountId}
+            base={diff?.baseRef ?? comparison.base ?? selectedBase}
+            initial={selectedBase}
+            head={context.headBranch}
+            listing={branches.listing}
+            retry={branches.retry}
+            onOpenChange={(open) => {
+              if (open) branches.refresh();
+            }}
             change={openBranch}
           />
         )}
         {(comparison || hosted) && (!showNotes || hosted) && (
-          <HoverLabel textRole="description" text={reason}>
-            <button type="button" className="meridian-clickable-word" onClick={reload}>
+          <HoverLabel textRole="description" text={reloadTitle}>
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              onClick={reload}
+              disabled={!showNotes && showingBranch && !selectedBase}
+            >
               {reason && "● "}Reload
             </button>
           </HoverLabel>
@@ -342,6 +363,11 @@ export function CheckoutReview({
               words="Couldn't restore the comparison"
             />{" "}
             <TryAgainButton onPress={retryOpening} />
+          </div>
+        )}
+        {branches.retry && (comparison || !retryOpening) && (
+          <div>
+            Couldn't load branch list <TryAgainButton onPress={branches.retry} />
           </div>
         )}
         {!showNotes && lookup.failure && (
@@ -395,8 +421,15 @@ export function CheckoutReview({
           <div className="meridian-review__line">
             {diff && counts && (
               <span>
-                {diff.headRef} → {diff.baseRef} · {fileCount(diff)}{" "}
-                {fileCount(diff) === 1 ? "file" : "files"}
+                {(!showingRequest ||
+                  !request ||
+                  request.headBranch !== diff.headRef ||
+                  request.reviewContext.baseBranch !== diff.baseRef) && (
+                  <>
+                    <bdi>{diff.headRef}</bdi> → <bdi>{diff.baseRef}</bdi> ·{" "}
+                  </>
+                )}
+                {fileCount(diff)} {fileCount(diff) === 1 ? "file" : "files"}
                 {" · "}
                 <span className="meridian-review__added">+{counts.insertions}</span>{" "}
                 <span className="meridian-review__removed">−{counts.deletions}</span>
@@ -423,7 +456,9 @@ export function CheckoutReview({
                 key={note.noteId}
                 note={note}
                 review={review}
-                jump={(heldNote) => checkout.openNote(heldNote, base ?? restoredBase)}
+                {...((note.comparison.scope !== "branch" || selectedBase) && {
+                  jump: () => checkout.openNote(note, selectedBase),
+                })}
               />
             ))}
             {held.ready && !pendingReviews.some((entry) => entry.noteIds.length > 0) && (

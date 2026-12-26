@@ -30,8 +30,10 @@ export function useBranchContext(
   takeContext?: RestoredReview["takeContext"],
 ): WindowTriggeredReadHold<GitBranchContextReadResponse> & {
   readonly change: ReviewChange | undefined;
+  readonly mode: WorkingTreeChange["mode"] | undefined;
 } {
   const [change, setChange] = useState<ReviewChange>();
+  const [mode, setMode] = useState<WorkingTreeChange["mode"]>();
   const clock = useClock();
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
@@ -67,10 +69,17 @@ export function useBranchContext(
   );
   useEffect(
     () =>
-      watchWorkingFolder(bridge, session, sessionId, clock, (frame) => {
-        if (frame !== undefined) setChange(frame);
-        read?.refresh(frame === undefined ? "reconnect" : "terminal-event");
-      }),
+      watchWorkingFolder(
+        bridge,
+        session,
+        sessionId,
+        clock,
+        (frame) => {
+          if (frame !== undefined) setChange(frame);
+          read?.refresh(frame === undefined ? "reconnect" : "terminal-event");
+        },
+        setMode,
+      ),
     [bridge, session, sessionId, clock, read],
   );
   const triggers = useMemo<ReadTriggerTarget>(
@@ -81,5 +90,5 @@ export function useBranchContext(
     [read],
   );
   useSessionReadTriggers(triggers, session);
-  return { read, state, change };
+  return { read, state, change, mode };
 }

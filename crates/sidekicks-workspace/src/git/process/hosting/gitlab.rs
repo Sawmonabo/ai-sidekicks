@@ -36,10 +36,11 @@ pub(super) struct MergeRequest {
     id: u64,
     state: String,
     /// The branch carrying the change.
-    pub(super) source_branch: String,
+    pub(super) source_branch: NonEmptyText,
     /// The branch the change would merge into.
     pub(super) target_branch: NonEmptyText,
     author: User,
+    title: NonEmptyText,
     description: Option<String>,
     /// The request address returned with the head and base.
     pub(super) web_url: HostingAddress,
@@ -119,6 +120,8 @@ pub(super) async fn details(
             mergeable: summary.mergeable,
             review_decision: summary.review_decision,
             viewer_is_author: viewer.id == request.author.id,
+            title: request.title,
+            head_branch: request.source_branch,
             author: request.author.username,
             description: request.description.and_then(NonEmptyText::new),
             reviews: Vec::new(),

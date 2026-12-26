@@ -178,7 +178,12 @@ export function useCheckoutDiff(
             kind: "loaded",
             value: selection?.file?.changeOnly === false ? { ...model } : model,
           },
-          comparison: selection?.comparison,
+          // The checkout may have switched to the requested base while the picker
+          // was open. Persist and narrow the branch the service actually compared.
+          comparison:
+            selection?.comparison.scope === "branch"
+              ? { ...selection.comparison, base: model.baseRef }
+              : selection?.comparison,
           picked: selection?.picked,
           lost: pages.lost,
           revision: selection?.revision,

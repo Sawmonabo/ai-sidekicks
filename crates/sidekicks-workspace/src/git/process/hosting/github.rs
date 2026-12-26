@@ -67,6 +67,8 @@ struct PullRequest {
 struct Detail {
     author: Option<Author>,
     viewer_did_author: bool,
+    title: NonEmptyText,
+    head_ref_name: NonEmptyText,
     body: String,
     head_ref_oid: GitObjectId,
     base_ref_name: NonEmptyText,
@@ -300,7 +302,7 @@ impl PullRequest {
             format!("{THREADS} comments(first:20) {{ nodes {{ {COMMENTS} }} {PAGE} }}");
         let query = format!(
             "query($id:ID!) {{ viewer {{ id }} node(id:$id) {{ ... on PullRequest {{
-            author {{ login }} viewerDidAuthor body headRefOid baseRefName baseRefOid
+            author {{ login }} viewerDidAuthor title body headRefName headRefOid baseRefName baseRefOid
             latestReviews(first:100) {{ nodes {{ {REVIEWS} }} {PAGE} }}
             reviewRequests(first:100) {{ nodes {{ {REQUESTS} }} {PAGE} }}
             reviewThreads(first:50) {{ nodes {{ {thread_fields} }} {PAGE} }}
@@ -358,6 +360,8 @@ impl PullRequest {
             is_draft: summary.is_draft,
             mergeable: summary.mergeable,
             review_decision: summary.review_decision,
+            title: node.title,
+            head_branch: node.head_ref_name,
             author: author_name(node.author),
             viewer_is_author: node.viewer_did_author,
             review_context,

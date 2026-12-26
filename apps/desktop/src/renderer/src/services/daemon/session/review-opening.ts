@@ -71,11 +71,14 @@ export function resolveReviewOpening(
   repoMountId: RepoMountId | undefined,
   listing: ProjectBranchListResponse | undefined,
   context: GitBranchContextReadResponse | undefined,
+  picked?: string,
 ) {
   const scope = opening?.["scope"];
-  const restoredBase = listing?.branches.find(
-    (item) => wideHashOf([item.name]) === opening?.["base"],
-  )?.name;
+  const saved = opening?.["base"];
+  const preferred =
+    picked ??
+    (saved ? listing?.branches.find((item) => wideHashOf([item.name]) === saved)?.name : undefined);
+  const restoredBase = reviewBase(listing, context?.headBranch, preferred);
   const requestKey = opening?.["requestKey"];
   const request = context?.changeRequests.find(
     (item) =>
@@ -83,8 +86,8 @@ export function resolveReviewOpening(
       (!requestKey || (item.url && wideHashOf([item.url]) === requestKey)),
   );
   const comparison: Exclude<GitDiffReadRequest, { scope: "workflowRun" }> =
-    scope === "branch" && repoMountId
-      ? { scope, sessionId, ...(restoredBase && { base: restoredBase }) }
+    scope === "branch" && repoMountId && restoredBase
+      ? { scope, sessionId, base: restoredBase }
       : scope === "changeRequest" && request
         ? { scope, sessionId, changeRequestNumber: request.number }
         : { scope: "changes", sessionId };
@@ -151,14 +154,14 @@ export async function hasReviewChanges(
   if (scope === "branch" || scope === "changeRequest") {
     const repoMountId = await readMount(bridge, sessionId, signal);
     if (isReadAbandoned(signal)) return;
-    const branches =
-      scope === "branch" && opening["base"] && repoMountId
-        ? await callDaemon(bridge, "project.branch.list", { repoMountId }, { signal })
-        : undefined;
-    const context =
-      scope === "changeRequest" && repoMountId
-        ? await callDaemon(bridge, "git.branchContext.read", { sessionId }, { signal })
-        : undefined;
+    const [branches, context] = await Promise.all([
+      scope === "branch" && repoMountId
+        ? callDaemon(bridge, "project.branch.list", { repoMountId }, { signal })
+        : undefined,
+      repoMountId
+        ? callDaemon(bridge, "git.branchContext.read", { sessionId }, { signal })
+        : undefined,
+    ]);
     if (branches?.status === "refused" || context?.status === "refused") return;
     const { comparison, missingHost } = resolveReviewOpening(
       sessionId,
@@ -184,6 +187,20 @@ export async function hasReviewChanges(
   }
   const changed = await hasWorkingChanges(bridge, sessionId, clock, signal);
   return changed && (verified ?? true);
+}
+
+// Keep the daemon's order when no conventional base remains besides the session head.
+function reviewBase(
+  listing: ProjectBranchListResponse | undefined,
+  head: string | undefined,
+  preferred: string | undefined,
+): string | undefined {
+  if (!listing || !head) return;
+  const { branches, defaultBranch } = listing;
+  for (const name of [preferred, defaultBranch, "main", "master"]) {
+    if (name && name !== head && branches.some((branch) => branch.name === name)) return name;
+  }
+  return branches.find((branch) => branch.name !== head)?.name;
 }
 
 function takeOpeningRead<T>(connection: symbol, subject: string, value: T) {

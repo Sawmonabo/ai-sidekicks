@@ -390,6 +390,10 @@ change_request! {
         pub url: HostingAddress,
         /// The request identity, target and signed-in account at the time of this read.
         pub review_context: ReviewContext,
+        /// The title on the hosting service.
+        pub title: NonEmptyText,
+        /// The source branch, paired with the target in the review context.
+        pub head_branch: NonEmptyText,
         /// The author on the hosting service.
         pub author: NonEmptyText,
         /// Whether the person wrote it.

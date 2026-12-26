@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { ProjectBranchListResponse } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { RestoredReview } from "#renderer/store/window/store.js";
+import type { ReviewChange } from "../session/hooks/useBranchContext.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { callDaemon, type DaemonReply } from "../reply.js";
@@ -11,11 +12,15 @@ export function useBranchList(
   bridge: PlatformBridge,
   repoMountId: RepoMountId | undefined,
   takeBranches?: RestoredReview["takeBranches"],
+  change?: ReviewChange,
 ): {
+  readonly refresh: () => void;
   readonly listing: ProjectBranchListResponse | undefined;
   readonly retry: (() => void) | undefined;
 } {
-  const [revision, refresh] = useState(0);
+  const [revision, setRevision] = useState(0);
+  const refresh = (): void => setRevision((current) => current + 1);
+  const current = useMemo(() => ({ revision, change }), [revision, change]);
   type Reply = DaemonReply<ProjectBranchListResponse>;
   const { value } = useSubjectRead<Reply, Reply | undefined>(
     bridge,
@@ -30,10 +35,11 @@ export function useBranchList(
       return callDaemon(bridge, "project.branch.list", { repoMountId }, { signal });
     },
     { unsettled: () => undefined, settled: (reply) => reply },
-    revision,
+    current,
   );
   return {
+    refresh,
     listing: value?.status === "served" ? value.value : undefined,
-    retry: value?.status === "refused" ? () => refresh((current) => current + 1) : undefined,
+    retry: value?.status === "refused" ? refresh : undefined,
   };
 }

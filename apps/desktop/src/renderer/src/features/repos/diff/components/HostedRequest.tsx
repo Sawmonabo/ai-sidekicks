@@ -50,7 +50,7 @@ export function HostedRequest({
           label={`${words.service} ${words.prefix}${request.number}`}
           url={request.url}
         />
-        <span>{request.author}</span>
+        <bdi>{request.title}</bdi>
         <Status label={state} status={CHANGE_REQUEST_STATE_PRESENTATION[state]} />
         {request.isDraft && <Chip label="draft" />}
         {mergeable && (
@@ -71,6 +71,10 @@ export function HostedRequest({
             status={CHANGE_REQUEST_REVIEW_DECISION_PRESENTATION[reviewDecision]}
           />
         )}
+        <span>
+          <bdi>{request.headBranch}</bdi> → <bdi>{request.reviewContext.baseBranch}</bdi>
+        </span>
+        <bdi>{request.author}</bdi>
       </div>
       {request.description && (
         <details>

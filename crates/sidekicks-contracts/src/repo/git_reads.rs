@@ -512,17 +512,23 @@ pub enum WorkingTreeChangeMode {
     SlowTick,
 }
 
-/// One `session.workingFolder.subscribe` emission: the working folder changed at `changedAt`.
+/// A working folder change or its initial slow watch mode.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct WorkingTreeChange {
     /// The session.
     pub session_id: SessionId,
-    /// When it changed.
+    /// When it changed. Absent for the initial mode alone.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WireInstant")]
     #[garde(dive)]
-    pub changed_at: WireInstant,
-    /// How the daemon noticed.
+    pub changed_at: Option<WireInstant>,
+    /// How the daemon watches the folder.
     pub mode: WorkingTreeChangeMode,
 }
 

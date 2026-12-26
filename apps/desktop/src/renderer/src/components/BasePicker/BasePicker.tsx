@@ -11,12 +11,14 @@ import "./BasePicker.css";
 
 const BRANCH_ROWS = 8;
 
-/** Review can compare with any branch. New trees offer the current and free branches. */
+/** Review can compare with any other branch. New trees offer the current and free branches. */
 export function BasePicker({
   base,
   listing,
   retry,
   source,
+  head,
+  initial = base,
   onOpenChange,
   change,
 }: {
@@ -24,6 +26,8 @@ export function BasePicker({
   readonly listing: ProjectBranchListResponse | undefined;
   readonly retry: (() => void) | undefined;
   readonly source?: string;
+  readonly head?: string;
+  readonly initial?: string;
   readonly onOpenChange?: (open: boolean) => void;
   readonly change: (base: string) => void;
 }): React.JSX.Element {
@@ -34,13 +38,23 @@ export function BasePicker({
     if ((query === undefined) !== (filter === undefined)) onOpenChange?.(query !== undefined);
     setQuery(query);
   }
-  const [index, setIndex] = useState(0);
+  const [cursor, setIndex] = useState<number>();
   const trigger = useRef<HTMLButtonElement>(null);
   const filtered =
     filter === undefined
       ? []
-      : (choices?.filter((choice) => choice.name.toLowerCase().includes(filter.toLowerCase())) ??
-        []);
+      : (choices?.filter(
+          (choice) =>
+            choice.name !== head && choice.name.toLowerCase().includes(filter.toLowerCase()),
+        ) ?? []);
+  // Opening can precede the list read. Follow the selected base until the user navigates.
+  const index = Math.max(
+    0,
+    Math.min(
+      filtered.length - 1,
+      cursor ?? filtered.findIndex((choice) => choice.name === initial),
+    ),
+  );
   const first = Math.floor(index / BRANCH_ROWS) * BRANCH_ROWS;
   const visible = filtered.slice(first, first + BRANCH_ROWS);
   const list = useId();
@@ -77,7 +91,7 @@ export function BasePicker({
         onClick={() => {
           setFilter(filter === undefined ? "" : undefined);
           setReason(undefined);
-          setIndex(0);
+          setIndex(undefined);
         }}
       >
         Base · {base}
@@ -103,7 +117,7 @@ export function BasePicker({
             onChange={(event) => {
               setReason(undefined);
               setFilter(event.currentTarget.value);
-              setIndex(0);
+              setIndex(event.currentTarget.value ? 0 : undefined);
             }}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing) return;

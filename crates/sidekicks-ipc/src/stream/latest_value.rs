@@ -88,6 +88,13 @@ impl<Emission> LatestValueOutlet<Emission> {
         self.source.update(|waiting| waiting.pending = Some(value));
     }
 
+    /// Supply an initial value only if a live update has not already arrived during attachment.
+    pub fn send_if_empty(&self, initial: Emission) {
+        self.source.update(|waiting| {
+            waiting.pending.get_or_insert(initial);
+        });
+    }
+
     /// Stops the stream for a source that can no longer follow: the feed's next read answers
     /// `failure`, so the subscription ends refused, and the waiting value is dropped.
     pub fn fail(&self, failure: HandlerError) {

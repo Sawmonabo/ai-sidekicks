@@ -420,6 +420,8 @@ interface ChangeRequestSummary {
 }
 interface ChangeRequestDetail extends ChangeRequestSummary {
   url: string; // the hosting address binds review actions to this request
+  title: string;
+  headBranch: string; // the target is reviewContext.baseBranch
   headCommitId: string;
   author: string;
   viewerIsAuthor: boolean;

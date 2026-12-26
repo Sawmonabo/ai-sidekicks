@@ -1,15 +1,15 @@
 //! A session's working folder: `session.workingFolder.update`, which moves the session into
 //! another tree of its repository, at once when none of its runs is live, else when the live run
 //! ends; and `session.workingFolder.subscribe`, a mark each time the folder the session works in
-//! changes, so the changes pane reads it again. The stream follows the session when it moves to
-//! another folder, and a slow reader is sent only the newest mark.
+//! changes. A slow watch also announces its mode on attachment. The stream follows the session
+//! to another folder and sends only the newest mark to a slow reader.
 
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::repo::git_reads::{
-    SessionWorkingFolderSubscribeRequest, WorkingTreeChange,
+    SessionWorkingFolderSubscribeRequest, WorkingTreeChange, WorkingTreeChangeMode,
 };
 use sidekicks_contracts::repo::methods::SessionWorkingFolderSubscribe;
 use sidekicks_contracts::session::directory::{
@@ -43,12 +43,23 @@ pub(crate) fn register_session_working_folder(
             let watcher = Arc::clone(&watcher);
             async move {
                 let feed = LatestValueFeed::open(|outlet| async move {
+                    let outlet = Arc::new(outlet);
+                    let changes = Arc::clone(&outlet);
                     let subscription = watcher
                         .subscribe(
                             &request.session_id,
-                            Arc::new(move |change: WorkingTreeChange| outlet.send(change)),
+                            Arc::new(move |change: WorkingTreeChange| changes.send(change)),
                         )
                         .await?;
+                    // This is a mode notice only. A change during attachment carries
+                    // its own mode and must keep its place in the feed.
+                    if subscription.mode() == Some(WorkingTreeChangeMode::SlowTick) {
+                        outlet.send_if_empty(WorkingTreeChange {
+                            session_id: request.session_id,
+                            changed_at: None,
+                            mode: WorkingTreeChangeMode::SlowTick,
+                        });
+                    }
                     Ok(move || drop(subscription))
                 })
                 .await?;

@@ -53,7 +53,23 @@ enum Attachment {
     Follow,
 }
 
+impl WatchSubscription {
+    /// The active project watch after attachment, before the first change arrives.
+    pub fn mode(&self) -> Option<WorkingTreeChangeMode> {
+        let shared = self.shared.upgrade()?;
+        let state = shared.lock_state();
+        state.subscriptions.get(&self.subscription_id)?.mode(&state)
+    }
+}
+
 impl Subscription {
+    fn mode(&self, state: &WatcherState) -> Option<WorkingTreeChangeMode> {
+        match &self.source {
+            Some(Source::Project(folder, _)) => state.entry(folder).and_then(|entry| entry.mode),
+            Some(Source::Managed(_)) | None => None,
+        }
+    }
+
     fn follows(&self, target: Option<&Target>, state: &WatcherState) -> bool {
         match (&self.source, target) {
             (Some(Source::Managed(current)), Some(Target::Managed(next))) => current == next,
@@ -338,15 +354,9 @@ impl WatcherShared {
             let Some(sub) = state.subscriptions.get(&id) else {
                 return;
             };
-            let mode = match &sub.source {
-                Some(Source::Project(folder, _)) => {
-                    state.entry(folder).and_then(|entry| entry.mode)
-                }
-                Some(Source::Managed(_)) | None => None,
-            };
             (
                 Listeners(vec![(sub.session_id, Arc::clone(&sub.on_change))]),
-                mode,
+                sub.mode(&state),
             )
         };
         listener.send(mode.unwrap_or(WorkingTreeChangeMode::Watch));
@@ -383,7 +393,7 @@ impl Listeners {
         for (session_id, on_change) in self.0 {
             on_change(WorkingTreeChange {
                 session_id,
-                changed_at: changed_at.clone(),
+                changed_at: Some(changed_at.clone()),
                 mode,
             });
         }
