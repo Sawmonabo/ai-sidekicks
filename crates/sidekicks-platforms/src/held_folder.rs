@@ -19,6 +19,8 @@ use crate::macos::descriptor_path::open_held_folder;
 use crate::macos::trash::is_in_trash;
 #[cfg(unix)]
 use crate::posix::file_system::{create_held_child, remove_held_folder};
+#[cfg(unix)]
+use crate::posix::private_folder::verify_private_file;
 use crate::read_descriptor_path;
 // The entry's own open, shared so the folder can still be renamed and deleted while it is held.
 #[cfg(target_os = "windows")]
@@ -27,6 +29,8 @@ use crate::windows::entry_identity::open_entry as open_held_folder;
 use crate::windows::file_system::children::create_held_child;
 #[cfg(target_os = "windows")]
 use crate::windows::file_system::remove_held_folder;
+#[cfg(target_os = "windows")]
+use crate::windows::private_folder::verify_private_file;
 #[cfg(target_os = "windows")]
 use crate::windows::recycle_bin::is_in_trash;
 
@@ -89,6 +93,15 @@ impl HeldFolder {
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(())
+    }
+
+    /// Check access to this named directory and the open file being published through it.
+    /// Refuse a displaced directory, unsafe grants, a non-regular file or another link.
+    pub fn verify_private_file(&self, path: &Path, file: &File) -> io::Result<()> {
+        self.require_named_entry(path)?;
+        crate::check_private_run_folder(path).map_err(io::Error::other)?;
+        verify_private_file(file)?;
+        self.require_named_entry(path)
     }
 
     /// Require the open directory and its named entry to match the recorded identity.

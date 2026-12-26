@@ -80,14 +80,14 @@ pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<(File, File)> {
         OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
         Mode::S_IRUSR | Mode::S_IWUSR,
     )?);
-    verify_lock_file(&file)?;
+    verify_owned_file(&file)?;
     Ok((file, parent))
 }
 
 /// Rechecks both handles after any wait for the lock. Fails on a change of access or owner.
 pub(crate) fn verify_private_lock_file(file: &File, parent: &File) -> io::Result<()> {
     verify_private_parent(parent)?;
-    verify_lock_file(file)
+    verify_owned_file(file)
 }
 
 /// Check owner, mode and grants on the same directory handle. Fail on a metadata or ACL error.
@@ -116,7 +116,13 @@ pub(super) fn verify_private_parent(parent: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_lock_file(file: &File) -> io::Result<()> {
+/// A private payload also requires owner-only mode and grants on the open file.
+pub(crate) fn verify_private_file(file: &File) -> io::Result<()> {
+    verify_owned_file(file)?;
+    verify_private_parent(file)
+}
+
+fn verify_owned_file(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     // A provider can create its lock with the user's umask, including mode 0664.
     // The private parent and single link keep it out of reach of other accounts.

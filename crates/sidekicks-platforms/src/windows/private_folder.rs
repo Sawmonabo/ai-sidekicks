@@ -54,17 +54,18 @@ pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<(File, File)> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    verify_lock_file(&file)?;
+    verify_private_file(&file)?;
     Ok((file, guard))
 }
 
 /// Rechecks the lock file and its directory after contention. Fails on an unsafe change.
 pub(crate) fn verify_private_lock_file(file: &File, parent: &File) -> io::Result<()> {
     verify_private_parent(parent)?;
-    verify_lock_file(file)
+    verify_private_file(file)
 }
 
-fn verify_lock_file(file: &File) -> io::Result<()> {
+/// Check the actual file's owner and grants, including inherited entries.
+pub(crate) fn verify_private_file(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     let security = FolderSecurity::read(file)?;
     let user = ProcessUser::of_this_process()?;

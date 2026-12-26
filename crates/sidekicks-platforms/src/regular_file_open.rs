@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 use crate::posix::file_system::open_selected_child;
 #[cfg(target_os = "windows")]
 use crate::windows::file_system::open_selected_child;
-use crate::{DirectoryIdentity, FileFacts};
+use crate::{DirectoryIdentity, FileFacts, HeldFolder};
 
 /// How to set permissions on a replacement file before making it visible.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +53,27 @@ impl DirectoryIdentity {
             Ok(())
         })?;
         isolated_file(opened, || io::ErrorKind::InvalidData.into())
+    }
+}
+
+impl HeldFolder {
+    /// Open one regular file through this selected parent. Only an absent child returns
+    /// `None`. A displaced parent, link, shared file or special entry fails the read.
+    pub fn open_isolated_file(
+        &self,
+        folder: &Path,
+        name: &Path,
+    ) -> io::Result<Option<(File, FileFacts)>> {
+        crate::held_folder::check_child_name(name.as_os_str())?;
+        let opened = open_selected_child(folder, name, |parent| {
+            crate::regular_write::verify_parent(Some(self), folder, parent)
+        })?;
+        let child = isolated_file(opened, || io::ErrorKind::InvalidData.into())?;
+        self.require_named_entry(folder)?;
+        if let Some((file, _)) = &child {
+            crate::entry_identity::require_named_entry(&folder.join(name), file)?;
+        }
+        Ok(child)
     }
 }
 
