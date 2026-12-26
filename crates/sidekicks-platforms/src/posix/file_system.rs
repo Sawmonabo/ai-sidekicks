@@ -102,16 +102,24 @@ fn open_in_folder(
 
 /// Select a directory through its trusted root, refusing links in every component.
 pub(crate) fn open_folder_beneath(root: &Path, relative: &Path) -> io::Result<Option<File>> {
-    let folder = open_directory(root)?;
-    if relative.as_os_str().is_empty() {
-        return Ok(Some(folder));
-    }
-    let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC;
-    match open_through_no_link(&folder, relative, flags, MountPolicy::Allow) {
-        Ok(descriptor) => Ok(Some(File::from(descriptor))),
+    match open_directory_beneath(open_directory(root)?, relative, MountPolicy::Allow) {
+        Ok(folder) => Ok(Some(folder)),
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Open a stored directory through the original mount, refusing every link.
+pub(crate) fn open_stored_folder(root: &Path, relative: &Path) -> io::Result<File> {
+    open_directory_beneath(open_directory(root)?, relative, MountPolicy::StayOnMount)
+}
+
+fn open_directory_beneath(folder: File, relative: &Path, mounts: MountPolicy) -> io::Result<File> {
+    if relative.as_os_str().is_empty() {
+        return Ok(folder);
+    }
+    let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC;
+    open_through_no_link(&folder, relative, flags, mounts).map(File::from)
 }
 
 /// Consume the open descriptor as a directory stream.

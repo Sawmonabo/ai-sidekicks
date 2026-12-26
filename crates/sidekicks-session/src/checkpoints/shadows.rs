@@ -14,17 +14,23 @@ use std::time::Duration;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    CloneRefusal, FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, RegularFileOpen, Volume, VolumeId,
-    create_missing_private_folders, create_private_folder, create_volume_folder, file_facts,
-    file_facts_of, open_regular_file, read_volume, real_path,
+    CloneRefusal, FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, HeldFolder, RegularFileOpen,
+    Volume, VolumeId, check_mount_path, check_private_run_folder, contains_location,
+    create_volume_folder, file_facts, file_facts_of, open_regular_file, read_descriptor_path,
+    read_volume, real_path,
 };
-use sidekicks_std::file::clone_open_file::{CloneOpenFileError, clone_open_file};
-use sidekicks_std::file::time_precision::{COARSEST_TIME_PRECISION, probe_time_precision};
+use sidekicks_std::file::clone_open_file::{CloneOpenFileError, clone_open_file_in};
+use sidekicks_std::file::time_precision::{COARSEST_TIME_PRECISION, measure_time_precision};
 use sidekicks_std::missing_entry::is_gone;
+use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 
 use crate::checkpoints::schema::NotKeptReason;
 use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId, VolumeFolder};
+use crate::checkpoints::volume_folders::{
+    hold_registered_folder, open_registered_clone, remove_kept_file, restored_clone_folder,
+    volume_session,
+};
 
 /// The folder under the captures folder that holds the clones on the owner's volume.
 const LARGE_SEGMENT: &str = "large";
@@ -36,32 +42,14 @@ const LARGE_SEGMENT: &str = "large";
 pub struct ShadowPlaces {
     /// The session whose shadows these are.
     session_id: SessionId,
+    /// The trusted root used to select this session's local folders on each access.
+    data_folder: PathBuf,
     /// `<owner>/captures/large`.
     capture_folder: PathBuf,
     /// The session's folders, `<user folder>/<session id>`, on each volume other than the owner's.
     session_folders: HashMap<VolumeId, Vec<VolumeFolder>>,
     /// The time precision of each folder a clone went to.
     time_precisions: HashMap<PathBuf, Duration>,
-}
-
-/// What a shadow's take found at the file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a take is answered once per large file and moved straight into its capture's write"
-)]
-pub enum ShadowTaken {
-    /// Nothing, or a folder on its way that is no folder: there is no file to shadow.
-    Gone,
-    /// The file's shadow, a clone or why none was kept.
-    Taken {
-        /// The shadow, for the capture's write to record.
-        shadow: Shadow,
-        /// The session's folder on another volume this take cloned into or made, whether or not
-        /// the clone was kept, which the write records, once per session, so the purge removes
-        /// it: named on every take, so a folder a failed write left unrecorded is recorded later.
-        volume_folder: Option<VolumeFolder>,
-    },
 }
 
 /// Whether a file changed since its shadow was taken.
@@ -76,18 +64,21 @@ pub enum ShadowComparison {
 }
 
 impl ShadowPlaces {
-    /// The places of `session_id`'s shadows under `owner_folder`, knowing the session's folders on
+    /// The places of `session_id`'s shadows under `data_folder`, knowing the session's folders on
     /// other volumes that its rows hold. Makes `captures/large` there, readable by its owner alone.
     /// Fails with the make's error.
     pub fn open(
-        owner_folder: &Path,
+        data_folder: &Path,
         session_id: SessionId,
         volume_folders: Vec<VolumeFolder>,
     ) -> io::Result<Self> {
-        let capture_folder = large_folder(owner_folder);
-        create_missing_private_folders(&capture_folder)?;
+        let capture_folder = large_folder(&session_storage_folder(data_folder, &session_id));
+        ensure_capture_folder(data_folder, &capture_folder)?;
         let mut session_folders: HashMap<VolumeId, Vec<VolumeFolder>> = HashMap::new();
         for known in volume_folders {
+            if known.session_id != session_id {
+                return Err(ErrorKind::InvalidData.into());
+            }
             session_folders
                 .entry(known.volume_id.clone())
                 .or_default()
@@ -95,6 +86,7 @@ impl ShadowPlaces {
         }
         Ok(Self {
             session_id,
+            data_folder: data_folder.to_owned(),
             capture_folder,
             session_folders,
             time_precisions: HashMap::new(),
@@ -104,51 +96,49 @@ impl ShadowPlaces {
     /// Shadows the file at `relative` under the checkout's real path `checkout_real_path`, `path`
     /// being the two joined as its rows record it, at the capture's clock `taken_at`. The file's
     /// facts are read from the open file before the clone, so a write between the two reads as a
-    /// change. Never fails: a step that fails keeps no clone and says so in the shadow.
-    pub fn take_shadow(
+    /// change. A new destination must be registered durably before any clone can go there.
+    /// Only an absent file returns None. A failed step keeps its reason in the shadow.
+    pub(super) fn take_shadow(
         &mut self,
         checkout_real_path: &Path,
         relative: &Path,
+        opened: io::Result<RegularFileOpen>,
         path: FilesystemPath,
         taken_at: jiff::Timestamp,
-    ) -> ShadowTaken {
+        register: &mut impl FnMut(&VolumeFolder) -> io::Result<()>,
+    ) -> Option<Shadow> {
         let shadow_id = ShadowId::mint();
-        let placed = match self.place(&mut NativeFiles, shadow_id, checkout_real_path, relative) {
-            Placement::Gone => return ShadowTaken::Gone,
-            Placement::Placed(placed) => placed,
-        };
+        let placed = self.place(shadow_id, checkout_real_path, relative, opened, register)?;
         let time_precision = match &placed.clone_folder {
-            Some(folder) => self.time_precision_of(folder),
+            Some((folder, held)) => self.time_precision_of(folder, held),
             // Nothing may be written where no clone went, so its precision is not probed.
             None => COARSEST_TIME_PRECISION,
         };
-        ShadowTaken::Taken {
-            shadow: Shadow {
-                shadow_id,
-                session_id: self.session_id,
-                path,
-                content: placed.content,
-                facts: placed.facts,
-                taken_at,
-                time_precision,
-            },
-            volume_folder: placed.volume_folder,
-        }
+        Some(Shadow {
+            shadow_id,
+            session_id: self.session_id,
+            path,
+            content: placed.content,
+            facts: placed.facts,
+            taken_at,
+            time_precision,
+        })
     }
 
-    // Opens the file, reads its facts and clones it, into the capture folder, else into the
+    // Reads the open file's facts and clones it into the capture folder, else into the
     // session's folder on the file's volume, found or made. A shadow named `shadow_id` keeps its
     // clone under that name.
     fn place(
         &mut self,
-        files: &mut impl ShadowFiles,
         shadow_id: ShadowId,
         checkout: &Path,
         relative: &Path,
-    ) -> Placement {
-        let file = match files.open(checkout, relative) {
+        opened: io::Result<RegularFileOpen>,
+        register: &mut impl FnMut(&VolumeFolder) -> io::Result<()>,
+    ) -> Option<PlacedShadow> {
+        let file = match opened {
             Ok(RegularFileOpen::Opened(file)) => file,
-            Ok(RegularFileOpen::Gone) => return Placement::Gone,
+            Ok(RegularFileOpen::Gone) => return None,
             Ok(RegularFileOpen::Link) => {
                 log_failure(
                     relative,
@@ -158,10 +148,10 @@ impl ShadowPlaces {
                         "the path names a link, not a regular file",
                     ),
                 );
-                return not_kept(
+                return Some(not_kept(
                     NotKeptReason::SymbolicLink,
-                    files.facts_at(&checkout.join(relative)).ok(),
-                );
+                    file_facts(&checkout.join(relative)).ok(),
+                ));
             }
             Ok(RegularFileOpen::SpecialFile) => {
                 log_failure(
@@ -172,78 +162,77 @@ impl ShadowPlaces {
                         "the path names a special file, not a regular file",
                     ),
                 );
-                return not_kept(
+                return Some(not_kept(
                     NotKeptReason::NotARegularFile,
-                    files.facts_at(&checkout.join(relative)).ok(),
-                );
+                    file_facts(&checkout.join(relative)).ok(),
+                ));
             }
             Err(error) => {
                 log_failure(relative, "open", &error);
-                return not_kept(
+                return Some(not_kept(
                     NotKeptReason::Failed,
-                    files.facts_at(&checkout.join(relative)).ok(),
-                );
+                    file_facts(&checkout.join(relative)).ok(),
+                ));
             }
         };
-        let facts = match files.facts_of(&file) {
+        let facts = match file_facts_of(&file) {
             Ok(facts) => facts,
             Err(error) => {
                 log_failure(relative, "read the facts of", &error);
-                return not_kept(NotKeptReason::Failed, None);
+                return Some(not_kept(NotKeptReason::Failed, None));
             }
         };
-        let in_capture_folder = clone_into(files, &file, &self.capture_folder, shadow_id);
+        let in_capture_folder = HeldFolder::open_stored(&self.data_folder, &self.capture_folder)
+            .map_err(CloneOpenFileError::Failed)
+            .and_then(|held| {
+                let path = clone_into(&file, &held, &self.capture_folder, shadow_id)?;
+                Ok((path, held))
+            });
         match in_capture_folder {
-            Ok(clone_path) => {
-                return Placement::Placed(PlacedShadow {
+            Ok((clone_path, held)) => {
+                return Some(PlacedShadow {
                     content: ShadowContent::Cloned {
                         clone_path,
                         volume_id: None,
                     },
                     facts: Some(facts),
-                    clone_folder: Some(self.capture_folder.clone()),
-                    volume_folder: None,
+                    clone_folder: Some((self.capture_folder.clone(), held)),
                 });
             }
             Err(CloneOpenFileError::Refused(CloneRefusal::Unsupported)) => {
-                return not_kept(NotKeptReason::TooLarge, Some(facts));
+                return Some(not_kept(NotKeptReason::TooLarge, Some(facts)));
             }
             Err(CloneOpenFileError::Refused(CloneRefusal::AcrossVolumes)) => {}
             Err(CloneOpenFileError::Failed(error)) => {
                 log_failure(relative, "clone", &error);
-                return not_kept(NotKeptReason::Failed, Some(facts));
+                return Some(not_kept(NotKeptReason::Failed, Some(facts)));
             }
         }
-        let volume = match files.read_volume(&checkout.join(relative)) {
+        let volume = match read_descriptor_path(&file).and_then(|path| read_volume(&path)) {
             Ok(volume) => volume,
             // A volume that names no id, as a network share, holds no folder of the session.
             Err(error) if error.kind() == ErrorKind::Unsupported => {
-                return not_kept(NotKeptReason::TooLarge, Some(facts));
+                return Some(not_kept(NotKeptReason::TooLarge, Some(facts)));
             }
             Err(error) => {
                 log_failure(relative, "read the volume of", &error);
-                return not_kept(NotKeptReason::Failed, Some(facts));
+                return Some(not_kept(NotKeptReason::Failed, Some(facts)));
             }
         };
-        let volume_folder = match self.known_folder(&volume.id, checkout) {
-            Some(known) => known,
-            None => match self.make_session_folder(files, &volume, checkout) {
-                Ok(Some(made)) => made,
-                Ok(None) => return not_kept(NotKeptReason::NoPlaceOnVolume, Some(facts)),
-                Err(error) => {
-                    log_failure(
-                        relative,
-                        "make the session's folder on the volume of",
-                        &error,
-                    );
-                    return not_kept(NotKeptReason::Failed, Some(facts));
-                }
-            },
+        let (folder, held) = match self.session_folder(&volume, checkout, register) {
+            Ok(Some(made)) => made,
+            Ok(None) => return Some(not_kept(NotKeptReason::NoPlaceOnVolume, Some(facts))),
+            Err(error) => {
+                log_failure(
+                    relative,
+                    "make the session's folder on the volume of",
+                    &error,
+                );
+                return Some(not_kept(NotKeptReason::Failed, Some(facts)));
+            }
         };
-        // The folder is named whatever the clone answers, so it is recorded and purged with the
-        // session.
-        let folder = PathBuf::from(volume_folder.folder.as_str());
-        let content = match clone_into(files, &file, &folder, shadow_id) {
+        let cloned = clone_into(&file, &held, &folder, shadow_id);
+        let content = match cloned {
             Ok(clone_path) => ShadowContent::Cloned {
                 clone_path,
                 volume_id: Some(volume.id),
@@ -270,73 +259,134 @@ impl ShadowPlaces {
                 }
             }
         };
-        let clone_folder = matches!(content, ShadowContent::Cloned { .. }).then_some(folder);
-        Placement::Placed(PlacedShadow {
+        let clone_folder =
+            matches!(content, ShadowContent::Cloned { .. }).then_some((folder, held));
+        Some(PlacedShadow {
             content,
             facts: Some(facts),
             clone_folder,
-            volume_folder: Some(volume_folder),
         })
     }
 
     // The session's known folder on `volume_id` that lies outside `checkout`, whose own files
     // never hold a clone.
-    fn known_folder(&self, volume_id: &VolumeId, checkout: &Path) -> Option<VolumeFolder> {
-        self.session_folders
-            .get(volume_id)?
-            .iter()
-            .find(|known| !Path::new(known.folder.as_str()).starts_with(checkout))
-            .cloned()
+    fn known_folder(&self, volume_id: &VolumeId, checkout: &Path) -> io::Result<Option<PathBuf>> {
+        for known in self.session_folders.get(volume_id).into_iter().flatten() {
+            let path = Path::new(known.folder.as_str());
+            // A different session may have purged the still-empty shared parent
+            // after registration. Re-select it through the same placement policy.
+            if !path.starts_with(checkout)
+                && let Some(parent) = path.parent()
+                && parent.try_exists()?
+            {
+                return Ok(Some(path.to_path_buf()));
+            }
+        }
+        Ok(None)
     }
 
-    // Makes the session's folder in this user's folder on `volume`, outside `checkout`, learns it
-    // and answers its row. `None` where the volume holds no place outside the checkout.
-    fn make_session_folder(
+    // Keep the original file open across the one registration. The session directory
+    // may still be missing after a crash between that commit and its creation.
+    fn session_folder(
         &mut self,
-        files: &mut impl ShadowFiles,
         volume: &Volume,
         checkout: &Path,
-    ) -> io::Result<Option<VolumeFolder>> {
-        let Some(user_folder) = files.create_volume_folder(volume, checkout)? else {
-            return Ok(None);
+        register: &mut impl FnMut(&VolumeFolder) -> io::Result<()>,
+    ) -> io::Result<Option<(PathBuf, HeldFolder)>> {
+        let name = self.session_id.text();
+        let (folder, known) = if let Some(path) = self.known_folder(&volume.id, checkout)? {
+            (path, true)
+        } else {
+            let Some(parent) = create_volume_folder(volume, checkout)? else {
+                return Ok(None);
+            };
+            (parent.join(name.as_str()), false)
         };
-        let folder = user_folder.join(self.session_id.text().as_str());
-        let row = VolumeFolder {
-            place: None,
-            volume_id: volume.id.clone(),
-            folder: recorded_path(&folder)?,
+        let invalid = || io::Error::other("the session's volume folder changed");
+        let parent = folder.parent().ok_or_else(invalid)?;
+        let user = HeldFolder::open(parent)?;
+        if volume_session(&folder)? != self.session_id
+            || real_path(parent)? != parent
+            || contains_location(checkout, &folder)?
+            || read_volume(parent)?.id != volume.id
+        {
+            return Err(invalid());
+        }
+        check_private_run_folder(parent).map_err(io::Error::other)?;
+        let existing = if known {
+            HeldFolder::open_beneath(parent, Path::new(name.as_str()))?
+        } else {
+            match fs::symlink_metadata(&folder) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+            }
+            let row = VolumeFolder {
+                session_id: self.session_id,
+                place: None,
+                volume_id: volume.id.clone(),
+                folder: recorded_path(&folder)?,
+            };
+            check_mount_path(parent, parent)?;
+            user.require_named_entry(parent)?;
+            register(&row)?;
+            let folders = self.session_folders.entry(volume.id.clone()).or_default();
+            if !folders.iter().any(|saved| saved.folder == row.folder) {
+                folders.push(row);
+            }
+            None
         };
-        files.create_session_folder(&folder)?;
-        self.session_folders
-            .entry(volume.id.clone())
-            .or_default()
-            .push(row.clone());
-        Ok(Some(row))
+        let held = match existing {
+            Some(held) => held,
+            None => user.create_held_private_child(parent, name.as_str().as_ref())?,
+        };
+        check_mount_path(parent, &folder)?;
+        check_private_run_folder(&folder).map_err(io::Error::other)?;
+        user.require_named_entry(parent)?;
+        held.require_named_entry(&folder)?;
+        Ok(Some((folder, held)))
     }
 
     /// Removes `shadow`'s clone, a clone already gone included; a shadow that kept none removes
     /// nothing. Fails with `InvalidInput`, removing nothing, for a clone outside the session's
     /// capture folder and its folders on other volumes, and with the removal's other errors.
     pub fn remove_shadow_clone(&self, shadow: &Shadow) -> io::Result<()> {
-        let ShadowContent::Cloned { clone_path, .. } = &shadow.content else {
+        let ShadowContent::Cloned {
+            clone_path,
+            volume_id,
+        } = &shadow.content
+        else {
             return Ok(());
         };
         let clone_path = Path::new(clone_path.as_str());
-        let is_in_a_place = clone_path.parent().is_some_and(|folder| {
-            folder == self.capture_folder
-                || self
-                    .session_folders
-                    .values()
-                    .flatten()
-                    .any(|known| folder == Path::new(known.folder.as_str()))
-        });
-        if !is_in_a_place {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "a shadow's clone lies outside the session's shadow folders",
-            ));
+        let parent = clone_path.parent().ok_or(ErrorKind::InvalidInput)?;
+        let name = clone_path.file_name().ok_or(ErrorKind::InvalidInput)?;
+        if shadow.session_id != self.session_id
+            || name.to_str() != Some(shadow.shadow_id.text().as_str())
+        {
+            return Err(ErrorKind::InvalidInput.into());
         }
-        match fs::remove_file(clone_path) {
+        let selected = if let Some(volume) = volume_id {
+            let row = self
+                .session_folders
+                .get(volume)
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| Path::new(row.folder.as_str()) == parent)
+                })
+                .ok_or(ErrorKind::InvalidInput)?;
+            let Some(held) = hold_registered_folder(self.session_id, row)? else {
+                return Ok(());
+            };
+            Ok(held)
+        } else if parent == self.capture_folder {
+            HeldFolder::open_stored(&self.data_folder, parent)
+        } else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        match selected
+            .and_then(|held| remove_kept_file(&held, parent, Path::new(name), |_| Ok(true)))
+        {
             Ok(()) => Ok(()),
             Err(error) if is_gone(&error) => Ok(()),
             Err(error) => Err(error),
@@ -345,21 +395,45 @@ impl ShadowPlaces {
 
     // The time precision of `folder`, probed at its first clone and kept; the coarsest where the
     // probe fails.
-    fn time_precision_of(&mut self, folder: &Path) -> Duration {
+    fn time_precision_of(&mut self, folder: &Path, held: &HeldFolder) -> Duration {
         *self
             .time_precisions
             .entry(folder.to_path_buf())
             .or_insert_with(|| {
-                probe_time_precision(folder).unwrap_or_else(|error| {
-                    tracing::warn!(
-                        folder = %folder.display(),
-                        error = &error as &(dyn Error + 'static),
-                        "the time precision of a shadow folder did not read; the coarsest is taken"
-                    );
-                    COARSEST_TIME_PRECISION
-                })
+                // A system that must create a name before unlinking the probe
+                // leaves an ordinary unnamed shadow if the process stops there.
+                let probe = ShadowId::mint().text();
+                held.temporary_file(folder, Path::new(probe.as_str()))
+                    .and_then(|file| measure_time_precision(&file))
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(
+                            folder = %folder.display(),
+                            error = &error as &(dyn Error + 'static),
+                            "the shadow folder's time precision could not be measured"
+                        );
+                        COARSEST_TIME_PRECISION
+                    })
             })
     }
+}
+
+// Create missing ancestors only through their selected parent. A concurrent
+// creator can win the name, so open the result again from the trusted root.
+fn ensure_capture_folder(data: &Path, path: &Path) -> io::Result<HeldFolder> {
+    match HeldFolder::open_stored(data, path) {
+        Ok(held) => return Ok(held),
+        Err(error) if error.kind() == ErrorKind::NotFound && path != data => {}
+        Err(error) => return Err(error),
+    }
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let selected = ensure_capture_folder(data, parent)?;
+    if let Err(error) = selected.create_private_child(parent, name)
+        && error.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(error);
+    }
+    HeldFolder::open_stored(data, path)
 }
 
 /// `<owner>/captures/large`, the folder of `owner_folder`'s clones on its own volume, made or not.
@@ -395,16 +469,73 @@ pub fn compare_shadow(shadow: &Shadow, now: Option<FileFacts>) -> ShadowComparis
 
 const SHADOW_PREFIX_BYTES: usize = 4096;
 
+/// The session's clone locations for inspection and Undo.
+pub(super) struct ShadowFiles<'a> {
+    pub(super) data: &'a Path,
+    pub(super) session: SessionId,
+    pub(super) volumes: &'a [VolumeFolder],
+}
+
+impl ShadowFiles<'_> {
+    /// Open the shadow's own name through the selected folder on the owning disk.
+    pub(super) fn open(&self, shadow: &Shadow) -> io::Result<File> {
+        let ShadowContent::Cloned {
+            clone_path,
+            volume_id,
+        } = &shadow.content
+        else {
+            return Err(io::Error::other("The file could not be cloned"));
+        };
+        if shadow.session_id != self.session {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let name = shadow.shadow_id.text();
+        let name = Path::new(name.as_str());
+        let local = |folder: PathBuf| -> io::Result<File> {
+            let (file, _) = HeldFolder::open_stored(self.data, &folder)?
+                .open_isolated_file(&folder, name)?
+                .ok_or(ErrorKind::NotFound)?;
+            Ok(file)
+        };
+        let file = if let Some(volume) = volume_id {
+            match open_registered_clone(
+                self.session,
+                self.volumes,
+                volume,
+                Path::new(clone_path.as_str()),
+                name,
+            )? {
+                Some(file) => file,
+                None => local(restored_clone_folder(self.data, &self.session, volume))?,
+            }
+        } else {
+            local(large_folder(&session_storage_folder(
+                self.data,
+                &self.session,
+            )))?
+        };
+        if let Some(facts) = &shadow.facts
+            && file.metadata()?.len() != facts.size
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "The saved clone is damaged",
+            ));
+        }
+        Ok(file)
+    }
+}
+
 /// Looks for a proven change when metadata is inconclusive. Reads at most one prefix from each
 /// file, charging both against `remaining_bytes`. A matching prefix only proves equality when
 /// both files ended there. Read errors leave the comparison unverified.
 pub(super) fn compare_shadow_prefix(
     shadow: &Shadow,
+    files: &ShadowFiles<'_>,
     checkout: &Path,
     remaining_bytes: &mut usize,
 ) -> io::Result<ShadowComparison> {
-    let (ShadowContent::Cloned { clone_path, .. }, Some(facts)) = (&shadow.content, shadow.facts)
-    else {
+    let (ShadowContent::Cloned { .. }, Some(facts)) = (&shadow.content, shadow.facts) else {
         return Ok(ShadowComparison::Unverified);
     };
     let bytes = SHADOW_PREFIX_BYTES.min(*remaining_bytes / 2);
@@ -417,17 +548,11 @@ pub(super) fn compare_shadow_prefix(
     let Ok(relative) = path.strip_prefix(checkout) else {
         return Ok(ShadowComparison::Unverified);
     };
-    let clone = Path::new(clone_path.as_str());
-    let (Some(parent), Some(name)) = (clone.parent(), clone.file_name()) else {
+    let mut before = files.open(shadow)?;
+    let RegularFileOpen::Opened(mut after) = open_regular_file(checkout, relative)? else {
         return Ok(ShadowComparison::Unverified);
     };
-    let (RegularFileOpen::Opened(mut before), RegularFileOpen::Opened(mut after)) = (
-        open_regular_file(parent, Path::new(name))?,
-        open_regular_file(checkout, relative)?,
-    ) else {
-        return Ok(ShadowComparison::Unverified);
-    };
-    if file_facts_of(&before)?.size != facts.size || file_facts_of(&after)? != facts {
+    if file_facts_of(&after)? != facts {
         return Ok(ShadowComparison::Unverified);
     }
     let mut previous = [0; SHADOW_PREFIX_BYTES];
@@ -446,119 +571,38 @@ pub(super) fn compare_shadow_prefix(
     }
 }
 
-// The file-system calls a shadow's placement makes, apart so each placement can be shown with
-/// answers a test chooses.
-trait ShadowFiles {
-    /// Opens `relative` under `checkout` through no link, as `open_regular_file` does.
-    fn open(&mut self, checkout: &Path, relative: &Path) -> io::Result<RegularFileOpen>;
-
-    /// The facts of the open `file`.
-    fn facts_of(&mut self, file: &File) -> io::Result<FileFacts>;
-
-    /// The facts of the file at `path`, a link followed.
-    fn facts_at(&mut self, path: &Path) -> io::Result<FileFacts>;
-
-    /// Clones the open `file` to the new `destination`.
-    fn clone_file(&mut self, file: &File, destination: &Path) -> Result<(), CloneOpenFileError>;
-
-    /// The volume holding the file at `path`, read from its real path.
-    fn read_volume(&mut self, path: &Path) -> io::Result<Volume>;
-
-    /// This user's own folder on `volume` outside `checkout`, as `create_volume_folder` answers.
-    fn create_volume_folder(
-        &mut self,
-        volume: &Volume,
-        checkout: &Path,
-    ) -> io::Result<Option<PathBuf>>;
-
-    /// Makes the session's `folder` in this user's folder, readable by its owner alone.
-    fn create_session_folder(&mut self, folder: &Path) -> io::Result<()>;
-}
-
-/// The system's own calls.
-struct NativeFiles;
-
-impl ShadowFiles for NativeFiles {
-    fn open(&mut self, checkout: &Path, relative: &Path) -> io::Result<RegularFileOpen> {
-        open_regular_file(checkout, relative)
-    }
-
-    fn facts_of(&mut self, file: &File) -> io::Result<FileFacts> {
-        file_facts_of(file)
-    }
-
-    fn facts_at(&mut self, path: &Path) -> io::Result<FileFacts> {
-        file_facts(path)
-    }
-
-    fn clone_file(&mut self, file: &File, destination: &Path) -> Result<(), CloneOpenFileError> {
-        clone_open_file(file, destination)
-    }
-
-    fn read_volume(&mut self, path: &Path) -> io::Result<Volume> {
-        read_volume(&real_path(path)?)
-    }
-
-    fn create_volume_folder(
-        &mut self,
-        volume: &Volume,
-        checkout: &Path,
-    ) -> io::Result<Option<PathBuf>> {
-        create_volume_folder(volume, checkout)
-    }
-
-    fn create_session_folder(&mut self, folder: &Path) -> io::Result<()> {
-        create_private_folder(folder)
-    }
-}
-
-/// What a placement found at the file.
-#[derive(Debug, PartialEq, Eq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a placement is answered once per large file and taken apart at once"
-)]
-enum Placement {
-    /// No file.
-    Gone,
-    /// The file's clone, or why none was kept.
-    Placed(PlacedShadow),
-}
-
 /// A placed shadow before its time precision is read.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct PlacedShadow {
     /// Its clone, or why none was kept.
     content: ShadowContent,
     /// The file's facts, `None` when their read failed.
     facts: Option<FileFacts>,
     /// The folder holding the clone, `None` when none was kept.
-    clone_folder: Option<PathBuf>,
-    /// The session's folder on another volume this placement cloned into or made.
-    volume_folder: Option<VolumeFolder>,
+    clone_folder: Option<(PathBuf, HeldFolder)>,
 }
 
 // A shadow that kept no clone, for `reason`, with the facts read.
-fn not_kept(reason: NotKeptReason, facts: Option<FileFacts>) -> Placement {
-    Placement::Placed(PlacedShadow {
+fn not_kept(reason: NotKeptReason, facts: Option<FileFacts>) -> PlacedShadow {
+    PlacedShadow {
         content: ShadowContent::NotKept { reason },
         facts,
         clone_folder: None,
-        volume_folder: None,
-    })
+    }
 }
 
 // Clones `file` into `folder` under `shadow_id`'s name and answers the clone's path as its row
 // records it; a path no row can hold fails before anything is written.
 fn clone_into(
-    files: &mut impl ShadowFiles,
     file: &File,
+    held: &HeldFolder,
     folder: &Path,
     shadow_id: ShadowId,
 ) -> Result<FilesystemPath, CloneOpenFileError> {
-    let destination = folder.join(shadow_id.text().as_str());
+    let name = shadow_id.text();
+    let destination = folder.join(name.as_str());
     let recorded = recorded_path(&destination).map_err(CloneOpenFileError::Failed)?;
-    files.clone_file(file, &destination)?;
+    clone_open_file_in(file, held, folder, Path::new(name.as_str()))?;
     Ok(recorded)
 }
 

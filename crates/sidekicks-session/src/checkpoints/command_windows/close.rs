@@ -33,13 +33,13 @@ use super::versions::{PlannedContent, PlannedVersion, WindowReading};
 use super::{BeforeCapture, OpenWindow, WindowFailure, WindowRecorder, uncovered_close_statements};
 use crate::checkpoints::after_images::record;
 use crate::checkpoints::copies::{
-    COPIES_LOCK, CopyStore, FileCopyError, copy_hashing, mark_unnamed_keep_session,
+    CopyStore, FileCopyError, PendingCopy, copy_hashing, mark_unnamed_keep_session,
 };
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
 use crate::checkpoints::store::files::CopyHold;
 use crate::checkpoints::store::shadows::{
     delete_unused_shadow_statement, retire_current_shadow_statement,
-    unlink_window_shadows_statement, unused_shadows, window_shadows,
+    unlink_window_shadows_statement, unused_shadows, volume_folders, window_shadows,
 };
 use crate::checkpoints::store::{
     CheckpointVersion, CommandComparison, CommandWindowClosing, CommandWindowId,
@@ -49,7 +49,7 @@ use crate::checkpoints::store::{
 impl super::CommandWindows {
     /// Deletes `session_id`'s shadows that are retired and used by no window or version, under its
     /// shadow lock, and removes each one's clone once the delete committed, answering whether it
-    /// ran through. Never fails: a failure is logged, and the next reclaim finds the shadows again.
+    /// ran through. A failure after deletion leaves the session due an orphan walk.
     pub async fn reclaim_unused_shadows(&self, session_id: SessionId) -> bool {
         let recorder = Arc::clone(&self.recorder);
         let Ok(hold) = recorder.admit(session_id).await else {
@@ -332,10 +332,16 @@ impl WindowRecorder {
         captured_at: Timestamp,
     ) -> Result<(), WindowFailure> {
         let session_id = window.session_id;
-        let mut linked = self
+        let (mut linked, volumes) = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                window_shadows(reader, window_id).map_err(WindowFailure::from)
+                let linked = window_shadows(reader, window_id)?;
+                let volumes = if linked.is_empty() {
+                    Vec::new()
+                } else {
+                    volume_folders(reader, session_id)?
+                };
+                Ok::<_, WindowFailure>((linked, volumes))
             })
             .await?;
         let closing: HashSet<_> = results.links.iter().copied().collect();
@@ -366,6 +372,8 @@ impl WindowRecorder {
                 checkout.place.as_ref(),
                 Inspection {
                     source: checkout.source.clone(),
+                    session: session_id,
+                    volumes,
                     before: before.evidence.clone(),
                     evidence: Some(std::mem::take(&mut after.capture.evidence)),
                     linked,
@@ -393,7 +401,7 @@ impl WindowRecorder {
             );
         }
         // Held until the versions naming the copies are written, so the orphans walk keeps them.
-        let copies_hold = COPIES_LOCK.read(session_id).await;
+        let copies_hold = PendingCopy::start(session_id).await;
         let kept = self
             .keep_before_images(
                 window_id.text().as_str(),
@@ -481,11 +489,10 @@ impl WindowRecorder {
             Err(failure) => Err(failure),
         };
         drop(hold);
-        drop(copies_hold);
         // A normalized blob can be published and then rejected as a before-image
         // even when the rest of the window is written successfully.
-        if written.is_err() || failed_copy {
-            mark_unnamed_keep_session(session_id);
+        if written.is_ok() && !failed_copy {
+            copies_hold.finish();
         }
         written
     }
@@ -672,6 +679,7 @@ impl WindowRecorder {
     // shadow lock, and removes each one's clone once the delete committed; answers whether the
     // reclaim ran through, a failure logged.
     pub(super) async fn reclaim_unused_shadows(&self, session_id: SessionId) -> bool {
+        let copies = PendingCopy::start(session_id).await;
         let hold = self.shadow_lock.acquire(session_id).await;
         let reclaimed = async {
             let (unused, place) = self
@@ -713,7 +721,8 @@ impl WindowRecorder {
                 self.packing
                     .folder_work()
                     .run_blocking(move || super::large::reclaim(&lock(&places), &unused))
-                    .await?;
+                    .await?
+                    .map_err(WindowFailure::ShadowPlaces)?;
             }
             Ok::<_, WindowFailure>(())
         }
@@ -725,6 +734,8 @@ impl WindowRecorder {
                 error = error as &(dyn Error + 'static),
                 "a session's unused shadows could not be reclaimed"
             );
+        } else {
+            copies.finish();
         }
         reclaimed.is_ok()
     }

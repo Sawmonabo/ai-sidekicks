@@ -28,7 +28,10 @@ use crate::Spawner;
 
 mod writes;
 pub(super) use writes::has_pending;
-pub use writes::{WritePolicy, check_writes, confirm_relocations, confirm_writes, write_request};
+pub use writes::{
+    WritePolicy, WriteStep, check_writes, confirm_relocations, confirm_writes, write_request,
+    write_with_checks,
+};
 
 pub(super) const LIST_DEADLINE: Duration = Duration::from_secs(5);
 const RETRY_AFTER: Duration = Duration::from_hours(1);

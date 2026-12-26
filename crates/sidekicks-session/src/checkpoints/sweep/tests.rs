@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use rusqlite::params;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{read_volume, real_path, volume_user_folder_name};
 use sidekicks_provider::port::command_capture::{
@@ -80,6 +81,13 @@ async fn an_owed_folder_goes_once_its_volume_is_back_and_one_on_an_absent_volume
         folder
     });
     let row = |folder: &Path, volume_id: String| VolumeFolder {
+        session_id: SessionId::new(
+            folder
+                .file_name()
+                .and_then(|id| id.to_str())
+                .expect("the owner"),
+        )
+        .expect("a session id"),
         place: None,
         volume_id: volume_id.parse().expect("a volume id"),
         folder: FilesystemPath::new(utf8(folder).to_owned()).expect("a test path"),

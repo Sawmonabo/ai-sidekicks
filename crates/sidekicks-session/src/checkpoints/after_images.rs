@@ -78,6 +78,15 @@ pub(super) enum AfterImage {
 }
 
 impl AfterImage {
+    /// Read from the first observation, preserving the same handle for a large-file clone.
+    pub(super) fn observed(opened: &RegularFileOpen) -> io::Result<Self> {
+        match opened {
+            RegularFileOpen::Gone => Ok(Self::Gone),
+            RegularFileOpen::Opened(file) => Self::of(file),
+            RegularFileOpen::Link | RegularFileOpen::SpecialFile => Ok(Self::Unverified),
+        }
+    }
+
     /// A confirmation for one path and version never covers another path or checkpoint.
     pub(super) fn comparison(
         &self,
@@ -127,11 +136,7 @@ fn try_read_path(root: &Path, path: &FilesystemPath) -> io::Result<AfterImage> {
     if !is_checkout_path(relative) {
         return Ok(AfterImage::Unverified);
     }
-    match open_regular_file(root, relative)? {
-        RegularFileOpen::Gone => Ok(AfterImage::Gone),
-        RegularFileOpen::Opened(file) => AfterImage::of(&file),
-        RegularFileOpen::Link | RegularFileOpen::SpecialFile => Ok(AfterImage::Unverified),
-    }
+    AfterImage::observed(&open_regular_file(root, relative)?)
 }
 
 /// Takes one reading per path in the same place as the checkout.

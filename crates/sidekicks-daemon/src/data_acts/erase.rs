@@ -473,10 +473,7 @@ pub(super) fn read_volume_folders(
         return Ok(Vec::new());
     }
     let connection = open_database_reader(&database_path, VOLUME_FOLDERS_STATEMENTS)?;
-    let mut folders: Vec<_> = every_volume_folder(&connection)?
-        .into_iter()
-        .map(|(_session_id, folder)| folder)
-        .collect();
+    let mut folders = every_volume_folder(&connection)?;
     folders.extend(owed_folders(&connection)?);
     Ok(folders)
 }

@@ -68,7 +68,7 @@ struct KeptPlaceRefused {
 pub(crate) struct MirrorSources {
     mirror: PathBuf,
     pub(super) accounts: Vec<AccountHome>,
-    pub(super) volumes: Vec<(SessionId, VolumeFolder)>,
+    pub(super) volumes: Vec<VolumeFolder>,
 }
 
 impl MirrorSources {
@@ -305,23 +305,26 @@ async fn read_mirror_roots(
             .volumes
             .iter()
             // Guest volumes are streamed with their distribution. Never stat Linux paths here.
-            .filter(|(_, folder)| !matches!(folder.place, Some(Place::Wsl(_))))
+            .filter(|folder| !matches!(folder.place, Some(Place::Wsl(_))))
             .cloned()
-            .map(|(session_id, volume_folder)| {
-                let restored =
-                    restored_clone_folder(&read_data_folder, &session_id, &volume_folder.volume_id);
+            .map(|volume_folder| {
+                let restored = restored_clone_folder(
+                    &read_data_folder,
+                    &volume_folder.session_id,
+                    &volume_folder.volume_id,
+                );
                 let state = read_volume_folder_state(&volume_folder).and_then(|state| {
                     let is_restored_present =
                         fs::symlink_metadata(&restored).none_if_missing()?.is_some();
                     Ok((state, is_restored_present))
                 });
-                (session_id, volume_folder, restored, state)
+                (volume_folder, restored, state)
             })
             .collect::<Vec<_>>()
     })
     .await
     .map_err(io::Error::other)?;
-    for (session_id, volume_folder, restored, state) in volume_folders {
+    for (volume_folder, restored, state) in volume_folders {
         let (state, is_restored_present) = match state {
             Ok((state, is_restored_present)) => (Some(state), is_restored_present),
             Err(error) => {
@@ -336,7 +339,6 @@ async fn read_mirror_roots(
         let root = volume_clone_root(
             home_folder,
             &data_folder,
-            &session_id,
             &volume_folder,
             state,
             is_restored_present,
@@ -380,17 +382,17 @@ fn refused(place: PathBuf, source: MirrorRootError) -> io::Error {
     )
 }
 
-// The root of the clones `session_id` kept in `volume_folder`, restored into its folder in
+// The root of the clones kept in `volume_folder`, restored into the owning session's folder in
 // `data_folder`: copied from the volume folder while it is there, else from the restored copy
 // where one exists, else kept as the last run left it, as when `state` is `None`, a failed read.
 fn volume_clone_root(
     home: &Path,
     data_folder: &Path,
-    session_id: &SessionId,
     volume_folder: &VolumeFolder,
     state: Option<VolumeFolderState>,
     is_restored_present: bool,
 ) -> Result<MirrorRoot, MirrorRootError> {
+    let session_id = &volume_folder.session_id;
     let place = restored_clone_folder(data_folder, session_id, &volume_folder.volume_id);
     let volume_name = place
         .file_name()

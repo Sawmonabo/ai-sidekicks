@@ -4,15 +4,17 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::Spawner;
-use sidekicks_platforms::wsl::{self, Operation, WslStream};
+use sidekicks_platforms::wsl::{self, Operation, WriteStep, WslStream};
+use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_store::data_folder::session_storage_folder;
+use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
@@ -21,7 +23,7 @@ use sidekicks_workspace::wsl::distribution_place;
 
 use super::after_images::{AfterImage, checked_images};
 use super::command_windows::inspection::{Inspection, Report};
-use super::command_windows::large::{ShadowUpdate, UpdatedShadows};
+use super::command_windows::large::{ShadowUpdate, UpdatedShadows, register_volume};
 use super::copies::{CopyStore, FileCopyOutcome};
 use super::restore_cuts::FilesPutBack;
 use super::shadows::ShadowPlaces;
@@ -105,6 +107,9 @@ pub async fn remove_volume_folder_in(
     folder: &VolumeFolder,
 ) -> io::Result<VolumeFolderRemoval> {
     if let Some(distribution) = distribution_place(folder.place.as_ref()) {
+        // An unavailable distribution can turn this row into a deferred delete.
+        // Bind it to its recorded owner before that becomes possible.
+        check_guest_path(folder, folder.session_id)?;
         wsl::request(
             spawner,
             distribution,
@@ -180,16 +185,27 @@ pub(super) async fn take(
     git: &GitRunner,
     place: &WslPlace,
     session: SessionId,
+    writer: Arc<DatabaseWriter>,
     folders: Vec<VolumeFolder>,
     update: ShadowUpdate,
 ) -> io::Result<UpdatedShadows> {
-    wsl::write_request(
+    wsl::write_with_checks(
         git.spawner(),
         place,
         &session_storage_folder(Path::new(""), &session),
         &Request(Work::Take(session)),
-        Some(&(folders, update)),
-        wsl::WritePolicy::AllowBoot,
+        &(folders, update),
+        move |folder: VolumeFolder| {
+            let writer = Arc::clone(&writer);
+            async move {
+                // Ownership, volume and placement are checked on the guest. Bind
+                // the proposal to this stream's session without parsing it as a host path.
+                if folder.place.is_some() || check_guest_path(&folder, session).is_err() {
+                    return false;
+                }
+                register_volume(&writer, session, &folder).await
+            }
+        },
     )
     .await
 }
@@ -250,6 +266,43 @@ fn absolute(path: &Path) -> io::Result<()> {
             "a checkpoint path must be absolute",
         ))
     }
+}
+
+fn check_guest_path(folder: &VolumeFolder, session: SessionId) -> io::Result<()> {
+    let path = folder.folder.as_str();
+    if folder.session_id != session
+        || !PathRules::Posix.is_absolute(path)
+        || path.rsplit('/').next() != Some(session.text().as_str())
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+// The blocking worker keeps both the open file and the stream across registration.
+// A missing acknowledgement makes the stream unusable. Never apply a late answer
+// to a different folder, or let a partial frame precede a completion reply.
+fn take_on_volume(
+    mut stream: WslStream,
+    data: &Path,
+    session: SessionId,
+    folders: Vec<VolumeFolder>,
+    update: ShadowUpdate,
+) -> io::Result<(WslStream, UpdatedShadows)> {
+    let mut places = ShadowPlaces::open(data, session, folders)?;
+    let rows = update.take(&mut places, |folder| {
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(wsl::CALL_DEADLINE, async {
+                stream
+                    .reply(&WriteStep::<_, UpdatedShadows>::Check(folder))
+                    .await?;
+                stream.read_reply::<bool>().await
+            })
+            .await?
+        })
+    })?;
+    Ok((stream, rows))
 }
 
 /// Runs the filesystem half of a checkpoint operation on the distribution's disk.
@@ -317,7 +370,7 @@ pub async fn serve(
             let source = input.source.clone();
             let report = source
                 .read_checked(git, async {
-                    tokio::task::spawn_blocking(move || input.read()).await?
+                    tokio::task::spawn_blocking(move || input.read(&data)).await?
                 })
                 .await?;
             stream.reply(&report).await
@@ -325,17 +378,21 @@ pub async fn serve(
         Work::Take(session) => {
             let (folders, update): (Vec<VolumeFolder>, ShadowUpdate) = stream.read_reply().await?;
             let source = update.source.clone();
+            let mut reply = None;
             let rows = source
                 .read_checked(git, async {
-                    tokio::task::spawn_blocking(move || {
-                        let folder = session_storage_folder(&data, &session);
-                        let mut places = ShadowPlaces::open(&folder, session, folders)?;
-                        Ok::<_, io::Error>(update.take(&mut places))
+                    let (stream, rows) = tokio::task::spawn_blocking(move || {
+                        take_on_volume(stream, &data, session, folders, update)
                     })
-                    .await?
+                    .await??;
+                    reply = Some(stream);
+                    Ok(rows)
                 })
-                .await?;
-            stream.reply(&rows).await
+                .await;
+            let Some(mut stream) = reply else {
+                return rows.map(drop);
+            };
+            stream.finish_write::<VolumeFolder, _>(rows).await
         }
         Work::Reclaim {
             session,
@@ -343,10 +400,8 @@ pub async fn serve(
             unused,
         } => {
             tokio::task::spawn_blocking(move || {
-                let places =
-                    ShadowPlaces::open(&session_storage_folder(&data, &session), session, folders)?;
-                super::command_windows::large::reclaim(&places, &unused);
-                Ok::<_, io::Error>(())
+                let places = ShadowPlaces::open(&data, session, folders)?;
+                super::command_windows::large::reclaim(&places, &unused)
             })
             .await??;
             stream.reply(&()).await

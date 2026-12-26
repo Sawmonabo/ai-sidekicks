@@ -49,10 +49,10 @@ use tokio_util::task::TaskTracker;
 
 use crate::checkpoints::command_windows::large::{ShadowUpdate, UpdatedShadows};
 use crate::checkpoints::command_windows::versions::checkout_path;
+use crate::checkpoints::copies::PendingCopy;
 use crate::checkpoints::shadows::{ShadowPlaces, recorded_path};
 use crate::checkpoints::store::shadows::{
-    Shadow, VolumeFolder, current_shadows, insert_current_shadow_statement,
-    insert_volume_folder_statement, link_window_shadow_statement, retire_window_shadows_statement,
+    Shadow, current_shadows, link_window_shadow_statement, retire_window_shadows_statement,
     unlink_window_shadows_statement,
 };
 use crate::checkpoints::store::{
@@ -673,6 +673,7 @@ impl WindowRecorder {
             ..opening.clone()
         };
         let listed = capture.shadow_paths();
+        let copies = PendingCopy::start(session_id).await;
         let hold = self.shadow_lock.acquire(session_id).await;
         let shadows = if listed.is_empty() {
             UpdatedShadows::default()
@@ -700,6 +701,7 @@ impl WindowRecorder {
         );
         self.writer.write(statements).await?;
         drop(hold);
+        copies.finish();
         unnamable += shadows.unnamable;
         if unnamable > 0 {
             tracing::warn!(
@@ -742,11 +744,11 @@ impl WindowRecorder {
             return Ok(Arc::clone(places));
         }
         let folders = self.shadow_folders(hold).await?;
-        let owner_folder = session_storage_folder(&self.data_folder, &session_id);
+        let data = self.data_folder.clone();
         let places = self
             .packing
             .folder_work()
-            .run_blocking(move || ShadowPlaces::open(&owner_folder, session_id, folders))
+            .run_blocking(move || ShadowPlaces::open(&data, session_id, folders))
             .await?
             .map_err(WindowFailure::ShadowPlaces)?;
         let places = Arc::new(Mutex::new(places));
@@ -878,19 +880,6 @@ fn uncovered_close_statements(
     }
     statements.push(unlink_window_shadows_statement(window_id));
     statements
-}
-
-// The rows of a shadow just taken: its session's folder on another volume where the take named
-// one, and the shadow as its path's current one.
-fn push_taken_shadow(
-    statements: &mut Vec<WriteStatement>,
-    shadow: &Shadow,
-    volume_folder: Option<&VolumeFolder>,
-) {
-    if let Some(folder) = volume_folder {
-        statements.push(insert_volume_folder_statement(shadow.session_id, folder));
-    }
-    statements.push(insert_current_shadow_statement(shadow));
 }
 
 fn capture_failed(failure: WindowFailure) -> CommandWindowOpenError {

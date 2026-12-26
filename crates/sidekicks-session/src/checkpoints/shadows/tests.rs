@@ -5,10 +5,17 @@ use std::time::Duration;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, VolumeId, file_facts};
+use sidekicks_platforms::{
+    FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, create_missing_private_folders, file_facts,
+    read_volume, real_path, volume_user_folder_name,
+};
 use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
+use sidekicks_store::data_folder::session_storage_folder;
 
-use super::{ShadowComparison, ShadowPlaces, compare_shadow, compare_shadow_prefix};
+use super::{
+    ShadowComparison, ShadowFiles, ShadowPlaces, compare_shadow, compare_shadow_prefix,
+    large_folder,
+};
 use crate::checkpoints::schema::NotKeptReason;
 use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId, VolumeFolder};
 
@@ -126,7 +133,15 @@ fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version()
     }
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let path = scratch.path().join("large");
-    let clone = scratch.path().join("clone");
+    let files = ShadowFiles {
+        data: scratch.path(),
+        session: session_id(),
+        volumes: &[],
+    };
+    let shadow_id = ShadowId::mint();
+    let folder = large_folder(&session_storage_folder(files.data, &files.session));
+    create_missing_private_folders(&folder).expect("the capture folder is made");
+    let clone = folder.join(shadow_id.text().as_str());
     fs::write(&clone, b"before").expect("the capture keeps the original bytes");
     fs::write(&path, b"before").expect("the original bytes are written");
     let before = file_facts(&path).expect("the original facts read");
@@ -142,7 +157,7 @@ fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version()
     let taken_at = jiff::Timestamp::from_nanosecond(after.changed + 500_000_000)
         .expect("an instant near the file's write");
     let shadow = Shadow {
-        shadow_id: ShadowId::mint(),
+        shadow_id,
         session_id: session_id(),
         path: recorded(&path),
         content: ShadowContent::Cloned {
@@ -160,13 +175,14 @@ fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version()
     );
     let mut remaining = 16;
     assert_eq!(
-        compare_shadow_prefix(&shadow, scratch.path(), &mut remaining).expect("the bytes read"),
+        compare_shadow_prefix(&shadow, &files, scratch.path(), &mut remaining)
+            .expect("the bytes read"),
         ShadowComparison::Changed,
     );
     assert_eq!(remaining, 4, "both sides spend the window's read budget");
     let mut empty_budget = 0;
     assert_eq!(
-        compare_shadow_prefix(&shadow, scratch.path(), &mut empty_budget)
+        compare_shadow_prefix(&shadow, &files, scratch.path(), &mut empty_budget)
             .expect("no bytes are read"),
         ShadowComparison::Unverified,
     );
@@ -178,43 +194,49 @@ fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version()
 #[test]
 fn a_clone_is_removed_only_from_the_session_s_own_folders() {
     let scratch = tempfile::tempdir().expect("a scratch folder");
-    let volume_folder = scratch.path().join("volume").join(SESSION);
-    fs::create_dir_all(&volume_folder).expect("the session's volume folder is made");
+    let volume_folder = real_path(scratch.path())
+        .expect("the scratch path resolves")
+        .join(volume_user_folder_name().expect("the user's folder name reads"))
+        .join(SESSION);
+    create_missing_private_folders(&volume_folder).expect("the session's volume folder is made");
+    let volume_id = read_volume(&volume_folder).expect("the volume reads").id;
     let places = ShadowPlaces::open(
-        &scratch.path().join("owner"),
+        scratch.path(),
         session_id(),
         vec![VolumeFolder {
+            session_id: session_id(),
             place: None,
-            volume_id: volume_id(),
+            volume_id: volume_id.clone(),
             folder: recorded(&volume_folder),
         }],
     )
     .expect("the capture folder is made");
-    let shadow_at = |clone: &Path| Shadow {
-        shadow_id: ShadowId::mint(),
+    let shadow_at = |clone: &Path, shadow_id| Shadow {
+        shadow_id,
         session_id: session_id(),
         path: recorded("/repo/big"),
         content: ShadowContent::Cloned {
             clone_path: recorded(clone),
-            volume_id: None,
+            volume_id: clone.starts_with(&volume_folder).then(|| volume_id.clone()),
         },
         facts: None,
         taken_at: capture_clock(),
         time_precision: COARSEST_TIME_PRECISION,
     };
-    let outside = scratch.path().join("big");
+    let [outside_id, inside_id, volume_shadow_id] = std::array::from_fn(|_| ShadowId::mint());
+    let outside = scratch.path().join(outside_id.text().as_str());
     fs::write(&outside, b"the person's file").expect("the file is written");
-    let inside = places.capture_folder.join("clone");
+    let inside = places.capture_folder.join(inside_id.text().as_str());
     fs::write(&inside, b"a clone").expect("the clone is written");
-    let on_volume = volume_folder.join("clone");
+    let on_volume = volume_folder.join(volume_shadow_id.text().as_str());
     fs::write(&on_volume, b"a clone").expect("the clone on the volume is written");
 
-    let refused = places.remove_shadow_clone(&shadow_at(&outside));
+    let refused = places.remove_shadow_clone(&shadow_at(&outside, outside_id));
     places
-        .remove_shadow_clone(&shadow_at(&inside))
+        .remove_shadow_clone(&shadow_at(&inside, inside_id))
         .expect("a clone in the capture folder is removed");
     places
-        .remove_shadow_clone(&shadow_at(&on_volume))
+        .remove_shadow_clone(&shadow_at(&on_volume, volume_shadow_id))
         .expect("a clone in the session's volume folder is removed");
 
     assert_eq!(
@@ -246,10 +268,6 @@ fn settled(facts: FileFacts) -> FileFacts {
 
 fn session_id() -> SessionId {
     SessionId::new(SESSION).expect("a session id")
-}
-
-fn volume_id() -> VolumeId {
-    "volume-one".parse().expect("a volume id")
 }
 
 fn recorded(path: impl AsRef<Path>) -> FilesystemPath {

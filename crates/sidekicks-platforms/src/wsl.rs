@@ -42,10 +42,10 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use client::woke;
 pub use client::{
-    LaunchPolicy, WritePolicy, check_writes, configure, confirm_relocations, confirm_writes,
-    data_relative, distributions, is_isolated_host, is_live, observe, open, request,
-    request_for_check, request_if_running, rollback, running_distributions, server_disconnect,
-    statuses, stop, unavailable_since, write_request,
+    LaunchPolicy, WritePolicy, WriteStep, check_writes, configure, confirm_relocations,
+    confirm_writes, data_relative, distributions, is_isolated_host, is_live, observe, open,
+    request, request_for_check, request_if_running, rollback, running_distributions,
+    server_disconnect, statuses, stop, unavailable_since, write_request, write_with_checks,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use guest::runtime_data;

@@ -427,8 +427,15 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
     }
     connection
         .execute(
-            "INSERT INTO checkpoint_owed_folders (folder, volume_id) VALUES (?1, ?2)",
-            params![text(&owed), volume_id],
+            "INSERT INTO checkpoint_owed_folders (folder, volume_id, session_id)
+             VALUES (?1, ?2, ?3)",
+            params![
+                text(&owed),
+                volume_id,
+                owed.file_name()
+                    .and_then(|id| id.to_str())
+                    .expect("the owner")
+            ],
         )
         .expect("the owed folder is recorded");
     drop(connection);

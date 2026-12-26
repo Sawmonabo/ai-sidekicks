@@ -78,6 +78,29 @@ impl WslStream {
         self.sender.reply(value).await
     }
 
+    /// Finish a write after its last host check. A response that failed to encode
+    /// sent no bytes, so it can report a bounded refusal. Never retry a transport error.
+    pub async fn finish_write<Q: Serialize, T: Serialize>(
+        &mut self,
+        result: io::Result<T>,
+    ) -> io::Result<()> {
+        let finished =
+            super::WriteStep::<Q, _>::Finished(result.map_err(|error| error.to_string()));
+        let frame = encode(&finished, 0).or_else(|error| {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the distribution's final write result could not be encoded"
+            );
+            encode(
+                &super::WriteStep::<(), ()>::Finished(Err(
+                    "the write response could not be encoded".to_owned(),
+                )),
+                0,
+            )
+        })?;
+        self.sender.write_all(&frame.0).await
+    }
+
     /// Reads a JSON frame or the peer's error. Canceling the read preserves its partial frame.
     pub async fn read_reply<T: DeserializeOwned>(&mut self) -> io::Result<T> {
         self.receiver.read_reply().await
@@ -243,12 +266,16 @@ async fn write_with_flags(
     value: &(impl Serialize + ?Sized),
     flags: u32,
 ) -> io::Result<()> {
+    output.write_all(&encode(value, flags)?.0).await
+}
+
+fn encode(value: &(impl Serialize + ?Sized), flags: u32) -> io::Result<Frame> {
     let mut message = Frame(Vec::with_capacity(256));
     message.0.extend_from_slice(&[0; size_of::<u32>()]);
     serde_json::to_writer(&mut message, value).map_err(invalid_data)?;
     let length = u32::try_from(message.0.len() - size_of::<u32>()).map_err(invalid_data)?;
     message.0[..size_of::<u32>()].copy_from_slice(&(length | flags).to_be_bytes());
-    output.write_all(&message.0).await
+    Ok(message)
 }
 
 struct Frame(Vec<u8>);

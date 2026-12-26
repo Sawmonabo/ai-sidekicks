@@ -13,7 +13,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::edit_checkpoint::{
     AdmittedEdit, EditCapture, EditCheckpoint, EditCheckpointRequest, EditReceipt,
 };
-use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_store::database::stored_column::returned_integer;
@@ -24,9 +23,7 @@ use sidekicks_workspace::git::turn_snapshot::folder_work::{CaptureHold, OwnerFol
 use tokio::task::JoinError;
 
 use self::admission::Selection;
-use crate::checkpoints::copies::{
-    COPIES_LOCK, CopyStore, FileCopyError, FileCopyOutcome, mark_unnamed_keep_session,
-};
+use crate::checkpoints::copies::{CopyStore, FileCopyError, FileCopyOutcome, PendingCopy};
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
 use crate::checkpoints::shadows::recorded_path;
 use crate::checkpoints::store::{CheckpointVersion, insert_version_statement};
@@ -70,34 +67,6 @@ enum EditCopyError {
     /// The real path of the file's folder could not be read, or no row can hold it.
     #[error("the real path of the edited file's folder could not be read")]
     ParentRealPath(#[source] io::Error),
-}
-
-// The blocking copy can outlive a canceled edit. It keeps its share of the lock and marks
-// anything left unnamed for the next sweep, even if the caller has stopped waiting.
-struct PendingCopy {
-    _hold: KeyReadHold<'static, SessionId>,
-    unnamed: Option<SessionId>,
-}
-
-impl PendingCopy {
-    fn new(
-        hold: KeyReadHold<'static, SessionId>,
-        copied: &FileCopyOutcome,
-        session_id: SessionId,
-    ) -> Self {
-        Self {
-            _hold: hold,
-            unnamed: matches!(copied, FileCopyOutcome::Copied { .. }).then_some(session_id),
-        }
-    }
-}
-
-impl Drop for PendingCopy {
-    fn drop(&mut self) {
-        if let Some(session_id) = self.unnamed {
-            mark_unnamed_keep_session(session_id);
-        }
-    }
 }
 
 /// The edit leg's checkpoint service: it keeps a copy of each file an agent's edit tool is about
@@ -241,9 +210,9 @@ impl EditCheckpoints {
         let written = self.writer.write(vec![insert]).await;
         if written.is_ok()
             && matches!(version.content, CheckpointVersionContent::Copy { .. })
-            && let Some(pending) = &mut pending
+            && let Some(pending) = pending
         {
-            pending.unnamed = None;
+            pending.finish();
         }
         let results = written
             .inspect_err(|error| {
@@ -272,7 +241,7 @@ impl EditCheckpoints {
         pending: &mut Option<PendingCopy>,
         capture: Arc<CaptureHold>,
     ) -> Result<(FileCopyOutcome, FilesystemPath), EditCopyError> {
-        let hold = COPIES_LOCK.read(session_id).await;
+        let guard = PendingCopy::start(session_id).await;
         let path = path.to_path_buf();
         let source = checkout.source.clone();
         let (parent, copied, guard) = if let Some(distribution) =
@@ -291,7 +260,6 @@ impl EditCheckpoints {
                     )
                     .await
                     .map_err(FileCopyError::Io)?;
-                    let guard = PendingCopy::new(hold, &copied, session_id);
                     Ok::<_, EditCopyError>((parent, copied, guard))
                 })
                 .await
@@ -303,13 +271,16 @@ impl EditCheckpoints {
                     let _capture = capture;
                     let copies = CopyStore::open(&owner_folder).map_err(EditCopyError::Folder)?;
                     let (parent, copied) = copies.keep_file_copy(&source, &path)?;
-                    let guard = PendingCopy::new(hold, &copied, session_id);
                     Ok::<_, EditCopyError>((parent, copied, guard))
                 })
                 .await
                 .map_err(EditCopyError::Unfinished)??
         };
-        *pending = Some(guard);
+        if matches!(copied, FileCopyOutcome::Copied { .. }) {
+            *pending = Some(guard);
+        } else {
+            guard.finish();
+        }
         Ok((
             copied,
             recorded_path(&parent).map_err(EditCopyError::ParentRealPath)?,

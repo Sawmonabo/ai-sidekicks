@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
     FILE_CHANGE_TIMES_MAY_MISS_WRITES, RegularFileOpen, file_facts_of, open_regular_file,
 };
@@ -25,10 +26,12 @@ use super::versions::{
     PlannedContent, WindowChanges, WindowReading, after_file, checkout_path, read_window_changes,
 };
 use crate::checkpoints::after_images::{AfterImage, read_images, read_path};
-use crate::checkpoints::put_back::clone_lines;
+use crate::checkpoints::put_back::copy_counting_lines;
 use crate::checkpoints::schema::NotKeptReason;
-use crate::checkpoints::shadows::{ShadowComparison, compare_shadow, compare_shadow_prefix};
-use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId};
+use crate::checkpoints::shadows::{
+    ShadowComparison, ShadowFiles, compare_shadow, compare_shadow_prefix,
+};
+use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId, VolumeFolder};
 
 // Combined old and new bytes one window can read to resolve ambiguous shadow timestamps.
 const SHADOW_EVIDENCE_BYTES: usize = 64 * 1024;
@@ -37,6 +40,8 @@ const SHADOW_EVIDENCE_BYTES: usize = 64 * 1024;
 #[derive(Serialize, Deserialize)]
 pub(in crate::checkpoints) struct Inspection {
     pub(in crate::checkpoints) source: CheckoutSource,
+    pub(super) session: SessionId,
+    pub(super) volumes: Vec<VolumeFolder>,
     pub(super) linked: Vec<Shadow>,
     pub(super) first: HashMap<FilesystemPath, ClosingObservation>,
     pub(super) absent_before: Vec<PathBuf>,
@@ -90,12 +95,13 @@ impl WindowRecorder {
             )
             .await;
         }
+        let data = self.data_folder.clone();
         let source = inspection.source.clone();
         source
             .read_checked(self.packing.git(), async {
                 self.packing
                     .folder_work()
-                    .run_blocking(move || inspection.read())
+                    .run_blocking(move || inspection.read(&data))
                     .await?
             })
             .await
@@ -104,7 +110,12 @@ impl WindowRecorder {
 
 impl Inspection {
     /// Use the checkout's own path rules even for names that resemble separators elsewhere.
-    pub(in crate::checkpoints) fn read(self) -> io::Result<Report> {
+    pub(in crate::checkpoints) fn read(self, data: &Path) -> io::Result<Report> {
+        let files = ShadowFiles {
+            data,
+            session: self.session,
+            volumes: &self.volumes,
+        };
         let checkout = self.source.checkout_root;
         let mut remaining_bytes = SHADOW_EVIDENCE_BYTES;
         let linked = self
@@ -150,7 +161,7 @@ impl Inspection {
                         ShadowComparison::Unchanged
                     }
                     ShadowComparison::Unchanged | ShadowComparison::Unverified => {
-                        compare_shadow_prefix(&shadow, &checkout, &mut remaining_bytes)
+                        compare_shadow_prefix(&shadow, &files, &checkout, &mut remaining_bytes)
                             .unwrap_or_else(|error| {
                                 tracing::warn!(
                                     error = &error as &(dyn Error + 'static),
@@ -339,28 +350,25 @@ impl Inspection {
                 }
             })
             .collect();
-        let clones: Vec<_> = linked
+        let counts = linked
             .iter()
-            .filter_map(|(shadow, _)| {
-                if let ShadowContent::Cloned { clone_path, .. } = &shadow.content
+            .filter(|(shadow, _)| {
+                matches!(shadow.content, ShadowContent::Cloned { .. })
                     && changed.contains(&shadow.shadow_id)
-                {
-                    Some((shadow.shadow_id, PathBuf::from(clone_path.as_str())))
-                } else {
-                    None
-                }
             })
-            .collect();
-        let counts = clones
-            .into_iter()
-            .filter_map(|(id, path)| match clone_lines(&path, id) {
-                Ok(lines) => Some((id, lines)),
-                Err(error) => {
-                    tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
-                        "the preview could not count a clone's lines"
-                    );
-                    None
+            .filter_map(|(shadow, _)| {
+                match files
+                    .open(shadow)
+                    .and_then(|mut file| copy_counting_lines(&mut file, &mut io::sink()))
+                {
+                    Ok(lines) => Some((shadow.shadow_id, lines)),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "the preview could not count a clone's lines"
+                        );
+                        None
+                    }
                 }
             })
             .collect();

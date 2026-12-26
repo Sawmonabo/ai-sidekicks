@@ -46,12 +46,11 @@ use super::command_windows::{CommandWindowSettleError, CommandWindows};
 use super::copies::{COPIES_LOCK, copies_folder};
 use super::restore_cuts::FilesPutBack;
 use super::schema::{CheckpointVersionContent, NotKeptReason};
-use super::shadows::large_folder;
+use super::shadows::ShadowFiles;
 pub use super::store::files::HeldFilePlan;
 use super::store::files::{CopyHold, FilePlan, FileRead, read_file_plan};
-use super::store::shadows::{ShadowContent, ShadowId};
+use super::store::shadows::ShadowId;
 use super::store::{Checkpoint, CheckpointBoundary, CheckpointVersion};
-use super::volume_folders::{VolumeFolderState, read_volume_folder_state, restored_clone_folder};
 use crate::run::turn_capture::{LastRunSettled, LastRunUnreadError, TurnCapture};
 
 mod fork;
@@ -627,7 +626,7 @@ impl FilePlan {
                     shadow: Some(id),
                 }),
             ) if facts == seen && mode == permissions && source == target => {
-                Some(self.open_clone(data_folder, &owner, *id)?)
+                Some(self.open_clone(data_folder, *id)?)
             }
             // A fresh fork has no saved clone of its own current large file.
             (AfterImage::Large { .. }, _) => return Ok(changed),
@@ -719,7 +718,7 @@ impl FilePlan {
                 shadow_id,
                 line_count,
             } => {
-                let mut image = self.open_clone(data_folder, &owner, *shadow_id)?;
+                let mut image = self.open_clone(data_folder, *shadow_id)?;
                 let mut lines = *line_count;
                 if !replace_regular_file_while(
                     target,
@@ -743,49 +742,22 @@ impl FilePlan {
         Ok(PathResult::Restored(lines))
     }
 
-    fn open_clone(&self, data_folder: &Path, owner: &Path, id: ShadowId) -> io::Result<File> {
+    fn open_clone(&self, data_folder: &Path, id: ShadowId) -> io::Result<File> {
         let shadow = self
             .shadows
             .get(&id)
             .ok_or_else(|| io::Error::other("The file's clone is missing"))?
             .as_ref()
             .map_err(|error| io::Error::other(error.clone()))?;
-        let ShadowContent::Cloned {
-            clone_path,
-            volume_id,
-        } = &shadow.content
-        else {
-            return Err(io::Error::other("The file could not be cloned"));
-        };
-        let name = id.text();
-        let mut folder = large_folder(owner);
-        if let Some(volume) = volume_id {
-            let place = self.volumes.iter().find(|place| {
-                &place.volume_id == volume
-                    && Path::new(place.folder.as_str()).join(name.as_str())
-                        == Path::new(clone_path.as_str())
-            });
-            if let Some(place) = place
-                && matches!(
-                    read_volume_folder_state(place)?,
-                    VolumeFolderState::Mounted { is_present: true }
-                )
-            {
-                folder = PathBuf::from(place.folder.as_str());
-            } else {
-                folder = restored_clone_folder(data_folder, &self.session_id, volume);
-            }
+        if shadow.shadow_id != id {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        let file = open_image(&folder, name.as_str())?;
-        if let Some(facts) = &shadow.facts
-            && file.metadata()?.len() != facts.size
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The saved clone is damaged",
-            ));
+        ShadowFiles {
+            data: data_folder,
+            session: self.session_id,
+            volumes: &self.volumes,
         }
-        Ok(file)
+        .open(shadow)
     }
 }
 
@@ -823,16 +795,8 @@ fn open_image(folder: &Path, name: &str) -> io::Result<File> {
     }
 }
 
-/// Counts the clone a command actually changed, once, without reading the working copy again.
-pub(super) fn clone_lines(path: &Path, id: ShadowId) -> io::Result<u64> {
-    let folder = path
-        .parent()
-        .ok_or_else(|| io::Error::other("The clone has no folder"))?;
-    let mut image = open_image(folder, id.text().as_str())?;
-    copy_counting_lines(&mut image, &mut io::sink())
-}
-
-fn copy_counting_lines(image: &mut File, file: &mut dyn Write) -> io::Result<u64> {
+/// Stream a clone into the destination while counting its lines.
+pub(super) fn copy_counting_lines(image: &mut File, file: &mut dyn Write) -> io::Result<u64> {
     let mut count = LineCount::default();
     io::copy(
         image,

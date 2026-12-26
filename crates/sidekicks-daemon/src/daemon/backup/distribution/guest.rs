@@ -50,7 +50,8 @@ pub(crate) async fn serve(
                 } => {
                     let mut source = root.resolve(&folders)?;
                     if let Some(volume) = volume {
-                        if !matches!(&root, Root::Clones(_, id) if id == &volume.volume_id)
+                        if !matches!(&root, Root::Clones(session, id)
+                            if session == &volume.session_id && id == &volume.volume_id)
                             || !matches!(
                                 read_volume_folder_state(&volume)?,
                                 VolumeFolderState::Mounted { is_present: true }

@@ -2,20 +2,23 @@
 //! already there and never leaving a partial copy at the path.
 
 use std::ffi::OsString;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_platforms::create_new_file;
 
 use crate::cleanup_failures::CleanupFailures;
-use crate::file::clone_open_file::{CloneOpenFileError, NEW_COPY_MODE, clone_open_file};
+use crate::file::clone_open_file::{CloneOpenFileError, clone_open_file};
 use crate::file::publish_without_replacing::{PublishOutcome, blocking_publish_without_replacing};
 use crate::file::removal_after_failure::remove_file_after_failure;
 use crate::random_hex::random_hex;
 
 // The random bytes in a fallback copy's temporary name, so two copies to one path never meet.
 const TEMPORARY_NAME_RANDOM_BYTES: usize = 8;
+
+// The mode before a completed copy takes the source's permissions.
+const NEW_COPY_MODE: u32 = 0o600;
 
 // What a fallback copy's failure names as its operation.
 const COPYING: &str = "copying the file";
@@ -59,12 +62,14 @@ fn is_cleanup_failure(failure: &io::Error) -> bool {
 // file, and only that file.
 fn copy_then_publish(source: &Path, destination: &Path) -> io::Result<()> {
     let temporary = temporary_path_beside(destination)?;
-    let permissions = match copy_into_new_file(source, &temporary) {
-        Ok(permissions) => permissions,
-        Err(error) => {
-            return Err(remove_file_after_failure(error, &temporary, COPYING).into_io_error());
-        }
-    };
+    let mut reader = File::open(source)?;
+    let permissions = reader.metadata()?.permissions();
+    let mut copy = create_new_file(&temporary, NEW_COPY_MODE)?;
+    let copied = io::copy(&mut reader, &mut copy);
+    drop(copy);
+    if let Err(error) = copied {
+        return Err(remove_file_after_failure(error, &temporary, COPYING).into_io_error());
+    }
     match blocking_publish_without_replacing(&temporary, destination)
         .map_err(CleanupFailures::into_io_error)?
     {
@@ -88,15 +93,6 @@ fn temporary_path_beside(destination: &Path) -> io::Result<PathBuf> {
         random_hex(TEMPORARY_NAME_RANDOM_BYTES).map_err(io::Error::other)?
     ));
     Ok(destination.with_file_name(temporary_name))
-}
-
-// Copies `source`'s bytes into a file made new at `path`; answers `source`'s mode.
-fn copy_into_new_file(source: &Path, path: &Path) -> io::Result<Permissions> {
-    let mut reader = File::open(source)?;
-    let permissions = reader.metadata()?.permissions();
-    let mut copy = create_new_file(path, NEW_COPY_MODE)?;
-    io::copy(&mut reader, &mut copy)?;
-    Ok(permissions)
 }
 
 #[cfg(test)]

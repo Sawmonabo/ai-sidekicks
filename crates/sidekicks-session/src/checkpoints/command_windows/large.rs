@@ -1,9 +1,11 @@
-//! Large files keep their evidence on the checkout's disk. A take returns just the rows the
-//! session has to write under its shadow lock.
+//! Register a new volume before the first clone on it. The command still writes its
+//! shadows, links and retirement decisions atomically after the take.
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -17,17 +19,22 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_workspace::git::is_checkout_path;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::wsl::distribution_place;
 
 use super::versions::checkout_path;
-use super::{BeforeCapture, OpenWindow, WindowFailure, WindowRecorder, push_taken_shadow};
-use crate::checkpoints::after_images::{AfterImage, read_path};
-use crate::checkpoints::shadows::{ShadowComparison, ShadowPlaces, ShadowTaken, compare_shadow};
+use super::{BeforeCapture, OpenWindow, WindowFailure, WindowRecorder};
+use crate::checkpoints::after_images::AfterImage;
+use crate::checkpoints::copies::{PendingCopy, mark_unnamed_keep_session};
+use crate::checkpoints::schema::NotKeptReason;
+use crate::checkpoints::shadows::{ShadowComparison, ShadowPlaces, compare_shadow};
 use crate::checkpoints::store::CommandWindowId;
 use crate::checkpoints::store::shadows::{
-    Shadow, ShadowContent, ShadowId, VolumeFolder, link_window_shadow_statement,
-    retire_current_shadow_statement, volume_folders,
+    Shadow, ShadowContent, ShadowId, VolumeFolder, insert_current_shadow_statement,
+    insert_volume_folder_statement, link_window_shadow_statement, retire_current_shadow_statement,
+    volume_folders,
 };
 
 /// Which side of a command needs the clone.
@@ -62,7 +69,7 @@ pub(super) struct ClosingObservation {
 #[derive(Default, Serialize, Deserialize)]
 pub(in crate::checkpoints) struct UpdatedShadows {
     retire: Vec<FilesystemPath>,
-    taken: Vec<(Shadow, Option<VolumeFolder>)>,
+    taken: Vec<Shadow>,
     pub(super) links: Vec<ShadowId>,
     // The first closing observation also matters if a file shrank or disappeared.
     pub(super) first: HashMap<FilesystemPath, ClosingObservation>,
@@ -83,7 +90,7 @@ impl UpdatedShadows {
         let fresh: HashMap<_, _> = self
             .taken
             .iter()
-            .map(|(shadow, _)| (&shadow.path, shadow))
+            .map(|shadow| (&shadow.path, shadow))
             .collect();
         let mut complete = self.unnamable == 0;
         for (path, image) in images {
@@ -104,33 +111,48 @@ impl UpdatedShadows {
     }
 
     pub(super) fn statements(&self, session: SessionId) -> Vec<WriteStatement> {
-        let mut statements = self
-            .retire
+        // A failed take can leave its new clone behind even when the row recording
+        // that failure commits. Only the host schedules the session's next walk.
+        if self.taken.iter().any(|shadow| {
+            matches!(
+                shadow.content,
+                ShadowContent::NotKept {
+                    reason: NotKeptReason::Failed
+                }
+            )
+        }) {
+            mark_unnamed_keep_session(session);
+        }
+        self.retire
             .iter()
             .map(|path| retire_current_shadow_statement(session, path))
-            .collect();
-        for (shadow, volume) in &self.taken {
-            push_taken_shadow(&mut statements, shadow, volume.as_ref());
-        }
-        statements
+            .chain(self.taken.iter().map(insert_current_shadow_statement))
+            .collect()
     }
 }
 
 impl ShadowUpdate {
     /// Takes each path's evidence under its real checkout root.
-    pub(in crate::checkpoints) fn take(self, places: &mut ShadowPlaces) -> UpdatedShadows {
+    pub(in crate::checkpoints) fn take(
+        self,
+        places: &mut ShadowPlaces,
+        mut register: impl FnMut(&VolumeFolder) -> io::Result<bool>,
+    ) -> io::Result<UpdatedShadows> {
         let mut shadows = UpdatedShadows::default();
         for relative in self.listed {
-            let Some(path) = checkout_path(None, &self.source.checkout_root, &relative) else {
+            let Some(path) = checkout_path(None, &self.source.checkout_root, &relative)
+                .filter(|_| is_checkout_path(&relative))
+            else {
                 shadows.unnamable += 1;
                 continue;
             };
+            let opened = open_regular_file(&self.source.checkout_root, &relative);
             if let Some(shadow) = self.current.get(&path) {
                 if matches!(self.take, Take::Open)
+                    && matches!(shadow.content, ShadowContent::Cloned { .. })
                     && !FILE_CHANGE_TIMES_MAY_MISS_WRITES
-                    && let Ok(RegularFileOpen::Opened(file)) =
-                        open_regular_file(&self.source.checkout_root, &relative)
-                    && compare_shadow(shadow, file_facts_of(&file).ok())
+                    && let Ok(RegularFileOpen::Opened(file)) = &opened
+                    && compare_shadow(shadow, file_facts_of(file).ok())
                         == ShadowComparison::Unchanged
                 {
                     shadows.links.push(shadow.shadow_id);
@@ -139,7 +161,23 @@ impl ShadowUpdate {
                 shadows.retire.push(path.clone());
             }
             if matches!(self.take, Take::Result) {
-                let image = read_path(&self.source.checkout_root, &path);
+                let image = match &opened {
+                    Ok(entry) => AfterImage::observed(entry),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = error as &(dyn Error + 'static),
+                            "could not open a command result"
+                        );
+                        Ok(AfterImage::Unverified)
+                    }
+                }
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "could not read a command result"
+                    );
+                    AfterImage::Unverified
+                });
                 let large = matches!(image, AfterImage::Large { .. });
                 shadows.first.insert(
                     path.clone(),
@@ -153,18 +191,34 @@ impl ShadowUpdate {
                 }
             }
             let first = shadows.first.get_mut(&path);
-            match places.take_shadow(&self.source.checkout_root, &relative, path, self.taken_at) {
-                ShadowTaken::Gone => {
+            let mut disconnected = None;
+            let taken = places.take_shadow(
+                &self.source.checkout_root,
+                &relative,
+                opened,
+                path,
+                self.taken_at,
+                &mut |folder| match register(folder) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(io::Error::other("the volume registration was refused")),
+                    Err(error) => {
+                        disconnected = Some(error);
+                        Err(io::ErrorKind::BrokenPipe.into())
+                    }
+                },
+            );
+            if let Some(error) = disconnected {
+                return Err(error);
+            }
+            match taken {
+                None => {
                     if let Some(first) = first {
                         first.image = AfterImage::Unverified;
                     } else {
                         shadows.absent_before.push(relative);
                     }
                 }
-                ShadowTaken::Taken {
-                    shadow,
-                    volume_folder,
-                } => {
+                Some(shadow) => {
                     if let Some(first) = first {
                         first.result = Some(shadow.shadow_id);
                         if !matches!(&first.image, AfterImage::Large { facts, .. }
@@ -174,12 +228,33 @@ impl ShadowUpdate {
                         }
                     }
                     shadows.links.push(shadow.shadow_id);
-                    shadows.taken.push((shadow, volume_folder));
+                    shadows.taken.push(shadow);
                 }
             }
         }
-        shadows
+        Ok(shadows)
     }
+}
+
+/// A successful reply authorizes the waiting worker to create this session's folder.
+/// No command or file operation runs inside the registration transaction.
+pub(in crate::checkpoints) async fn register_volume(
+    writer: &DatabaseWriter,
+    session: SessionId,
+    folder: &VolumeFolder,
+) -> bool {
+    if folder.session_id != session {
+        return false;
+    }
+    if let Err(error) = writer
+        .write(vec![insert_volume_folder_statement(folder)])
+        .await
+    {
+        tracing::warn!(%session, error = &error as &(dyn Error + 'static),
+            "the session's clone folder could not be recorded");
+        return false;
+    }
+    true
 }
 
 impl WindowRecorder {
@@ -198,6 +273,7 @@ impl WindowRecorder {
             return Ok(UpdatedShadows::default());
         }
         let session = window.session_id;
+        let copies = PendingCopy::start(session).await;
         let hold = self.shadow_lock.acquire(session).await;
         let result = self
             .update_shadows(
@@ -222,6 +298,8 @@ impl WindowRecorder {
         if !statements.is_empty() {
             self.writer.write(statements).await?;
         }
+        drop(hold);
+        copies.finish();
         Ok(result)
     }
 
@@ -243,12 +321,15 @@ impl WindowRecorder {
         place: Option<&Place>,
         update: ShadowUpdate,
     ) -> Result<UpdatedShadows, WindowFailure> {
+        let session = *hold.key();
+        let writer = Arc::clone(&self.writer);
         if let Some(distribution) = distribution_place(place) {
             let folders = self.shadow_folders(hold).await?;
             return crate::checkpoints::distribution::take(
                 self.packing.git(),
                 distribution,
-                *hold.key(),
+                session,
+                writer,
                 folders,
                 update,
             )
@@ -259,11 +340,15 @@ impl WindowRecorder {
         let source = update.source.clone();
         source
             .read_checked(self.packing.git(), async {
-                Ok(self
-                    .packing
+                self.packing
                     .folder_work()
-                    .run_blocking(move || update.take(&mut lock(&places)))
-                    .await?)
+                    .run_blocking(move || {
+                        update.take(&mut lock(&places), |folder| {
+                            Ok(tokio::runtime::Handle::current()
+                                .block_on(register_volume(&writer, session, folder)))
+                        })
+                    })
+                    .await?
             })
             .await
             .map_err(WindowFailure::ShadowPlaces)
@@ -271,7 +356,8 @@ impl WindowRecorder {
 }
 
 /// After the delete commits, a clone no longer named by any row can be removed.
-pub(in crate::checkpoints) fn reclaim(places: &ShadowPlaces, unused: &[Shadow]) {
+pub(in crate::checkpoints) fn reclaim(places: &ShadowPlaces, unused: &[Shadow]) -> io::Result<()> {
+    let mut failure = None;
     for shadow in unused {
         if let Err(error) = places.remove_shadow_clone(shadow) {
             tracing::warn!(
@@ -279,6 +365,8 @@ pub(in crate::checkpoints) fn reclaim(places: &ShadowPlaces, unused: &[Shadow]) 
                 error = &error as &(dyn Error + 'static),
                 "an unused shadow's clone could not be removed"
             );
+            failure.get_or_insert(error);
         }
     }
+    failure.map_or(Ok(()), Err)
 }

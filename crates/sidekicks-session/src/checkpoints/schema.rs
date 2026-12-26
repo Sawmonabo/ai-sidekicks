@@ -283,7 +283,7 @@ CREATE TABLE checkpoint_window_shadows (
 
 CREATE INDEX idx_checkpoint_window_shadows_shadow ON checkpoint_window_shadows(shadow_id);
 
--- The session's own folder on each other volume a clone was kept on, `<user folder>/<session id>`.
+-- Register `<user folder>/<session id>` before the first clone attempt on another volume.
 CREATE TABLE checkpoint_volume_folders (
   session_id  TEXT NOT NULL,
   folder      TEXT NOT NULL,
@@ -294,6 +294,7 @@ CREATE TABLE checkpoint_volume_folders (
 -- A purged session's folder on another volume that was absent when the purge ran; removed,
 -- and its row deleted, once that volume is back.
 CREATE TABLE checkpoint_owed_folders (
+  session_id TEXT NOT NULL,      -- original owner, retained after its session is gone
   folder     TEXT PRIMARY KEY,   -- `<user folder>/<session id>`, as the session's row held it
   volume_id  TEXT NOT NULL,
   place      TEXT
@@ -350,7 +351,7 @@ CREATE TABLE session_restores (
 CREATE TABLE session_restore_cuts (
   session_id              TEXT NOT NULL,
   client_idempotency_key  TEXT NOT NULL,
-  checkpoint              TEXT NOT NULL,        -- JSON: the exact point, including the turn boundary
+  checkpoint              TEXT NOT NULL,        -- JSON: the exact point and turn boundary
   draft                   TEXT NOT NULL,        -- JSON: the pressed message and its group
   resend                  TEXT,                 -- JSON: the message the undo resends
   files_outcome           TEXT,                 -- JSON: what the files' put-back did, once it ended

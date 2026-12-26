@@ -56,7 +56,6 @@ fn a_clone_root_is_copied_from_where_its_clones_are(
     let root = volume_clone_root(
         home,
         &data_folder,
-        &session_id,
         &volume_folder,
         state,
         is_restored_present,
@@ -88,7 +87,6 @@ fn a_clone_root_is_one_plain_name_under_the_home_folder(#[case] volume_id: &str)
     let root = volume_clone_root(
         home,
         &data_folder,
-        &session_id,
         &volume_folder,
         Some(VolumeFolderState::Mounted { is_present: true }),
         false,
@@ -161,6 +159,7 @@ fn the_roots_hold_each_workflow_runs_capture_folder_and_nothing_else_of_it() {
 
 fn volume_folder(volume_id: &str) -> VolumeFolder {
     VolumeFolder {
+        session_id: SessionId::new(SESSION).expect("a session id"),
         place: None,
         volume_id: VolumeId::from_str(volume_id).expect("a volume id"),
         folder: FilesystemPath::new(VOLUME_FOLDER.to_owned()).expect("a folder"),

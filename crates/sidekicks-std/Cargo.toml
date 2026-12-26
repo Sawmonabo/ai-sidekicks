@@ -28,6 +28,8 @@ serde-saphyr.workspace = true
 sha2.workspace = true
 sidekicks-contracts.workspace = true
 sidekicks-platforms.workspace = true
+# Probe a volume's timestamps through a private temporary handle with no fixed name.
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls = { workspace = true, optional = true }
@@ -42,7 +44,6 @@ rstest.workspace = true
 # The scratch volume a clone's test crosses to, and the file link the in-place rewrite's test
 # writes through.
 sidekicks-platforms = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 # The paused clock the scheduler's and the bounded read's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
 

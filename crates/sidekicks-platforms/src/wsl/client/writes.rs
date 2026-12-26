@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Channel, GuestWrites, LaunchPolicy, connect, host, live_channel, lock, stopping};
 use crate::Spawner;
-use crate::wsl::{CALL_DEADLINE, Operation};
+use crate::wsl::{CALL_DEADLINE, Operation, WslStream};
 
 /// A relocation needs the existing server and exclusive access to its owner.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -211,6 +211,108 @@ pub async fn write_request<T: DeserializeOwned + Send + 'static>(
     payload: Option<&(impl serde::Serialize + Sync)>,
     policy: WritePolicy,
 ) -> io::Result<T> {
+    send_write(
+        spawner,
+        place,
+        owner,
+        operation,
+        payload,
+        policy,
+        |stream, _| async move {
+            let (mut reader, _sender) = stream.split();
+            let mut received = false;
+            let result = reader.read_completed_reply::<T>(&mut received).await;
+            (received, result)
+        },
+    )
+    .await
+}
+
+/// A foreground writer can require host approval before using a new destination.
+/// Only the terminal result acknowledges completion of the guest's file calls.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum WriteStep<Q, T> {
+    /// Pause the guest writer until the host answers with a boolean.
+    Check(Q),
+    /// Report success or failure after the final call, including any checks.
+    Finished(Result<T, String>),
+}
+
+/// A foreground write with host checks on the same stream. After the call deadline
+/// refuse new checks and keep observing the terminal reply under the original receipt.
+pub async fn write_with_checks<T, Q, Answer>(
+    spawner: &Spawner,
+    place: &WslPlace,
+    owner: &Path,
+    operation: &impl Operation,
+    payload: &(impl serde::Serialize + Sync),
+    mut check: impl FnMut(Q) -> Answer + Send + 'static,
+) -> io::Result<T>
+where
+    T: DeserializeOwned + Send + 'static,
+    Q: DeserializeOwned + Send + 'static,
+    Answer: Future<Output = bool> + Send + 'static,
+{
+    send_write(
+        spawner,
+        place,
+        owner,
+        operation,
+        Some(payload),
+        WritePolicy::AllowBoot,
+        move |stream, deadline| async move {
+            let (mut reader, mut sender) = stream.split();
+            loop {
+                let mut received = false;
+                match reader
+                    .read_completed_reply::<WriteStep<Q, T>>(&mut received)
+                    .await
+                {
+                    Ok(WriteStep::Check(question)) => {
+                        let allowed = Instant::now() < deadline
+                            && tokio::time::timeout_at(deadline, check(question))
+                                .await
+                                .unwrap_or(false);
+                        if let Err(error) =
+                            tokio::time::timeout(CALL_DEADLINE, sender.reply(&allowed))
+                                .await
+                                .map_err(io::Error::from)
+                                .and_then(|result| result)
+                        {
+                            return (false, Err(error));
+                        }
+                    }
+                    Ok(WriteStep::Finished(result)) => {
+                        return (true, result.map_err(io::Error::other));
+                    }
+                    // A failure frame can precede the first check. A malformed frame
+                    // cannot be distinguished from a lost check, so retain the owner.
+                    Err(error) => {
+                        return (
+                            received && error.kind() != io::ErrorKind::InvalidData,
+                            Err(error),
+                        );
+                    }
+                }
+            }
+        },
+    )
+    .await
+}
+
+async fn send_write<T, Read>(
+    spawner: &Spawner,
+    place: &WslPlace,
+    owner: &Path,
+    operation: &impl Operation,
+    payload: Option<&(impl serde::Serialize + Sync)>,
+    policy: WritePolicy,
+    read: impl FnOnce(WslStream, Instant) -> Read + Send + 'static,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    Read: Future<Output = (bool, io::Result<T>)> + Send + 'static,
+{
     let observing = policy != WritePolicy::AllowBoot;
     let channel = if observing {
         live_channel(spawner, place).ok_or(io::ErrorKind::NotConnected)?
@@ -227,11 +329,9 @@ pub async fn write_request<T: DeserializeOwned + Send + 'static>(
     // stream past any caller deadline, including through a long pack or fold.
     receipt.sent = true;
     let reply = tokio::spawn(async move {
-        let (mut reader, _sender) = stream.split();
-        let mut received = false;
-        let result = tokio::select! {
-            result = reader.read_completed_reply::<T>(&mut received) => result,
-            () = receipt.retired.cancelled() => Err(io::ErrorKind::BrokenPipe.into()),
+        let (received, result) = tokio::select! {
+            result = read(stream, deadline) => result,
+            () = receipt.retired.cancelled() => (false, Err(io::ErrorKind::BrokenPipe.into())),
         };
         receipt.sent = !received;
         drop(receipt);

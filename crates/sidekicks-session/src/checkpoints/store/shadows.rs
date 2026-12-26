@@ -65,16 +65,21 @@ const LINK_WINDOW_SHADOW_SQL: &str =
 const UNLINK_WINDOW_SHADOWS_SQL: &str =
     "DELETE FROM checkpoint_window_shadows WHERE window_id = @windowId";
 
-// A folder already kept for the session is kept as it is.
+// Retrying a registration may find its own commit. A different disk at the same
+// path must not inherit the old disk's registration or displace it.
 const INSERT_VOLUME_FOLDER_SQL: &str =
     "INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id)
   VALUES (@sessionId, @folder, @volumeId)
-  ON CONFLICT DO NOTHING";
+  ON CONFLICT (session_id, folder) DO UPDATE SET volume_id = excluded.volume_id
+    WHERE checkpoint_volume_folders.volume_id = excluded.volume_id";
 
-const INSERT_OWED_FOLDER_SQL: &str = "INSERT INTO checkpoint_owed_folders (folder, volume_id, place) VALUES (@folder, @volumeId, @place)";
+const INSERT_OWED_FOLDER_SQL: &str =
+    "INSERT INTO checkpoint_owed_folders (folder, volume_id, place, session_id)
+     VALUES (@folder, @volumeId, @place, @sessionId)";
 
-const DELETE_OWED_FOLDER_SQL: &str =
-    "DELETE FROM checkpoint_owed_folders WHERE folder = @folder AND place IS @place";
+const DELETE_OWED_FOLDER_SQL: &str = "DELETE FROM checkpoint_owed_folders
+      WHERE folder = @folder AND place IS @place
+        AND session_id = @sessionId AND volume_id = @volumeId";
 
 /// A select of the shadow columns [`shadow_of`] reads, in its order, with `$tail` joined on.
 macro_rules! select_shadows {
@@ -122,7 +127,8 @@ static SESSIONS_WITH_UNUSED_SHADOWS_SQL: LazyLock<String> = LazyLock::new(|| {
 const CLONED_SHADOW_IDS_SQL: &str = "SELECT shadow_id FROM checkpoint_shadows
   WHERE session_id = @sessionId AND clone_path IS NOT NULL";
 
-const VOLUME_FOLDERS_SQL: &str = "SELECT volumes.folder, volumes.volume_id, sessions.place
+const VOLUME_FOLDERS_SQL: &str =
+    "SELECT volumes.folder, volumes.volume_id, sessions.place, volumes.session_id
   FROM checkpoint_volume_folders AS volumes LEFT JOIN sessions ON sessions.id = volumes.session_id
   WHERE volumes.session_id = @sessionId ORDER BY volumes.folder";
 
@@ -132,7 +138,7 @@ const EVERY_VOLUME_FOLDER_SQL: &str =
   ORDER BY volumes.session_id, volumes.folder";
 
 const OWED_FOLDERS_SQL: &str =
-    "SELECT folder, volume_id, place FROM checkpoint_owed_folders ORDER BY folder";
+    "SELECT folder, volume_id, place, session_id FROM checkpoint_owed_folders ORDER BY folder";
 
 /// The daemon-minted id of one shadow, which its row, the versions and windows naming it, and its
 /// clone's file name carry.
@@ -199,6 +205,8 @@ pub struct Shadow {
 /// there.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct VolumeFolder {
+    /// The recorded owner survives a purge even when the volume is disconnected.
+    pub session_id: SessionId,
     /// The session's place, kept even after the session itself has been purged.
     pub place: Option<Place>,
     /// The volume.
@@ -328,21 +336,17 @@ pub fn unlink_window_shadows_statement(window_id: CommandWindowId) -> WriteState
     }
 }
 
-/// The row of `session_id`'s folder `folder`; a folder already kept for the session writes
-/// nothing.
-pub fn insert_volume_folder_statement(
-    session_id: SessionId,
-    folder: &VolumeFolder,
-) -> WriteStatement {
+/// Commit before using this folder. A conflicting volume refuses the write.
+pub fn insert_volume_folder_statement(folder: &VolumeFolder) -> WriteStatement {
     let volume_id = folder.volume_id.to_string();
     WriteStatement {
         sql: Cow::Borrowed(INSERT_VOLUME_FOLDER_SQL),
         bindings: StatementBindings::Named(vec![
-            text_binding("@sessionId", session_id.text().as_str()),
+            text_binding("@sessionId", folder.session_id.text().as_str()),
             text_binding("@folder", folder.folder.as_str()),
             text_binding("@volumeId", &volume_id),
         ]),
-        expected_row_count: None,
+        expected_row_count: Some(1),
     }
 }
 
@@ -354,6 +358,7 @@ pub fn insert_owed_folder_statement(folder: &VolumeFolder) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(INSERT_OWED_FOLDER_SQL),
         bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", folder.session_id.text().as_str()),
             text_binding("@folder", folder.folder.as_str()),
             text_binding("@volumeId", &volume_id),
             (Cow::Borrowed("@place"), place_value(folder.place.as_ref())),
@@ -368,6 +373,8 @@ pub fn delete_owed_folder_statement(folder: &VolumeFolder) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(DELETE_OWED_FOLDER_SQL),
         bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", folder.session_id.text().as_str()),
+            text_binding("@volumeId", &folder.volume_id.to_string()),
             text_binding("@folder", folder.folder.as_str()),
             (Cow::Borrowed("@place"), place_value(folder.place.as_ref())),
         ]),
@@ -481,17 +488,10 @@ pub fn volume_folders(
 
 /// Every session's own folders on other volumes, by session and then folder. Fails as SQLite does,
 /// or when a stored column does not read.
-pub fn every_volume_folder(
-    connection: &Connection,
-) -> rusqlite::Result<Vec<(SessionId, VolumeFolder)>> {
+pub fn every_volume_folder(connection: &Connection) -> rusqlite::Result<Vec<VolumeFolder>> {
     connection
         .prepare_cached(EVERY_VOLUME_FOLDER_SQL)?
-        .query_map([], |row| {
-            Ok((
-                text_column(row, 3, |text| SessionId::new(&text))?,
-                volume_folder_of(row)?,
-            ))
-        })?
+        .query_map([], volume_folder_of)?
         .collect()
 }
 
@@ -519,9 +519,10 @@ where
         .unwrap_or(if is_negative { i64::MIN } else { i64::MAX })
 }
 
-// Reads a folder, its volume id and the session’s place.
+// Read ownership from the recorded session, never from a path supplied by a volume.
 fn volume_folder_of(row: &Row<'_>) -> rusqlite::Result<VolumeFolder> {
     Ok(VolumeFolder {
+        session_id: text_column(row, 3, |text| SessionId::new(&text))?,
         place: place_column(row, 2)?,
         folder: text_column(row, 0, FilesystemPath::new)?,
         volume_id: text_column(row, 1, |text| text.parse::<VolumeId>())?,

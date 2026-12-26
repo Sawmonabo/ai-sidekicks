@@ -159,7 +159,8 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
         (
             "INSERT INTO session_waits (session_id, tool_call_id, awaited_session_id, form,
                created_at, target) VALUES (?1, 'call-1', ?2, 'held', ?3,
-               json_object('session_id', ?2, 'name', 'peer', 'wake_id', ?1, 'started', json('false')))",
+               json_object('session_id', ?2, 'name', 'peer', 'wake_id', ?1,
+                 'started', json('false')))",
             [session, other, at],
         ),
         (
@@ -223,8 +224,6 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
                parent_real_path, window_id, shadow_id)
              VALUES ('{checkpoint_id}', 0, '/repo/{MARKER}.bin', 'command', 'shadow', '/repo',
                '{window_id}', '{shadow_id}');
-             INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id)
-             VALUES ('{session}', '/volume/.ai-sidekicks-501/{session}', 'volume');
              INSERT INTO session_restores (client_idempotency_key, session_id, outcome,
                created_at)
              VALUES ('{restore_key}', '{session}', '{{\"note\":\"{MARKER}\"}}', '{at}');",
@@ -232,6 +231,21 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
             restore_key = mint_uuid_v7(),
         ))
         .expect("the test records a checkpoint, an open window, its shadow and an undo's outcome");
+    let volume_folder = real_path(fixture.home.path())
+        .expect("the home resolves")
+        .join(volume_user_folder_name().expect("the volume folder has this user's name"))
+        .join(session);
+    reader
+        .execute(
+            "INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id)
+             VALUES (?1, ?2, ?3)",
+            params![
+                session,
+                volume_folder.to_str().expect("the test path is text"),
+                "absent-volume"
+            ],
+        )
+        .expect("the session's folder on an absent volume is recorded");
     reader
         .execute(
             "INSERT INTO questions (id, session_id, run_id, is_agent_waiting)
@@ -379,6 +393,7 @@ async fn a_purge_removes_a_sessions_other_volume_folders_and_owes_an_absent_one(
         folder
     });
     let row = |folder: &Path, volume_id: &str| VolumeFolder {
+        session_id,
         place: None,
         volume_id: volume_id.parse().expect("a volume id"),
         folder: FilesystemPath::new(folder.to_str().expect("a test path is text").to_owned())

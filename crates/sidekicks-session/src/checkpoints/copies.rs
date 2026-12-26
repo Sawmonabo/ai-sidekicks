@@ -26,7 +26,7 @@ use sidekicks_std::file::publish_without_replacing::{
     PublishOutcome, blocking_publish_without_replacing,
 };
 use sidekicks_std::file::removal_after_failure::remove_file_after_failure;
-use sidekicks_std::keyed_lock::read_write::KeyedReadWriteLock;
+use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_workspace::git::is_checkout_path;
@@ -48,8 +48,35 @@ const TEMPORARY_SUFFIX: &str = ".copying";
 pub static COPIES_LOCK: LazyLock<KeyedReadWriteLock<SessionId>> =
     LazyLock::new(KeyedReadWriteLock::new);
 
-/// Sessions with a failed row write or a withdrawn edit since the last orphans walk.
-/// Either can leave a copy unnamed with no later activity to bring the session to a walk.
+/// Keep the sweep out until a copy is named or a retired clone is removed.
+/// A canceled caller or failed operation leaves the session due another walk.
+pub(super) struct PendingCopy {
+    _hold: KeyReadHold<'static, SessionId>,
+    unnamed: Option<SessionId>,
+}
+
+impl PendingCopy {
+    pub(super) async fn start(session: SessionId) -> Self {
+        Self {
+            _hold: COPIES_LOCK.read(session).await,
+            unnamed: Some(session),
+        }
+    }
+
+    pub(super) fn finish(mut self) {
+        self.unnamed = None;
+    }
+}
+
+impl Drop for PendingCopy {
+    fn drop(&mut self) {
+        if let Some(session) = self.unnamed {
+            mark_unnamed_keep_session(session);
+        }
+    }
+}
+
+/// Sessions where an interruption may have left a copy or clone unnamed.
 static UNNAMED_KEEP_SESSIONS: LazyLock<Mutex<HashSet<SessionId>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 

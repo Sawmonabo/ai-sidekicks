@@ -174,6 +174,8 @@ impl CommandWindows {
                 place,
                 Inspection {
                     source: checkout.source.clone(),
+                    session: session_id,
+                    volumes: Vec::new(),
                     before: compared.before.clone(),
                     evidence: compared.evidence,
                     linked: Vec::new(),
@@ -295,15 +297,17 @@ fn changed_by_others(
         let pending = PENDING_PATHS.as_str();
         let active = ACTIVE_WRITE.as_str();
         format!(
-        "WITH requested AS (SELECT value AS path FROM json_each(@paths))
-          SELECT DISTINCT other.session_id AS session_id, changes.path AS path FROM session_checkpoints AS other
+            "WITH requested AS (SELECT value AS path FROM json_each(@paths))
+          SELECT DISTINCT other.session_id AS session_id, changes.path AS path
+          FROM session_checkpoints AS other
           JOIN checkpoint_versions AS changes ON changes.checkpoint_id = other.checkpoint_id
           JOIN sessions AS other_session ON other_session.id = other.session_id
           WHERE other.session_id <> @sessionId AND changes.path IN (SELECT path FROM requested)
             AND {active}
             AND other_session.place IS (SELECT place FROM sessions WHERE id = @sessionId)
             AND changes.recorded_at >= COALESCE(
-              (SELECT occurred_at FROM session_events WHERE session_id = @sessionId AND sequence = @end),
+              (SELECT occurred_at FROM session_events
+                WHERE session_id = @sessionId AND sequence = @end),
               (SELECT created_at FROM sessions WHERE id = @sessionId))
           UNION ALL
           SELECT NULL, path FROM ({pending}) WHERE path IN (SELECT path FROM requested)

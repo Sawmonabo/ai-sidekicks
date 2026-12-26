@@ -3,12 +3,36 @@
 
 use std::ffi::{CStr, OsStr};
 use std::fmt::Write as _;
+use std::fs::File;
 use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::posix::c_string::c_string;
 use crate::volume::{Volume, VolumeId};
+
+/// Clone into the selected directory. Like reflink-copy, keep ownership with
+/// the caller. fclonefileat creates the final child exclusively or fails.
+pub(crate) fn clone_child(source: &File, parent: &File, name: &Path) -> io::Result<()> {
+    const CLONE_NOOWNERCOPY: u32 = 0x0002;
+    let name = c_string(name.as_os_str())?;
+    // SAFETY: both descriptors stay open and the checked single component
+    // is NUL-terminated and alive for the entire synchronous call.
+    let result = unsafe {
+        libc::fclonefileat(
+            source.as_raw_fd(),
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            CLONE_NOOWNERCOPY,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 // What `getattrlist` writes for the attributes asked: the length it filled, the attributes it
 // returned, then the volume's UUID, which a volume without one (a network share) leaves out.

@@ -11,9 +11,9 @@ use std::path::Path;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_DIRECTORY_INFORMATION, FILE_OPEN,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileDirectoryInformation, NtCreateFile,
-    NtQueryDirectoryFile,
+    FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_DIRECTORY_INFORMATION,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileDirectoryInformation, NtCreateFile, NtQueryDirectoryFile,
 };
 use windows_sys::Win32::Foundation::{
     NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_NO_MORE_FILES,
@@ -21,8 +21,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -30,6 +30,7 @@ use crate::windows::wide_text::wide_text;
 
 enum ChildAccess {
     CreateDirectory,
+    CreateFile { temporary: bool },
     Read,
     CheckReserved,
     Remove { list: bool },
@@ -39,6 +40,39 @@ enum ChildAccess {
 /// Refuse an occupied name without opening it as a new selection.
 pub(crate) fn create_held_child(parent: &File, name: &OsStr) -> io::Result<File> {
     open_child(parent, &mut wide_text(name)?, ChildAccess::CreateDirectory)
+}
+
+/// Make deletion part of the exclusive create, including on process exit.
+pub(crate) fn temporary_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_child(
+        parent,
+        &mut wide_text(name)?,
+        ChildAccess::CreateFile { temporary: true },
+    )
+}
+
+/// Create one regular file relative to the selected parent. Keep exclusive
+/// access through the write and discard only the creating handle on failure.
+pub(crate) fn create_file(
+    parent: &File,
+    name: &OsStr,
+    write: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(), crate::AtomicWriteError> {
+    let file = open_child(
+        parent,
+        &mut wide_text(name)?,
+        ChildAccess::CreateFile { temporary: false },
+    )?;
+    if let Err(failure) = write(&file) {
+        let removal_failure =
+            super::discard_open_file(&file, None, super::FILE_DISPOSITION_FLAG_POSIX_SEMANTICS)
+                .err();
+        return Err(crate::AtomicWriteError {
+            failure,
+            removal_failure,
+        });
+    }
+    Ok(())
 }
 
 /// Open the child for reading without following a reparse point. Return the open error
@@ -195,6 +229,13 @@ fn open_child(folder: &File, name: &mut [u16], mode: ChildAccess) -> io::Result<
             sharing,
             FILE_CREATE,
             FILE_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ),
+        ChildAccess::CreateFile { temporary } => (
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+            0,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE | if temporary { FILE_DELETE_ON_CLOSE } else { 0 },
             OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         ),
         ChildAccess::Read | ChildAccess::CheckReserved => (

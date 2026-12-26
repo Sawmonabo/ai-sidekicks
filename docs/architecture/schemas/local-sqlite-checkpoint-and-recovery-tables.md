@@ -162,7 +162,7 @@ CREATE TABLE checkpoint_window_shadows (
 
 CREATE INDEX idx_checkpoint_window_shadows_shadow ON checkpoint_window_shadows(shadow_id);
 
--- The session's own folder on each other volume a clone was kept on, `<user folder>/<session id>`.
+-- Register `<user folder>/<session id>` before the first clone attempt on another volume.
 CREATE TABLE checkpoint_volume_folders (
   session_id  TEXT NOT NULL,
   folder      TEXT NOT NULL,
@@ -174,6 +174,7 @@ CREATE TABLE checkpoint_volume_folders (
 -- remove, such as one whose volume was absent. Kept until the hourly sweep removes the folder,
 -- which deletes its row.
 CREATE TABLE checkpoint_owed_folders (
+  session_id TEXT NOT NULL,      -- original owner, retained after its session is gone
   folder     TEXT PRIMARY KEY,   -- `<user folder>/<session id>`, as the session's row held it
   volume_id  TEXT NOT NULL,
   place      TEXT

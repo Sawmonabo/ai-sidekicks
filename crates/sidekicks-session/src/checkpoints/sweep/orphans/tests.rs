@@ -4,7 +4,10 @@ use std::time::{Duration, SystemTime};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_platforms::{VolumeId, file_facts, read_volume, real_path};
+use sidekicks_platforms::{
+    VolumeId, create_missing_private_folders, file_facts, read_volume, real_path,
+    volume_user_folder_name,
+};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
 use sidekicks_store::data_folder::session_storage_folder;
@@ -39,11 +42,14 @@ async fn a_walk_removes_what_no_row_names_an_hour_on_and_keeps_the_rest() {
     let volume_id = read_volume(&volume_root)
         .expect("the folder's volume reads")
         .id;
-    let volume_folder = volume_root.join(fixture.session_id.text().as_str());
+    let volume_folder = volume_root
+        .join(volume_user_folder_name().expect("the user folder name reads"))
+        .join(fixture.session_id.text().as_str());
+    create_missing_private_folders(&volume_folder).expect("the volume folders are private");
     let copies = copies_folder(&owner);
     let large = large_folder(&owner);
     let restored = restored_clone_folder(&fixture.data_folder, &fixture.session_id, &volume_id);
-    for folder in [&copies, &large, &volume_folder, &restored] {
+    for folder in [&copies, &large, &restored] {
         fs::create_dir_all(folder).expect("the folder is made");
     }
     let [named_copy, unnamed_copy, temporary] = [
@@ -78,15 +84,13 @@ async fn a_walk_removes_what_no_row_names_an_hour_on_and_keeps_the_rest() {
         .writer
         .write(vec![
             copy_version(&fixture, &copy_name('a')),
-            insert_volume_folder_statement(
-                fixture.session_id,
-                &VolumeFolder {
-                    place: None,
-                    volume_id,
-                    folder: FilesystemPath::new(utf8(&volume_folder).to_owned())
-                        .expect("a recorded folder"),
-                },
-            ),
+            insert_volume_folder_statement(&VolumeFolder {
+                session_id: fixture.session_id,
+                place: None,
+                volume_id,
+                folder: FilesystemPath::new(utf8(&volume_folder).to_owned())
+                    .expect("a recorded folder"),
+            }),
             insert_current_shadow_statement(&large_shadow),
             insert_current_shadow_statement(&volume_shadow),
         ])

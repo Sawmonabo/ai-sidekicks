@@ -99,6 +99,20 @@ impl HeldFolder {
         }
     }
 
+    /// Open a service folder below its trusted root. Fail on any link,
+    /// reparse point or change of mount, including a same-volume bind mount.
+    pub fn open_stored(root: &Path, path: &Path) -> io::Result<Self> {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| ErrorKind::InvalidInput)?;
+        crate::regular_file_open::check_stays_beneath(relative)?;
+        #[cfg(unix)]
+        let folder = crate::posix::file_system::open_stored_folder(root, relative)?;
+        #[cfg(target_os = "windows")]
+        let folder = open_folder_beneath(root, relative)?.ok_or(ErrorKind::NotADirectory)?;
+        Ok(Self { folder })
+    }
+
     /// Project a file's creation permissions from its nearest existing parent.
     /// Missing directories inherit the creation policy. Never walk through a link
     /// or file. Unknown permissions return none, other filesystem errors propagate.
@@ -207,6 +221,115 @@ impl HeldFolder {
         }
         crate::check_no_nested_mounts(&crate::real_path(path)?)?;
         remove_held_folder(self, path, FolderRemoval::Tree(reserved_child))
+    }
+
+    /// Open a disposable file on this directory's filesystem. Where a name is
+    /// needed, the caller supplies one recoverable by its usual orphan cleanup.
+    /// Never reuse an occupied entry or return a file that needs caller cleanup.
+    pub fn temporary_file(&self, parent: &Path, name: &Path) -> io::Result<File> {
+        check_child_name(name.as_os_str())?;
+        self.require_named_entry(parent)?;
+        #[cfg(target_os = "windows")]
+        {
+            crate::windows::file_system::children::temporary_file(&self.folder, name.as_os_str())
+        }
+        #[cfg(unix)]
+        {
+            #[cfg(target_os = "linux")]
+            {
+                use nix::fcntl::{OFlag, openat};
+                use nix::sys::stat::Mode;
+
+                let flags = OFlag::O_TMPFILE | OFlag::O_WRONLY | OFlag::O_CLOEXEC;
+                match openat(&self.folder, ".", flags, Mode::S_IRUSR | Mode::S_IWUSR) {
+                    Ok(descriptor) => return Ok(File::from(descriptor)),
+                    Err(
+                        nix::errno::Errno::EOPNOTSUPP
+                        | nix::errno::Errno::EISDIR
+                        | nix::errno::Errno::ENOENT,
+                    ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let file = self.create_file(name)?;
+            if !self.remove_regular_file_while(parent, name, &file, || Ok(true))? {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            Ok(file)
+        }
+    }
+
+    #[cfg(unix)]
+    fn create_file(&self, name: &Path) -> io::Result<File> {
+        use nix::fcntl::{OFlag, openat};
+        use nix::sys::stat::Mode;
+
+        let flags =
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+        Ok(File::from(openat(
+            &self.folder,
+            name,
+            flags,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )?))
+    }
+
+    /// Clone an open source into one exclusively created child in this directory.
+    /// The final name identifies an interrupted clone to its owner from the first byte.
+    /// On systems where the clone creates its own entry, the open-file writer is unused.
+    /// Report any failure to remove a partially filled file with the original error.
+    pub fn clone_child(
+        &self,
+        parent: &Path,
+        name: &Path,
+        source: &File,
+        write: impl FnOnce(&File, &File) -> io::Result<()>,
+    ) -> Result<(), crate::AtomicWriteError> {
+        check_child_name(name.as_os_str())?;
+        self.require_named_entry(parent)?;
+        #[cfg(target_os = "macos")]
+        {
+            let _ = write;
+            crate::macos::volume::clone_child(source, &self.folder, name)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::statfs::fstatfs;
+
+            // A mounted host folder can refuse private staging. Do not create
+            // a doomed clone there when the source uses a different filesystem.
+            if let (Ok(from), Ok(to)) = (fstatfs(source), fstatfs(&self.folder))
+                && from.filesystem_type() != to.filesystem_type()
+            {
+                use nix::fcntl::AtFlags;
+                use nix::sys::stat::fstatat;
+
+                match fstatat(&self.folder, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                    Ok(_) => return Err(io::Error::from(ErrorKind::AlreadyExists).into()),
+                    Err(nix::errno::Errno::ENOENT) => {}
+                    Err(error) => return Err(io::Error::from(error).into()),
+                }
+                return Err(io::Error::from_raw_os_error(libc::EXDEV).into());
+            }
+            let file = self.create_file(name)?;
+            if let Err(failure) = write(source, &file) {
+                let removal_failure = self
+                    .remove_regular_file_while(parent, name, &file, || Ok(true))
+                    .err();
+                return Err(crate::AtomicWriteError {
+                    failure,
+                    removal_failure,
+                });
+            }
+        }
+        #[cfg(target_os = "windows")]
+        crate::windows::file_system::children::create_file(
+            &self.folder,
+            name.as_os_str(),
+            |file| write(source, file),
+        )?;
+        self.require_named_entry(parent)?;
+        Ok(())
     }
 
     /// Create a private directory and retain its original handle through publication.

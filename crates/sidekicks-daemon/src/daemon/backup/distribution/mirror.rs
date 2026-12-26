@@ -155,14 +155,14 @@ fn list_parts(
             }
         }
     }
-    for (session, volume) in &sources.volumes {
+    for volume in &sources.volumes {
         if let Some(Place::Wsl(place)) = &volume.place {
             parts
                 .entry(place.clone())
                 .or_default()
                 .roots
                 .push(CopyRoot {
-                    root: Root::Clones(session.clone(), volume.volume_id.clone()),
+                    root: Root::Clones(volume.session_id, volume.volume_id.clone()),
                     volume: Some(volume.clone()),
                     owner: None,
                 });

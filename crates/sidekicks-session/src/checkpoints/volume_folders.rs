@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
-    VolumeId, check_no_nested_mounts, entry_identity, is_owned_by_user, read_volume, real_path,
-    remove_regular_file, volume_user_folder_name,
+    HeldFolder, VolumeId, check_mount_path, entry_identity, is_owned_by_user, read_volume,
+    real_path, volume_user_folder_name,
 };
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 
@@ -49,26 +49,129 @@ pub enum VolumeFolderRemoval {
 /// Fails with a path's read error other than its being gone, and with the volume read's error
 /// other than `Unsupported`.
 pub fn read_volume_folder_state(folder: &VolumeFolder) -> io::Result<VolumeFolderState> {
-    read_state(&mut NativeVolumeFolderFiles, folder)
+    let (state, _held) = checked_folder(folder)?;
+    Ok(state)
 }
 
 /// Removes the session's clones on a mounted volume, then both folders if empty.
 /// Rejects paths outside the current user's volume folder and leaves unknown entries intact.
 pub fn remove_volume_folder(folder: &VolumeFolder) -> io::Result<VolumeFolderRemoval> {
-    let path = Path::new(folder.folder.as_str());
+    if volume_session(Path::new(folder.folder.as_str()))? != folder.session_id {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    remove_folder(&mut NativeVolumeFolderFiles, folder)
+}
+
+/// Read the session named by a volume path using the owning system's user and path rules.
+pub(super) fn volume_session(path: &Path) -> io::Result<SessionId> {
     let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid session folder on a volume");
     let user_folder = path.parent().ok_or_else(invalid)?;
     if !path.is_absolute()
-        || !path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| SessionId::new(name).is_ok())
         || user_folder.file_name().and_then(|name| name.to_str())
             != Some(volume_user_folder_name()?.as_str())
     {
         return Err(invalid());
     }
-    remove_folder(&mut NativeVolumeFolderFiles, folder)
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    SessionId::new(name).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+/// Hold a registered session directory through listing or removal. Missing on
+/// its own disk is final. An unavailable disk needs a later cleanup attempt.
+pub(super) fn hold_registered_folder(
+    session: SessionId,
+    row: &VolumeFolder,
+) -> io::Result<Option<HeldFolder>> {
+    if row.session_id != session {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    match checked_folder(row)? {
+        (VolumeFolderState::Mounted { .. }, held) => Ok(held),
+        (VolumeFolderState::Absent, _) => Err(io::Error::new(
+            ErrorKind::NotConnected,
+            "the clone volume is unavailable",
+        )),
+    }
+}
+
+/// Prefer the clone on its registered disk. An absent registration, unavailable
+/// volume or missing folder allows the caller to try a restored backup instead.
+pub(super) fn open_registered_clone(
+    session: SessionId,
+    volumes: &[VolumeFolder],
+    volume: &VolumeId,
+    path: &Path,
+    name: &Path,
+) -> io::Result<Option<fs::File>> {
+    let Some(row) = volumes
+        .iter()
+        .find(|row| &row.volume_id == volume && Path::new(row.folder.as_str()).join(name) == path)
+    else {
+        return Ok(None);
+    };
+    let held = match hold_registered_folder(session, row) {
+        Ok(Some(held)) => held,
+        Ok(None) => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotConnected => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let (file, _) = held
+        .open_isolated_file(Path::new(row.folder.as_str()), name)?
+        .ok_or(ErrorKind::NotFound)?;
+    Ok(Some(file))
+}
+
+fn checked_folder(row: &VolumeFolder) -> io::Result<(VolumeFolderState, Option<HeldFolder>)> {
+    let path = Path::new(row.folder.as_str());
+    if volume_session(path)? != row.session_id {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let state = read_state(&mut NativeVolumeFolderFiles, row)?;
+    let held = if state == (VolumeFolderState::Mounted { is_present: true }) {
+        Some(hold_clone_folder(path, &row.volume_id)?)
+    } else {
+        None
+    };
+    Ok((state, held))
+}
+
+fn hold_clone_folder(path: &Path, volume: &VolumeId) -> io::Result<HeldFolder> {
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let held = HeldFolder::open(path)?;
+    if real_path(path)? != path
+        || read_volume(path)?.id != *volume
+        || !is_owned_by_user(parent)?
+        || !is_owned_by_user(path)?
+    {
+        return Err(io::Error::other(
+            "the session's folder on a volume changed owners or paths",
+        ));
+    }
+    check_mount_path(parent, path)?;
+    held.require_named_entry(path)?;
+    Ok(held)
+}
+
+/// Remove one isolated copy or clone in the selected directory while it still qualifies.
+pub(super) fn remove_kept_file(
+    held: &HeldFolder,
+    path: &Path,
+    name: &Path,
+    check: impl FnOnce(&fs::File) -> io::Result<bool>,
+) -> io::Result<()> {
+    let (file, _) = held
+        .open_isolated_file(path, name)?
+        .ok_or(ErrorKind::NotFound)?;
+    if held.remove_regular_file_while(path, name, &file, || check(&file))? {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "the selected copy or clone changed before removal",
+        ))
+    }
 }
 
 /// `<data folder>/restored-clones/<session id>`: where a backup's restore puts, as plain copies,
@@ -104,7 +207,7 @@ trait VolumeFolderFiles {
     fn read_volume_id(&mut self, path: &Path) -> io::Result<VolumeId>;
 
     /// Removes the session's clones, then the empty folder.
-    fn remove_clones(&mut self, path: &Path) -> io::Result<()>;
+    fn remove_clones(&mut self, path: &Path, volume: &VolumeId) -> io::Result<()>;
 
     /// Removes the folder at `path` only when it is empty.
     fn remove_empty_folder(&mut self, path: &Path) -> io::Result<()>;
@@ -122,14 +225,8 @@ impl VolumeFolderFiles for NativeVolumeFolderFiles {
         Ok(read_volume(&real_path(path)?)?.id)
     }
 
-    fn remove_clones(&mut self, path: &Path) -> io::Result<()> {
-        let parent = path.parent().expect("the volume folder was checked");
-        if real_path(path)? != path || !is_owned_by_user(parent)? || !is_owned_by_user(path)? {
-            return Err(io::Error::other(
-                "the session's folder on a volume changed owners or paths",
-            ));
-        }
-        check_no_nested_mounts(path)?;
+    fn remove_clones(&mut self, path: &Path, volume: &VolumeId) -> io::Result<()> {
+        let held = hold_clone_folder(path, volume)?;
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -138,10 +235,10 @@ impl VolumeFolderFiles for NativeVolumeFolderFiles {
                     .to_str()
                     .is_some_and(|name| UuidTextForm::new(name).is_ok())
             {
-                remove_regular_file(path, Path::new(&name)).none_if_missing()?;
+                remove_kept_file(&held, path, Path::new(&name), |_| Ok(true)).none_if_missing()?;
             }
         }
-        fs::remove_dir(path)
+        held.remove_empty(path)
     }
 
     fn remove_empty_folder(&mut self, path: &Path) -> io::Result<()> {
@@ -206,7 +303,7 @@ fn remove_folder(
     };
     let path = Path::new(folder.folder.as_str());
     if is_present {
-        files.remove_clones(path)?;
+        files.remove_clones(path, &folder.volume_id)?;
     }
     let user_folder = path
         .parent()
@@ -238,8 +335,8 @@ mod tests {
     use crate::checkpoints::store::shadows::VolumeFolder;
 
     const RECORDED_VOLUME: &str = "recorded-volume";
-    const SESSION_FOLDER: &str = "/volume/.ai-sidekicks-501/session";
-    const USER_FOLDER: &str = "/volume/.ai-sidekicks-501";
+    const SESSION_FOLDER: &str = "/volume/user/session";
+    const USER_FOLDER: &str = "/volume/user";
 
     // What the fake's volume read answers.
     #[derive(Clone, Copy, Debug)]
@@ -279,7 +376,7 @@ mod tests {
             }
         }
 
-        fn remove_clones(&mut self, path: &Path) -> io::Result<()> {
+        fn remove_clones(&mut self, path: &Path, _volume: &VolumeId) -> io::Result<()> {
             self.removals.push(Removal::Tree(path.to_path_buf()));
             Ok(())
         }
@@ -291,8 +388,9 @@ mod tests {
         }
     }
 
-    fn paths(paths: &[&str]) -> Vec<PathBuf> {
-        paths.iter().map(PathBuf::from).collect()
+    // The fake needs absolute names on every platform, including a drive on Windows.
+    fn absolute(path: &str) -> PathBuf {
+        std::path::absolute(path).expect("the fake path resolves")
     }
 
     // Kills: a folder on an absent volume removed; a mounted volume's folder owed; the parent
@@ -305,21 +403,21 @@ mod tests {
         VolumeAnswer::Id(RECORDED_VOLUME),
         None,
         Ok(VolumeFolderRemoval::Removed),
-        vec![Removal::Tree(SESSION_FOLDER.into()), Removal::EmptyFolder(USER_FOLDER.into())],
+        vec![Removal::Tree(absolute(SESSION_FOLDER)), Removal::EmptyFolder(absolute(USER_FOLDER))],
     )]
     #[case::gone_with_its_ancestor_on_the_recorded_volume(
         &[USER_FOLDER, "/volume", "/"],
         VolumeAnswer::Id(RECORDED_VOLUME),
         None,
         Ok(VolumeFolderRemoval::Removed),
-        vec![Removal::EmptyFolder(USER_FOLDER.into())],
+        vec![Removal::EmptyFolder(absolute(USER_FOLDER))],
     )]
     #[case::the_user_folder_holds_another_sessions_folder(
         &[SESSION_FOLDER, USER_FOLDER, "/volume", "/"],
         VolumeAnswer::Id(RECORDED_VOLUME),
         Some(ErrorKind::DirectoryNotEmpty),
         Ok(VolumeFolderRemoval::Removed),
-        vec![Removal::Tree(SESSION_FOLDER.into()), Removal::EmptyFolder(USER_FOLDER.into())],
+        vec![Removal::Tree(absolute(SESSION_FOLDER)), Removal::EmptyFolder(absolute(USER_FOLDER))],
     )]
     #[case::the_nearest_ancestor_on_another_volume(
         &["/"],
@@ -357,15 +455,23 @@ mod tests {
         #[case] expected_removals: Vec<Removal>,
     ) {
         let mut files = FakeFiles {
-            present: paths(present),
+            present: present.iter().map(|path| absolute(path)).collect(),
             volume,
             user_folder_removal,
             removals: Vec::new(),
         };
         let folder = VolumeFolder {
+            session_id: super::SessionId::new("01900000-0000-7000-8000-000000000001")
+                .expect("a session"),
             place: None,
             volume_id: RECORDED_VOLUME.parse().expect("a volume id"),
-            folder: FilesystemPath::new(SESSION_FOLDER.to_owned()).expect("a test path"),
+            folder: FilesystemPath::new(
+                absolute(SESSION_FOLDER)
+                    .to_str()
+                    .expect("a path is text")
+                    .to_owned(),
+            )
+            .expect("a test path"),
         };
 
         let removal = remove_folder(&mut files, &folder).map_err(|error| error.kind());

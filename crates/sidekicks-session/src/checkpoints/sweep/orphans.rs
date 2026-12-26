@@ -5,20 +5,17 @@
 //! folders are listed with no lock; only the names' second read and the removal of what is still
 //! unnamed run under the session's copies lock held exclusive, so no keeper is between keeping a
 //! file and naming it and no edit waits out a listing. The first walk of a daemon run walks every
-//! session with a checkpoint or a cloud task. Later walks take sessions active since the walk before
-//! it, those it marked to walk again for a file too young to go or a step that failed, and those
-//! a keeper's row write failed for.
+//! session with a checkpoint, registered volume or cloud task. Later walks take recently active
+//! sessions and retry young orphans, unavailable volumes and failed writes or removals.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::checkpoints::distribution;
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
@@ -27,7 +24,9 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::UuidTextForm;
-use sidekicks_platforms::entry_changed_at;
+use sidekicks_platforms::{
+    DirectoryIdentity, EntryIdentity, HeldFolder, entry_changed_at, open_file_identity, wsl,
+};
 use sidekicks_provider::cloud::store::BRING_BACK_SESSIONS;
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 use sidekicks_std::mutex_lock::lock;
@@ -42,16 +41,16 @@ use super::{CheckpointSweep, CheckpointSweepCounts, CheckpointSweepError};
 use crate::checkpoints::copies::{
     COPIES_LOCK, copies_folder, is_copy_temporary, take_unnamed_keep_sessions,
 };
+use crate::checkpoints::distribution;
 use crate::checkpoints::shadows::large_folder;
 use crate::checkpoints::store::copy_hashes;
 use crate::checkpoints::store::shadows::{VolumeFolder, cloned_shadow_ids, volume_folders};
 use crate::checkpoints::volume_folders::{
-    VolumeFolderState, read_volume_folder_state, restored_clones_folder,
+    hold_registered_folder, remove_kept_file, restored_clones_folder,
 };
 
 /// How long since its last change a file no row names waits before it is taken for an orphan.
-/// Every copy keeper holds the copies lock until its row is written, so only a command window's
-/// clone, taken at its open with no lock, rests on this age between its making and its row.
+/// Keepers also hold the copies lock through the write that names each file.
 const ORPHAN_AGE: Duration = Duration::from_hours(1);
 
 /// How far before the previous walk's start a session's last activity still has it walked, past
@@ -61,13 +60,14 @@ const ACTIVITY_GRACE: SignedDuration = SignedDuration::from_mins(5);
 // The walk's start on the database clock, which every session's last activity is written by.
 static WALK_START_SQL: LazyLock<String> = LazyLock::new(|| format!("SELECT {DATABASE_NOW_SQL}"));
 
-// A cloud patch can crash while keeping copies before the session's first
-// checkpoint. Its task remains durable. Leave purges to remove their own folders.
+// A cloud task or a registered volume can outlive a failed first capture.
+// Leave purges to remove their own folders.
 static WALKABLE_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT checkpoints.session_id
-           FROM session_checkpoints AS checkpoints
-           LEFT JOIN sessions ON sessions.id = checkpoints.session_id
+        "SELECT owners.session_id
+           FROM (SELECT session_id FROM session_checkpoints
+                 UNION ALL SELECT session_id FROM checkpoint_volume_folders) AS owners
+           LEFT JOIN sessions ON sessions.id = owners.session_id
           WHERE sessions.state IS NULL OR sessions.state <> '{purging}'
           UNION
          SELECT id FROM sessions
@@ -76,16 +76,15 @@ static WALKABLE_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The sessions active at or after `?1` that hold a checkpoint, none marked for its purge: one pass
-// over the sessions and one probe of each one's checkpoints, never a read of every checkpoint row.
+// Probe the two owner indexes for each recently active session outside a purge.
 static ACTIVE_WALKABLE_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT sessions.id
   FROM sessions
  WHERE julianday(sessions.last_activity_at) >= julianday(?1)
    AND sessions.state <> '{}'
-   AND EXISTS (SELECT 1 FROM session_checkpoints AS checkpoints
-                WHERE checkpoints.session_id = sessions.id)",
+   AND (EXISTS (SELECT 1 FROM session_checkpoints WHERE session_id = sessions.id)
+        OR EXISTS (SELECT 1 FROM checkpoint_volume_folders WHERE session_id = sessions.id))",
         <&'static str>::from(SessionState::PurgeRequested)
     )
 });
@@ -96,6 +95,7 @@ static IS_WALKABLE_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT 1
           WHERE (EXISTS (SELECT 1 FROM session_checkpoints WHERE session_id = ?1)
+                 OR EXISTS (SELECT 1 FROM checkpoint_volume_folders WHERE session_id = ?1)
                  OR EXISTS (SELECT 1 FROM sessions
                              JOIN ({BRING_BACK_SESSIONS}) AS tasks ON tasks.session_id = sessions.id
                             WHERE sessions.id = ?1))
@@ -139,6 +139,10 @@ pub(in crate::checkpoints) struct SessionListing {
 pub(in crate::checkpoints) struct OrphanCandidate {
     path: PathBuf,
     place: PlaceNaming,
+    parent: DirectoryIdentity,
+    identity: EntryIdentity,
+    /// The exact change time that met the age limit when listed.
+    changed_at: SystemTime,
 }
 
 /// How a place's files are named by the rows.
@@ -148,6 +152,8 @@ enum PlaceNaming {
     Copy,
     /// A folder of clones, each named by its shadow's id.
     Clone,
+    /// A clone in a registered volume folder.
+    Volume,
 }
 
 /// The removal of a session's candidates, under its copies lock.
@@ -252,15 +258,18 @@ impl CheckpointSweep {
         session_id: SessionId,
         counts: &mut CheckpointSweepCounts,
     ) -> Result<bool, CheckpointSweepError> {
+        // A timed-out guest may finish writing after its caller returns. Keep the
+        // session due until the receipt settles, even if there is nothing to list yet.
+        let spawner = self.deps.packing.git().spawner();
+        let owner = session_storage_folder(Path::new(""), &session_id);
+        if wsl::check_writes(spawner, Some(&owner)).is_err() {
+            return Ok(true);
+        }
         let mut names = self.read_kept_names(session_id).await?;
         let remote = names.take_volume_names();
-        let owner_folder = session_storage_folder(&self.deps.data_folder, &session_id);
-        let restored_folder = restored_clones_folder(&self.deps.data_folder, &session_id);
+        let data = self.deps.data_folder.clone();
         let now = self.deps.clock.now();
-        let listed = run_blocking(move || {
-            list_session(session_id, &owner_folder, &restored_folder, &names, now)
-        })
-        .await;
+        let listed = run_blocking(move || list_session(session_id, &data, &names, now)).await;
         let listing = match listed {
             Ok(listing) => listing,
             Err(ended) => {
@@ -275,14 +284,17 @@ impl CheckpointSweep {
         };
         counts.sessions_walked += 1;
         counts.entries_examined += listing.entries_examined;
-        let spawner = self.deps.packing.git().spawner();
         let clones = if let Some((distribution, volumes)) = remote {
             match distribution::list_clones(spawner, &distribution, session_id, volumes, now).await
             {
                 Ok(Some(clones)) => clones,
                 outcome => {
                     if let Err(error) = outcome {
-                        tracing::warn!(%session_id,%error,"the distribution's clone folders could not be listed");
+                        tracing::warn!(
+                            %session_id,
+                            error = &error as &(dyn Error + 'static),
+                            "the distribution's clone folders could not be listed"
+                        );
                     }
                     SessionListing {
                         should_walk_again: true,
@@ -306,12 +318,16 @@ impl CheckpointSweep {
         };
         let mut names = self.read_kept_names(session_id).await?;
         let remote = names.take_volume_names();
+        if wsl::check_writes(spawner, Some(&owner)).is_err() {
+            return Ok(true);
+        }
+        let data = self.deps.data_folder.clone();
         let candidates = listing.candidates;
         let removed = self
             .deps
             .packing
             .folder_work()
-            .run_blocking(move || remove_unnamed(session_id, candidates, &names))
+            .run_blocking(move || remove_unnamed(session_id, candidates, &names, Some(&data)))
             .await;
         let mut retry_remote = false;
         if !clones.candidates.is_empty()
@@ -332,7 +348,11 @@ impl CheckpointSweep {
                 }
                 Ok(None) => retry_remote = true,
                 Err(error) => {
-                    tracing::warn!(%session_id,%error,"the distribution's orphaned clones could not be removed");
+                    tracing::warn!(
+                        %session_id,
+                        error = &error as &(dyn Error + 'static),
+                        "the distribution's orphaned clones could not be removed"
+                    );
                     retry_remote = true;
                 }
             }
@@ -371,7 +391,7 @@ impl CheckpointSweep {
     }
 }
 
-// The walk's start and the sessions due a walk: each session with a checkpoint or cloud task when
+// The walk's start and the sessions due a walk: every known copy or clone owner when
 // `active_since` is `None`, else those active since it and those of `walk_again`, none marked for
 // its purge.
 fn read_due_sessions(
@@ -410,51 +430,45 @@ fn read_due_sessions(
     Ok((walk_start, sessions))
 }
 
-/// Lists, in the session whose storage folder is `owner_folder` and whose restored clones sit in
-/// `restored_folder`, every file of the store's naming that `names` leaves unnamed and that last
-/// changed at least [`ORPHAN_AGE`] before `now`: in the copies folder a copy or a copy's
-/// temporary, elsewhere a clone named by a shadow's id. A folder on an absent volume is not walked.
-/// Blocking; an entry or a folder that does not read is logged and passed over.
+/// List copies and clones from the selected session alone. Every path below
+/// the store is opened through its trusted root, including restored volumes.
 fn list_session(
     session_id: SessionId,
-    owner_folder: &Path,
-    restored_folder: &Path,
+    data: &Path,
     names: &KeptNames,
     now: SystemTime,
 ) -> SessionListing {
+    let owner = session_storage_folder(data, &session_id);
+    let restored_folder = restored_clones_folder(data, &session_id);
     let mut listing = SessionListing::default();
     let list = |folder: &Path, place: PlaceNaming, listing: &mut SessionListing| {
-        if let Err(failure) = list_folder(session_id, folder, place, names, now, listing) {
+        let result = HeldFolder::open_stored(data, folder)
+            .and_then(|held| list_folder(session_id, folder, &held, place, names, now, listing));
+        if let Err(failure) = result
+            && failure.kind() != io::ErrorKind::NotFound
+        {
             log_unread(session_id, folder, &failure);
             listing.should_walk_again = true;
         }
     };
-    list(
-        &copies_folder(owner_folder),
-        PlaceNaming::Copy,
-        &mut listing,
-    );
-    list(
-        &large_folder(owner_folder),
-        PlaceNaming::Clone,
-        &mut listing,
-    );
+    list(&copies_folder(&owner), PlaceNaming::Copy, &mut listing);
+    list(&large_folder(&owner), PlaceNaming::Clone, &mut listing);
     list_volumes(session_id, names, now, &mut listing);
-    match restored_volume_folders(restored_folder) {
+    match restored_volume_folders(data, &restored_folder) {
         Ok(folders) => {
             for folder in folders {
                 list(&folder, PlaceNaming::Clone, &mut listing);
             }
         }
         Err(failure) => {
-            log_unread(session_id, restored_folder, &failure);
+            log_unread(session_id, &restored_folder, &failure);
             listing.should_walk_again = true;
         }
     }
     listing
 }
 
-/// Lists only distribution volumes. The service reads its own copies and restored folders.
+/// Lists registered volumes on their owning machine. An unavailable disk remains due.
 pub(in crate::checkpoints) fn list_volumes(
     session_id: SessionId,
     names: &KeptNames,
@@ -463,58 +477,60 @@ pub(in crate::checkpoints) fn list_volumes(
 ) {
     for volume_folder in &names.volume_folders {
         let folder = Path::new(volume_folder.folder.as_str());
-        match read_volume_folder_state(volume_folder) {
-            Ok(state) => {
-                if state == (VolumeFolderState::Mounted { is_present: true }) {
-                    if let Err(failure) =
-                        list_folder(session_id, folder, PlaceNaming::Clone, names, now, listing)
-                    {
-                        log_unread(session_id, folder, &failure);
-                        listing.should_walk_again = true;
-                    }
-                }
-            }
-            Err(failure) => {
+        let start = listing.candidates.len();
+        let mut list = || -> io::Result<()> {
+            let Some(held) = hold_registered_folder(session_id, volume_folder)? else {
+                return Ok(());
+            };
+            list_folder(
+                session_id,
+                folder,
+                &held,
+                PlaceNaming::Volume,
+                names,
+                now,
+                listing,
+            )
+        };
+        if let Err(failure) = list() {
+            listing.candidates.truncate(start);
+            if failure.kind() != io::ErrorKind::NotConnected {
                 log_unread(session_id, folder, &failure);
-                listing.should_walk_again = true;
             }
+            listing.should_walk_again = true;
         }
     }
 }
 
-/// Recheck volume membership once the service holds the session's lock and has reread its rows.
+/// A distribution may remove only candidates from its registered volumes.
 pub(in crate::checkpoints) fn remove_clones(
     session_id: SessionId,
     names: &KeptNames,
-    mut candidates: Vec<OrphanCandidate>,
+    candidates: Vec<OrphanCandidate>,
 ) -> io::Result<SessionRemoval> {
-    let mut mounted = HashSet::new();
-    for volume in &names.volume_folders {
-        if read_volume_folder_state(volume)? == (VolumeFolderState::Mounted { is_present: true }) {
-            mounted.insert(Path::new(volume.folder.as_str()));
-        }
+    if !candidates
+        .iter()
+        .all(|candidate| matches!(candidate.place, PlaceNaming::Volume))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-    candidates.retain(|candidate| {
-        matches!(candidate.place, PlaceNaming::Clone)
-            && candidate
-                .path
-                .parent()
-                .is_some_and(|path| mounted.contains(path))
-    });
-    Ok(remove_unnamed(session_id, candidates, names))
+    Ok(remove_unnamed(session_id, candidates, names, None))
 }
 
 // The folders a backup's restore put the session's clones in, one per volume, none when it put
 // none.
-fn restored_volume_folders(restored_folder: &Path) -> io::Result<Vec<PathBuf>> {
-    let Some(entries) = fs::read_dir(restored_folder).none_if_missing()? else {
+fn restored_volume_folders(data: &Path, restored_folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let Some(selected) = HeldFolder::open_stored(data, restored_folder).none_if_missing()? else {
         return Ok(Vec::new());
     };
     let mut folders = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            folders.push(entry.path());
+    for name in selected.entry_names()? {
+        let name = name?;
+        if name
+            .to_str()
+            .is_some_and(|id| Sha256Hex::new(id.to_owned()).is_some())
+        {
+            folders.push(restored_folder.join(name));
         }
     }
     Ok(folders)
@@ -527,15 +543,19 @@ fn restored_volume_folders(restored_folder: &Path) -> io::Result<Vec<PathBuf>> {
 fn list_folder(
     session_id: SessionId,
     folder: &Path,
+    held: &HeldFolder,
     place: PlaceNaming,
     names: &KeptNames,
     now: SystemTime,
     listing: &mut SessionListing,
 ) -> io::Result<()> {
-    let Some(entries) = fs::read_dir(folder).none_if_missing()? else {
-        return Ok(());
-    };
-    for entry in entries {
+    let parent = DirectoryIdentity::read(folder)?;
+    held.require_identity(folder, parent)?;
+    // The iterator consumes its own descriptor. Keep the first open folder
+    // through child selection and verify both identify the listed directory.
+    let entries = HeldFolder::open_stored(folder, folder)?;
+    entries.require_identity(folder, parent)?;
+    for entry in entries.entry_names()? {
         let entry = match entry {
             Ok(entry) => entry,
             Err(failure) => {
@@ -544,26 +564,23 @@ fn list_folder(
                 continue;
             }
         };
-        let Some(is_named) = place.is_named(names, entry.file_name().as_os_str()) else {
+        let Some(is_named) = place.is_named(names, entry.as_os_str()) else {
             continue;
         };
         listing.entries_examined += 1;
         if is_named {
             continue;
         }
-        let path = entry.path();
-        // Read from the entry itself, so a link reads as a link.
-        let is_old = match entry.metadata().and_then(|metadata| {
-            if !metadata.is_file() {
-                return Ok(None);
-            }
-            let changed_at = entry_changed_at(&metadata)?;
-            Ok(Some(
-                now.duration_since(changed_at)
-                    .is_ok_and(|age| age >= ORPHAN_AGE),
-            ))
-        }) {
-            Ok(is_old) => is_old,
+        let path = folder.join(&entry);
+        let listed = match held
+            .open_isolated_file(folder, Path::new(&entry))
+            .and_then(|opened| {
+                let Some((file, facts)) = opened else {
+                    return Ok(None);
+                };
+                Ok(Some((facts.identity, entry_changed_at(&file.metadata()?)?)))
+            }) {
+            Ok(listed) => listed,
             Err(gone) if is_gone(&gone) => None,
             Err(failure) => {
                 log_unread(session_id, &path, &failure);
@@ -571,13 +588,24 @@ fn list_folder(
                 None
             }
         };
-        match is_old {
-            Some(true) => listing.candidates.push(OrphanCandidate { path, place }),
-            Some(false) => listing.should_walk_again = true,
-            None => {}
+        if let Some((identity, changed_at)) = listed {
+            if now
+                .duration_since(changed_at)
+                .is_ok_and(|age| age >= ORPHAN_AGE)
+            {
+                listing.candidates.push(OrphanCandidate {
+                    path,
+                    place,
+                    parent,
+                    identity,
+                    changed_at,
+                });
+            } else {
+                listing.should_walk_again = true;
+            }
         }
     }
-    Ok(())
+    held.require_identity(folder, parent)
 }
 
 // Removes each of `candidates` that `names`, read again under the session's copies lock, still
@@ -586,18 +614,45 @@ fn remove_unnamed(
     session_id: SessionId,
     candidates: Vec<OrphanCandidate>,
     names: &KeptNames,
+    data: Option<&Path>,
 ) -> SessionRemoval {
     let mut removal = SessionRemoval::default();
+    let mut volumes: HashMap<_, _> = names
+        .volume_folders
+        .iter()
+        .map(|row| (Path::new(row.folder.as_str()), (row, None)))
+        .collect();
     for candidate in candidates {
-        let is_unnamed = candidate
-            .path
-            .file_name()
-            .and_then(|name| candidate.place.is_named(names, name))
-            == Some(false);
-        if !is_unnamed {
+        let Some(name) = candidate.path.file_name() else {
+            continue;
+        };
+        if candidate.place.is_named(names, name) != Some(false) {
             continue;
         }
-        match fs::remove_file(&candidate.path) {
+        let mut remove = || -> io::Result<()> {
+            let parent = candidate.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            let local;
+            let held = if let PlaceNaming::Volume = candidate.place {
+                let (volume, held) = volumes.get_mut(parent).ok_or(io::ErrorKind::InvalidData)?;
+                let held = match held {
+                    Some(held) => held,
+                    None => held.insert(
+                        hold_registered_folder(session_id, volume)?
+                            .ok_or(io::ErrorKind::NotFound)?,
+                    ),
+                };
+                &*held
+            } else {
+                local = HeldFolder::open_stored(data.ok_or(io::ErrorKind::InvalidData)?, parent)?;
+                &local
+            };
+            held.require_identity(parent, candidate.parent)?;
+            remove_kept_file(held, parent, Path::new(name), |file| {
+                Ok(open_file_identity(file)? == candidate.identity
+                    && entry_changed_at(&file.metadata()?)? == candidate.changed_at)
+            })
+        };
+        match remove() {
             Ok(()) => removal.entries_removed += 1,
             Err(gone) if is_gone(&gone) => {}
             Err(failure) => {
@@ -638,7 +693,7 @@ impl PlaceNaming {
                     .is_some()
                     .then(|| names.copies.contains(name))
             }
-            Self::Clone => {
+            Self::Clone | Self::Volume => {
                 let name = name.to_str()?;
                 UuidTextForm::new(name)
                     .is_ok()

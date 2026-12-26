@@ -5,14 +5,9 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-use sidekicks_platforms::{
-    CAN_CLONE_INTO_OPEN_FILE, CloneRefusal, create_new_file, read_clone_refusal,
-};
+use sidekicks_platforms::{CloneRefusal, HeldFolder, read_clone_refusal};
 
-use crate::file::removal_after_failure::remove_file_after_failure;
-
-/// The mode a new copy's file is made with, before it takes its source's own.
-pub(crate) const NEW_COPY_MODE: u32 = 0o600;
+use crate::cleanup_failures::CleanupFailures;
 
 // What a failed clone names as its operation when removing what it left fails too.
 const CLONING: &str = "cloning the file";
@@ -39,29 +34,40 @@ pub enum CloneOpenFileError {
 /// that removal fails, the answer is `Failed`, a refused clone's included, wrapping the removal's
 /// failure beside the clone's. `source` is a regular file.
 pub fn clone_open_file(source: &File, destination: &Path) -> Result<(), CloneOpenFileError> {
-    if !CAN_CLONE_INTO_OPEN_FILE {
-        // The clone makes its file whole, the source's mode included, or makes nothing.
-        return reflink_copy::reflink_file_to_path(source, destination)
-            .map_err(|error| refusal_or_failure(source, destination, error));
-    }
-    // Made here, so a failure after it removes this file and never an entry another made.
-    let copy = create_new_file(destination, NEW_COPY_MODE).map_err(CloneOpenFileError::Failed)?;
-    let cloned = reflink_copy::reflink_file(source, &copy)
-        .and_then(|()| copy.set_permissions(source.metadata()?.permissions()));
-    // Closed before any removal, since Windows removes no file a handle holds open.
-    drop(copy);
-    let Err(error) = cloned else {
-        return Ok(());
-    };
-    let removal = remove_file_after_failure(error, destination, CLONING);
-    if !removal.cleanup_failures().is_empty() {
-        return Err(CloneOpenFileError::Failed(removal.into_io_error()));
-    }
-    Err(refusal_or_failure(
-        source,
-        destination,
-        removal.into_io_error(),
-    ))
+    let name = destination
+        .file_name()
+        .ok_or_else(|| CloneOpenFileError::Failed(io::ErrorKind::InvalidInput.into()))?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let held = HeldFolder::open(parent).map_err(CloneOpenFileError::Failed)?;
+    clone_open_file_in(source, &held, parent, Path::new(name))
+}
+
+/// Clone one private child through a retained parent. A failed cleanup is a
+/// storage failure even if the underlying clone was merely unsupported.
+pub fn clone_open_file_in(
+    source: &File,
+    held: &HeldFolder,
+    parent: &Path,
+    name: &Path,
+) -> Result<(), CloneOpenFileError> {
+    held.clone_child(parent, name, source, clone_contents)
+        .map_err(|error| {
+            if let Some(cleanup) = error.removal_failure {
+                CloneOpenFileError::Failed(
+                    CleanupFailures::new(error.failure, vec![cleanup], CLONING).into_io_error(),
+                )
+            } else {
+                refusal_or_failure(source, &parent.join(name), error.failure)
+            }
+        })
+}
+
+fn clone_contents(source: &File, copy: &File) -> io::Result<()> {
+    reflink_copy::reflink_file(source, copy)?;
+    copy.set_permissions(source.metadata()?.permissions())
 }
 
 // The refusal a clone's `error` tells, else the failure itself.
