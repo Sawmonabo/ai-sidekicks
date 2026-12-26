@@ -1,59 +1,82 @@
-import { useMemo } from "react";
-import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useMemo, useSyncExternalStore } from "react";
 import type {
-  ReviewNoteComparison,
   ReviewNoteId,
   SessionReviewNoteAddRequest,
 } from "@ai-sidekicks/contracts/review-note";
+import { Emitter } from "#renderer/lib/emitter.js";
+import { refuse } from "#renderer/lib/refusal/contract.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
-import { workingBlobId, type DiffFile, type DiffModel } from "../model.js";
-import type { ReviewAnnotations, ReviewLine } from "../review.js";
-import { useReviewAct } from "./useReviewAct.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import { ActController } from "../../acts/controller.js";
+import type { DiffFile, DiffModel } from "../model.js";
+import {
+  matchesNoteAnchor,
+  noteAnchor,
+  type ReviewAnnotations,
+  type ReviewLine,
+} from "../review.js";
+import { useHeldReviewAction } from "./useReviewAct.js";
 
-/** Keep the pending draft above the virtual rows, so it survives scrolling off screen. */
-export function useLineNotes(diff: DiffModel, review: ReviewAnnotations | undefined): LineEditor {
-  const { value: draft, publish: write } = useSubjectScopedState<
-    SessionReviewNoteAddRequest | undefined
-  >(diff, undefined, () => undefined);
-  const act = useReviewAct(diff, "note");
-  const { clear, run } = act;
-  return useMemo<LineEditor>(
-    () => ({
+const DRAFT = new HeldValueKey<LineDraft>();
+
+/** Keep the draft accessible without a diff. Only the original comparison can save it. */
+export function useLineNotes(
+  diff: DiffModel | undefined,
+  review: ReviewAnnotations | undefined,
+): LineEditor {
+  const session = review?.session.session;
+  const owner = useMemo(
+    () => session?.heldValues.valueOf(DRAFT, () => new LineDraft()) ?? new LineDraft(),
+    [session],
+  );
+  const draft = useSyncExternalStore(owner.subscribe, owner.snapshot);
+  const act = useHeldReviewAction(owner.controller);
+  return useMemo<LineEditor>(() => {
+    const checkout = diff?.checkout;
+    const comparisonTag = diff?.comparisonTag;
+    const detached =
+      draft !== undefined &&
+      (!diff ||
+        !review ||
+        !checkout ||
+        !comparisonTag ||
+        draft.sessionId !== review.session.sessionId ||
+        draft.checkout.workspaceId !== checkout.workspaceId ||
+        draft.checkout.version !== checkout.version ||
+        !matchesNoteAnchor(
+          diff,
+          review.comparison,
+          diff.files.find((file) => file.path === draft.path),
+          draft,
+        ));
+    const replace = (next: Draft | undefined): void => {
+      if (owner.controller.snapshot.status === "sending" || owner.snapshot() !== draft) return;
+      act.clear();
+      owner.replace(draft, next);
+    };
+    return {
       draft,
-      write,
+      detached,
+      write: (body) => {
+        if (draft) replace(body === undefined ? undefined : { ...draft, body });
+      },
       act,
+      canAdd: (file) =>
+        !!(
+          diff &&
+          review &&
+          checkout &&
+          comparisonTag &&
+          noteAnchor(diff, review.comparison, file)
+        ),
       begin: (file, line) => {
-        if (!review) return;
-        const {
-          comparison,
-          session: { sessionId },
-        } = review;
-        const base = diff.baseCommitId ?? diff.baseRef;
-        let anchor: ReviewNoteComparison;
-        if (comparison.scope === "changes") {
-          const workingTreeBlobId = workingBlobId(file);
-          if (!workingTreeBlobId) return;
-          anchor = { scope: comparison.scope, base, workingTreeBlobId };
-        } else {
-          const headCommitId = comparison.commitId ?? diff.headCommitId;
-          if (!headCommitId) return;
-          if (comparison.scope === "changeRequest") {
-            if (!diff.requestUrl) return;
-            anchor = {
-              scope: comparison.scope,
-              base,
-              headCommitId,
-              requestNumber: comparison.changeRequestNumber,
-              requestUrl: diff.requestUrl,
-            };
-          } else {
-            anchor = { scope: comparison.scope, base, headCommitId };
-          }
-        }
-        clear();
-        write({
-          sessionId,
+        if (draft || !diff || !review || !checkout || !comparisonTag) return;
+        const anchor = noteAnchor(diff, review.comparison, file);
+        if (!anchor) return;
+        replace({
+          sessionId: review.session.sessionId,
+          checkout,
           noteId: heldIdAsWireId<ReviewNoteId>(crypto.randomUUID()),
           comparison: anchor,
           path: file.path,
@@ -64,21 +87,66 @@ export function useLineNotes(diff: DiffModel, review: ReviewAnnotations | undefi
         });
       },
       save: () => {
-        if (!review || !draft?.body.trim()) return;
-        run(
-          () => callDaemon(review.session.bridge, "session.reviewNote.add", draft),
-          () => write(undefined),
+        if (
+          !review ||
+          !comparisonTag ||
+          detached ||
+          !draft?.body.trim() ||
+          owner.snapshot() !== draft
+        )
+          return;
+        act.run<unknown>(
+          async () => {
+            const reply = await callDaemon(review.session.bridge, "session.reviewNote.add", {
+              ...draft,
+              comparisonTag,
+            });
+            // After a lost reply a retry can find the first Add already held under this id.
+            if (reply.status === "served" && reply.value.note.body !== draft.body) {
+              return {
+                status: "refused",
+                refusal: refuse(
+                  "review",
+                  "review-note-changed",
+                  "Couldn't save edits · Note changed · Copy before canceling",
+                ),
+              } as const;
+            }
+            return reply;
+          },
+          () => owner.replace(draft, undefined),
         );
       },
-    }),
-    [draft, write, act, review, diff, clear, run],
-  );
+    };
+  }, [draft, owner, act, review, diff]);
+}
+
+type Draft = Omit<SessionReviewNoteAddRequest, "comparisonTag">;
+
+/** The unsaved words and a pending Add belong to the session, even between pane visits. */
+class LineDraft {
+  public readonly controller = new ActController<{ readonly status: "done" }>({
+    label: "add review note",
+  });
+  readonly #changes = new Emitter<void>("review note draft");
+  #draft: Draft | undefined;
+
+  public readonly snapshot = (): Draft | undefined => this.#draft;
+  public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);
+
+  public replace(expected: Draft | undefined, next: Draft | undefined): void {
+    if (this.#draft !== expected) return;
+    this.#draft = next;
+    this.#changes.emit();
+  }
 }
 
 interface LineEditor {
-  readonly draft: SessionReviewNoteAddRequest | undefined;
-  readonly write: (draft: SessionReviewNoteAddRequest | undefined) => void;
-  readonly act: ReturnType<typeof useReviewAct>;
+  readonly detached: boolean;
+  readonly draft: Draft | undefined;
+  readonly write: (body: string | undefined) => void;
+  readonly act: ReturnType<typeof useHeldReviewAction>;
+  readonly canAdd: (file: DiffFile) => boolean;
   readonly begin: (file: DiffFile, line: ReviewLine) => void;
   readonly save: () => void;
 }

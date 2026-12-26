@@ -79,3 +79,7 @@
 .meridian-diff-pane__column .meridian-diff-files {
   inline-size: 100%;
 }
+
+.meridian-diff-pane__column[hidden] {
+  display: none;
+}

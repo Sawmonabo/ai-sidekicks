@@ -34,6 +34,7 @@ export type ReviewDestination =
       readonly file?: ReviewFile;
     }
   | "notes"
+  | "resume"
   | "changes"
   | { readonly requestNumber: number };
 

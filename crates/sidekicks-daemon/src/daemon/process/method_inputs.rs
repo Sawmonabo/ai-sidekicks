@@ -162,7 +162,7 @@ pub(crate) async fn register_method_inputs(
     let resource_copy_spawner = spawner.clone();
     let reads = Arc::clone(&database.pool);
     let writer = Arc::clone(&database.writer);
-    register_git_diff(
+    let review = register_git_diff(
         builder,
         git.clone(),
         Arc::clone(&reads),
@@ -790,6 +790,7 @@ pub(crate) async fn register_method_inputs(
             session_changes: Arc::clone(&session.changes),
             mcp_client: Arc::clone(&mcp_client),
             review_notes: Arc::clone(&repo.review_notes),
+            review,
             forks: Arc::clone(&forks),
             restore: RestoreMethods {
                 undo: Arc::clone(&session.undo),

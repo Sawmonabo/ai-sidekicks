@@ -34,10 +34,7 @@ export function useNotesTransfer(session: SessionStore): {
     controller: new ActController<Completed>({ label: "transfer review notes" }),
     placed: undefined,
   }));
-  const { controller } = transfer;
-  const subscribe = useCallback((notify: () => void) => controller.subscribe(notify), [controller]);
-  const reading = useSyncExternalStore(subscribe, () => controller.snapshot);
-  const action = useReviewAction(controller, reading);
+  const action = useHeldReviewAction(transfer.controller);
   return {
     action,
     placed: transfer.placed,
@@ -45,6 +42,13 @@ export function useNotesTransfer(session: SessionStore): {
       transfer.placed = placed;
     },
   };
+}
+
+/** A session-owned act can finish while the view that sent it is closed. */
+export function useHeldReviewAction(controller: ActController<Completed>): ReviewAct {
+  const subscribe = useCallback((notify: () => void) => controller.subscribe(notify), [controller]);
+  const reading = useSyncExternalStore(subscribe, () => controller.snapshot);
+  return useReviewAction(controller, reading);
 }
 
 function useReviewAction(

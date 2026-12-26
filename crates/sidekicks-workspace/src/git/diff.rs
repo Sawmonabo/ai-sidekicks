@@ -7,22 +7,29 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::summary::{GitDiffPath, GitDiffSummaryResponse};
 use sidekicks_contracts::git::local::{DiffFile, DiffFileStep, DiffFileUnreadableReason};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::git_reads::{GitObjectId, ReviewFileOffer};
+use sidekicks_contracts::repo::git_reads::{GitObjectId, ProjectFileGap, ProjectFileSide};
 use sidekicks_contracts::wire::integer::{SafeInt, canonical_index};
 use sidekicks_contracts::wire::text::TextError;
 
 use super::index_objects::is_zero_object;
 use super::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
+use super::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
 pub mod branch;
 pub mod document;
 pub mod editor;
 pub mod working;
 
+macro_rules! pinned_arguments {
+    ($($arg:literal),+) => {
+        &[USE_REPLACE_REFS_PIN[0], USE_REPLACE_REFS_PIN[1], $($arg,)+]
+    };
+}
+
 // The same path and content rules apply to statistics and patches.
 macro_rules! diff_options {
     ($($format:literal),+) => {
-        &[
+        pinned_arguments![
             "diff",
             $($format,)+
             "--no-color",
@@ -32,7 +39,7 @@ macro_rules! diff_options {
             "--submodule=short",
             "--diff-filter=ADMRT",
             "-z",
-            "--end-of-options",
+            "--end-of-options"
         ]
     };
 }
@@ -49,6 +56,8 @@ pub(crate) const OPTIONS: &[&str] = diff_options!(
 );
 
 const SUMMARY_OPTIONS: &[&str] = diff_options!("--numstat");
+const NAME_STATUS_OPTIONS: &[&str] =
+    pinned_arguments!("diff", "--no-renames", "--name-status", "-z");
 
 /// Why a whole comparison could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -88,7 +97,7 @@ pub struct FilePatch {
     status: u8,
     regular: bool,
     #[serde(skip)]
-    open_file: Option<ReviewFileOffer>,
+    open_file: Option<editor::CheckedOffer>,
     mode_changed: bool,
     old_blob_id: Option<GitObjectId>,
     new_blob_id: Option<GitObjectId>,
@@ -96,17 +105,53 @@ pub struct FilePatch {
 }
 
 impl FilePatch {
+    /// Only an actual deletion matches a note with an absent post-image.
+    pub fn matches_working_blob(&self, blob: Option<&GitObjectId>) -> bool {
+        match blob {
+            None => self.status == b'D' && self.new_blob_id.is_none(),
+            Some(id) => self.status != b'D' && self.new_blob_id.as_ref() == Some(id),
+        }
+    }
+
+    fn has_context(&self) -> bool {
+        self.regular && !self.binary && !self.is_unreadable() && matches!(self.status, b'M' | b'R')
+    }
+
+    /// Select exactly the compared post-image for Review and for quoting a note.
+    pub fn gap_side(&self, commit: Option<&GitObjectId>) -> Option<ProjectFileSide> {
+        if !self.has_context() {
+            return None;
+        }
+        if let Some(commit_id) = commit {
+            Some(ProjectFileSide::Committed {
+                commit_id: commit_id.clone(),
+            })
+        } else {
+            self.open_file
+                .as_ref()
+                .map(|(_, entry)| ProjectFileSide::WorkingTree {
+                    entry: entry.clone(),
+                })
+        }
+    }
+
     /// Whether the comparison could only identify the path, without reading its contents.
     pub fn is_unreadable(&self) -> bool {
         self.unreadable.is_some()
     }
 
-    /// The file for Review with its optional attribution. Binary data has no text preview.
+    /// Attach attribution and issue a context read only for a text change with a regular
+    /// post-image. A malformed path or a failure to bind the read fails the comparison.
     pub fn into_file(
         self,
         newest_turn: Option<SafeInt<1>>,
         step: Option<DiffFileStep>,
+        offer_gap: impl FnOnce(
+            &FilesystemPath,
+            &GitObjectId,
+        ) -> Result<Option<ProjectFileGap>, DiffError>,
     ) -> Result<DiffFile, DiffError> {
+        let has_context = self.has_context();
         let path = FilesystemPath::new(self.path)?;
         let mut added = 0;
         let mut removed = 0;
@@ -129,18 +174,29 @@ impl FilePatch {
                     .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
             )
         };
+        // Unchanged lines are common to both sides. Use the destination even for a rename
+        // so their numbering and the file in the working folder always agree.
+        let gap = if has_context
+            && (added != 0 || removed != 0)
+            && let Some(blob) = &self.new_blob_id
+        {
+            offer_gap(&path, blob)?
+        } else {
+            None
+        };
         macro_rules! entry {
             ($kind:ident, $old:expr) => {
                 DiffFile::$kind {
                     path,
                     old_path: $old,
-                    open_file: self.open_file,
+                    open_file: self.open_file.map(|(offer, _)| offer),
                     mode_changed: self.mode_changed.then_some(true),
                     binary: self.binary.then_some(true),
                     unreadable: self.unreadable,
                     additions: SafeInt::from_usize(added),
                     deletions: SafeInt::from_usize(removed),
                     patch,
+                    gap,
                     old_blob_id: self.old_blob_id,
                     new_blob_id: self.new_blob_id,
                     newest_turn,
@@ -160,15 +216,20 @@ impl FilePatch {
     }
 }
 
+// Resolve history and read blobs under the same replacement policy as the patches.
+fn pinned_read(root: &Path, arguments: &[&str]) -> GitCall {
+    let mut call = background_read(root, &USE_REPLACE_REFS_PIN);
+    call.extend(arguments.iter().map(std::ffi::OsString::from));
+    GitCall::read(call)
+}
+
 async fn one_id(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
     args: &[&str],
 ) -> Result<GitObjectId, DiffError> {
-    let answer = git
-        .run(place, GitCall::read(background_read(root, args)))
-        .await?;
+    let answer = git.run(place, pinned_read(root, args)).await?;
     GitObjectId::new(std::str::from_utf8(&strip_line_end(answer.stdout))?.to_owned())
         .ok_or(DiffError::Incomplete)
 }
@@ -189,6 +250,30 @@ async fn checkout_head(
         Ok(commit) => Ok(Some(commit)),
         Err(DiffError::Git(error)) if error.exit_code() == Some(1) => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// Whether this exact commit remains available locally. The caller must first
+/// establish which comparison it may read. Other Git errors propagate.
+pub async fn has_commit(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    id: &GitObjectId,
+) -> Result<bool, DiffError> {
+    let name = format!("{}^{{commit}}", id.as_str());
+    let arguments = [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &name,
+    ];
+    let call = pinned_read(root, &arguments).with_environment("GIT_NO_LAZY_FETCH", "1");
+    match git.run(place, call).await {
+        Ok(output) => Ok(strip_line_end(output.stdout) == id.as_str().as_bytes()),
+        Err(error) if error.exit_code() == Some(1) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 

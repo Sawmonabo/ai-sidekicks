@@ -10,7 +10,7 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::wsl::{self, WslStream};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::entries::EntryTarget;
+use super::entries::{EntryTarget, Output};
 use super::{
     GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitFileWatch, GitHooks, GitOutput, GitRunner,
     GitSignal,
@@ -108,8 +108,12 @@ pub(super) async fn run(
     call: GitCall,
     timeout: Duration,
 ) -> Result<GitOutput, GitError> {
-    let mut stream = open(git, place, call, Action::Run(timeout)).await?;
-    read_answer(&mut stream).await
+    tokio::time::timeout(timeout, async {
+        let mut stream = open(git, place, call, Action::Run(timeout)).await?;
+        read_answer(&mut stream).await
+    })
+    .await
+    .map_err(|_| GitError::TimedOut { timeout })?
 }
 
 pub(super) async fn entries(
@@ -123,25 +127,29 @@ pub(super) async fn entries(
         .timeout
         .unwrap_or(git.limits.timeout)
         .min(git.limits.timeout);
-    let mut stream = open(git, place, call, Action::Entries { separator, timeout }).await?;
-    let mut entry = Vec::new();
-    loop {
-        let length = stream.read_u64().await.map_err(GitError::Read)?;
-        if length == END_OF_ENTRIES {
-            return Ok(read_answer(&mut stream).await?.stderr);
+    tokio::time::timeout(timeout, async {
+        let mut stream = open(git, place, call, Action::Entries { separator, timeout }).await?;
+        let mut entry = Vec::new();
+        loop {
+            let length = stream.read_u64().await.map_err(GitError::Read)?;
+            if length == END_OF_ENTRIES {
+                return Ok(read_answer(&mut stream).await?.stderr);
+            }
+            if length > git.limits.output_bytes as u64 {
+                return Err(GitError::OutputTooLarge {
+                    bound: git.limits.output_bytes,
+                });
+            }
+            entry.resize(usize::try_from(length).expect("the bounded entry fits"), 0);
+            stream
+                .read_exact(&mut entry)
+                .await
+                .map_err(GitError::Read)?;
+            on_entry(&entry);
         }
-        if length > git.limits.output_bytes as u64 {
-            return Err(GitError::OutputTooLarge {
-                bound: git.limits.output_bytes,
-            });
-        }
-        entry.resize(usize::try_from(length).expect("the bounded entry fits"), 0);
-        stream
-            .read_exact(&mut entry)
-            .await
-            .map_err(GitError::Read)?;
-        on_entry(&entry);
-    }
+    })
+    .await
+    .map_err(|_| GitError::TimedOut { timeout })?
 }
 
 async fn read_answer(stream: &mut WslStream) -> Result<GitOutput, GitError> {
@@ -215,7 +223,10 @@ pub(crate) async fn serve(
         Action::Entries { separator, timeout } => {
             call.timeout = Some(timeout);
             let result = git
-                .local_entries(call, separator, EntryTarget::Distribution(&mut stream))
+                .local_output(
+                    call,
+                    Output::Entries(separator, EntryTarget::Distribution(&mut stream)),
+                )
                 .await;
             stream.write_u64(END_OF_ENTRIES).await?;
             result.map(|stderr| GitOutput {

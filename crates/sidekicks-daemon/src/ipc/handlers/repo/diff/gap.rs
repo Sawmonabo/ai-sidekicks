@@ -1,0 +1,274 @@
+//! Authenticate context reads and review notes against the same checked comparison.
+
+use std::io;
+use std::sync::Arc;
+
+use sidekicks_contracts::canonical_json::{CanonicalBytes, canonicalize_json};
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::git::local::GitDiffReadRequest;
+use sidekicks_contracts::git::shared::HostingAddress;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::repo::git_reads::{
+    GitObjectId, ProjectFileGap, ProjectFileGapReadRequest, ProjectFileGapTag,
+    ProjectFileReadRequest, ProjectFileReadResponse, ProjectFileSide, ReviewCheckout,
+    ReviewComparisonTag,
+};
+use sidekicks_contracts::review_note::{ReviewNoteComparison, ReviewNoteScope};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_session::run::checkout::RunCheckout;
+use sidekicks_store::credential_store::seed_item::{Seed, random_seed};
+use sidekicks_store::data_folder::workflow_run_folder;
+use sidekicks_workspace::git::diff::DiffError;
+use sidekicks_workspace::git::diff::document::read_document;
+
+use super::{ProjectOwner, Review, ReviewError};
+
+pub(super) enum GapOrigin<'a> {
+    Project(&'a ProjectOwner),
+    Workflow(&'a WorkflowDefinitionId, &'a RunCheckout),
+}
+
+// A comparison grants access to its own post-images. Keep just the key for the
+// lifetime of this service, so a restart or a different checkout requires a reload.
+pub(super) struct GapAuthority {
+    key: Arc<Seed>,
+    owner: CanonicalBytes,
+}
+
+impl GapAuthority {
+    pub(super) async fn require_selection(
+        &self,
+        original: &tokio::sync::OnceCell<CanonicalBytes>,
+    ) -> Result<(), ReviewError> {
+        if original.get_or_init(|| async { self.owner.clone() }).await != &self.owner {
+            return Err(ReviewError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn tag(&self, value: serde_json::Value) -> Result<blake3::Hash, DiffError> {
+        let source = canonicalize_json(&value).map_err(io::Error::other)?;
+        Ok(blake3::Hasher::new_keyed(&self.key)
+            .update(self.owner.as_bytes())
+            .update(b"\0")
+            .update(source.as_bytes())
+            .finalize())
+    }
+
+    fn comparison(
+        &self,
+        scope: ReviewNoteScope,
+        base: &GitObjectId,
+        head: Option<&GitObjectId>,
+        url: Option<&HostingAddress>,
+        number: Option<u64>,
+    ) -> Result<blake3::Hash, DiffError> {
+        self.tag(serde_json::json!([
+            "comparison",
+            scope,
+            base,
+            head,
+            url,
+            number
+        ]))
+    }
+
+    pub(super) fn comparison_tag(
+        &self,
+        request: &GitDiffReadRequest,
+        base: &GitObjectId,
+        head: Option<&GitObjectId>,
+        url: Option<&HostingAddress>,
+    ) -> Result<ReviewComparisonTag, ReviewError> {
+        let (scope, number) = match request {
+            GitDiffReadRequest::Changes { .. } => (ReviewNoteScope::Changes, None),
+            GitDiffReadRequest::Branch { .. } => (ReviewNoteScope::Branch, None),
+            GitDiffReadRequest::ChangeRequest {
+                change_request_number,
+                ..
+            } => (
+                ReviewNoteScope::ChangeRequest,
+                Some(change_request_number.get()),
+            ),
+            GitDiffReadRequest::WorkflowRun { .. } => return Err(ReviewError::Unavailable),
+        };
+        let tag = self.comparison(scope, base, head, url, number)?;
+        Ok(ReviewComparisonTag::new(tag.to_hex().to_string())
+            .expect("a BLAKE3 tag has 64 lowercase hex digits"))
+    }
+
+    fn file_tag(
+        &self,
+        path: &FilesystemPath,
+        blob: &GitObjectId,
+        side: &ProjectFileSide,
+    ) -> Result<blake3::Hash, DiffError> {
+        self.tag(serde_json::json!(["file", path, blob, side]))
+    }
+
+    pub(super) fn offer(
+        &self,
+        path: &FilesystemPath,
+        blob: &GitObjectId,
+        side: ProjectFileSide,
+    ) -> Result<ProjectFileGap, DiffError> {
+        let tag = self.file_tag(path, blob, &side)?;
+        Ok(ProjectFileGap {
+            blob_id: blob.clone(),
+            side,
+            tag: ProjectFileGapTag::new(tag.to_hex().to_string())
+                .expect("a BLAKE3 tag has 64 lowercase hex digits"),
+        })
+    }
+
+    fn verify(&self, file: &ProjectFileGapReadRequest) -> Result<(), ReviewError> {
+        let expected = self.file_tag(&file.path, &file.gap.blob_id, &file.gap.side)?;
+        if blake3::Hash::from_hex(file.gap.tag.as_str()).ok() != Some(expected) {
+            return Err(ReviewError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+impl Review {
+    /// Verify the exact comparison offered for this note on the current checkout.
+    /// Refuse expired or substituted comparisons before looking up their object ids.
+    pub(crate) async fn verify_comparison(
+        &self,
+        session_id: SessionId,
+        checkout: &ReviewCheckout,
+        comparison: &ReviewNoteComparison,
+        tag: &ReviewComparisonTag,
+    ) -> Result<(), DomainError> {
+        let result = async {
+            let (_, owner) = self.project(session_id, Some(checkout)).await?;
+            let authority = self
+                .gap_authority(session_id, GapOrigin::Project(&owner))
+                .await?;
+            let expected = match comparison {
+                ReviewNoteComparison::Committed(note) => authority.comparison(
+                    note.scope,
+                    &note.base,
+                    Some(&note.head_commit_id),
+                    note.request_url.as_ref(),
+                    note.request_number.map(|number| number.get()),
+                )?,
+                ReviewNoteComparison::WorkingTree(note) => authority.comparison(
+                    note.scope,
+                    &note.base,
+                    None,
+                    None,
+                    note.request_number.map(|number| number.get()),
+                )?,
+            };
+            if blake3::Hash::from_hex(tag.as_str()).ok() != Some(expected) {
+                return Err(ReviewError::Unavailable);
+            }
+            Ok(())
+        }
+        .await;
+        result.map_err(|error| {
+            DomainError::new(
+                "Reload the changes before adding a note.",
+                RefusalCode::GitActionUnavailable,
+            )
+            .with_source(error)
+        })
+    }
+
+    pub(super) async fn gap_authority(
+        &self,
+        session_id: SessionId,
+        origin: GapOrigin<'_>,
+    ) -> Result<GapAuthority, ReviewError> {
+        let owner = match origin {
+            GapOrigin::Project(owner) => {
+                serde_json::json!([session_id, owner.checkout, owner.registration])
+            }
+            GapOrigin::Workflow(definition, checkout) => {
+                // Preserve disk identities wider than JSON's safe integers.
+                let registration = serde_json::to_string(checkout)
+                    .map_err(io::Error::other)
+                    .map_err(DiffError::Read)?;
+                serde_json::json!([session_id, definition, registration])
+            }
+        };
+        let key = self
+            .gap_key
+            .get_or_try_init(|| async { random_seed().map(Arc::new) })
+            .await
+            .map_err(ReviewError::GapKey)?;
+        Ok(GapAuthority {
+            key: Arc::clone(key),
+            owner: canonicalize_json(&owner)
+                .map_err(io::Error::other)
+                .map_err(DiffError::Read)?,
+        })
+    }
+
+    pub(super) async fn document(
+        &self,
+        request: &ProjectFileReadRequest,
+        selected: &tokio::sync::OnceCell<ProjectOwner>,
+    ) -> Result<ProjectFileReadResponse, ReviewError> {
+        let (session_id, checkout) = match request {
+            ProjectFileReadRequest::WorkingFile(file) => (file.session_id, file.checkout.as_ref()),
+            ProjectFileReadRequest::Gap(file) => match &file.gap.side {
+                ProjectFileSide::WorkflowRun {
+                    workflow_run_id, ..
+                } => {
+                    if file.checkout.is_some() {
+                        return Err(ReviewError::Unavailable);
+                    }
+                    let run = *workflow_run_id;
+                    let (definition, checkout) = self.workflow_source(file.session_id, run).await?;
+                    self.gap_authority(
+                        file.session_id,
+                        GapOrigin::Workflow(&definition, &checkout),
+                    )
+                    .await?
+                    .verify(file)?;
+                    let owner = workflow_run_folder(&self.data_folder, &definition, &run);
+                    let result = self
+                        .snapshots
+                        .read_workflow_gap(checkout.place.as_ref(), &owner, file.clone())
+                        .await?;
+                    if self.workflow_source(file.session_id, run).await? != (definition, checkout) {
+                        return Err(ReviewError::Unavailable);
+                    }
+                    return Ok(result);
+                }
+                ProjectFileSide::WorkingTree { .. } | ProjectFileSide::Committed { .. } => {
+                    let origin = file.checkout.as_ref().ok_or(ReviewError::Unavailable)?;
+                    (file.session_id, Some(origin))
+                }
+            },
+        };
+        let (project, origin) = self.project(session_id, checkout).await?;
+        if selected.get_or_init(|| async { origin.clone() }).await != &origin {
+            return Err(ReviewError::Unavailable);
+        }
+        if let ProjectFileReadRequest::Gap(file) = request {
+            self.gap_authority(session_id, GapOrigin::Project(&origin))
+                .await?
+                .verify(file)?;
+        }
+        let document = read_document(
+            &self.git,
+            project.place.as_ref(),
+            &project.root,
+            origin.checkout.clone(),
+            request.clone(),
+        )
+        .await?;
+        self.require_checkout(session_id, &origin).await?;
+        if let ProjectFileReadResponse::Window { checkout, .. } = &document
+            && *checkout != origin.checkout
+        {
+            return Err(ReviewError::Unavailable);
+        }
+        Ok(document)
+    }
+}

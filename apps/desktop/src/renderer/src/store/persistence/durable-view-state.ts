@@ -22,7 +22,9 @@ export type PersistenceWriteOutcome = Awaited<ReturnType<UiStateStore["writeGlob
 /** What a durable view state is built from: its store, record key, value class and codec. */
 export interface DurableViewStateOptions<TValue extends PersistedValue> {
   readonly store: UiStateStore;
-  /** The record key inside the global partition. Identifier-shaped, by the rules. */
+  /** Session-local state follows the session across views. Omit for global preferences. */
+  readonly partition?: string;
+  /** The record key inside that partition. */
   readonly key: string;
   readonly valueClass: PersistedValueClassName;
   /** What the state holds before anything has been read or written. */
@@ -49,12 +51,13 @@ const LOCAL_ACT_KEY = "local-act";
 /** One durable value with a hydrated read, a serialized write path and a recorded refusal. */
 export class DurableViewState<TValue extends PersistedValue> {
   readonly #store: UiStateStore;
+  readonly #partition: string | undefined;
   readonly #key: string;
   readonly #valueClass: PersistedValueClassName;
   readonly #narrow: (raw: unknown) => TValue | undefined;
   readonly #changes = new Emitter<void>("durable view state");
   #value: TValue;
-  #hydrated = false;
+  #hydration: Promise<void> | undefined;
   #lastRefusal: Refusal | undefined;
   /**
    * The round local acts are on. `commit` claims afresh and both settlement paths only join,
@@ -70,6 +73,7 @@ export class DurableViewState<TValue extends PersistedValue> {
 
   public constructor(options: DurableViewStateOptions<TValue>) {
     this.#store = options.store;
+    this.#partition = options.partition;
     this.#key = options.key;
     this.#valueClass = options.valueClass;
     this.#narrow = options.narrow;
@@ -107,24 +111,9 @@ export class DurableViewState<TValue extends PersistedValue> {
    * the view says what was saved could not be read. A record arriving after a local act is
    * discarded, but the state is still marked hydrated.
    */
-  public async hydrate(): Promise<void> {
-    if (this.#hydrated) {
-      return;
-    }
-    const actsAtRead = this.#localActs.currentClaim(this, LOCAL_ACT_KEY);
-    const read = await this.#store.readGlobalOutcome(this.#key);
-    this.#hydrated = true;
-    if (!actsAtRead.isCurrent) {
-      return;
-    }
-    if (read.outcome === "failed") {
-      this.#lastRefusal = UNREADABLE_RECORD_REFUSAL;
-    }
-    const narrowed = read.outcome === "present" ? this.#narrow(read.record.value) : undefined;
-    if (narrowed !== undefined) {
-      this.#value = narrowed;
-    }
-    this.#changes.emit();
+  public hydrate(): Promise<void> {
+    this.#hydration ??= this.#read();
+    return this.#hydration;
   }
 
   /**
@@ -137,9 +126,23 @@ export class DurableViewState<TValue extends PersistedValue> {
    */
   public async commit(next: TValue): Promise<PersistenceWriteOutcome> {
     this.#localActs.supersedeAll();
+    this.#hydration ??= Promise.resolve();
     this.#value = next;
     this.#changes.emit();
     return await this.#persist(next);
+  }
+
+  async #read(): Promise<void> {
+    const actsAtRead = this.#localActs.currentClaim(this, LOCAL_ACT_KEY);
+    const read =
+      this.#partition === undefined
+        ? await this.#store.readGlobalOutcome(this.#key)
+        : await this.#store.readOutcome(this.#partition, this.#key);
+    if (!actsAtRead.isCurrent) return;
+    if (read.outcome === "failed") this.#lastRefusal = UNREADABLE_RECORD_REFUSAL;
+    const narrowed = read.outcome === "present" ? this.#narrow(read.record.value) : undefined;
+    if (narrowed !== undefined) this.#value = narrowed;
+    this.#changes.emit();
   }
 
   /** Send `next` to the store, or fold it into the snapshot already waiting. */
@@ -201,7 +204,10 @@ export class DurableViewState<TValue extends PersistedValue> {
    */
   async #writeThrough(next: TValue): Promise<PersistenceWriteOutcome> {
     const actsAtWrite = this.#localActs.currentClaim(this, LOCAL_ACT_KEY);
-    const outcome = await this.#store.writeGlobal(this.#key, this.#valueClass, next);
+    const outcome =
+      this.#partition === undefined
+        ? await this.#store.writeGlobal(this.#key, this.#valueClass, next)
+        : await this.#store.write(this.#partition, this.#key, this.#valueClass, next);
     if (!actsAtWrite.isCurrent) {
       return outcome;
     }

@@ -5,8 +5,9 @@ import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 
 import { listedSessionOf, type SessionDirectoryFeed } from "../../session/directory/state.js";
+import { sessionDirectoryFeeds } from "../../session/directory/feeds.js";
 import { useSessionDirectory } from "../../session/directory/useSessionDirectory.js";
-import { projectOfSession, type ProjectListFeed } from "../list.js";
+import { projectLists, projectOfSession, type ProjectListFeed } from "../list.js";
 import { useProjectList } from "./useProjectList.js";
 
 /** A session's listing and, for a project session, its project; each absent until listed. */
@@ -20,9 +21,24 @@ export function useSessionProject(
   directoryFeed: SessionDirectoryFeed,
   projectFeed: ProjectListFeed,
   sessionId: string | undefined,
-): SessionProject {
+): SessionProject & { readonly reading: boolean; readonly retry: (() => void) | undefined } {
   const directory = useSessionDirectory(directoryFeed, sessionId !== undefined);
   const session = sessionId === undefined ? undefined : listedSessionOf(directory, sessionId);
-  const project = projectOfSession(useProjectList(projectFeed, sessionId !== undefined), session);
-  return { session, project };
+  const projects = useProjectList(projectFeed, sessionId !== undefined);
+  const project = projectOfSession(projects, session);
+  const reading =
+    sessionId !== undefined &&
+    (directory.status === "reading" ||
+      (directory.status === "failed" && directory.retryStanding === "retrying") ||
+      (session?.shape === "project" &&
+        (projects.status === "reading" ||
+          (projects.status === "failed" && projects.retryStanding === "retrying"))));
+  const retry = reading
+    ? undefined
+    : directory.status === "failed"
+      ? () => sessionDirectoryFeeds.reread(directoryFeed)
+      : session?.shape === "project" && projects.status === "failed"
+        ? () => projectLists.reread(projectFeed)
+        : undefined;
+  return { session, project, reading, retry };
 }

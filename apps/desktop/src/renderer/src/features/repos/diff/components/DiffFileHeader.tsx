@@ -1,3 +1,5 @@
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { FileActions } from "./FileActions.js";
 import { diffFileChangeCounts, type DiffFile } from "../model.js";
 
@@ -22,9 +24,11 @@ export function DiffFileHeader({
         type="button"
         className="meridian-clickable-word"
         aria-expanded={!folded}
+        aria-label={`${folded ? "Unfold" : "Fold"} ${file.path}`}
         onClick={toggle}
       >
-        {folded ? "▸" : "▾"} {file.path}
+        <Glyph name={folded ? "chevron-right" : "chevron-down"} size={GLYPH_SIZE_ROW} />
+        {file.path}
       </button>
       <span className="meridian-review__added">+{insertions}</span>
       <span className="meridian-review__removed">−{deletions}</span>

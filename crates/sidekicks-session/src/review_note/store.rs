@@ -2,10 +2,8 @@
 //! kept with the session beside its draft so a half-written review reaches the person's other
 //! devices. The client mints a note's id, so a resent add answers the note already held.
 //!
-//! A note quotes its line from that side's file at its comparison when it was added. Whether it is
-//! stranded is never stored: each read looks its line up again in that file as it reads now, and a
-//! note whose line is gone, or no longer says what it quoted, is stranded. A session working in no
-//! repository's folder has no diff, so its notes read stranded.
+//! Whether a note is stranded is never stored. Each read finds the original comparison, file
+//! and line again. A missing comparison or a different quote leaves the note stranded.
 //!
 //! A follower gets the whole set at once, then again after each note change and each change to the
 //! folder the session works in. Each follower reads on a task of its own, one read at a time, and a
@@ -16,7 +14,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use rusqlite::types::{Type, Value};
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use serde_json::json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -38,6 +36,7 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::retry::waits::retry_wait;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -57,6 +56,20 @@ use crate::directory::lookups::{
 use crate::follower_wakes::{FollowerReadFailure, SessionFollowerWakes, send_each_read};
 use crate::review_note::diff_line::{NoteLocation, NotedLineError, NotedLineReader};
 
+// All exits erase the private payload in the same write that retires the id.
+macro_rules! retire_notes {
+    ($selection:literal) => {
+        concat!(
+            "UPDATE session_review_notes SET retired = 1, scope = NULL, base = NULL,
+               head_commit_id = NULL, working_tree_blob_id = NULL, request_number = NULL,
+               request_url = NULL, path = NULL, old_path = NULL, side = NULL, line = NULL,
+               start_line = NULL, quote = NULL, body = NULL, created_at = NULL, updated_at = NULL
+             WHERE retired = 0 AND session_id = @sessionId AND ",
+            $selection
+        )
+    };
+}
+
 mod publication;
 
 pub use publication::{HeldReview, ReviewAttempt};
@@ -71,7 +84,7 @@ macro_rules! select_notes {
         concat!(
             "SELECT note_id, scope, base, head_commit_id, working_tree_blob_id, request_number,
                     path, old_path, side, line, start_line, quote, body, created_at, updated_at,
-                    request_url
+                    request_url, retired
                FROM session_review_notes ",
             $rest
         )
@@ -79,10 +92,9 @@ macro_rules! select_notes {
 }
 
 const SELECT_NOTES_SQL: &str =
-    select_notes!("WHERE sent = 0 AND session_id = @sessionId ORDER BY created_at, note_id");
+    select_notes!("WHERE retired = 0 AND session_id = @sessionId ORDER BY created_at, note_id");
 
-const SELECT_NOTE_SQL: &str =
-    select_notes!("WHERE sent = 0 AND session_id = @sessionId AND note_id = @noteId");
+const SELECT_NOTE_SQL: &str = select_notes!("WHERE session_id = @sessionId AND note_id = @noteId");
 
 // A note added again under its id is kept as held.
 const INSERT_NOTE_SQL: &str = "INSERT INTO session_review_notes (session_id, note_id, scope, base,
@@ -94,15 +106,16 @@ const INSERT_NOTE_SQL: &str = "INSERT INTO session_review_notes (session_id, not
 
 const UPDATE_BODY_SQL: &str =
     "UPDATE session_review_notes SET body = @body, updated_at = @updatedAt
-  WHERE sent = 0 AND session_id = @sessionId AND note_id = @noteId
+  WHERE retired = 0 AND session_id = @sessionId AND note_id = @noteId
     AND updated_at = @originalTime AND body = @originalBody";
 
-const DELETE_NOTES_SQL: &str = "DELETE FROM session_review_notes
-  WHERE sent = 0 AND session_id = @sessionId AND (note_id, updated_at, body) IN (
+const RETIRE_NOTES_SQL: &str = retire_notes!(
+    "(note_id, updated_at, body) IN (
     SELECT json_extract(value, '$.noteId'), json_extract(value, '$.updatedAt'),
            json_extract(value, '$.body') FROM json_each(@notes)
   )
-  RETURNING note_id";
+  RETURNING note_id"
+);
 
 /// Why the session's working folder could not be read or followed for its notes; the
 /// implementation's own failure is kept as the cause.
@@ -110,33 +123,35 @@ const DELETE_NOTES_SQL: &str = "DELETE FROM session_review_notes
 #[error("the session's working folder could not be read or followed for its review notes")]
 pub struct ReviewNoteFolderError(#[source] pub(crate) Box<dyn Error + Send + Sync>);
 
-/// The folder reads the note store needs from the session's live working folder.
-///
-/// `open_line_reader` answers `None` when the session works in no repository's folder, and also
-/// when its root's `real_path` fails with `NotFound` or `NotADirectory`: the folder is gone, so the
-/// session's notes read stranded and a follow goes on until the folder is back. Any other failure
-/// is an error.
+/// The live project and the verification required before using any quotes from it.
+pub(crate) struct CheckedNoteReader<'a> {
+    /// Reader opened on the original registered checkout.
+    pub(crate) reader: NotedLineReader,
+    /// Checks the session, registration and working folder again after the read.
+    pub(crate) recheck: BoxFuture<'a, bool>,
+}
+
+/// Reads and watches of the session's live project.
 pub(crate) trait ReviewNoteFolders: Send + Sync {
-    /// A reader of notes' lines in the folder `session_id` works in now, made fresh for one read
-    /// of its notes; `None` as the trait's rule says. Fails with the folder's read failure.
+    /// A missing or unavailable project leaves the stored notes stranded.
     fn open_line_reader(
         &self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<Option<NotedLineReader>, ReviewNoteFolderError>>;
+    ) -> BoxFuture<'_, Option<CheckedNoteReader<'_>>>;
 
     /// Calls `on_change` on each change until the subscription drops, waiting through periods
-    /// with no folder. Fails when the folder cannot be followed.
+    /// with no folder. An unavailable watch can be retried. Other failures stop the follow.
     fn follow_working_folder(
         &self,
         session_id: SessionId,
         on_change: Arc<dyn Fn() + Send + Sync>,
-    ) -> BoxFuture<'_, Result<WatchSubscription, ReviewNoteFolderError>>;
+    ) -> BoxFuture<'_, Result<Option<WatchSubscription>, ReviewNoteFolderError>>;
 }
 
 /// Why a review note call was refused or failed; a refused change keeps nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum ReviewNoteStoreError {
-    /// The session or note is missing, or a pending publication prevents editing the note.
+    /// A session, note or comparison is missing, or pending publication prevents editing.
     #[error(transparent)]
     Refused(#[from] DomainError),
     /// The session is unknown (`session.notFound`), or the write was not kept.
@@ -202,6 +217,23 @@ impl StoredNote {
             line: self.line,
         }
     }
+
+    fn into_note(self, stranded: bool) -> ReviewNote {
+        ReviewNote {
+            comparison: self.comparison,
+            path: self.path,
+            old_path: self.old_path,
+            side: self.side,
+            line: self.line,
+            start_line: self.start_line,
+            note_id: self.note_id,
+            quote: self.quote,
+            body: self.body,
+            stranded,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 /// Holds each session's review notes and answers them with their stranded marks read fresh.
@@ -232,23 +264,23 @@ impl SessionReviewNoteStore {
         }
     }
 
-    /// Holds a new note, quoting its line from that side's file at its comparison, and answers it;
-    /// a note already held under its id is answered as held. Refused `session.notFound` for an
-    /// unknown session and `session.reviewNote.notFound` when the note is deleted elsewhere before
-    /// it is answered; fails as a read, a write or a line read fails.
-    pub async fn add(
+    /// Returns an already held note on retry. For a new note the caller verifies the checkout
+    /// and comparison around the quote read. Refuses a missing session, note or reviewed line.
+    /// Fails if the folder, line or database cannot be read or the note cannot be written.
+    pub async fn add<F: Future<Output = Result<(), DomainError>>>(
         &self,
-        request: SessionReviewNoteAddRequest,
+        request: &SessionReviewNoteAddRequest,
+        verify: impl Fn() -> F,
     ) -> Result<SessionReviewNoteResponse, ReviewNoteStoreError> {
         let session_id = request.session_id;
         let _change = self.changes.acquire(session_id).await;
         let note_id = request.note_id;
-        let mut line_reader = self.folders.open_line_reader(session_id).await?;
         if let Some(held) = self.read_note(session_id, note_id).await? {
             return Ok(SessionReviewNoteResponse {
-                note: note_of(held, line_reader.as_mut()).await?,
+                note: self.resolve_one(session_id, held).await,
             });
         }
+        verify().await?;
         let location = NoteLocation {
             comparison: &request.comparison,
             path: &request.path,
@@ -256,18 +288,33 @@ impl SessionReviewNoteStore {
             side: request.side,
             line: request.line,
         };
-        let quote = match line_reader.as_mut() {
-            Some(reader) => reader.read(&location).await?.unwrap_or_default(),
-            None => String::new(),
-        };
-        self.write(session_id, insert_statement(&request, quote))
+        let quote = self
+            .quote(session_id, location)
+            .await
+            .ok_or_else(|| unavailable("This line changed. Reload the comparison."))?;
+        verify().await?;
+        let now = WireInstant::now();
+        let added = self
+            .write(session_id, insert_statement(request, &quote, &now))
             .await?;
-        let held = self
-            .read_note(session_id, note_id)
-            .await?
-            .ok_or_else(|| review_note_not_found(note_id))?;
+        if added.row_count == 0 {
+            return Err(review_note_not_found(note_id).into());
+        }
         Ok(SessionReviewNoteResponse {
-            note: note_of(held, line_reader.as_mut()).await?,
+            note: ReviewNote {
+                comparison: request.comparison.clone(),
+                path: request.path.clone(),
+                old_path: request.old_path.clone(),
+                side: request.side,
+                line: request.line,
+                start_line: request.start_line,
+                note_id,
+                quote,
+                body: request.body.clone(),
+                stranded: false,
+                created_at: now.clone(),
+                updated_at: now,
+            },
         })
     }
 
@@ -285,6 +332,11 @@ impl SessionReviewNoteStore {
         let note_id = original.note_id;
         let _change = self.changes.acquire(session_id).await;
         self.require_editable(session_id, &[note_id]).await?;
+        let held = self
+            .read_note(session_id, note_id)
+            .await?
+            .ok_or_else(|| review_note_not_found(note_id))?;
+        let mut note = self.resolve_one(session_id, held).await;
         let updated_at = WireInstant::now();
         let change = WriteStatement {
             sql: Cow::Borrowed(UPDATE_BODY_SQL),
@@ -296,7 +348,7 @@ impl SessionReviewNoteStore {
                     Cow::Borrowed("@originalBody"),
                     Value::Text(original.body.into_string()),
                 ),
-                (Cow::Borrowed("@body"), Value::Text(body.into_string())),
+                text_binding("@body", body.as_str()),
                 text_binding("@updatedAt", updated_at.as_str()),
             ]),
             expected_row_count: Some(1),
@@ -315,14 +367,9 @@ impl SessionReviewNoteStore {
             }
             Err(error) => return Err(error.into()),
         }
-        let mut line_reader = self.folders.open_line_reader(session_id).await?;
-        let held = self
-            .read_note(session_id, note_id)
-            .await?
-            .ok_or_else(|| review_note_not_found(note_id))?;
-        Ok(SessionReviewNoteResponse {
-            note: note_of(held, line_reader.as_mut()).await?,
-        })
+        note.body = body;
+        note.updated_at = updated_at;
+        Ok(SessionReviewNoteResponse { note })
     }
 
     /// Removes unchanged notes in one write and returns the ids it discarded.
@@ -338,7 +385,7 @@ impl SessionReviewNoteStore {
         let ids: Vec<_> = notes.iter().map(|note| note.note_id).collect();
         self.require_editable(session_id, &ids).await?;
         let change = WriteStatement {
-            sql: Cow::Borrowed(DELETE_NOTES_SQL),
+            sql: Cow::Borrowed(RETIRE_NOTES_SQL),
             bindings: StatementBindings::Named(vec![
                 text_binding("@sessionId", session_id.text().as_str()),
                 (
@@ -378,9 +425,10 @@ impl SessionReviewNoteStore {
         }
         let wake = self.followers.add(session_id);
         let folder_wake = Arc::clone(&wake);
-        let subscription = match self
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || folder_wake.notify_one());
+        let mut subscription = match self
             .folders
-            .follow_working_folder(session_id, Arc::new(move || folder_wake.notify_one()))
+            .follow_working_folder(session_id, Arc::clone(&notify))
             .await
         {
             Ok(subscription) => subscription,
@@ -392,25 +440,56 @@ impl SessionReviewNoteStore {
         // The first read: the whole set at once.
         wake.notify_one();
         let store = Arc::clone(self);
-        let reading = tokio::spawn(send_each_read(
-            Arc::clone(&wake),
-            outlet,
-            move || {
-                let store = Arc::clone(&store);
-                async move { store.read_notes(session_id).await }
-            },
-            |_notes: &ReviewNoteSet| false,
-        ));
+        let read_wake = Arc::clone(&wake);
+        let reading = tokio::spawn(async move {
+            let sending = send_each_read(
+                read_wake,
+                outlet,
+                || store.read_notes(session_id),
+                |_notes: &ReviewNoteSet| false,
+            );
+            tokio::pin!(sending);
+            // The folder may be gone at subscribe time. Keep streaming durable edits while
+            // the watch is unavailable and refresh once it can observe the project again.
+            for attempt in 0.. {
+                if subscription.is_some() {
+                    sending.await;
+                    break;
+                }
+                let retry = async {
+                    tokio::time::sleep(retry_wait(attempt)).await;
+                    store
+                        .folders
+                        .follow_working_folder(session_id, Arc::clone(&notify))
+                        .await
+                };
+                let attached = tokio::select! {
+                    () = &mut sending => break,
+                    attached = retry => attached,
+                };
+                match attached {
+                    Ok(watch) => {
+                        subscription = watch;
+                        if subscription.is_some() {
+                            notify();
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the review note watch stopped");
+                        break;
+                    }
+                }
+            }
+            drop(subscription);
+        });
         let store = Arc::clone(self);
         Ok(Box::new(move || {
             reading.abort();
             store.followers.remove(session_id, &wake);
-            drop(subscription);
         }))
     }
 
-    // The session's notes, oldest first, each with its stranded mark read now. One note at a time,
-    // so a session's notes start one git process at a time.
+    // The session's notes, oldest first, each with its stranded mark read now.
     async fn read_notes(
         &self,
         session_id: SessionId,
@@ -430,7 +509,7 @@ impl SessionReviewNoteStore {
             .collect();
         Ok(ReviewNoteSet {
             pending_reviews,
-            notes: self.resolve_lines(session_id, stored).await?,
+            notes: self.resolve_lines(session_id, stored).await,
         })
     }
 
@@ -445,20 +524,36 @@ impl SessionReviewNoteStore {
             .await
     }
 
+    async fn quote(&self, session_id: SessionId, location: NoteLocation<'_>) -> Option<String> {
+        let reader = self.folders.open_line_reader(session_id).await;
+        checked_quotes(reader, &[location]).await.pop().flatten()
+    }
+
+    async fn resolve_one(&self, session_id: SessionId, held: StoredNote) -> ReviewNote {
+        let quote = self.quote(session_id, held.location()).await;
+        let stranded = quote.as_deref() != Some(held.quote.as_str());
+        held.into_note(stranded)
+    }
+
     async fn resolve_lines(
         &self,
         session_id: SessionId,
         stored: Vec<StoredNote>,
-    ) -> Result<Vec<ReviewNote>, ReviewNoteStoreError> {
+    ) -> Vec<ReviewNote> {
         if stored.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        let mut line_reader = self.folders.open_line_reader(session_id).await?;
-        let mut notes = Vec::with_capacity(stored.len());
-        for note in stored {
-            notes.push(note_of(note, line_reader.as_mut()).await?);
-        }
-        Ok(notes)
+        let reader = self.folders.open_line_reader(session_id).await;
+        let locations: Vec<_> = stored.iter().map(StoredNote::location).collect();
+        let quotes = checked_quotes(reader, &locations).await;
+        stored
+            .into_iter()
+            .zip(quotes)
+            .map(|(note, quote)| {
+                let stranded = quote.as_deref() != Some(note.quote.as_str());
+                note.into_note(stranded)
+            })
+            .collect()
     }
 
     // The note `note_id` of the session, `None` when it holds none.
@@ -469,18 +564,30 @@ impl SessionReviewNoteStore {
     ) -> Result<Option<StoredNote>, ReviewNoteStoreError> {
         self.pool
             .read(ReadLength::Short, move |connection| {
-                Ok::<_, ReviewNoteStoreError>(
-                    connection
-                        .prepare_cached(SELECT_NOTE_SQL)?
-                        .query_row(
-                            named_params! {
-                                "@sessionId": session_id.text().as_str(),
-                                "@noteId": note_id.text().as_str(),
-                            },
-                            stored_note_of,
-                        )
-                        .optional()?,
-                )
+                if !session_exists(connection, &session_id)? {
+                    return Err(ReviewNoteStoreError::from(session_not_found(&session_id)));
+                }
+                let result = connection
+                    .prepare_cached(SELECT_NOTE_SQL)?
+                    .query_row(
+                        named_params! {
+                            "@sessionId": session_id.text().as_str(),
+                            "@noteId": note_id.text().as_str(),
+                        },
+                        |row| {
+                            if row.get::<_, bool>(16)? {
+                                Ok(None)
+                            } else {
+                                stored_note_of(row).map(Some)
+                            }
+                        },
+                    )
+                    .optional()?;
+                match result {
+                    Some(None) => Err(review_note_not_found(note_id).into()),
+                    Some(Some(note)) => Ok(Some(note)),
+                    None => Ok(None),
+                }
             })
             .await
     }
@@ -497,30 +604,19 @@ impl SessionReviewNoteStore {
     }
 }
 
-// The note as answered: its stored members and whether its line still reads as it quoted.
-async fn note_of(
-    stored: StoredNote,
-    line_reader: Option<&mut NotedLineReader>,
-) -> Result<ReviewNote, NotedLineError> {
-    let line_text = match line_reader {
-        Some(reader) => reader.read(&stored.location()).await?,
-        None => None,
-    };
-    let stranded = line_text.as_deref() != Some(stored.quote.as_str());
-    Ok(ReviewNote {
-        comparison: stored.comparison,
-        path: stored.path,
-        old_path: stored.old_path,
-        side: stored.side,
-        line: stored.line,
-        start_line: stored.start_line,
-        note_id: stored.note_id,
-        quote: stored.quote,
-        body: stored.body,
-        stranded,
-        created_at: stored.created_at,
-        updated_at: stored.updated_at,
-    })
+// A missing, replaced or unavailable checkout strands its notes. The session's stored
+// words and pending reviews stay available even when no comparison can be read.
+async fn checked_quotes(
+    source: Option<CheckedNoteReader<'_>>,
+    locations: &[NoteLocation<'_>],
+) -> Vec<Option<String>> {
+    if let Some(CheckedNoteReader { reader, recheck }) = source {
+        let quotes = reader.read(locations).await;
+        if recheck.await {
+            return quotes;
+        }
+    }
+    vec![None; locations.len()]
 }
 
 fn unavailable(message: &str) -> ReviewNoteStoreError {
@@ -538,7 +634,11 @@ fn review_note_not_found(note_id: ReviewNoteId) -> DomainError {
 }
 
 // The insert of the note `request` adds, quoting `quote`, made now.
-fn insert_statement(request: &SessionReviewNoteAddRequest, quote: String) -> WriteStatement {
+fn insert_statement(
+    request: &SessionReviewNoteAddRequest,
+    quote: &str,
+    created_at: &WireInstant,
+) -> WriteStatement {
     let (scope, base, head_commit_id, working_tree_blob_id, request_number, request_url) =
         match &request.comparison {
             ReviewNoteComparison::Committed(committed) => (
@@ -553,12 +653,14 @@ fn insert_statement(request: &SessionReviewNoteAddRequest, quote: String) -> Wri
                 working_tree.scope,
                 &working_tree.base,
                 None,
-                Some(working_tree.working_tree_blob_id.as_str()),
+                working_tree
+                    .working_tree_blob_id
+                    .as_ref()
+                    .map(GitObjectId::as_str),
                 working_tree.request_number,
                 None,
             ),
         };
-    let created_at = WireInstant::now();
     WriteStatement {
         sql: Cow::Borrowed(INSERT_NOTE_SQL),
         bindings: StatementBindings::Named(vec![
@@ -581,7 +683,7 @@ fn insert_statement(request: &SessionReviewNoteAddRequest, quote: String) -> Wri
                 Value::Integer(i64::from(request.line)),
             ),
             optional_integer_binding("@startLine", request.start_line),
-            (Cow::Borrowed("@quote"), Value::Text(quote)),
+            text_binding("@quote", quote),
             text_binding("@body", request.body.as_str()),
             text_binding("@createdAt", created_at.as_str()),
         ]),
@@ -621,42 +723,29 @@ struct StoredNoteMemberInvalid(&'static str);
 // Reads the columns `select_notes!` takes, in its order.
 fn stored_note_of(row: &Row<'_>) -> rusqlite::Result<StoredNote> {
     let scope = text_column(row, 1, closed_word)?;
-    let base = text_column(row, 2, |text| {
-        NonEmptyText::new(text).ok_or(StoredNoteMemberInvalid("base"))
-    })?;
+    let base = text_column(row, 2, git_object_id)?;
     let head_commit_id = optional_text_column(row, 3, git_object_id)?;
     let working_tree_blob_id = optional_text_column(row, 4, git_object_id)?;
     let request_number = optional_safe_int_column(row, 5)?;
-    // The table holds exactly one of the head commit and the working file's blob.
-    let comparison = match (head_commit_id, working_tree_blob_id) {
-        (Some(head_commit_id), _) => {
-            ReviewNoteComparison::Committed(CommittedReviewNoteComparison {
-                scope,
-                base,
-                head_commit_id,
-                request_number,
-                request_url: optional_text_column(row, 15, |text| {
-                    sidekicks_contracts::web_address::WebAddress::new(&text)
-                        .map(HostingAddress)
-                        .ok_or(StoredNoteMemberInvalid("request url"))
-                })?,
-            })
-        }
-        (None, Some(working_tree_blob_id)) => {
-            ReviewNoteComparison::WorkingTree(WorkingTreeReviewNoteComparison {
-                scope,
-                base,
-                working_tree_blob_id,
-                request_number,
-            })
-        }
-        (None, None) => {
-            return Err(rusqlite::Error::FromSqlConversionFailure(
-                3,
-                Type::Null,
-                Box::new(StoredNoteMemberInvalid("comparison")),
-            ));
-        }
+    // The schema permits both ids to be absent only on a working deletion.
+    let comparison = match head_commit_id {
+        Some(head_commit_id) => ReviewNoteComparison::Committed(CommittedReviewNoteComparison {
+            scope,
+            base,
+            head_commit_id,
+            request_number,
+            request_url: optional_text_column(row, 15, |text| {
+                sidekicks_contracts::web_address::WebAddress::new(&text)
+                    .map(HostingAddress)
+                    .ok_or(StoredNoteMemberInvalid("request url"))
+            })?,
+        }),
+        None => ReviewNoteComparison::WorkingTree(WorkingTreeReviewNoteComparison {
+            scope,
+            base,
+            working_tree_blob_id,
+            request_number,
+        }),
     };
     Ok(StoredNote {
         note_id: text_column(row, 0, |text| ReviewNoteId::new(&text))?,

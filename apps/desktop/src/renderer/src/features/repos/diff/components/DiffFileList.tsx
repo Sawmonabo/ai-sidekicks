@@ -1,7 +1,6 @@
 import "./DiffFileList.css";
 
-import { useId, useMemo, useRef } from "react";
-import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useId, useMemo, useRef, useState } from "react";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
@@ -22,7 +21,7 @@ import { DiffFileEntryButton } from "./DiffFileEntryButton.js";
 /** What the changed-file list is drawn from. */
 export interface DiffFileListProps {
   readonly diff: DiffModel;
-  /** The path whose rows are shown, or `undefined` for the whole change set. */
+  /** The last file chosen for navigation, or `undefined` at All files. */
   readonly selectedFilePath: string | undefined;
   readonly onSelectFilePath: (path: string | undefined) => void;
 }
@@ -30,13 +29,7 @@ export interface DiffFileListProps {
 /** The filter and windowed list of a change set's changed files, with the reset row first. */
 export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
   const filterId = useId();
-  // Scoped to the model like the selection and gap expansion: a filter typed against one
-  // change set means nothing for another, and the list is not remounted on a re-point.
-  const { value: filterText, publish: publishFilterText } = useSubjectScopedState<string>(
-    props.diff,
-    undefined,
-    () => "",
-  );
+  const [filterText, publishFilterText] = useState("");
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const scrollerScrollbarRef = useDrawOverlayScrollbar(scrollerRef, {
     isEnabled: props.diff.files.length > DIFF_FILE_LIST_SCROLL_THRESHOLD,
@@ -48,8 +41,7 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
     [props.diff, filterText],
   );
   const selectedRow = selectedEntryRow(entries, props.selectedFilePath);
-  // The row `aria-current` goes on. A selection hidden by the filter marks nothing, not the
-  // reset control, which would say every file is shown while the renderer shows one.
+  // A file hidden by the filter has no current row in this list.
   const currentIndex = selectedRow.kind === "row" ? selectedRow.index : undefined;
   // Where the window opens and the keyboard starts. Row zero is the one row a filter that
   // hides the selection always draws.
@@ -140,8 +132,6 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
         <p className="meridian-diff-files__no-match">No changed file matches that filter</p>
       ) : null}
       {selectedRow.kind === "hidden-by-filter" ? (
-        // Said aloud: the rows shown are still the narrowed file's, and a list with nothing
-        // current reads as if it lost the selection.
         <p className="meridian-diff-files__hidden-selection">{HIDDEN_SELECTION_COPY}</p>
       ) : null}
     </div>

@@ -20,6 +20,8 @@ import { CloudAttemptReview } from "./CloudAttemptReview.js";
 import { DiffChangeSet } from "./DiffChangeSet.js";
 import { RUN_DIFF_LOADING_TITLE, WorkflowRunReview } from "./WorkflowRunReview.js";
 import { type DiffModel } from "../model.js";
+import { comparisonKey } from "../history.js";
+import { useReviewHistory } from "../hooks/useReviewHistory.js";
 
 /**
  * This body's address arm, narrowed by the pane registry's `PaneContextOf`, so `entity` is
@@ -71,6 +73,11 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
   const { entity } = context;
   const sessionId = context.sessionStore?.sessionId;
   const clock = useClock();
+  const history = useReviewHistory(
+    entity.kind === "artifact" ? undefined : context.sessionStore,
+    context.uiStateStore,
+  );
+  const view = { store: context.uiStateStore, history, bridge: context.bridge };
 
   return (
     <PaneFrame
@@ -86,6 +93,10 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
           name={entity.name}
           bridge={context.bridge}
         />
+      ) : context.sessionStore && !history ? (
+        <div className="meridian-diff-pane__empty-state">
+          <LoadingNotice clock={clock} placement="block" title={RUN_DIFF_LOADING_TITLE} />
+        </div>
       ) : entity.kind === "cloud-task" || entity.kind === "workflow-run" ? (
         context.sessionStore === undefined ? (
           // The session's store is still opening; the read names the session it asks about.
@@ -93,14 +104,10 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
             <LoadingNotice clock={clock} placement="block" title={RUN_DIFF_LOADING_TITLE} />
           </div>
         ) : entity.kind === "cloud-task" ? (
-          <CloudAttemptReview
-            session={context.sessionStore}
-            bridge={context.bridge}
-            task={entity}
-          />
+          <CloudAttemptReview session={context.sessionStore} view={view} task={entity} />
         ) : (
           <WorkflowRunReview
-            bridge={context.bridge}
+            view={view}
             request={{
               sessionId: sessionId as SessionId,
               scope: "workflowRun",
@@ -111,11 +118,11 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
           />
         )
       ) : diff !== undefined ? (
-        <DiffChangeSet diff={diff} />
+        <DiffChangeSet diff={diff} view={view} key={comparisonKey(diff, undefined)} />
       ) : context.sessionStore !== undefined ? (
         <CheckoutReview
           key={sessionId}
-          bridge={context.bridge}
+          view={view}
           session={context.sessionStore}
           requests={context.frameStore.paneOpenRequests}
         />

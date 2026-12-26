@@ -63,7 +63,7 @@ describe("diff pane — expanding a gap in a file that is not the first", () => 
     // One activation reveals a whole four-line gap; the first file's single line would leave
     // three hidden and both gap rows in place.
     expect(container.querySelectorAll(".meridian-diff__row--gap")).toHaveLength(
-      SMALL_DIFF_SHAPE.hunksPerFile - 1,
+      SMALL_DIFF_SHAPE.fileCount * SMALL_DIFF_SHAPE.hunksPerFile - 1,
     );
   });
 });
@@ -79,8 +79,7 @@ describe("diff pane — reused for a different diff", () => {
   })();
 
   it("drops a selection the new diff does not contain, instead of reporting no changes", () => {
-    // A path absent from the new model narrows the index to no file, so `rowCount` is zero and
-    // the renderer would state that two states are identical over a change set with changes.
+    // An absent path must never empty the visible change set.
     const { container, getByRole, rerender } = render(
       <DiffPane
         context={diffPaneContextFor(WORKSPACE_ENTITY)}
@@ -99,8 +98,7 @@ describe("diff pane — reused for a different diff", () => {
   });
 
   it("drops the previous diff's gap expansion rather than inheriting it by index", () => {
-    // The expansion is keyed by file and hunk index; those exist in the new diff too and
-    // address different hunks, so an inherited expansion opens somebody else's gaps.
+    // The same ordinal addresses different hunks after replacement.
     const { container, getAllByRole, rerender } = render(
       <DiffPane
         context={diffPaneContextFor(WORKSPACE_ENTITY)}

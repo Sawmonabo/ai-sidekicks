@@ -1,9 +1,9 @@
 // What a diff's rows are, and how much of a gap has been revealed: the vocabulary that
 // `flat-index.ts` computes over. `DiffRowView.tsx` renders a row and the pane holds an
-// expansion in state. Expansion is a count per gap, not a boolean, so a second press keeps
-// what the first revealed and retention is a property of the type.
+// expansion in state. Each gap contains the disjoint intervals that have been revealed.
 
-import { DIFF_GAP_EXPANSION_LINE_COUNT } from "../measures.js";
+import { wideHashOf } from "#renderer/lib/text/hash.js";
+import type { ContextStart, DiffFile } from "../model.js";
 import type { HunkBodyRow } from "../hunk/row-layout.js";
 
 // The row kinds are the `DiffRow` union's discriminant. `gap` is a row, not an affordance
@@ -18,6 +18,7 @@ export interface DiffFileHeaderRow {
 /** The line under a file's header saying why its contents are not drawn, in place of its lines. */
 export interface DiffUnshownReasonRow {
   readonly kind: "unshown-reason";
+  readonly words?: string;
   readonly fileIndex: number;
 }
 
@@ -26,11 +27,25 @@ export interface DiffGapRow {
   readonly kind: "gap";
   readonly fileIndex: number;
   readonly hunkIndex: number;
+  /** Offset from the start of the original range, before any reveals. */
+  readonly start: number;
   /** Lines this gap still hides. Never zero: a gap with nothing left is not drawn. */
   readonly hiddenLineCount: number;
+  readonly key: string;
+  readonly edge: "top" | "middle" | "foot";
 }
 
-/** A hunk's wire-verbatim `@@` header row. */
+/** An exposed unchanged line. Its page is held only while a row in it is on screen. */
+export interface DiffContextRow extends ContextStart {
+  readonly kind: "context";
+  readonly piece: number;
+  readonly fileIndex: number;
+  readonly hunkIndex: number;
+  readonly first: number;
+  readonly count: number;
+}
+
+/** A quiet separator between changes for which the source holds no hidden text. */
 export interface DiffHunkHeaderRow {
   readonly kind: "hunk-header";
   readonly fileIndex: number;
@@ -58,38 +73,66 @@ export type DiffRow =
   | DiffFileHeaderRow
   | DiffUnshownReasonRow
   | DiffGapRow
+  | DiffContextRow
+  | { readonly kind: "probe"; readonly fileIndex: number }
   | DiffHunkHeaderRow
   | DiffLineRow;
 
-/**
- * How much of each gap has been revealed, keyed by gap. A plain readonly map because it is
- * a value the renderer holds in state and replaces: React re-renders on identity change.
- */
-export type DiffGapExpansion = ReadonlyMap<string, number>;
-
-/** The key one gap is addressed by. One writer, so the two sides cannot drift. */
-export function diffGapKey(fileIndex: number, hunkIndex: number): string {
-  return `${String(fileIndex)}:${String(hunkIndex)}`;
+/** Half-open interval in the original gap, independent of virtual row numbers. */
+export interface GapInterval {
+  readonly start: number;
+  readonly end: number;
 }
 
-/**
- * Reveal one more band of a gap's hidden context. Returns the next expansion value and never
- * mutates its argument. Growth is monotonic and clamped to what the gap holds, so no
- * activation reveals less than the last one did.
- */
+/** Distant jumps can leave unchanged lines hidden on both sides of the target. */
+export type DiffGapExpansion = ReadonlyMap<string, readonly GapInterval[]>;
+
+/** Consecutive presses grow a single interval. Touching edges meet exactly once. */
+export function mergeIntervals(intervals: readonly GapInterval[]): readonly GapInterval[] {
+  const merged: GapInterval[] = [];
+  for (const interval of [...intervals].sort((left, right) => left.start - right.start)) {
+    if (interval.end <= interval.start) continue;
+    const last = merged.at(-1);
+    if (!last || interval.start > last.end) merged.push(interval);
+    else if (interval.end > last.end)
+      merged[merged.length - 1] = { start: last.start, end: interval.end };
+  }
+  return merged;
+}
+
+/** Identify a gap by the file and range that supplied its coordinates, independent of ordering. */
+export function diffGapKey(file: DiffFile, hunkIndex: number): string {
+  const hunk = file.hunks[hunkIndex];
+  return wideHashOf([
+    file.path,
+    file.oldBlobId ?? "",
+    file.gap?.blobId ?? file.newBlobId ?? "",
+    hunk?.header ?? "foot",
+    String(hunk?.gap?.count ?? hunk?.precedingContext.length ?? 0),
+    String(hunk?.gap?.head ?? file.tail?.head ?? hunkIndex),
+  ]);
+}
+
+/** Reveal a screen at the requested edge, or around a specific line.
+ * A direct jump never materializes the rows between here and its destination. */
 export function expandGap(
   expansion: DiffGapExpansion,
-  fileIndex: number,
-  hunkIndex: number,
-  availableLineCount: number,
+  gap: Pick<DiffGapRow, "key" | "start" | "hiddenLineCount">,
+  direction: "up" | "down" | number,
+  step: number,
 ): DiffGapExpansion {
-  const key = diffGapKey(fileIndex, hunkIndex);
-  const revealed = expansion.get(key) ?? 0;
-  const next = Math.min(availableLineCount, revealed + DIFF_GAP_EXPANSION_LINE_COUNT);
-  if (next === revealed) {
-    return expansion;
-  }
-  const grown = new Map(expansion);
-  grown.set(key, next);
-  return grown;
+  const length = Math.min(gap.hiddenLineCount, step);
+  if (length <= 0) return expansion;
+  const latest = gap.start + gap.hiddenLineCount - length;
+  const start =
+    direction === "up"
+      ? latest
+      : direction === "down"
+        ? gap.start
+        : Math.max(gap.start, Math.min(latest, direction - Math.floor(length / 2)));
+  const visible = expansion.get(gap.key) ?? [];
+  return new Map(expansion).set(
+    gap.key,
+    mergeIntervals([...visible, { start, end: start + length }]),
+  );
 }

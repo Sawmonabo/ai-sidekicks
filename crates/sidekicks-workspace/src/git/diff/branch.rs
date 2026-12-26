@@ -6,11 +6,11 @@ use std::path::Path;
 use sidekicks_contracts::git::local::DiffCommit;
 use sidekicks_contracts::git::shared::{GitShortObjectId, HostingAddress};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::git_reads::{GitObjectId, ReviewFileCommit};
+use sidekicks_contracts::repo::git_reads::{GitDiffRange, GitObjectId, ReviewFileCommit};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 
-use super::{DiffError, FilePatch, OPTIONS, files, one_id};
+use super::{DiffError, FilePatch, one_id, pinned_read, read_patches};
 use crate::git::process::{GitCall, GitRunner, background_read};
 use crate::git::worktree::reads::{
     read_branch_figures, read_current_branch, read_remote_default_branch,
@@ -36,6 +36,8 @@ pub struct BranchPair {
 
 /// Changes and the full commit picker even when one commit is selected.
 pub struct BranchChanges {
+    /// The selected commit, or the tip when comparing the entire branch.
+    pub post_image: GitObjectId,
     /// The merge base or first parent that the files were compared against.
     pub base_commit_id: GitObjectId,
     /// Newest first, each with its run if named by the commit.
@@ -122,14 +124,18 @@ pub async fn read_branch(
     root: &Path,
     pair: &BranchPair,
     selected: Option<&GitObjectId>,
+    saved: Option<&GitDiffRange>,
 ) -> Result<BranchChanges, DiffError> {
+    if saved.is_some_and(|range| selected.is_some() || range.request_url != pair.request_url) {
+        return Err(DiffError::OutsideBranch);
+    }
     let base = pair.base.commit.as_str();
     let head = pair.head.commit.as_str();
     let range = format!("{base}..{head}");
     let log = git
         .run(
             place,
-            GitCall::read(background_read(
+            pinned_read(
                 root,
                 &[
                     "log",
@@ -140,7 +146,7 @@ pub async fn read_branch(
                     &range,
                     "--",
                 ],
-            )),
+            ),
         )
         .await?;
     let mut fields = std::str::from_utf8(&log.stdout)?.split_terminator('\0');
@@ -172,18 +178,39 @@ pub async fn read_branch(
             agent_run,
         ));
     }
-    let (from, to) = if let Some(id) = selected {
-        if !history.iter().any(|(commit, _)| &commit.commit_id == id) {
+    let includes = |id: &GitObjectId| history.iter().any(|(commit, _)| &commit.commit_id == id);
+    let (from, to) = if let Some(range) = saved {
+        let id = &range.head_commit_id;
+        let original = &range.base_commit_id;
+        if !includes(id) || original == id {
+            return Err(DiffError::OutsideBranch);
+        }
+        // Accept a former branch interval only inside this authorized history.
+        // A selected merge commit may have its first parent outside the interval.
+        let fork = merge_base(git, place, root, base, id.as_str()).await?;
+        if &fork != original
+            && !(includes(original)
+                && merge_base(git, place, root, original.as_str(), id.as_str()).await? == *original)
+            && commit(git, place, root, &format!("{}^1", id.as_str())).await? != *original
+        {
+            return Err(DiffError::OutsideBranch);
+        }
+        (original.clone(), id)
+    } else if let Some(id) = selected {
+        if !includes(id) {
             return Err(DiffError::OutsideBranch);
         }
         let parent = commit(git, place, root, &format!("{}^1", id.as_str())).await?;
-        (parent, id.as_str())
+        (parent, id)
     } else {
-        (merge_base(git, place, root, base, head).await?, head)
+        (
+            merge_base(git, place, root, base, head).await?,
+            &pair.head.commit,
+        )
     };
-    let mut files = read_patches(git, place, root, from.as_str(), to).await?;
+    let mut files = read_patches(git, place, root, from.as_str(), to.as_str()).await?;
     if !files.is_empty()
-        && to == head
+        && *to == pair.head.commit
         && super::checkout_head(git, place, root).await?.as_ref() == Some(&pair.head.commit)
     {
         super::editor::offer_paths(git, place, root, &mut files).await?;
@@ -201,7 +228,7 @@ pub async fn read_branch(
         {
             if !on_tip || file.new_blob_id.as_ref() != Some(&blob) {
                 file.open_file = None;
-            } else if let Some(offer) = &mut file.open_file {
+            } else if let Some((offer, _)) = &mut file.open_file {
                 offer.version.commit = Some(ReviewFileCommit {
                     head: pair.head.commit.clone(),
                     blob,
@@ -210,6 +237,7 @@ pub async fn read_branch(
         }
     }
     Ok(BranchChanges {
+        post_image: to.clone(),
         base_commit_id: from,
         history,
         files,
@@ -217,7 +245,8 @@ pub async fn read_branch(
 }
 
 /// Find the common ancestor used for a branch comparison or a proposed request.
-pub(crate) async fn merge_base(
+/// Fails on a Git read error or an invalid object name.
+pub async fn merge_base(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
@@ -225,22 +254,6 @@ pub(crate) async fn merge_base(
     head: &str,
 ) -> Result<GitObjectId, DiffError> {
     one_id(git, place, root, &["merge-base", base, head]).await
-}
-
-/// Read all changes between two pinned commits, without editor paths or attribution.
-pub(crate) async fn read_patches(
-    git: &GitRunner,
-    place: Option<&Place>,
-    root: &Path,
-    from: &str,
-    to: &str,
-) -> Result<Vec<FilePatch>, DiffError> {
-    let mut arguments = OPTIONS.to_vec();
-    arguments.extend([from, to, "--"]);
-    let changes = git
-        .run(place, GitCall::read(background_read(root, &arguments)))
-        .await?;
-    files(&changes.stdout)
 }
 
 /// Ask Git for actual working blobs with clean filters, even on files marked assume-unchanged.

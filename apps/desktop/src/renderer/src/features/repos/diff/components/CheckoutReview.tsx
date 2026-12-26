@@ -1,21 +1,26 @@
 import "./CheckoutReview.css";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { requestWords } from "#renderer/lib/change-request.js";
+import { wideHashOf } from "#renderer/lib/text/hash.js";
+import { useBranchList } from "#renderer/services/daemon/hooks/useBranchList.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useChangeRequests } from "#renderer/services/daemon/session/hooks/useChangeRequests.js";
 import { useReviewNotes } from "#renderer/services/daemon/session/hooks/useReviewNotes.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import {
   heldIdAsWireId,
   isLiveRunState,
   readRunState,
 } from "#renderer/services/daemon/wire/identifiers.js";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { ReviewView } from "../history.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { canUseProjectFolder } from "#renderer/store/projects/list.js";
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
@@ -27,6 +32,7 @@ import { useBranchContext } from "#renderer/services/daemon/session/hooks/useBra
 import { useCheckoutDiff } from "../hooks/useCheckoutDiff.js";
 import { diffChangeCounts, type DiffModel } from "../model.js";
 import {
+  matchesNoteAnchor,
   selectAllCommits,
   type HostedReview,
   type ReviewSession,
@@ -41,20 +47,25 @@ import { ReviewSend, SteerWithNotes } from "./ReviewSend.js";
 
 /** The session's pinned comparison, held notes and independently refreshed Git facts. */
 export function CheckoutReview({
-  bridge,
+  view,
   session,
   requests: paneRequests,
 }: {
-  readonly bridge: PlatformBridge;
+  readonly view: ReviewView;
   readonly session: SessionStore;
   readonly requests: PaneOpenRequests;
 }): React.JSX.Element {
+  const { bridge, history } = view;
+  const clock = useClock();
+  const [opening] = useState(() => history?.opening);
+  const [foldSlot, setFoldSlot] = useState<HTMLSpanElement | null>(null);
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
-  const { session: entry, project } = useSessionProject(
-    sessionDirectoryFeedFor(bridge),
-    projectListFeedFor(bridge),
-    sessionId,
-  );
+  const {
+    session: entry,
+    project,
+    reading,
+    retry: retryProject,
+  } = useSessionProject(sessionDirectoryFeedFor(bridge), projectListFeedFor(bridge), sessionId);
   const repoMountId =
     entry?.shape === "project" &&
     entry.workflowDefinitionId === undefined &&
@@ -80,9 +91,54 @@ export function CheckoutReview({
     () => undefined,
   );
   const cancelPendingOpen = (): void => paneRequests.cancelFileOpen(sessionId);
-  const checkout = useCheckoutDiff(review, branch.change, cancelPendingOpen);
+  const savedBase = opening?.["base"];
+  const branches = useBranchList(bridge, savedBase ? repoMountId : undefined);
+  const restoredBase = branches.listing?.branches.find(
+    (item) => wideHashOf([item.name]) === savedBase,
+  )?.name;
+  const scope = opening?.["scope"];
+  const restoringBranch = scope === "branch" || scope === "changeRequest";
+  const savedRequest = opening?.["request"];
+  const requestKey = opening?.["requestKey"];
+  const restoredRequest = context?.changeRequests.find(
+    (item) =>
+      item.number === savedRequest &&
+      (!requestKey || (item.url && wideHashOf([item.url]) === requestKey)),
+  );
+  const retryOpening = !restoringBranch
+    ? undefined
+    : (retryProject ??
+      (scope === "branch"
+        ? branches.retry
+        : context?.hasRemote &&
+            context.headBranch !== "HEAD" &&
+            !context.hostKind &&
+            !restoredRequest
+          ? () => branch.read?.refresh("user-request")
+          : undefined));
+  const waiting =
+    restoringBranch &&
+    (retryOpening ||
+      reading ||
+      (repoMountId &&
+        (scope === "branch" ? savedBase && !branches.listing : branch.state.kind !== "loaded")));
+  const checkout = useCheckoutDiff(
+    review,
+    branch.change,
+    cancelPendingOpen,
+    waiting
+      ? undefined
+      : scope === "branch" && repoMountId
+        ? { scope, sessionId, ...(restoredBase && { base: restoredBase }) }
+        : scope === "changeRequest" && restoredRequest
+          ? { scope, sessionId, changeRequestNumber: restoredRequest.number }
+          : { scope: "changes", sessionId },
+  );
   const { select, comparison, state, showNotes } = checkout;
   const diff = state.kind === "loaded" ? state.value : undefined;
+  useEffect(() => {
+    if (comparison && diff && checkout.isCurrent) history?.rememberScope(comparison, diff);
+  }, [history, comparison, diff, checkout.isCurrent]);
   const showingRequest = comparison?.scope === "changeRequest";
   const [base, setBase] = useState<string>();
   const host = useChangeRequests(
@@ -117,7 +173,20 @@ export function CheckoutReview({
     request && String(request.number),
     () => request && reviewTarget(request, patch),
   );
-  const anchor = checkout.target?.comparison;
+  const requested = checkout.target;
+  const anchor = requested?.comparison;
+  const wrongAnchor = Boolean(
+    requested &&
+    anchor &&
+    comparison &&
+    diff &&
+    !matchesNoteAnchor(
+      diff,
+      comparison,
+      diff.files.find((file) => file.path === requested.path),
+      { ...requested, comparison: anchor },
+    ),
+  );
   const wrongRequest =
     anchor?.scope === "changeRequest" &&
     "headCommitId" in anchor &&
@@ -156,35 +225,24 @@ export function CheckoutReview({
   );
   const reviewingOlderCommit =
     sameRequest &&
-    comparison.commitId !== undefined &&
-    comparison.commitId !== request?.headCommitId;
+    (comparison.commitId ?? comparison.range?.headCommitId) !== undefined &&
+    (comparison.commitId ?? comparison.range?.headCommitId) !== request?.headCommitId;
+  // Hosted thread lines refer to the request's full current diff. A single
+  // commit or saved range can have a different parent even at the same tip.
+  const canPlaceThreads = Boolean(
+    sameRequest && patch && !moved && !comparison.commitId && !comparison.range,
+  );
   const ready = sameRequest ? checkout.isCurrent : showNotes;
   const reason = moved
     ? `${words.name} moved on — reload`
     : !showNotes && branch.change && branch.change !== checkout.change
       ? "Tree changed — reload"
       : undefined;
-  const visibleNotes = useMemo(
-    () =>
-      notes.filter((note) => {
-        if (!comparison || note.comparison.scope !== comparison.scope) return false;
-        if (comparison.scope === "changes") return true;
-        if (
-          comparison.scope === "changeRequest" &&
-          (note.comparison.requestNumber !== comparison.changeRequestNumber ||
-            !("headCommitId" in note.comparison) ||
-            note.comparison.requestUrl !== diff?.requestUrl)
-        )
-          return false;
-        if (
-          "headCommitId" in note.comparison &&
-          note.comparison.headCommitId !== (comparison.commitId ?? diff?.headCommitId)
-        )
-          return false;
-        return note.comparison.base === (diff?.baseCommitId ?? diff?.baseRef);
-      }),
-    [notes, comparison, diff],
-  );
+  const visibleNotes = useMemo(() => {
+    if (!comparison || !diff || !notes.length) return [];
+    const files = new Map(diff.files.map((file) => [file.path, file]));
+    return notes.filter((note) => matchesNoteAnchor(diff, comparison, files.get(note.path), note));
+  }, [notes, comparison, diff]);
   const counts = useMemo(() => diff && diffChangeCounts(diff.files), [diff]);
   function openRequest(changeRequestNumber: number): void {
     select({ scope: "changeRequest", changeRequestNumber, sessionId });
@@ -193,7 +251,7 @@ export function CheckoutReview({
     if (request) pin(reviewTarget(request));
     checkout.reload(showNotes ? number : undefined);
   }
-  function openBranch(selected = base): void {
+  function openBranch(selected = base ?? restoredBase): void {
     setBase(selected);
     select({ scope: "branch", sessionId, ...(selected === undefined ? {} : { base: selected }) });
   }
@@ -247,7 +305,16 @@ export function CheckoutReview({
             Notes {notes.length}
           </button>
         )}
-        {(!showNotes || hosted) && (
+        {!showNotes && <span ref={setFoldSlot} />}
+        {!showNotes && repoMountId && comparison?.scope === "branch" && context && (
+          <BasePicker
+            base={comparison.base ?? context.baseBranch}
+            bridge={bridge}
+            repoMountId={repoMountId}
+            change={openBranch}
+          />
+        )}
+        {(comparison || hosted) && (!showNotes || hosted) && (
           <HoverLabel textRole="description" text={reason}>
             <button type="button" className="meridian-clickable-word" onClick={reload}>
               {reason && "● "}Reload
@@ -278,14 +345,42 @@ export function CheckoutReview({
               <HeldNote key={original.noteId} review={review} note={original} removed />
             ),
           )}
+        {!comparison && !showNotes && retryOpening && (
+          <div>
+            <AnnouncedLine
+              element="span"
+              politeness="assertive"
+              words="Couldn't restore the comparison"
+            />{" "}
+            <TryAgainButton onPress={retryOpening} />
+          </div>
+        )}
+        {!showNotes && wrongAnchor && (
+          <AnnouncedLine
+            element="div"
+            politeness="polite"
+            words="This note belongs to an earlier version of the file."
+          />
+        )}
         {host.failed && (
           <div>
-            Couldn't load {words.name.toLowerCase()} <TryAgainButton onPress={host.retry} />
+            <AnnouncedLine
+              element="span"
+              politeness="assertive"
+              words={`Couldn't load ${words.name.toLowerCase()}`}
+            />{" "}
+            <TryAgainButton onPress={host.retry} />
           </div>
         )}
         {checkout.refreshFailed && !showNotes && (
           <div>
-            Couldn't load working folder <TryAgainButton onPress={reload} />
+            <AnnouncedLine
+              element="span"
+              politeness="assertive"
+              words="Couldn't load changes"
+              attempt={checkout.refreshFailed}
+            />{" "}
+            <TryAgainButton onPress={checkout.retry} />
           </div>
         )}
         {(showNotes || showingRequest) && (requests.length > 1 || (newest && !request)) && (
@@ -315,25 +410,16 @@ export function CheckoutReview({
                 <span className="meridian-review__removed">−{counts.deletions}</span>
               </span>
             )}
-            {repoMountId && comparison.scope === "branch" && context && (
-              <BasePicker
-                base={comparison.base ?? context.baseBranch}
-                bridge={bridge}
-                repoMountId={repoMountId}
-                change={openBranch}
-              />
-            )}
             {comparison.scope !== "changes" && diff?.commits && (
               <CommitPicker
                 commits={diff.commits}
                 selected={comparison.commitId}
+                range={comparison.range}
                 change={(commit) => {
-                  if (comparison.commitId !== commit?.commitId) {
-                    select(
-                      commit
-                        ? { ...comparison, commitId: commit.commitId }
-                        : selectAllCommits(comparison),
-                    );
+                  if (comparison.range || comparison.commitId !== commit?.commitId) {
+                    const whole = selectAllCommits(comparison);
+                    if (whole.scope !== "changes")
+                      select(commit ? { ...whole, commitId: commit.commitId } : whole);
                   }
                 }}
               />
@@ -344,7 +430,12 @@ export function CheckoutReview({
           <>
             {held.ready && notes.length === 0 && <div>No held notes</div>}
             {notes.map((note) => (
-              <HeldNote key={note.noteId} note={note} review={review} jump={checkout.openNote} />
+              <HeldNote
+                key={note.noteId}
+                note={note}
+                review={review}
+                jump={(heldNote) => checkout.openNote(heldNote, base ?? restoredBase)}
+              />
             ))}
             {held.ready && !pendingReviews.some((entry) => entry.noteIds.length > 0) && (
               <SteerWithNotes review={review} />
@@ -357,7 +448,7 @@ export function CheckoutReview({
               key={hosted.request.url}
               review={hosted}
               kind={kind}
-              diff={moved ? undefined : diff}
+              diff={canPlaceThreads ? diff : undefined}
               jump={(line) => select(comparison, line)}
             />
           )
@@ -376,21 +467,36 @@ export function CheckoutReview({
           />
         )}
       </div>
+      {!showNotes &&
+        !comparison &&
+        waiting &&
+        !retryOpening &&
+        (!repoMountId || branch.state.kind === "loaded") && (
+          <div className="meridian-diff-pane__empty-state">
+            <LoadingNotice clock={clock} placement="block" title="Loading…" />
+          </div>
+        )}
       {!showNotes && comparison && (
         <ComparisonChanges
+          view={view}
+          source={comparison}
+          foldSlot={foldSlot}
           state={state}
-          readAgain={reload}
+          readAgain={checkout.retry}
           empty="nothing to review"
           review={{
             session: review,
             comparison,
             notes: visibleNotes,
-            hosted: moved ? undefined : hosted,
+            hosted: canPlaceThreads ? hosted : undefined,
             filePath: checkout.filePath,
             fileVisit: checkout.fileVisit,
             cancelPendingOpen,
             reload,
-            target: wrongRequest ? undefined : checkout.target,
+            target:
+              wrongAnchor || (checkout.target?.threadId && !canPlaceThreads)
+                ? undefined
+                : checkout.target,
           }}
         />
       )}

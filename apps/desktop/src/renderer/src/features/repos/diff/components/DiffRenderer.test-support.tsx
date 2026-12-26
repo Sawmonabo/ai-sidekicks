@@ -9,18 +9,9 @@ import { liveBridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtur
 import { withAlignmentWorker } from "#test/helpers/diff/alignment-worker.js";
 import { SMALL_DIFF_SHAPE } from "#test/helpers/diff/fixture/shapes.js";
 import { DiffRenderer } from "./DiffRenderer.js";
-import type { DiffGapExpansion } from "../rows/model.js";
 
 /** The change set every case renders unless it names another. */
 export const SMALL_DIFF: ReturnType<typeof buildDiffFixture> = buildDiffFixture(SMALL_DIFF_SHAPE);
-
-/**
- * No gap expanded, the start of every case. A function, not a shared `Map`: the expansion type
- * hides its mutators only at compile time, so one case expanding a gap would leak into the rest.
- */
-export function noExpansion(): DiffGapExpansion {
-  return new Map();
-}
 
 /** The renderer's props for a case, with whatever that case cares about replaced. */
 export function diffRendererProps(
@@ -29,8 +20,6 @@ export function diffRendererProps(
   return {
     model: SMALL_DIFF,
     viewMode: "unified",
-    expansion: noExpansion(),
-    onExpandGap: () => undefined,
     label: "Diff, main to feat/rate-limit-wiring",
     ...overrides,
   };

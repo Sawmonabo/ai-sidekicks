@@ -4,15 +4,15 @@
 import "./DiffChangeSet.css";
 
 import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { comparisonKey, type ReviewSource, type ReviewView } from "../history.js";
+import { useDiffRowHeightPx } from "../hooks/useDiffRowHeightPx.js";
 import type { ReviewAnnotations } from "../review.js";
 
+import { DIFF_VIEWPORT_FALLBACK_HEIGHT_PX } from "../measures.js";
 import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
 import { usePaneControls } from "#renderer/components/PaneFrame/usePaneControls.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { observeElementResize } from "#renderer/lib/element-resize.js";
-import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLocalKeybinding.js";
-import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { paneRegionName } from "#renderer/components/PaneFrame/PaneFrame.js";
@@ -21,13 +21,19 @@ import { DiffFileList } from "./DiffFileList.js";
 import { ProjectFile } from "./StoredFile/ProjectFile.js";
 import { DiffRenderer } from "./DiffRenderer.js";
 import { DiffToolbar } from "./DiffToolbar.js";
+import { ReviewDraft } from "./ReviewDraft.js";
 import { useDiffViewControls } from "../hooks/useDiffViewControls.js";
 import { type DiffModel } from "../model.js";
 import { useDiffModelViewState } from "../hooks/useDiffModelViewState.js";
+import { useLineNotes } from "../hooks/useLineNotes.js";
 
 /** What one change set is drawn from. */
 export interface DiffChangeSetProps {
   readonly diff: DiffModel;
+  readonly source?: ReviewSource;
+  readonly reload?: (() => void) | undefined;
+  readonly view: ReviewView;
+  readonly foldSlot?: HTMLSpanElement | null | undefined;
   readonly empty?: string;
   readonly review?: ReviewAnnotations | undefined;
 }
@@ -35,8 +41,29 @@ export interface DiffChangeSetProps {
 /** The toolbar, changed-file list and rows of one diff, with the view state that diff owns. */
 export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
   const { diff } = props;
-  const modelViewState = useDiffModelViewState(diff, props.review);
+  const [openingRows, setOpeningRows] = useState<number>();
+  const rowHeight = useDiffRowHeightPx();
+  const viewControls = useDiffViewControls(props.view.store);
+  const modelViewState = useDiffModelViewState(
+    diff,
+    props.review,
+    props.view.history,
+    comparisonKey(diff, props.source),
+    openingRows,
+    viewControls.viewMode,
+  );
   const { selectedFilePath, selectFilePath, review } = modelViewState;
+  const editor = useLineNotes(diff, review);
+  const [draftVisible, showDraft] = useState(false);
+  const draftCard = (editor.detached || !draftVisible) && (
+    <ReviewDraft
+      editor={editor}
+      onReturn={(draft) => {
+        review?.cancelPendingOpen();
+        selectFilePath(draft.path, draft);
+      }}
+    />
+  );
   const standalone = review?.filePath !== undefined && selectedFilePath === undefined;
   const empty = !standalone && diff.files.length === 0 && props.empty !== undefined;
   const content = useRef<HTMLDivElement>(null);
@@ -44,7 +71,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
   const columnTitleId = useId();
   const probe = useRef<HTMLSpanElement>(null);
   const column = usePaneControls()?.fileColumn;
-  const [filesPreference, setFilesPreference] = useState<boolean>();
+  const [revealedAt, setRevealedAt] = useState<{ pane: number; files: number }>();
   const [liveWidth, setLiveWidth] = useState<number>();
   const [paneWidth, setPaneWidth] = useState(0);
   const [defaultWidth, setDefaultWidth] = useState(0);
@@ -61,8 +88,16 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
   );
   useLayoutEffect(() => {
     if (!content.current || !probe.current) return;
+    const firstRows = Math.max(
+      1,
+      Math.floor((content.current.clientHeight || DIFF_VIEWPORT_FALLBACK_HEIGHT_PX) / rowHeight),
+    );
+    setOpeningRows((previous) => previous ?? firstRows);
     const releasePane = observeElementResize(content.current, ([entry]) => {
-      if (entry) setPaneWidth(entry.contentRect.width);
+      if (!entry) return;
+      setPaneWidth(entry.contentRect.width);
+      const rows = Math.floor(entry.contentRect.height / rowHeight);
+      if (rows > 0) setOpeningRows((previous) => previous ?? rows);
     });
     const releaseProbe = observeElementResize(probe.current, ([entry]) => {
       if (entry) setDefaultWidth(entry.borderBoxSize[0]?.inlineSize ?? entry.contentRect.width);
@@ -71,7 +106,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
       releasePane();
       releaseProbe();
     };
-  }, [empty]);
+  }, [empty, rowHeight]);
   const maximumPx = paneWidth * 0.3;
   const minimumPx = Math.min(maximumPx, 8 * rootSize);
   const sizePx = Math.min(maximumPx, Math.max(minimumPx, column?.widthPx ?? defaultWidth));
@@ -79,57 +114,18 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
     () => ({ sizePx, minimumPx, maximumPx }),
     [sizePx, minimumPx, maximumPx],
   );
-  const autoFold = review !== undefined && paneWidth > 0 && paneWidth - sizePx < 28 * rootSize;
-  const showFiles = !standalone && (filesPreference ?? !autoFold);
-  const { value: folded, publish: setFolded } = useSubjectScopedState<ReadonlySet<string>>(
-    diff,
-    undefined,
-    () =>
-      new Set(
-        diff.files
-          .filter((file) =>
-            /(?:^|\/)(?:[^/]+\.lock|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb)$/iu.test(
-              file.path,
-            ),
-          )
-          .map((file) => file.path),
-      ),
-  );
-  const target = review?.target;
-  const path = target?.path ?? review?.filePath;
-  const viewControls = useDiffViewControls();
-  const clock = useBridgeClock();
+  const autoFold = paneWidth > 0 && paneWidth - sizePx < 28 * rootSize;
+  const showNarrowFiles = autoFold && revealedAt?.pane === paneWidth && revealedAt.files === sizePx;
   useLayoutEffect(() => {
-    if (!path || !diff.files.some((file) => file.path === path)) return;
-    setFolded((previous) => {
-      const next = new Set(previous);
-      next.delete(path);
-      return next;
-    });
-  }, [diff, path, target, setFolded]);
-  function toggleFile(path: string): void {
-    setFolded((previous) => {
-      const next = new Set(previous);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  }
-  const nextFile = useLocalKeybinding("review.nextFile");
-  const previousFile = useLocalKeybinding("review.previousFile");
+    if (revealedAt && !showNarrowFiles) setRevealedAt(undefined);
+  }, [showNarrowFiles, revealedAt]);
+  const showFiles = !standalone && !viewControls.hideFiles && (!autoFold || showNarrowFiles);
+  const { folded, toggleFile, toggleAll } = modelViewState;
+  const target = review?.target;
+  const clock = useBridgeClock();
   function chooseFile(path: string | undefined): void {
     review?.cancelPendingOpen();
     selectFilePath(path);
-  }
-  function moveFile(event: React.KeyboardEvent<HTMLDivElement>): void {
-    if (!review || event.repeat || isEditableTarget(event.target)) return;
-    const forward = nextFile(event.nativeEvent);
-    if (!forward && !previousFile(event.nativeEvent)) return;
-    const index = diff.files.findIndex((file) => file.path === selectedFilePath);
-    const next = index < 0 ? (forward ? 0 : diff.files.length - 1) : index + (forward ? 1 : -1);
-    const file = diff.files[next];
-    if (file) chooseFile(file.path);
-    event.preventDefault();
   }
   const subject = useMemo(() => ({ diff, selectedFilePath }), [diff, selectedFilePath]);
   // A tool can name an unchanged line outside the patch. Keep the file selected and
@@ -142,13 +138,26 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
       file.change.kind !== "deleted" &&
       !file.binary &&
       !file.unreadable &&
-      !file.hunks.some((hunk) => hunk.lines.some((line) => line.headLineNumber === target.line))
+      (file.gap
+        ? Boolean(
+            (file.tail && target.line >= file.tail.head) ||
+            file.hunks.some(
+              (hunk) =>
+                hunk.gap &&
+                target.line >= hunk.gap.head &&
+                target.line < hunk.gap.head + hunk.gap.count,
+            ),
+          )
+        : !file.hunks.some((hunk) =>
+            hunk.lines.some((line) => line.headLineNumber === target.line),
+          ))
     );
   }, [diff, target, review?.filePath]);
-  const isSingleFile = standalone || selectedFilePath !== undefined || diff.files.length === 1;
+  const isSingleFile = standalone || outsidePatch || diff.files.length === 1;
   if (empty) {
     return (
       <div className="meridian-diff-pane__empty-state">
+        {draftCard}
         <Nothing kind="empty" placement="block" title={props.empty} />
       </div>
     );
@@ -157,29 +166,29 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
   return (
     // Its own column inside the chrome's body box: the toolbar, then the list-and-rows pair
     // filling the remaining height.
-    <div className="meridian-diff-pane" onKeyDown={moveFile}>
+    <div className="meridian-diff-pane">
+      {draftCard}
       {!standalone && (
         <DiffToolbar
           controls={viewControls}
           showFiles={showFiles}
-          toggleFiles={() => setFilesPreference(showFiles ? false : autoFold ? true : undefined)}
+          toggleFiles={() => {
+            setRevealedAt(autoFold && !showFiles ? { pane: paneWidth, files: sizePx } : undefined);
+            viewControls.setHideFiles(showFiles);
+          }}
           folded={folded.size === diff.files.length}
-          toggleAll={() =>
-            setFolded(
-              folded.size === diff.files.length
-                ? new Set()
-                : new Set(diff.files.map((file) => file.path)),
-            )
-          }
+          toggleAll={toggleAll}
+          foldSlot={props.foldSlot}
         />
       )}
       <div ref={content} className="meridian-diff-pane__content">
         <div className="meridian-diff-pane__measure" aria-hidden="true">
           <span ref={probe}>{longestEntry}</span>
         </div>
-        {showFiles && (
+        {!standalone && (
           <div
             id={columnId}
+            hidden={!showFiles}
             className="meridian-diff-pane__column"
             style={{ width: liveWidth ?? (sizePx || undefined) }}
           >
@@ -221,18 +230,24 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
               {...(!standalone && { showChanges: () => chooseFile(review.filePath) })}
             />
           ) : (
-            <DiffRenderer
-              key={review?.fileVisit}
-              model={diff}
-              review={review}
-              folded={folded}
-              toggleFile={toggleFile}
-              shownFilePath={selectedFilePath}
-              viewMode={viewControls.viewMode}
-              expansion={modelViewState.expansion}
-              onExpandGap={modelViewState.expandGapAt}
-              label={`Diff, ${diff.baseRef} to ${diff.headRef}`}
-            />
+            openingRows !== undefined && (
+              <DiffRenderer
+                reload={props.reload}
+                model={diff}
+                editor={editor}
+                onDraftVisible={showDraft}
+                visit={modelViewState.visit}
+                jump={modelViewState.jump}
+                selectFile={chooseFile}
+                bridge={props.view.bridge}
+                source={props.source}
+                review={review}
+                folded={folded}
+                toggleFile={toggleFile}
+                viewMode={viewControls.viewMode}
+                label={`Diff, ${diff.baseRef} to ${diff.headRef}`}
+              />
+            )
           )}
         </ErrorBoundary>
       </div>

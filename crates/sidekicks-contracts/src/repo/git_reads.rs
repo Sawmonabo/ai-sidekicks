@@ -1,13 +1,13 @@
 //! The git reads the panes make: the branch list both base pickers use, reading file content by
-//! path or by blob, and the signal that a session's working folder changed.
+//! path or from a reviewed change, and the signal that a session's working folder changed.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
-use crate::git::local::DiffFileUnreadableReason;
-use crate::git::shared::GitRefName;
+use crate::git::local::{DiffFileUnreadableReason, WorkflowRunSnapshotPoint};
+use crate::git::shared::{GitRefName, HostingAddress};
 use crate::jsonrpc::framing::MAX_ATTACHMENT_BYTES;
 use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::{RepoMountId, WorkspaceId};
@@ -16,12 +16,18 @@ use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
 use crate::wire::attachment::Bytes;
 use crate::wire::instant::WireInstant;
-use crate::wire::integer::SafeInt;
+use crate::wire::integer::{BoundedInt, SafeInt, count_bound};
 use crate::wire::list::BoundedVec;
 use crate::wire::text::{FreeFormText, pattern_text};
+use crate::workflow::run::id::WorkflowRunId;
 use crate::worktree::lifecycle::WorktreeId;
 
 ts_constants! {
+    /// The most context rows in one reply. A wide line can span several replies.
+    pub const PROJECT_FILE_GAP_LINES: usize = 2048;
+    /// Byte stride for pieces of an oversized line. A boundary inside a UTF-8
+    /// character moves back to the start of that character.
+    pub const PROJECT_FILE_GAP_PIECE_BYTES: usize = 8192;
     /// Bound the disk work of one verification to the normal attachment budget.
     pub const PROJECT_FILE_VERIFY_WINDOWS: usize = MAX_ATTACHMENT_BYTES / ARTIFACT_CHUNK_MAX_BYTES;
 }
@@ -196,26 +202,92 @@ pub struct ReviewFileOrigin {
     pub version: ReviewFileVersion,
 }
 
-/// Which side of a comparison a gap read is on: a `committed` side is read from git's object
-/// store; a `workingTree` side from disk, and only while the file there still has the blob id the
-/// diff was read at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum ProjectFileSide {
-    /// Git's object store.
-    Committed,
-    /// The file on disk.
-    WorkingTree,
+pattern_text! {
+    /// The service's authentication tag for one reviewed file.
+    pub struct ProjectFileGapTag("^[0-9a-f]{64}$") branded;
 }
 
-/// The lines a read narrows to: `count` lines from line `from`, counted from 1.
+pattern_text! {
+    /// Binds a note to the exact project comparison that the service returned.
+    pub struct ReviewComparisonTag("^[0-9a-f]{64}$") branded;
+}
+
+/// Reopen a displayed pair in the authorized history of the selected branch or request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitDiffRange {
+    /// The selected merge base or parent.
+    pub base_commit_id: GitObjectId,
+    /// The head that supplied the reviewed file.
+    pub head_commit_id: GitObjectId,
+    /// Required for a hosted comparison, absent for a local branch.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "HostingAddress")]
+    pub request_url: Option<HostingAddress>,
+}
+
+/// The post-image of a file in Review. An individual commit takes precedence over a branch tip.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ProjectFileSide {
+    /// A checked file on the owning disk, including on a project without Git.
+    WorkingTree {
+        /// The entry that supplied the file.
+        entry: Sha256Hex,
+    },
+    /// A commit already compared in this checkout.
+    Committed {
+        /// The exact commit that supplied the lines.
+        commit_id: GitObjectId,
+    },
+    /// A point in a workflow's own capture repository.
+    WorkflowRun {
+        /// The owning run.
+        workflow_run_id: WorkflowRunId,
+        /// The selected snapshot.
+        point: WorkflowRunSnapshotPoint,
+        /// The snapshot commit at the time of the comparison.
+        commit_id: GitObjectId,
+    },
+}
+
+/// The source offered for unchanged lines. Return it intact with the original checkout and path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectFileGap {
+    /// The Git blob whose line numbers the post-image uses.
+    pub blob_id: GitObjectId,
+    /// Where the service found it.
+    pub side: ProjectFileSide,
+    /// Binds the selection to this session, file and source.
+    pub tag: ProjectFileGapTag,
+}
+
+/// A window of context lines. A count of zero asks only for the file's line count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectFileLineRange {
     /// The first line, from 1.
     pub from: SafeInt<1>,
     /// How many lines.
-    pub count: SafeInt<1>,
+    pub count: BoundedInt<0, { count_bound(PROJECT_FILE_GAP_LINES) }>,
+    /// Select a piece of one long line by a multiple of the byte stride.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub offset: Option<SafeInt<1>>,
 }
 
 /// A digest of a previously indexed range, starting at a byte offset in the source.
@@ -282,21 +354,12 @@ macro_rules! file_read_request {
 }
 
 file_read_request! {
-    /// A gap read: the blob the diff gave that side, and the side, so its line numbers match the
-    /// diff the reader is looking at.
+    /// Unchanged lines in a comparison supplied by the service.
     pub struct ProjectFileGapReadRequest {
-        /// The blob the diff gave that side.
-        pub blob_id: GitObjectId,
-        /// The side.
-        pub side: ProjectFileSide,
+        /// The file's source from that comparison.
+        pub gap: ProjectFileGap,
         /// The lines to read from the comparison.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "ProjectFileLineRange")]
-        pub lines: Option<ProjectFileLineRange>,
+        pub lines: ProjectFileLineRange,
         /// Only a standalone working file selects a byte range.
         #[serde(
             default,
@@ -311,22 +374,14 @@ file_read_request! {
 file_read_request! {
     /// A read of a file the diff does not hold, by path alone, from the working tree.
     pub struct ProjectWorkingFileReadRequest {
-        /// Only a gap read names a blob.
+        /// Only a gap read names a comparison.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::wire::present"
         )]
         #[schemars(with = "Never")]
-        pub blob_id: Option<Never>,
-        /// Only a gap read names a side.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Never")]
-        pub side: Option<Never>,
+        pub gap: Option<Never>,
         /// Only a gap read selects a line range.
         #[serde(
             default,
@@ -347,7 +402,7 @@ file_read_request! {
 }
 
 /// `project.file.read`: a file in the session's working folder, or the lines inside a collapsed gap
-/// of a diff, which names its blob and its side together.
+/// of a comparison the service returned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 #[garde(allow_unvalidated)]
@@ -374,7 +429,24 @@ pub enum ProjectFileReadResponse {
         /// The file.
         path: FilesystemPath,
         /// The lines.
-        lines: Vec<String>,
+        lines: BoundedVec<String, 0, PROJECT_FILE_GAP_LINES>,
+        /// Only an oversized line travels alone in pieces. Its complete byte length
+        /// excludes the line ending and determines how many pieces it has.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SafeInt<1>")]
+        line_bytes: Option<SafeInt<1>>,
+        /// When present, request the next piece of this same line at this byte offset.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SafeInt<1>")]
+        next_offset: Option<SafeInt<1>>,
         /// The first line's number, from 1.
         first_line: SafeInt<1>,
         /// How many lines the file has.
@@ -409,6 +481,8 @@ pub enum ProjectFileReadResponse {
     Verified {},
     /// The file no longer matches the displayed source.
     Stale {},
+    /// The selected content could not be reproduced safely, for example after a filter.
+    Unavailable {},
     /// A line read found non-text content.
     Binary {},
     /// The path was inaccessible or did not name a file this checkout can show.
@@ -470,7 +544,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ReviewFileVersion>(),
         Definition::read::<ReviewFileOffer>(),
         Definition::read::<ReviewFileOrigin>(),
+        Definition::read::<ProjectFileGapTag>(),
+        Definition::read::<ReviewComparisonTag>(),
+        Definition::read::<GitDiffRange>(),
         Definition::read::<ProjectFileSide>(),
+        Definition::read::<ProjectFileGap>(),
         Definition::read::<ProjectFileLineRange>(),
         Definition::read::<ProjectFileRangeDigest>(),
         Definition::read::<ProjectFileWindow>(),

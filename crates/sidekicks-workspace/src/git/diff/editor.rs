@@ -10,9 +10,10 @@ use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::repo::git_reads::{ReviewFileOffer, ReviewFileVersion};
+use sidekicks_contracts::repo::git_reads::{ReviewCheckout, ReviewFileOffer, ReviewFileVersion};
 use sidekicks_platforms::{
-    RegularFileOpen, entry_identity, open_file_identity, open_regular_file, real_path,
+    FileFacts, RegularFileOpen, entry_identity, file_facts_of, open_file_identity,
+    open_regular_file, real_path,
 };
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
@@ -24,6 +25,9 @@ use crate::wsl::{self, Request, Work};
 
 // A batch of wire paths fits a distribution frame even with every character JSON-escaped.
 const BATCH_SIZE: usize = 256;
+
+/// An editor token follows edits. The reviewed text stays on its original revision.
+pub(crate) type CheckedOffer = (ReviewFileOffer, Sha256Hex);
 
 /// Offers present regular files from a comparison of this checkout. Fails if its disk cannot
 /// be checked. Callers comparing commits must also check the displayed tip and blobs.
@@ -64,13 +68,13 @@ async fn check_files(
     place: Option<&Place>,
     root: &Path,
     paths: Vec<FilesystemPath>,
-) -> io::Result<Vec<Option<ReviewFileOffer>>> {
+) -> io::Result<Vec<Option<CheckedOffer>>> {
     let Some(distribution) = wsl::distribution_place(place) else {
         return local_files(root, paths).await;
     };
     let count = paths.len();
     let request = Request(Work::ReviewFiles(root.to_owned(), paths));
-    let checks: Vec<Option<ReviewFileOffer>> =
+    let checks: Vec<Option<CheckedOffer>> =
         sidekicks_platforms::wsl::request(git.spawner(), distribution, &request).await?;
     if checks.len() != count {
         return Err(io::Error::other("Incomplete Review file checks"));
@@ -83,7 +87,7 @@ async fn check_files(
 pub(crate) async fn local_files(
     root: &Path,
     paths: Vec<FilesystemPath>,
-) -> io::Result<Vec<Option<ReviewFileOffer>>> {
+) -> io::Result<Vec<Option<CheckedOffer>>> {
     read_within_ceiling(root, move |root| {
         if real_path(root)? != root {
             return Ok(vec![None; paths.len()]);
@@ -98,7 +102,10 @@ pub(crate) async fn local_files(
                     {
                         Ok(None)
                     }
-                    Ok(Some(file)) => file_offer(path, &file).map(Some),
+                    Ok(Some(file)) => {
+                        let revision = file_revision(None, &path, &file, &file_facts_of(&file)?)?;
+                        Ok(Some((file_offer(path, &file)?, revision)))
+                    }
                     Ok(None) => Ok(None),
                     Err(error) => Err(error),
                 },
@@ -112,6 +119,26 @@ pub(crate) async fn local_files(
 /// An ordinary edit can change size, modification time and content without replacing the file.
 pub(super) fn creation_time(metadata: &Metadata) -> Option<Duration> {
     metadata.created().ok()?.duration_since(UNIX_EPOCH).ok()
+}
+
+/// A standalone file names its checkout here. A comparison authenticates the
+/// checkout separately and identifies the absolute path on its original disk.
+pub(super) fn file_revision(
+    checkout: Option<&ReviewCheckout>,
+    path: &FilesystemPath,
+    file: &File,
+    facts: &FileFacts,
+) -> io::Result<Sha256Hex> {
+    digest_canonical_json(&serde_json::json!([
+        checkout,
+        path,
+        facts.identity.to_string(),
+        creation_time(&file.metadata()?),
+        facts.size.to_string(),
+        facts.modified.to_string(),
+        facts.changed.to_string(),
+    ]))
+    .map_err(io::Error::other)
 }
 
 /// Bind an editor action to the checked handle and its name.

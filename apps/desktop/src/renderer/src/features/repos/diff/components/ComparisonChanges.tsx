@@ -1,11 +1,17 @@
+import { useLayoutEffect } from "react";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { ReviewAnnotations } from "../review.js";
 import type { DiffModel } from "../model.js";
+import { comparisonKey, type ReviewSource, type ReviewView } from "../history.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import { useLineNotes } from "../hooks/useLineNotes.js";
 import { DiffChangeSet } from "./DiffChangeSet.js";
+import { ReviewDraft } from "./ReviewDraft.js";
 
 /** The read-only change set for a pinned comparison, with its own retry and empty wording. */
 export function ComparisonChanges({
@@ -13,21 +19,40 @@ export function ComparisonChanges({
   readAgain,
   empty,
   review,
+  source,
+  view,
+  foldSlot,
 }: {
   readonly state: PushDrivenReadState<DiffModel>;
   readonly readAgain: () => void;
   readonly empty: string;
   readonly review?: ReviewAnnotations;
+  readonly source: ReviewSource;
+  readonly view: ReviewView;
+  readonly foldSlot?: HTMLSpanElement | null;
 }): React.JSX.Element {
   const clock = useClock();
-  if (state.kind === "not-loaded") {
+  // A workflow snapshot can be reread in place. A failed refresh must not
+  // discard the last successful model, mounted editor or measured window.
+  const { value: previous, publish } = useSubjectScopedState<DiffModel | undefined>(
+    view.history ?? view.bridge,
+    JSON.stringify(source),
+    () => undefined,
+  );
+  const loaded = state.kind === "loaded" ? state.value : undefined;
+  useLayoutEffect(() => {
+    if (!review && loaded && loaded !== previous) publish(loaded);
+  }, [review, loaded, previous, publish]);
+  let model: DiffModel;
+  if (loaded) model = loaded;
+  else if (previous) model = previous;
+  else if (state.kind !== "failed") {
     return (
       <div className="meridian-diff-pane__empty-state">
         <LoadingNotice clock={clock} placement="block" title="Loading…" />
       </div>
     );
-  }
-  if (state.kind === "failed") {
+  } else {
     return (
       <div className="meridian-diff-pane__empty-state">
         <Nothing
@@ -37,8 +62,42 @@ export function ComparisonChanges({
           action={<TryAgainButton onPress={readAgain} />}
           attempt={state.refusal}
         />
+        {review && <UnavailableReviewDraft review={review} />}
       </div>
     );
   }
-  return <DiffChangeSet diff={state.value} review={review} empty={empty} />;
+  return (
+    <>
+      {state.kind === "failed" && (
+        <div>
+          <AnnouncedLine
+            element="span"
+            politeness="assertive"
+            words="Couldn't reload changes"
+            attempt={state.refusal}
+          />{" "}
+          <TryAgainButton onPress={readAgain} />
+        </div>
+      )}
+      <DiffChangeSet
+        key={comparisonKey(model, source)}
+        reload={review?.reload ?? readAgain}
+        view={view}
+        source={source}
+        foldSlot={foldSlot}
+        diff={model}
+        review={review}
+        empty={empty}
+      />
+    </>
+  );
+}
+
+function UnavailableReviewDraft({
+  review,
+}: {
+  readonly review: ReviewAnnotations;
+}): React.JSX.Element {
+  const editor = useLineNotes(undefined, review);
+  return <ReviewDraft editor={editor} />;
 }

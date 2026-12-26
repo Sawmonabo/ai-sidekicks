@@ -47,6 +47,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::pause_point::PausePoint;
 use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
+use sidekicks_std::utf8_stream::Utf8Check;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use tokio::task::JoinError;
@@ -65,8 +66,7 @@ use crate::refusals::{
     ingest_stream_invalid,
 };
 use crate::validation::{
-    ArtifactPipeline, SpooledPayload, Utf8Check, attachment_metadata, keep_leading_bytes,
-    normalize_file_name,
+    ArtifactPipeline, SpooledPayload, attachment_metadata, keep_leading_bytes, normalize_file_name,
 };
 
 pub(crate) mod in_process;

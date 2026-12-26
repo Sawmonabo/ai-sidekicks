@@ -35,6 +35,7 @@ pub enum ConvertedFileOutcome {
 /// The session directory's tables and indexes, in foreign-key order.
 pub(super) fn session_directory_schema_sql() -> String {
     let review_note_scopes = sql_list_of_every::<ReviewNoteScope>();
+    let changes = <&'static str>::from(ReviewNoteScope::Changes);
     let review_note_sides = sql_list_of_every::<ReviewNoteSide>();
     let shapes = sql_list_of_every::<SessionShape>();
     let states = sql_list_of_every::<SessionState>();
@@ -115,25 +116,35 @@ CREATE INDEX idx_session_review_pending ON session_review_submissions(session_id
 CREATE TABLE session_review_notes (
   session_id            TEXT NOT NULL,
   note_id               TEXT NOT NULL,
-  scope                 TEXT NOT NULL
-                        CHECK (scope IN ({review_note_scopes})),
-  base                  TEXT NOT NULL,
+  retired               INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
+  scope                 TEXT CHECK (scope IN ({review_note_scopes})),
+  base                  TEXT,
   head_commit_id        TEXT,
-  working_tree_blob_id  TEXT,
+  working_tree_blob_id  TEXT,                   -- absent for a deletion or a committed pair
   request_number        INTEGER CHECK (request_number IS NULL OR request_number >= 1),
-  request_url           TEXT,                   -- the address of the reviewed request
-  path                  TEXT NOT NULL,
-  old_path              TEXT,                   -- the file's earlier path when it was renamed
-  side                  TEXT NOT NULL CHECK (side IN ({review_note_sides})),
-  line                  INTEGER NOT NULL CHECK (line >= 1),
+  request_url           TEXT,
+  path                  TEXT,
+  old_path              TEXT,
+  side                  TEXT CHECK (side IN ({review_note_sides})),
+  line                  INTEGER CHECK (line >= 1),
   start_line            INTEGER CHECK (start_line IS NULL OR start_line BETWEEN 1 AND line),
-  sent                  INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)),
-  quote                 TEXT NOT NULL,          -- the line's text when the note was added
-  body                  TEXT NOT NULL,
-  created_at            TEXT NOT NULL,          -- RFC 3339 UTC, ms precision
-  updated_at            TEXT NOT NULL,
+  quote                 TEXT,
+  body                  TEXT,
+  created_at            TEXT,                   -- RFC 3339 UTC, ms precision
+  updated_at            TEXT,
   PRIMARY KEY (session_id, note_id),
-  CHECK ((head_commit_id IS NULL) <> (working_tree_blob_id IS NULL))
+  CHECK (
+    (retired = 0 AND scope IS NOT NULL AND base IS NOT NULL AND path IS NOT NULL
+     AND side IS NOT NULL AND line IS NOT NULL AND quote IS NOT NULL AND body IS NOT NULL
+     AND created_at IS NOT NULL AND updated_at IS NOT NULL
+     AND ((scope = '{changes}' AND head_commit_id IS NULL)
+       OR (scope <> '{changes}' AND head_commit_id IS NOT NULL AND working_tree_blob_id IS NULL)))
+    OR
+    (retired = 1 AND scope IS NULL AND base IS NULL AND head_commit_id IS NULL
+     AND working_tree_blob_id IS NULL AND request_number IS NULL AND request_url IS NULL
+     AND path IS NULL AND old_path IS NULL AND side IS NULL AND line IS NULL AND start_line IS NULL
+     AND quote IS NULL AND body IS NULL AND created_at IS NULL AND updated_at IS NULL)
+  )
 ) STRICT, WITHOUT ROWID;
 
 -- ---------------------------------------------------------------------------

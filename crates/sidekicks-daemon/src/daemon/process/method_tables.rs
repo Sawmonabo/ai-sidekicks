@@ -89,6 +89,7 @@ use crate::ipc::handlers::provider_account::{
 };
 use crate::ipc::handlers::question::register_questions;
 use crate::ipc::handlers::repo::branches::register_repo_branches;
+use crate::ipc::handlers::repo::diff::Review;
 use crate::ipc::handlers::repo::hosting::{GitHosts, register_git_hosts};
 use crate::ipc::handlers::repo::mount::register_repo_mounts;
 use crate::ipc::handlers::run::child::register_child_run_controls;
@@ -220,6 +221,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) mcp_client: Arc<McpClient>,
     /// Each session's review notes.
     pub(crate) review_notes: Arc<SessionReviewNoteStore>,
+    /// Verifies the comparison that offered a new note's line.
+    pub(crate) review: Arc<Review>,
     /// The session's undo service and its file store.
     pub(crate) restore: RestoreMethods,
     /// Copies at the selected message.
@@ -388,7 +391,7 @@ pub(crate) fn register_method_tables(
     )?;
     register_session_attachments(builder, attachments)?;
     register_session_changes(builder, services.session_changes, services.mcp_client)?;
-    register_session_review_notes(builder, services.review_notes)?;
+    register_session_review_notes(builder, services.review_notes, services.review)?;
     register_restore(builder, services.restore)?;
     register_fork(builder, services.forks)?;
     register_session_snapshots(builder, services.session_snapshots)?;

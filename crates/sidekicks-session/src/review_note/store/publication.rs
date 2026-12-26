@@ -12,7 +12,7 @@ use sidekicks_contracts::git::hosting::{
     GitReviewSubmitRequest, GitReviewSubmitResponse, ReviewNoteFailure,
 };
 use sidekicks_contracts::git::local::GitSettledPayload;
-use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::git_reads::{GitObjectId, PROJECT_FILE_GAP_PIECE_BYTES};
 use sidekicks_contracts::review_note::{
     CommittedReviewNoteComparison, ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteScope,
     ReviewNoteSide,
@@ -33,11 +33,31 @@ use sidekicks_store::events::session::appender::{
 use sidekicks_workspace::git::process::hosting::{HostReview, HostingError, ReviewJournal};
 
 use super::{
-    NoteLocation, ReviewNoteStoreError, SessionReviewNoteStore, note_of, session_exists,
+    NoteLocation, ReviewNoteStoreError, SessionReviewNoteStore, checked_quotes, session_exists,
     unavailable, write_while_session_exists,
 };
 
 type Publication = (GitReviewSubmitRequest, HostReview);
+
+// The same base pins all the bytes at the checked path. Across bases, matching a
+// prefix cannot prove the line stayed the same. The excerpt can end up to three
+// bytes short of its limit when the cut lands inside a UTF-8 character.
+fn can_match_removed_line(note: &ReviewNote, target: &ReviewNoteComparison) -> bool {
+    let (ReviewNoteComparison::Committed(original), ReviewNoteComparison::Committed(current)) =
+        (&note.comparison, target)
+    else {
+        return false;
+    };
+    if original.base == current.base {
+        return true;
+    }
+    let possibly_clipped = note.quote.ends_with('…')
+        && note.quote.len() >= PROJECT_FILE_GAP_PIECE_BYTES - (char::MAX.len_utf8() - 1);
+    // A range quotes only its last line, so the full interval needs its original base.
+    let multiline = note.start_line.is_some_and(|start| start < note.line);
+    // Different byte sequences can produce the same replacement character in a quote.
+    !(multiline || possibly_clipped || note.quote.contains(char::REPLACEMENT_CHARACTER))
+}
 
 /// A completed key replays its result without looking up the checkout.
 pub enum ReviewAttempt<'a> {
@@ -132,7 +152,7 @@ impl SessionReviewNoteStore {
                     }
                 })
                 .collect();
-            let mut notes = self.resolve_lines(session, eligible).await?;
+            let mut notes = self.resolve_lines(session, eligible).await;
             notes.retain(|note| !note.stranded);
             (request.clone(), None, notes)
         } else {
@@ -144,7 +164,7 @@ impl SessionReviewNoteStore {
             let mut notes = Vec::with_capacity(ids.len());
             for note in stored {
                 if ids.contains(&note.note_id) {
-                    notes.push(note_of(note, None).await?);
+                    notes.push(note.into_note(true));
                 }
             }
             (request, Some(receipt), notes)
@@ -250,45 +270,60 @@ impl HeldReview<'_> {
         base: GitObjectId,
         head: GitObjectId,
     ) -> Result<Vec<ReviewNoteFailure>, ReviewNoteStoreError> {
-        let mut reader = self
-            .store
-            .folders
-            .open_line_reader(*self.hold.key())
-            .await?;
-        let comparison = ReviewNoteComparison::Committed(CommittedReviewNoteComparison {
-            scope: ReviewNoteScope::ChangeRequest,
-            base: NonEmptyText::new(base.as_str().to_owned()).expect("a commit id"),
-            head_commit_id: head,
-            request_number: SafeInt::new(self.request.change_request_number.get()),
-            request_url: Some(self.request.request_url.clone()),
+        let mut reader = self.store.folders.open_line_reader(*self.hold.key()).await;
+        let base = match reader.as_mut() {
+            Some(checked) => checked.reader.request_base(&base, &head).await?,
+            None => None,
+        };
+        let comparison = base.map(|base| {
+            ReviewNoteComparison::Committed(CommittedReviewNoteComparison {
+                scope: ReviewNoteScope::ChangeRequest,
+                base,
+                head_commit_id: head,
+                request_number: SafeInt::new(self.request.change_request_number.get()),
+                request_url: Some(self.request.request_url.clone()),
+            })
         });
-        let mut failures = Vec::new();
-        for note in std::mem::take(&mut self.notes) {
-            if note.side == ReviewNoteSide::Removed {
-                let location = NoteLocation {
-                    comparison: &comparison,
+        let mut verified = HashSet::new();
+        if let Some(comparison) = &comparison {
+            let candidates: Vec<_> = self
+                .notes
+                .iter()
+                .filter(|note| {
+                    note.side == ReviewNoteSide::Removed && can_match_removed_line(note, comparison)
+                })
+                .collect();
+            let locations: Vec<_> = candidates
+                .iter()
+                .map(|note| NoteLocation {
+                    comparison,
                     path: &note.path,
                     old_path: note.old_path.as_ref(),
                     side: note.side,
                     line: note.line,
-                };
-                let text = match &mut reader {
-                    Some(reader) => reader.read(&location).await?,
-                    None => None,
-                };
-                if text.as_deref() != Some(note.quote.as_str()) {
-                    failures.push(ReviewNoteFailure {
-                        note_id: note.note_id,
-                        reason: NonEmptyText::new(
-                            "The removed line differs in this request.".to_owned(),
-                        )
-                        .expect("a nonempty explanation"),
-                    });
-                    continue;
+                })
+                .collect();
+            let quotes = checked_quotes(reader, &locations).await;
+            for (note, text) in candidates.into_iter().zip(quotes) {
+                if text.as_deref() == Some(note.quote.as_str()) {
+                    verified.insert(note.note_id);
                 }
             }
-            self.notes.push(note);
         }
+        let mut failures = Vec::new();
+        self.notes.retain(|note| {
+            if note.side != ReviewNoteSide::Removed || verified.contains(&note.note_id) {
+                return true;
+            }
+            failures.push(ReviewNoteFailure {
+                note_id: note.note_id,
+                reason: NonEmptyText::new(
+                    "Couldn't verify the removed line in this request".to_owned(),
+                )
+                .expect("a nonempty explanation"),
+            });
+            false
+        });
         Ok(failures)
     }
 
@@ -352,11 +387,9 @@ impl HeldReview<'_> {
         if !posted.is_empty() {
             // Keep the ids for idempotence and release the private draft text.
             linkage.transactional_prelude.push(WriteStatement {
-                sql: Cow::Borrowed(
-                    "UPDATE session_review_notes SET sent=1, body='', quote=''
-                    WHERE session_id=@sessionId AND sent=0
-                    AND note_id IN (SELECT value FROM json_each(@noteIds))",
-                ),
+                sql: Cow::Borrowed(retire_notes!(
+                    "note_id IN (SELECT value FROM json_each(@noteIds))"
+                )),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@sessionId", session.text().as_str()),
                     text_binding("@noteIds", &json!(posted).to_string()),

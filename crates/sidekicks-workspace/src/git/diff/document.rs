@@ -2,7 +2,7 @@
 //! path, even when the session started in a subdirectory. Resolve both on the owning disk.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -14,8 +14,9 @@ use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::{
-    ProjectFileLineRange, ProjectFileReadRequest, ProjectFileReadResponse, ProjectFileSide,
-    ReviewCheckout, ReviewFileOrigin,
+    GitObjectId, PROJECT_FILE_GAP_PIECE_BYTES, ProjectFileGapTag, ProjectFileLineRange,
+    ProjectFileReadRequest, ProjectFileReadResponse, ProjectWorkingFileReadRequest, ReviewCheckout,
+    ReviewFileOrigin,
 };
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
@@ -24,24 +25,52 @@ use sidekicks_contracts::transcript::path::{
     TranscriptPathResolveRequest,
 };
 use sidekicks_contracts::wire::attachment;
-use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::integer::{BoundedInt, SafeInt};
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{PathRules, entry_identity, real_path};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
+use sidekicks_std::random_hex::random_hex;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use unicode_normalization::UnicodeNormalization as _;
 
-use super::DiffError;
 use super::editor::{
     CheckoutEntry, checkout_entry, creation_time, file_entry, file_offer, open_checkout_file,
 };
+use super::{DiffError, FilePatch};
 use crate::git::is_checkout_path;
-use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
+use crate::git::process::GitRunner;
+use crate::git::turn_snapshot::capture_folder::CaptureFolder;
+use crate::git::turn_snapshot::source::CheckoutIdentity;
 use crate::managed::ManagedFile;
+use crate::service::WorkspaceServiceError;
+use crate::service::checkout::{read_checkout_owners, verify_checkout_path};
+use crate::trust_envelope::same_location;
 use crate::working_folder::{SessionWorkingFolder, WorkingFolderRepository};
-use crate::wsl::{Request, Work, distribution_place};
+use crate::wsl::{Request, Work, distribution_place, require_absolute};
 
+mod gap;
 mod working;
+
+pub(crate) use gap::snapshot::Snapshots;
+
+/// A repository selected on the service side, never by a path from a file request.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Repository {
+    /// A checked-out session project.
+    Checkout(PathBuf),
+    /// A workflow's capture folder and any borrowed objects.
+    Workflow(Box<CaptureFolder>),
+}
+
+/// One read on the filesystem owning the selected bytes.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Document {
+    /// A file opened directly in Review.
+    Working(PathBuf, ReviewCheckout, ProjectWorkingFileReadRequest),
+    /// A bounded set of lines in a comparison.
+    Gap(Repository, gap::Read),
+}
 
 /// Resolves candidate links on the session's own disk, or rechecks just the checkout for a
 /// subsequent read. A checkout that disappeared or changed during the check returns `None` so
@@ -109,12 +138,63 @@ fn workspace_revision(
         repository.lineage_id,
         repository.managed_session_id,
         repository.vcs_type,
+        repository.common,
+        repository.checkout_tree,
     ]))
     .map_err(io::Error::other)
 }
 
 fn checkout_version(revision: &Sha256Hex, disk: &Sha256Hex) -> io::Result<Sha256Hex> {
     digest_canonical_json(&serde_json::json!([revision, disk])).map_err(io::Error::other)
+}
+
+/// Bind a comparison to the real Git repository and its exact worktree registration.
+/// A relink at an unchanged checkout path must not reuse the previous selection.
+/// Disk and database failures propagate. Missing or changed owners return none.
+pub async fn project_registration(
+    git: &GitRunner,
+    reads: &DatabaseReadPool,
+    folder: &SessionWorkingFolder,
+) -> io::Result<Option<Sha256Hex>> {
+    let (Some(repo), Some(execution)) = (&folder.repository, &folder.working_folder) else {
+        return Ok(None);
+    };
+    if !repo.is_project() || (repo.vcs_type == VcsType::Git) != repo.common.is_some() {
+        return Ok(None);
+    }
+    let place = folder.place.as_ref();
+    let root = repo.checkout();
+    let common = repo.common.as_deref();
+    match verify_checkout_path(git, place, execution, root, common).await {
+        Ok(()) => {}
+        Err(WorkspaceServiceError::Refused(_)) => return Ok(None),
+        Err(error) => return Err(io::Error::other(error)),
+    }
+    let mut identity = CheckoutIdentity::sample(git, place, execution, root, common).await?;
+    if let Some(tree) = repo.checkout_tree {
+        let mount = repo.repo_mount_id;
+        let owners = reads
+            .read(ReadLength::Short, move |reader| {
+                read_checkout_owners(reader, mount, Some(tree)).map_err(WorkspaceServiceError::from)
+            })
+            .await
+            .map_err(io::Error::other)?;
+        let [owner] = owners.as_slice() else {
+            return Ok(None);
+        };
+        if !same_location(place, &owner.checkout, root)
+            || identity.bind(&owner.registration).is_err()
+        {
+            return Ok(None);
+        }
+    }
+    digest_canonical_json(&serde_json::json!([
+        repo.checkout_tree,
+        common,
+        identity.text()
+    ]))
+    .map(Some)
+    .map_err(io::Error::other)
 }
 
 /// The live session's directories and the exact file a native action must still name.
@@ -491,8 +571,74 @@ fn coordinate(text: &str) -> Option<(&str, SafeInt<1>)> {
     Some((path, SafeInt::new(digits.parse().ok()?)?))
 }
 
-/// Reads a file or gap, using a checked handle for working files and the pinned blob for history.
-/// Returns the disk or Git error when the checkout itself could not be read.
+/// Keep a note's one-line quote within one piece, including the ellipsis.
+pub fn note_excerpt(line: &str) -> String {
+    excerpt(line, line.len() > PROJECT_FILE_GAP_PIECE_BYTES)
+}
+
+fn excerpt(line: &str, more: bool) -> String {
+    if !more {
+        return line.to_owned();
+    }
+    let end = line.floor_char_boundary(PROJECT_FILE_GAP_PIECE_BYTES - "…".len());
+    format!("{}…", &line[..end])
+}
+
+/// Quote unchanged context only from a patch in a previously checked comparison.
+/// Return one quote per requested line in order, sharing the verified index
+/// only within this call. Missing lines have no quote. Disk and Git failures propagate.
+pub async fn read_note_gaps(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    patch: &FilePatch,
+    commit: Option<&GitObjectId>,
+    lines: &[SafeInt<1>],
+) -> Result<Vec<Option<String>>, DiffError> {
+    let (Some(side), Some(blob)) = (patch.gap_side(commit), &patch.new_blob_id) else {
+        return Ok(vec![None; lines.len()]);
+    };
+    // A private batch id cannot reuse or issue a renderer's proof. Keep it
+    // on the owning disk only until the final line or the first failed check.
+    let key = ProjectFileGapTag::new(random_hex(32).map_err(io::Error::other)?)
+        .expect("32 random bytes are 64 lowercase hex digits");
+    let path = FilesystemPath::new(patch.path.clone())?;
+    let mut excerpts = Vec::with_capacity(lines.len());
+    for (index, &line) in lines.iter().enumerate() {
+        let file = gap::Read {
+            path: path.clone(),
+            blob: blob.clone(),
+            side: side.clone(),
+            lines: ProjectFileLineRange {
+                from: line,
+                count: BoundedInt::new(1).expect("a page can hold one line"),
+                offset: None,
+            },
+            key: key.clone(),
+            retain: index + 1 < lines.len(),
+        };
+        let result = Document::Gap(Repository::Checkout(root.to_owned()), file)
+            .read(git, place)
+            .await?;
+        let ProjectFileReadResponse::Lines {
+            lines: page,
+            next_offset,
+            ..
+        } = result
+        else {
+            return Ok(vec![None; lines.len()]);
+        };
+        excerpts.push(
+            page.as_slice()
+                .first()
+                .map(|text| excerpt(text, next_offset.is_some())),
+        );
+    }
+    Ok(excerpts)
+}
+
+/// Read the checked working file or a comparison in this checkout. Disk and Git
+/// failures propagate from the machine that owns it.
 pub async fn read_document(
     git: &GitRunner,
     place: Option<&Place>,
@@ -500,127 +646,66 @@ pub async fn read_document(
     checkout: ReviewCheckout,
     request: ProjectFileReadRequest,
 ) -> Result<ProjectFileReadResponse, DiffError> {
-    if let Some(distribution) = distribution_place(place) {
-        let work = Request(Work::Document(root.to_owned(), checkout, request));
+    let document = match request {
+        ProjectFileReadRequest::WorkingFile(file) => {
+            Document::Working(root.to_owned(), checkout, file)
+        }
+        ProjectFileReadRequest::Gap(file) => {
+            Document::Gap(Repository::Checkout(root.to_owned()), file.into())
+        }
+    };
+    document.read(git, place).await
+}
+
+impl Document {
+    /// Only the bounded result crosses the distribution stream. Local and transport
+    /// errors return to the service's one retry.
+    pub(crate) async fn read(
+        self,
+        git: &GitRunner,
+        place: Option<&Place>,
+    ) -> Result<ProjectFileReadResponse, DiffError> {
+        let Some(distribution) = distribution_place(place) else {
+            return self.read_local(git).await;
+        };
+        let work = Request(Work::Document(Box::new(self)));
         let stream = wsl::open(git.spawner(), distribution, &work).await?;
         let bytes = stream.read_bytes_reply().await?;
         let body = MessageBody::decode(bytes).map_err(io::Error::other)?;
-        return attachment::parse_received(&body.json, body.attachments)
-            .map_err(|error| io::Error::other(error).into());
+        attachment::parse_received(&body.json, body.attachments)
+            .map_err(|error| io::Error::other(error).into())
     }
-    read_local(git, root, checkout, request).await
-}
 
-/// Send a bounded reply using the same attachment framing as the outer read.
-/// A local read or transport error closes this operation.
-pub(crate) async fn serve(
-    git: &GitRunner,
-    root: &Path,
-    checkout: ReviewCheckout,
-    request: ProjectFileReadRequest,
-    stream: WslStream,
-) -> io::Result<()> {
-    let reply = read_local(git, root, checkout, request)
-        .await
+    /// Send the same bounded attachment framing as the outer read.
+    /// A local read or transport error closes this operation.
+    pub(crate) async fn serve(self, git: &GitRunner, stream: WslStream) -> io::Result<()> {
+        let reply = self.read_local(git).await.map_err(io::Error::other)?;
+        let (json, attachments) = attachment::write(&reply)?;
+        let bytes = MessageBody {
+            json: json.into(),
+            attachments,
+        }
+        .encode()
         .map_err(io::Error::other)?;
-    let (json, attachments) = attachment::write(&reply)?;
-    let bytes = MessageBody {
-        json: json.into(),
-        attachments,
-    }
-    .encode()
-    .map_err(io::Error::other)?;
-    stream.reply_bytes(&bytes).await
-}
-
-async fn read_local(
-    git: &GitRunner,
-    root: &Path,
-    checkout: ReviewCheckout,
-    request: ProjectFileReadRequest,
-) -> Result<ProjectFileReadResponse, DiffError> {
-    let gap = match request {
-        ProjectFileReadRequest::WorkingFile(file) => {
-            return Ok(working::read(root, checkout, file).await?);
-        }
-        ProjectFileReadRequest::Gap(file) => file,
-    };
-    let (path, lines, blob) = (gap.path, gap.lines, gap.blob_id);
-    let relative = Path::new(path.as_str());
-    if !is_checkout_path(relative) {
-        return Ok(unreadable(DiffFileUnreadableReason::NotRegularFile));
-    }
-    let absolute = root.join(relative);
-    let command = |args: &[&str]| GitCall::read(background_read(root, args));
-    if gap.side == ProjectFileSide::Committed {
-        if !read_within_ceiling(root, |root| Ok(real_path(root)? == root)).await? {
-            return Ok(unreadable(DiffFileUnreadableReason::NotRegularFile));
-        }
-        let result = git
-            .run(None, command(&["cat-file", "blob", blob.as_str()]))
-            .await?;
-        return Ok(extract_lines(path, result.stdout.as_slice(), lines)?);
+        stream.reply_bytes(&bytes).await
     }
 
-    let read = read_within_ceiling(root, move |root| {
-        if real_path(root)? != root {
-            return Ok(None);
+    async fn read_local(self, git: &GitRunner) -> Result<ProjectFileReadResponse, DiffError> {
+        match self {
+            Self::Working(root, checkout, file) => {
+                require_absolute(&root)?;
+                Ok(
+                    working::checked(&root, file.path, file.window.is_some(), move |checked| {
+                        working::read_window(checked, checkout, file.window.as_ref())
+                    })
+                    .await?,
+                )
+            }
+            Self::Gap(repository, file) => gap::read(git, repository, file).await,
         }
-        let Some(mut file) = open_checkout_file(root, &absolute)? else {
-            return Ok(None);
-        };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let reply = extract_lines(path, bytes.as_slice(), lines)?;
-        Ok(Some((bytes, reply)))
-    })
-    .await;
-    let (bytes, reply) = match read {
-        Ok(Some(answer)) => answer,
-        Ok(None) => return Ok(ProjectFileReadResponse::Stale {}),
-        Err(error) if is_missing_entry(&error) => return Ok(ProjectFileReadResponse::Stale {}),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(unreadable(DiffFileUnreadableReason::PermissionDenied));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let call = command(&["hash-object", "--stdin"]).with_input(bytes);
-    let result = git.run(None, call).await?;
-    if strip_line_end(result.stdout) != blob.as_str().as_bytes() {
-        return Ok(ProjectFileReadResponse::Stale {});
     }
-    Ok(reply)
 }
 
 fn unreadable(reason: DiffFileUnreadableReason) -> ProjectFileReadResponse {
     ProjectFileReadResponse::Unreadable { reason }
-}
-
-fn extract_lines(
-    path: FilesystemPath,
-    reader: impl BufRead,
-    range: Option<ProjectFileLineRange>,
-) -> io::Result<ProjectFileReadResponse> {
-    let first_line = range.map_or_else(|| SafeInt::new(1).expect("first line"), |range| range.from);
-    let start = first_line.get() - 1;
-    let count = range.map_or(u64::MAX, |range| range.count.get());
-    let mut total = 0;
-    let mut lines = Vec::new();
-    for line in reader.lines() {
-        let line = match line {
-            Ok(line) if !line.contains('\0') => line,
-            Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
-            _ => return Ok(ProjectFileReadResponse::Binary {}),
-        };
-        if total >= start && total - start < count {
-            lines.push(line);
-        }
-        total += 1;
-    }
-    Ok(ProjectFileReadResponse::Lines {
-        path,
-        first_line,
-        lines,
-        total_lines: SafeInt::new(total).expect("line count fits memory"),
-    })
 }

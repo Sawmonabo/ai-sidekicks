@@ -19,18 +19,33 @@ use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_session::review_note::store::SessionReviewNoteStore;
 
+use crate::ipc::handlers::repo::diff::Review;
+
 /// Registers the four review note methods, each refusing by the codes its method lists, a refused
 /// change keeping nothing and a refused subscription leaving nothing open. Fails the start when a
 /// method is already registered.
 pub(crate) fn register_session_review_notes(
     registry: &mut MethodRegistryBuilder,
     notes: Arc<SessionReviewNoteStore>,
+    review: Arc<Review>,
 ) -> Result<(), RegistrationError> {
     let adding = Arc::clone(&notes);
     registry.register::<SessionReviewNoteAdd, _>(
         move |request: SessionReviewNoteAddRequest, _context: HandlerContext| {
             let notes = Arc::clone(&adding);
-            async move { Ok(notes.add(request).await?) }.boxed()
+            let review = Arc::clone(&review);
+            async move {
+                let verify = || {
+                    review.verify_comparison(
+                        request.session_id,
+                        &request.checkout,
+                        &request.comparison,
+                        &request.comparison_tag,
+                    )
+                };
+                Ok(notes.add(&request, verify).await?)
+            }
+            .boxed()
         },
     )?;
     let updating = Arc::clone(&notes);

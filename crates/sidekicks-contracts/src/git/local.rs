@@ -1,7 +1,5 @@
-//! What local git answers: a branch's ship facts, the review pane's diff (a session's changes, its
-//! branch, one change request, or a workflow run between two snapshot points), the ship acts with
-//! their preview and progress, Generate, and the payload of `git.settled`, the one event that
-//! records a commit, a push, a pull, an opened change request or a posted review.
+//! Local Git contracts for ship previews and progress, Generate, diffs of changes, branches,
+//! requests and workflow runs, and the event that records a completed Git action.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -11,7 +9,9 @@ use crate::free_form_string::FilesystemPath;
 use crate::git::hosting::{ChangeRequestSummary, GitHostKind, ReviewSubmitVerdict};
 use crate::git::shared::{ChangeRequestNumber, GitRefName, GitShortObjectId, HostingAddress};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
-use crate::repo::git_reads::{GitObjectId, ReviewCheckout, ReviewFileOffer};
+use crate::repo::git_reads::{
+    GitDiffRange, GitObjectId, ProjectFileGap, ReviewCheckout, ReviewComparisonTag, ReviewFileOffer,
+};
 use crate::run::id::RunId;
 use crate::session::draft::ProviderRefusedReason;
 use crate::session::id::SessionId;
@@ -228,6 +228,14 @@ pub enum GitDiffReadRequest {
         )]
         #[schemars(with = "GitRefName")]
         base: Option<GitRefName>,
+        /// An exact pair instead of one commit.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "GitDiffRange")]
+        range: Option<GitDiffRange>,
         /// One commit of the branch.
         #[serde(
             default,
@@ -243,6 +251,14 @@ pub enum GitDiffReadRequest {
         session_id: SessionId,
         /// The change request.
         change_request_number: ChangeRequestNumber,
+        /// An exact pair from this request instead of one commit.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "GitDiffRange")]
+        range: Option<GitDiffRange>,
         /// One commit of the request.
         #[serde(
             default,
@@ -339,6 +355,14 @@ macro_rules! diff_file {
                 )]
                 #[schemars(with = "String")]
                 patch: Option<String>,
+                /// The pinned source of unchanged lines in this file.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "ProjectFileGap")]
+                gap: Option<ProjectFileGap>,
                 /// The blob before.
                 #[serde(
                     default,
@@ -458,6 +482,14 @@ pub struct DiffCommit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct GitDiffReadResponse {
+    /// Proof for a note in this exact comparison. Workflow snapshots do not offer notes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ReviewComparisonTag")]
+    pub comparison_tag: Option<ReviewComparisonTag>,
     /// The checkout that supplied the comparison, absent for workflow snapshots.
     #[serde(
         default,
@@ -494,7 +526,7 @@ pub struct GitDiffReadResponse {
     pub request_url: Option<HostingAddress>,
     /// The base end.
     pub base: NonEmptyText,
-    /// The actual merge base or the selected commit's first parent.
+    /// The exact base commit or tree used for this project comparison.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

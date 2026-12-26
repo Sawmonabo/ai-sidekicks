@@ -15,6 +15,7 @@ use sidekicks_contracts::repo::mount::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_store::database::sql_list::sql_list_of;
@@ -24,7 +25,9 @@ use sidekicks_store::database::stored_column::{
 use strum::VariantArray;
 
 use crate::projector::is_probe_bearing;
-use crate::row_guards::CHECKOUT_ROOT_METADATA_PATH;
+use crate::row_guards::{
+    CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH, COMMON_DIR_METADATA_PATH,
+};
 
 /// The own environment rows of the project a mount serves.
 const PROJECT_ENVIRONMENT_ROWS_SQL: &str = "SELECT project.environment_rows
@@ -47,7 +50,9 @@ static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT sessions.shape, workspace.fs_root, sessions.place,
          mount.id, mount.canonical_root, mount.managed_session_id, mount.lineage_id, mount.vcs_type,
          json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'),
-         workspace.id, workspace.updated_at
+         workspace.id, workspace.updated_at,
+         json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}'),
+         json_extract(workspace.metadata, '{CHECKOUT_TREE_METADATA_PATH}')
     FROM sessions
     LEFT JOIN workspaces AS workspace
       ON workspace.id = (SELECT id FROM workspaces
@@ -97,6 +102,10 @@ pub struct WorkingFolderRepository {
     pub vcs_type: VcsType,
     /// The top of this workspace's own checkout, including a linked worktree.
     pub checkout_root: Option<PathBuf>,
+    /// The registered shared Git directory, absent on plain projects.
+    pub(crate) common: Option<PathBuf>,
+    /// The original owner of an attached or service-created worktree.
+    pub(crate) checkout_tree: Option<WorktreeId>,
 }
 
 impl WorkingFolderRepository {
@@ -160,6 +169,10 @@ pub fn read_working_folder(
                         checkout_root: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
                         workspace_id: text_column(row, 9, |text| WorkspaceId::new(&text))?,
                         workspace_updated_at: text_column(row, 10, WireInstant::try_from)?,
+                        common: row.get::<_, Option<String>>(11)?.map(PathBuf::from),
+                        checkout_tree: optional_text_column(row, 12, |text| {
+                            WorktreeId::new(&text)
+                        })?,
                     }),
                     None => None,
                 },

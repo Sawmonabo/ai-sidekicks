@@ -1,6 +1,9 @@
+import { useLayoutEffect, useState } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { useLineNotes } from "../hooks/useLineNotes.js";
-import { workingBlobId, type DiffFile, type DiffLine } from "../model.js";
+import type { DiffFile, DiffLine } from "../model.js";
 import { threadLine, type ReviewAnnotations, type ReviewLine } from "../review.js";
 import { HeldNote } from "./HeldNote.js";
 import { ReviewThreadCard } from "./ReviewThreadCard.js";
@@ -11,15 +14,20 @@ export function LineNotes({
   file,
   line,
   paired,
+  split,
   editor,
+  onDraftVisible,
 }: {
   readonly review: ReviewAnnotations;
   readonly file: DiffFile;
   readonly line: DiffLine;
   readonly paired: DiffLine | undefined;
+  readonly split: boolean;
   readonly editor: ReturnType<typeof useLineNotes>;
+  readonly onDraftVisible?: ((visible: boolean) => void) | undefined;
 }): React.JSX.Element {
   const { draft, act } = editor;
+  const [standing] = useState(act.reading);
   const { hosted, target } = review;
   const head = paired ?? line;
   const number = head.headLineNumber ?? line.baseLineNumber;
@@ -30,12 +38,16 @@ export function LineNotes({
       anchor.line === (anchor.side === "added" ? head.headLineNumber : line.baseLineNumber)
     );
   }
-  const editing = draft && matches(draft) ? draft : undefined;
+  const editing = !editor.detached && draft && matches(draft) ? draft : undefined;
+  const hasDraft = editing !== undefined;
+  useLayoutEffect(() => {
+    if (!hasDraft || !onDraftVisible) return;
+    onDraftVisible(true);
+    return () => onDraftVisible(false);
+  }, [hasDraft, onDraftVisible]);
   const notes = review.notes.filter((note) => !note.stranded && matches(note));
   const threads = hosted?.request.threads.filter((thread) => matches(threadLine(thread)));
-  const canAdd =
-    (review.comparison.scope !== "changes" || workingBlobId(file) !== undefined) &&
-    number !== undefined;
+  const canAdd = (!split || added) && editor.canAdd(file) && number !== undefined;
   return (
     <>
       {canAdd && (
@@ -75,7 +87,7 @@ export function LineNotes({
                 ref={(element) => {
                   if (element && !editing.body) element.focus();
                 }}
-                onChange={(event) => editor.write({ ...editing, body: event.currentTarget.value })}
+                onChange={(event) => editor.write(event.currentTarget.value)}
               />
               <div className="meridian-review__line">
                 <button
@@ -94,7 +106,14 @@ export function LineNotes({
                   Cancel
                 </button>
               </div>
-              {act.reading.status === "refused" && <InlineRefusal {...act.reading.refusal} />}
+              {act.reading.status === "refused" && (
+                <InlineRefusal
+                  code="review-note-failed"
+                  detail={addFailure(act.reading.refusal)}
+                  attempt={act.reading.refusal}
+                  isStanding={standing === act.reading}
+                />
+              )}
             </form>
           )}
           {notes.map((note) => (
@@ -113,4 +132,17 @@ export function LineNotes({
       ) : null}
     </>
   );
+}
+
+function addFailure(refusal: ExtendedRefusal): string {
+  switch (refusal.code) {
+    case "review-note-changed":
+      return refusal.detail;
+    case "git.action.unavailable":
+      return "Couldn't add review note · Reload the comparison";
+    case "session.reviewNote.notFound":
+      return "Couldn't add review note · Note removed · Copy before canceling";
+    default:
+      return refusedActWords("add review note", refusal);
+  }
 }

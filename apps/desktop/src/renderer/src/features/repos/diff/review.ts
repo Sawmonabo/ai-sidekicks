@@ -8,6 +8,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { HeldReviewNotes } from "#renderer/services/daemon/session/hooks/useReviewNotes.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import type { DiffFile, DiffModel } from "./model.js";
 
 /** The comparisons that belong to the checkout, independent of workflow and cloud snapshots. */
 export type CheckoutComparison = Exclude<GitDiffReadRequest, { scope: "workflowRun" }>;
@@ -15,6 +16,7 @@ export type CheckoutComparison = Exclude<GitDiffReadRequest, { scope: "workflowR
 /** A line on one side of the comparison, with an optional thread to open on arrival. */
 export interface ReviewLine {
   readonly path: string;
+  readonly oldPath?: string;
   readonly side: ReviewNoteSide;
   readonly line: number;
   readonly threadId?: string;
@@ -55,10 +57,68 @@ export interface ReviewAnnotations {
   readonly target: ReviewLine | undefined;
 }
 
+/** Pin the side that supplied the patch, including the original side of Changes. */
+export function noteAnchor(
+  diff: DiffModel,
+  comparison: CheckoutComparison,
+  file: DiffFile,
+): ReviewNote["comparison"] | undefined {
+  const base = diff.baseCommitId;
+  if (!base) return;
+  if (comparison.scope === "changes") {
+    if (file.change.kind === "deleted") return { scope: comparison.scope, base };
+    if (!file.newBlobId) return;
+    return { scope: comparison.scope, base, workingTreeBlobId: file.newBlobId };
+  }
+  const headCommitId = comparison.commitId ?? comparison.range?.headCommitId ?? diff.headCommitId;
+  if (!headCommitId) return;
+  if (comparison.scope === "changeRequest") {
+    if (!diff.requestUrl) return;
+    return {
+      scope: comparison.scope,
+      base,
+      headCommitId,
+      requestNumber: comparison.changeRequestNumber,
+      requestUrl: diff.requestUrl,
+    };
+  }
+  return { scope: comparison.scope, base, headCommitId };
+}
+
+/** Navigation, held notes and the unsaved draft agree on the same pair and rename. */
+export function matchesNoteAnchor(
+  diff: DiffModel,
+  comparison: CheckoutComparison,
+  file: DiffFile | undefined,
+  note: Pick<ReviewNote, "comparison" | "path" | "oldPath">,
+): boolean {
+  if (!file || file.path !== note.path) return false;
+  const oldPath = file.change.kind === "renamed" ? file.change.renamedFrom : undefined;
+  if (oldPath !== note.oldPath) return false;
+  const here = noteAnchor(diff, comparison, file);
+  const there = note.comparison;
+  if (
+    !here ||
+    here.scope !== there.scope ||
+    here.base !== there.base ||
+    here.requestNumber !== there.requestNumber
+  )
+    return false;
+  if ("headCommitId" in here) {
+    return (
+      "headCommitId" in there &&
+      here.headCommitId === there.headCommitId &&
+      here.requestUrl === there.requestUrl
+    );
+  }
+  return !("headCommitId" in there) && here.workingTreeBlobId === there.workingTreeBlobId;
+}
+
 /** Reopen the full range even if a force push removed the selected commit. */
 export function selectAllCommits(comparison: CheckoutComparison): CheckoutComparison {
-  if (comparison.scope === "changes" || comparison.commitId === undefined) return comparison;
-  const { commitId: _selected, ...whole } = comparison;
+  if (comparison.scope === "changes" || (!comparison.commitId && !comparison.range))
+    return comparison;
+  const { commitId: _selected, range: _range, ...whole } = comparison;
   return whole;
 }
 

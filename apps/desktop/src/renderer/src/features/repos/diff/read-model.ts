@@ -16,6 +16,7 @@ import type {
 
 import type { FilePathRef } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
@@ -28,6 +29,7 @@ export function createComparisonRead(
   clock: Clock,
   request: GitDiffReadRequest,
 ): PushDrivenRead<DiffModel> {
+  let previous: DiffModel | undefined;
   return new PushDrivenRead({
     clock,
     origin: "review",
@@ -35,7 +37,9 @@ export function createComparisonRead(
       const response = unwrapDaemonReply(
         await callDaemon(bridge, "git.diff.read", request, { signal }),
       );
-      return diffModelFromRead(response);
+      const model = diffModelFromRead(response, undefined, previous);
+      if (!isReadAbandoned(signal)) previous = model;
+      return model;
     },
     subscribe: () => () => undefined,
   });
@@ -45,21 +49,60 @@ export function createComparisonRead(
 export function diffModelFromRead(
   response: GitDiffReadResponse,
   fileRefs?: Readonly<Record<string, FilePathRef>>,
+  previous?: DiffModel,
 ): DiffModel {
   const comparedStates: ComparedStates = { baseRef: response.base, headRef: response.head };
-  return {
+  const held = new Map(previous?.files.map((file) => [file.path, file]));
+  const files = response.files.map((wire) => {
+    const fileRef = wire.openFile ? fileRefs?.[wire.openFile.path] : undefined;
+    const file = held.get(wire.path);
+    // A path match only locates the candidate. A new editor offer or gap source
+    // must replace its file, even when the displayed text is identical.
+    if (
+      file &&
+      file.patch === wire.patch &&
+      file.oldBlobId === wire.oldBlobId &&
+      file.newBlobId === wire.newBlobId &&
+      file.counts?.insertions === wire.additions &&
+      file.counts.deletions === wire.deletions &&
+      file.newestTurn === wire.newestTurn &&
+      file.binary === (wire.binary || undefined) &&
+      file.modeChanged === (wire.modeChanged || undefined) &&
+      file.unreadable === wire.unreadable &&
+      file.stepName === wire.step?.nodeName &&
+      JSON.stringify(file.change) === JSON.stringify(changeOf(wire)) &&
+      JSON.stringify(file.gap) === JSON.stringify(wire.gap)
+    )
+      return file.fileRef === fileRef ? file : { ...file, fileRef };
+    return { ...diffFileFromWire(wire, comparedStates), fileRef };
+  });
+  const model: DiffModel = {
     ...comparedStates,
+    comparisonTag: response.comparisonTag,
     checkout: response.checkout,
     headCommitId: response.headCommitId,
     requestUrl: response.requestUrl,
     requestBaseCommitId: response.requestBaseCommitId,
     baseCommitId: response.baseCommitId,
     commits: response.commits,
-    files: response.files.map((file) => ({
-      ...diffFileFromWire(file, comparedStates),
-      fileRef: file.openFile ? fileRefs?.[file.openFile.path] : undefined,
-    })),
+    files,
   };
+  if (
+    previous &&
+    previous.files.length === files.length &&
+    files.every((file, index) => file === previous.files[index]) &&
+    previous.baseRef === model.baseRef &&
+    previous.headRef === model.headRef &&
+    previous.headCommitId === model.headCommitId &&
+    previous.baseCommitId === model.baseCommitId &&
+    previous.requestUrl === model.requestUrl &&
+    previous.requestBaseCommitId === model.requestBaseCommitId &&
+    previous.comparisonTag === model.comparisonTag &&
+    JSON.stringify(previous.checkout) === JSON.stringify(model.checkout) &&
+    JSON.stringify(previous.commits) === JSON.stringify(model.commits)
+  )
+    return previous;
+  return model;
 }
 
 /**
@@ -93,8 +136,38 @@ function diffFileFromWire(file: WireDiffFile, comparedStates: ComparedStates): D
     ...(file.unreadable === undefined ? {} : { unreadable: file.unreadable }),
     ...(file.step === undefined ? {} : { stepName: file.step.nodeName }),
     ...(file.patch === undefined ? {} : { patch: file.patch }),
-    hunks: parsed.flatMap((part) => part.hunks),
+    ...contextRanges(
+      file,
+      parsed.flatMap((part) => part.hunks),
+    ),
   };
+}
+
+/** A deletion can have no head line, and an insertion no base line. Advance only the
+ * sides a hunk actually holds. Provider text alone never authorizes a disk read. */
+function contextRanges(
+  file: WireDiffFile,
+  hunks: DiffFile["hunks"],
+): Pick<DiffFile, "hunks" | "gap" | "tail"> {
+  if (!file.gap || !hunks.length) return { hunks };
+  let base = 1;
+  let head = 1;
+  const indexed = hunks.map((hunk) => {
+    const first = hunk.lines[0];
+    const count =
+      first?.headLineNumber !== undefined
+        ? first.headLineNumber - head
+        : (first?.baseLineNumber ?? base) - base;
+    const gap = { base, head, count };
+    head += count;
+    base += count;
+    for (const line of hunk.lines) {
+      if (line.headLineNumber !== undefined) head += 1;
+      if (line.baseLineNumber !== undefined) base += 1;
+    }
+    return count > 0 ? { ...hunk, gap } : hunk;
+  });
+  return { gap: file.gap, hunks: indexed, tail: { base, head } };
 }
 
 /** The wire file's kind, with the path a rename came from, which the wire sends exactly then. */

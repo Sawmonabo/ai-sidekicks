@@ -17,7 +17,7 @@ use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::folder::list::{FolderListError, FolderListService};
-use crate::git::diff::document::ReviewTarget;
+use crate::git::diff::document::{Document, ReviewTarget};
 use crate::git::process::{GitRunner, transport};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::{
@@ -51,11 +51,7 @@ pub(crate) enum Work {
     Clone(crate::clone::storage::Task),
     Changes(crate::git::diff::working::Query),
     ReviewFiles(PathBuf, Vec<FilesystemPath>),
-    Document(
-        PathBuf,
-        sidekicks_contracts::repo::git_reads::ReviewCheckout,
-        sidekicks_contracts::repo::git_reads::ProjectFileReadRequest,
-    ),
+    Document(Box<Document>),
     ReplyPaths(
         PathBuf,
         PathBuf,
@@ -121,10 +117,7 @@ pub async fn serve(
             crate::git::apply::serve(git, &path, stream).await
         }
         Work::Git(command) => transport::serve(git, command, stream).await,
-        Work::Document(root, checkout, request) => {
-            require_absolute(&root)?;
-            crate::git::diff::document::serve(git, &root, checkout, request, stream).await
-        }
+        Work::Document(document) => document.serve(git, stream).await,
         Work::ReplyPaths(root, folder, is_managed, request) => {
             require_absolute(&root)?;
             require_absolute(&folder)?;

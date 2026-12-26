@@ -45,6 +45,8 @@ export interface RowWindowOptions {
    * stays with its row; the row's index when absent.
    */
   readonly rowKey?: (rowIndex: number) => number | string;
+  /** Keep the first visible key in place while a sliding window shifts its two edges. */
+  readonly preserveVisibleRow?: boolean;
   /** Receives the window, for a caller outside the list that scrolls it to a row. */
   readonly rowWindowRef?: React.Ref<RowWindow | null>;
 }
@@ -109,6 +111,7 @@ export function useRowWindow(options: RowWindowOptions): RowWindow {
     getScrollElement,
     estimateSize: options.estimateRowHeightPx,
     ...(options.rowKey === undefined ? {} : { getItemKey: options.rowKey }),
+    anchorTo: options.preserveVisibleRow ? "end" : "start",
     overscan: options.overscanRows,
     indexAttribute: WINDOWED_ROW_INDEX_ATTRIBUTE,
     // React 19 warns when a virtualizer flushes synchronously from a lifecycle method, and no

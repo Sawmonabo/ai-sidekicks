@@ -124,15 +124,6 @@ impl SpooledPayload {
     }
 }
 
-/// Whether a payload written in chunks is valid UTF-8, checked chunk by chunk: a character cut
-/// across two chunks is carried, at most three bytes, into the next.
-#[derive(Clone, Debug)]
-pub(crate) struct Utf8Check {
-    carry: [u8; 3],
-    carry_len: usize,
-    is_valid: bool,
-}
-
 impl ArtifactPipeline {
     /// Uses one worker across uploads, publications and chat writes. The spools and stored
     /// objects must share a volume.
@@ -301,63 +292,6 @@ pub(crate) fn normalize_metadata_file_name(metadata: JsonRecord) -> JsonRecord {
         .expect("a record with no __proto__ gains none when a value is rewritten")
 }
 
-impl Utf8Check {
-    /// Checks the next chunk of the payload.
-    pub(crate) fn feed(&mut self, mut chunk: &[u8]) {
-        if !self.is_valid {
-            return;
-        }
-        if self.carry_len > 0 {
-            // The carried bytes start one character; at most three more bytes finish it.
-            let taken = chunk.len().min(3);
-            let mut joined = [0_u8; 6];
-            joined[..self.carry_len].copy_from_slice(&self.carry[..self.carry_len]);
-            joined[self.carry_len..self.carry_len + taken].copy_from_slice(&chunk[..taken]);
-            let joined = &joined[..self.carry_len + taken];
-            let finished_at = match std::str::from_utf8(joined) {
-                Ok(_) => joined.len(),
-                Err(error) if error.valid_up_to() >= self.carry_len => error.valid_up_to(),
-                Err(error) if error.error_len().is_none() && taken == chunk.len() => {
-                    // The chunk ended inside the carried character too.
-                    self.carry[..joined.len()].copy_from_slice(joined);
-                    self.carry_len = joined.len();
-                    return;
-                }
-                Err(_) => {
-                    self.is_valid = false;
-                    return;
-                }
-            };
-            chunk = &chunk[finished_at - self.carry_len..];
-            self.carry_len = 0;
-        }
-        match std::str::from_utf8(chunk) {
-            Ok(_) => {}
-            Err(error) if error.error_len().is_none() => {
-                let cut = &chunk[error.valid_up_to()..];
-                self.carry[..cut.len()].copy_from_slice(cut);
-                self.carry_len = cut.len();
-            }
-            Err(_) => self.is_valid = false,
-        }
-    }
-
-    /// Whether the whole payload was valid UTF-8; a character still cut at its end is not.
-    pub(crate) fn is_utf8(&self) -> bool {
-        self.is_valid && self.carry_len == 0
-    }
-}
-
-impl Default for Utf8Check {
-    fn default() -> Self {
-        Self {
-            carry: [0; 3],
-            carry_len: 0,
-            is_valid: true,
-        }
-    }
-}
-
 /// Keeps a payload's first [`DETECTION_PREFIX_BYTES`] as its chunks are written.
 pub(crate) fn keep_leading_bytes(leading_bytes: &mut Vec<u8>, chunk: &[u8]) {
     let room = DETECTION_PREFIX_BYTES.saturating_sub(leading_bytes.len());
@@ -401,8 +335,9 @@ fn text_media_type_of(declared_media_type: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use sidekicks_std::utf8_stream::Utf8Check;
 
-    use super::{Utf8Check, media_type_of, normalize_file_name};
+    use super::{media_type_of, normalize_file_name};
     use crate::detection::detect_media_type;
 
     #[rstest]
@@ -437,29 +372,6 @@ mod tests {
             media_type_of(detect_media_type(bytes), check.is_utf8(), declared),
             expected
         );
-    }
-
-    #[rstest]
-    #[case::four_byte_cut_in_three(&[b"\xF0".as_slice(), b"\x9F\x98", b"\x80"], true)]
-    #[case::cut_at_the_end(&[b"ok\xE2\x82".as_slice()], false)]
-    #[case::bad_continuation_across_chunks(&[b"\xE2".as_slice(), b"\x28\xA1"], false)]
-    fn a_payload_is_utf8_only_when_every_character_is_whole(
-        #[case] chunks: &[&[u8]],
-        #[case] expected: bool,
-    ) {
-        let mut check = Utf8Check::default();
-        for chunk in chunks {
-            check.feed(chunk);
-        }
-        assert_eq!(check.is_utf8(), expected);
-        // The same bytes cut at every place into two chunks.
-        let whole: Vec<u8> = chunks.concat();
-        for cut in 0..=whole.len() {
-            let mut check = Utf8Check::default();
-            check.feed(&whole[..cut]);
-            check.feed(&whole[cut..]);
-            assert_eq!(check.is_utf8(), expected, "cut at {cut}");
-        }
     }
 
     #[rstest]

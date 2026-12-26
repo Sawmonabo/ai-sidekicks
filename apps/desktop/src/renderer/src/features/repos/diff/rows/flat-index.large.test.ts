@@ -77,17 +77,18 @@ describe("a forty-file, five-thousand-line diff", () => {
       const hunkIndex =
         Math.floor(activation / ENDURANCE_DIFF_SHAPE.fileCount) % ENDURANCE_DIFF_SHAPE.hunksPerFile;
       // The real key function, not a second copy of its format.
-      const key = diffGapKey(fileIndex, hunkIndex);
+      const key = diffGapKey(ENDURANCE_DIFF.files[fileIndex]!, hunkIndex);
       gapsTouched.add(key);
-      const previous = expansion.get(key) ?? 0;
+      const total = ENDURANCE_DIFF_SHAPE.precedingContextPerHunk;
+      const previous = total - (expansion.get(key)?.[0]?.start ?? total);
       expansion = expandGap(
         expansion,
-        fileIndex,
-        hunkIndex,
-        ENDURANCE_DIFF_SHAPE.precedingContextPerHunk,
+        { key, start: 0, hiddenLineCount: total - previous },
+        "up",
+        20,
       );
       // Asserted on every activation: one non-monotonic step is invisible in a final count.
-      expect(expansion.get(key) ?? 0).toBeGreaterThanOrEqual(previous);
+      expect(total - (expansion.get(key)?.[0]?.start ?? total)).toBeGreaterThanOrEqual(previous);
     }
     // One entry per gap, not per activation: state that grew with clicks is the leak.
     expect(expansion.size).toBe(gapsTouched.size);

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use sidekicks_artifact::read::workspace_version_count;
+use sidekicks_contracts::canonical_json::CanonicalBytes;
 use sidekicks_contracts::git::local::summary::{GitDiffSummaryRequest, GitDiffSummaryResponse};
 use sidekicks_contracts::git::local::{
     DiffCommit, DiffCommitAgent, GitDiffReadRequest, GitDiffReadResponse, WorkflowRunSnapshotPoint,
@@ -16,8 +17,10 @@ use sidekicks_contracts::git::methods::{GitDiffRead, GitDiffSummary};
 use sidekicks_contracts::git::shared::HostingAddress;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::{
-    GitObjectId, ProjectFileReadRequest, ProjectFileReadResponse, ReviewCheckout,
+    GitDiffRange, GitObjectId, ProjectFileReadRequest, ProjectFileReadResponse, ProjectFileSide,
+    ReviewCheckout,
 };
 use sidekicks_contracts::repo::methods::ProjectFileRead;
 use sidekicks_contracts::repo::mount::VcsType;
@@ -37,8 +40,9 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_session::checkpoints::command_windows::versions::checkout_path;
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
-use sidekicks_session::run::checkout::read_run_checkout;
+use sidekicks_session::run::checkout::{RunCheckout, read_run_checkout};
 use sidekicks_std::retry::read::read_with_one_retry;
+use sidekicks_store::credential_store::seed_item::Seed;
 use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -46,7 +50,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::stored_column::{text_column, unsigned_integer_column};
 use sidekicks_workflow::runs::files::read_step_files;
 use sidekicks_workspace::git::diff::branch::{BranchPair, local_branches, read_branch};
-use sidekicks_workspace::git::diff::document::{read_document, resolve_paths};
+use sidekicks_workspace::git::diff::document::{project_registration, resolve_paths};
 use sidekicks_workspace::git::diff::editor::offer_paths;
 use sidekicks_workspace::git::diff::working::{PlainCapture, read_changes, read_summary};
 use sidekicks_workspace::git::diff::{DiffError, FilePatch};
@@ -59,16 +63,28 @@ use sidekicks_workspace::working_folder::{
     SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
 };
 
+use self::gap::GapOrigin;
+
+mod gap;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProjectOwner {
+    checkout: ReviewCheckout,
+    registration: Sha256Hex,
+}
+
 /// The recorded branch, newest checkpoint by path, run's owning session and pinned definition.
 pub(crate) const GIT_DIFF_STATEMENT_CAPACITY: usize = 4;
 
 const WORKING_FOLDER_FAILURE: &str = "Couldn't load working folder";
 
-struct Review {
+/// The shared comparison reader and verifier of notes on returned lines.
+pub(crate) struct Review {
     git: GitRunner,
     reads: Arc<DatabaseReadPool>,
     snapshots: Arc<TurnSnapshotService>,
     data_folder: PathBuf,
+    gap_key: tokio::sync::OnceCell<Arc<Seed>>,
 }
 
 struct Project<'a> {
@@ -80,16 +96,19 @@ struct Project<'a> {
 struct Comparison {
     head: String,
     head_commit_id: Option<GitObjectId>,
+    post_image: Option<GitObjectId>,
     request_url: Option<HostingAddress>,
     request_base_commit_id: Option<GitObjectId>,
     base: String,
-    base_commit_id: Option<GitObjectId>,
+    base_commit_id: GitObjectId,
     commits: Option<Vec<DiffCommit>>,
     patches: Vec<FilePatch>,
 }
 
 #[derive(Debug, thiserror::Error)]
 enum ReviewError {
+    #[error("Couldn't prepare file context")]
+    GapKey(#[source] getrandom::Error),
     #[error(transparent)]
     Folder(#[from] WorkingFolderReadError),
     #[error(transparent)]
@@ -115,45 +134,28 @@ pub(crate) fn register_git_diff(
     reads: Arc<DatabaseReadPool>,
     snapshots: Arc<TurnSnapshotService>,
     data_folder: PathBuf,
-) -> Result<(), RegistrationError> {
+) -> Result<Arc<Review>, RegistrationError> {
     let service = Arc::new(Review {
         git,
         reads,
         snapshots,
         data_folder,
+        gap_key: tokio::sync::OnceCell::new(),
     });
     let files = Arc::clone(&service);
     builder.register::<ProjectFileRead, _>(
         move |request: ProjectFileReadRequest, context: HandlerContext| {
             let files = Arc::clone(&files);
             async move {
-                let (session_id, checkout) = match &request {
-                    ProjectFileReadRequest::Gap(file) => (file.session_id, file.checkout.as_ref()),
-                    ProjectFileReadRequest::WorkingFile(file) => {
-                        (file.session_id, file.checkout.as_ref())
-                    }
-                };
                 let selected = tokio::sync::OnceCell::new();
                 read(context, "Couldn't load file", || async {
-                    let (project, origin) = files.project(session_id, checkout).await?;
-                    if selected.get_or_init(|| async { origin.clone() }).await != &origin {
-                        return Err(ReviewError::Unavailable);
-                    }
-                    let document = read_document(
-                        &files.git,
-                        project.place.as_ref(),
-                        &project.root,
-                        origin.clone(),
-                        request.clone(),
-                    )
-                    .await?;
-                    files.require_checkout(session_id, &origin).await?;
-                    if let ProjectFileReadResponse::Window { checkout, .. } = &document
-                        && *checkout != origin
+                    let reply = files.document(&request, &selected).await;
+                    if matches!(request, ProjectFileReadRequest::Gap(_))
+                        && matches!(reply, Err(ReviewError::Unavailable))
                     {
-                        return Err(ReviewError::Unavailable);
+                        return Ok(ProjectFileReadResponse::Stale {});
                     }
-                    Ok(document)
+                    reply
                 })
                 .await
             }
@@ -190,18 +192,27 @@ pub(crate) fn register_git_diff(
                     GitDiffReadRequest::ChangeRequest { .. } => "Couldn't load change request",
                     GitDiffReadRequest::WorkflowRun { .. } => "Couldn't load changes",
                 };
-                read(context, message, || review.comparison(&request)).await
+                let selected = tokio::sync::OnceCell::new();
+                read(context, message, || review.comparison(&request, &selected)).await
             }
             .boxed()
         },
     )?;
+    let summaries = Arc::clone(&service);
     builder.register::<GitDiffSummary, _>(
         move |request: GitDiffSummaryRequest, context: HandlerContext| {
-            let review = Arc::clone(&service);
-            async move { read(context, WORKING_FOLDER_FAILURE, || review.summary(&request)).await }
-                .boxed()
+            let review = Arc::clone(&summaries);
+            async move {
+                let selected = tokio::sync::OnceCell::new();
+                read(context, WORKING_FOLDER_FAILURE, || {
+                    review.summary(&request, &selected)
+                })
+                .await
+            }
+            .boxed()
         },
-    )
+    )?;
+    Ok(service)
 }
 
 async fn read<T, F>(
@@ -298,10 +309,9 @@ impl Review {
     async fn require_checkout(
         &self,
         session_id: SessionId,
-        expected: &ReviewCheckout,
+        expected: &ProjectOwner,
     ) -> Result<(), ReviewError> {
-        let folder = self.folder(session_id).await?;
-        if self.resolve(session_id, &folder, None).await?.checkout != *expected {
+        if self.project(session_id, Some(&expected.checkout)).await?.1 != *expected {
             return Err(ReviewError::Unavailable);
         }
         Ok(())
@@ -311,13 +321,23 @@ impl Review {
         &self,
         session_id: SessionId,
         checkout: Option<&ReviewCheckout>,
-    ) -> Result<(Project<'_>, ReviewCheckout), ReviewError> {
+    ) -> Result<(Project<'_>, ProjectOwner), ReviewError> {
         let folder = self.folder(session_id).await?;
         let origin = self.resolve(session_id, &folder, None).await?.checkout;
         if checkout.is_some_and(|expected| *expected != origin) {
             return Err(ReviewError::Unavailable);
         }
-        Ok((self.project_in(session_id, folder)?, origin))
+        let registration = project_registration(&self.git, &self.reads, &folder)
+            .await
+            .map_err(DiffError::Read)?
+            .ok_or(ReviewError::Unavailable)?;
+        Ok((
+            self.project_in(session_id, folder)?,
+            ProjectOwner {
+                checkout: origin,
+                registration,
+            },
+        ))
     }
 
     fn project_in(
@@ -345,15 +365,13 @@ impl Review {
     async fn summary(
         &self,
         request: &GitDiffSummaryRequest,
+        selected: &tokio::sync::OnceCell<ProjectOwner>,
     ) -> Result<GitDiffSummaryResponse, ReviewError> {
         let session_id = request.session_id;
-        let folder = self.folder(session_id).await?;
-        let checkout = if request.include_paths {
-            Some(self.resolve(session_id, &folder, None).await?.checkout)
-        } else {
-            None
-        };
-        let project = self.project_in(session_id, folder)?;
+        let (project, origin) = self.project(session_id, None).await?;
+        if selected.get_or_init(|| async { origin.clone() }).await != &origin {
+            return Err(ReviewError::Unavailable);
+        }
         let mut summary = read_summary(
             &self.git,
             project.place.as_ref(),
@@ -362,16 +380,15 @@ impl Review {
             request.include_paths,
         )
         .await?;
-        if let Some(expected) = checkout {
-            self.require_checkout(session_id, &expected).await?;
-            summary.checkout = Some(expected);
-        }
+        self.require_checkout(session_id, &origin).await?;
+        summary.checkout = request.include_paths.then_some(origin.checkout);
         Ok(summary)
     }
 
     async fn comparison(
         &self,
         request: &GitDiffReadRequest,
+        selected: &tokio::sync::OnceCell<CanonicalBytes>,
     ) -> Result<GitDiffReadResponse, ReviewError> {
         let (session_id, checkout) = match *request {
             GitDiffReadRequest::Changes {
@@ -385,14 +402,23 @@ impl Review {
                 workflow_run_id,
                 from,
                 to,
-            } => return self.workflow(session_id, workflow_run_id, from, to).await,
+            } => {
+                return self
+                    .workflow(session_id, workflow_run_id, from, to, selected)
+                    .await;
+            }
         };
         let (project, origin) = self.project(session_id, checkout).await?;
+        let gaps = self
+            .gap_authority(session_id, GapOrigin::Project(&origin))
+            .await?;
+        gaps.require_selection(selected).await?;
         let root = project.root.as_path();
         let place = project.place.as_ref();
         let Comparison {
             head,
             head_commit_id,
+            post_image,
             request_url,
             request_base_commit_id,
             base,
@@ -406,16 +432,20 @@ impl Review {
                 Comparison {
                     head: "Working folder".to_owned(),
                     head_commit_id: None,
+                    post_image: None,
                     request_url: None,
                     request_base_commit_id: None,
                     base: changes.base,
-                    base_commit_id: None,
+                    base_commit_id: changes.base_commit_id,
                     commits: None,
                     patches: changes.files,
                 }
             }
             GitDiffReadRequest::Branch {
-                base, commit_id, ..
+                base,
+                commit_id,
+                range,
+                ..
             } if project.capture.is_none() => {
                 let base = if let Some(base) = base {
                     Some(base.as_str().to_owned())
@@ -439,21 +469,30 @@ impl Review {
                         .await?
                 };
                 let pair = local_branches(&self.git, place, root, base).await?;
-                self.branch(root, place, pair, commit_id.as_ref()).await?
+                self.branch(root, place, pair, commit_id.as_ref(), range.as_ref())
+                    .await?
             }
             GitDiffReadRequest::ChangeRequest {
                 change_request_number,
                 commit_id,
+                range,
                 ..
             } if project.capture.is_none() => {
                 let host = GitHosting::open(&self.git, place, root, &self.reads).await?;
                 let pair = host.comparison(*change_request_number).await?;
-                self.branch(root, place, pair, commit_id.as_ref()).await?
+                self.branch(root, place, pair, commit_id.as_ref(), range.as_ref())
+                    .await?
             }
             GitDiffReadRequest::WorkflowRun { .. }
             | GitDiffReadRequest::Branch { .. }
             | GitDiffReadRequest::ChangeRequest { .. } => return Err(ReviewError::Unavailable),
         };
+        let comparison_tag = gaps.comparison_tag(
+            request,
+            &base_commit_id,
+            post_image.as_ref(),
+            request_url.as_ref(),
+        )?;
         let files = self
             .reads
             .read(ReadLength::Long, move |reader| {
@@ -479,20 +518,29 @@ impl Review {
                     } else {
                         None
                     };
-                    files.push(file.into_file(turn.and_then(SafeInt::new), None)?);
+                    let side = file.gap_side(post_image.as_ref());
+                    files.push(file.into_file(
+                        turn.and_then(SafeInt::new),
+                        None,
+                        |path, blob| {
+                            side.map(|source| gaps.offer(path, blob, source))
+                                .transpose()
+                        },
+                    )?);
                 }
                 Ok::<_, ReviewError>(files)
             })
             .await?;
         self.require_checkout(session_id, &origin).await?;
         Ok(GitDiffReadResponse {
-            checkout: Some(origin),
+            checkout: Some(origin.checkout),
+            comparison_tag: Some(comparison_tag),
             head: label(head)?,
             head_commit_id,
             request_url,
             request_base_commit_id,
             base: label(base)?,
-            base_commit_id,
+            base_commit_id: Some(base_commit_id),
             files,
             commits,
         })
@@ -504,8 +552,9 @@ impl Review {
         place: Option<&Place>,
         pair: BranchPair,
         selected: Option<&GitObjectId>,
+        range: Option<&GitDiffRange>,
     ) -> Result<Comparison, ReviewError> {
-        let comparison = read_branch(&self.git, place, root, &pair, selected).await?;
+        let comparison = read_branch(&self.git, place, root, &pair, selected, range).await?;
         let commits = self
             .reads
             .read(ReadLength::Long, move |reader| {
@@ -515,24 +564,22 @@ impl Review {
         Ok(Comparison {
             head: pair.head.name,
             head_commit_id: Some(pair.head.commit),
+            post_image: Some(comparison.post_image),
             request_base_commit_id: pair.request_url.as_ref().map(|_| pair.base.commit),
             request_url: pair.request_url,
             base: pair.base.name,
-            base_commit_id: Some(comparison.base_commit_id),
+            base_commit_id: comparison.base_commit_id,
             commits: Some(commits),
             patches: comparison.files,
         })
     }
 
-    async fn workflow(
+    async fn workflow_source(
         &self,
         session_id: SessionId,
         run: WorkflowRunId,
-        from: WorkflowRunSnapshotPoint,
-        to: WorkflowRunSnapshotPoint,
-    ) -> Result<GitDiffReadResponse, ReviewError> {
-        let (definition, checkout) = self
-            .reads
+    ) -> Result<(WorkflowDefinitionId, RunCheckout), ReviewError> {
+        self.reads
             .read(ReadLength::Short, move |reader| {
                 let definition = reader
                     .prepare_cached(
@@ -551,7 +598,22 @@ impl Review {
                     .ok_or(ReviewError::Unavailable)?;
                 Ok::<_, ReviewError>((definition, checkout))
             })
+            .await
+    }
+
+    async fn workflow(
+        &self,
+        session_id: SessionId,
+        run: WorkflowRunId,
+        from: WorkflowRunSnapshotPoint,
+        to: WorkflowRunSnapshotPoint,
+        selected: &tokio::sync::OnceCell<CanonicalBytes>,
+    ) -> Result<GitDiffReadResponse, ReviewError> {
+        let (definition, checkout) = self.workflow_source(session_id, run).await?;
+        let gaps = self
+            .gap_authority(session_id, GapOrigin::Workflow(&definition, &checkout))
             .await?;
+        gaps.require_selection(selected).await?;
         let owner = workflow_run_folder(&self.data_folder, &definition, &run);
         let compared = self
             .snapshots
@@ -574,11 +636,26 @@ impl Review {
                     Path::new(&file.path),
                 );
                 let step = path.and_then(|path| steps.remove(path.as_os_str()));
-                file.into_file(None, step)
+                file.into_file(None, step, |path, blob| {
+                    gaps.offer(
+                        path,
+                        blob,
+                        ProjectFileSide::WorkflowRun {
+                            workflow_run_id: run,
+                            point: to,
+                            commit_id: compared.head.clone(),
+                        },
+                    )
+                    .map(Some)
+                })
             })
             .collect::<Result<_, _>>()?;
+        if self.workflow_source(session_id, run).await? != (definition, checkout) {
+            return Err(ReviewError::Unavailable);
+        }
         Ok(GitDiffReadResponse {
             checkout: None,
+            comparison_tag: None,
             head: point_name(to),
             head_commit_id: None,
             request_url: None,

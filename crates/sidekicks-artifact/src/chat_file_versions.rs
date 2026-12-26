@@ -50,6 +50,7 @@ use sidekicks_std::file::hashing_copy::copy_with_sha256;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
+use sidekicks_std::utf8_stream::Utf8Check;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -68,9 +69,7 @@ use crate::manifest_write::{ChatFolderPath, PublishedManifest, manifest_created_
 use crate::payload_store::ContentHash;
 use crate::publish::{SPOOL_FILE_MODE, new_spool_path, remove_spool};
 use crate::refusals::ArtifactError;
-use crate::validation::{
-    ArtifactPipeline, SpooledPayload, Utf8Check, file_name_metadata, keep_leading_bytes,
-};
+use crate::validation::{ArtifactPipeline, SpooledPayload, file_name_metadata, keep_leading_bytes};
 
 use self::folder::ChatFolder;
 use self::reports::CaptureProgress;

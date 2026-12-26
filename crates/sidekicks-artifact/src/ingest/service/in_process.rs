@@ -12,6 +12,7 @@ use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::BoundedText;
+use sidekicks_std::utf8_stream::Utf8Check;
 
 use super::{ArtifactIngestService, SPOOL_FILE_MODE, remove_spool};
 use crate::detection::detect_media_type;
@@ -22,7 +23,7 @@ use crate::payload_store::ContentHash;
 use crate::publish::new_spool_path;
 use crate::refusals::ArtifactError;
 use crate::validation::{
-    SpooledPayload, Utf8Check, attachment_metadata, keep_leading_bytes, normalize_file_name,
+    SpooledPayload, attachment_metadata, keep_leading_bytes, normalize_file_name,
 };
 
 /// What the daemon's own ingest came to, short of a fault of the daemon.

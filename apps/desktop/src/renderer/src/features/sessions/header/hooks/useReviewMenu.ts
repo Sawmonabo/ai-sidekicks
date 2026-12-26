@@ -62,7 +62,7 @@ export function useReviewMenu(
         store,
         frame,
         owner.signal,
-        requestNumber === undefined ? "changes" : { requestNumber },
+        requestNumber === undefined ? "resume" : { requestNumber },
         {
           restoreFocus: () => button.current?.focus({ preventScroll: true }),
           refresh: () => read?.refresh("user-request"),

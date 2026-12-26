@@ -96,11 +96,16 @@
   font-size: var(--meridian-text-sm);
 }
 
-.meridian-diff__row--hunk,
 .meridian-diff__row--gap {
   padding-inline: var(--meridian-space-3);
   background: var(--meridian-surface-sunken);
   color: var(--meridian-text-faint);
+}
+
+.meridian-diff__row--gap > [role="cell"] {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
 }
 
 .meridian-diff__file-path > button,
@@ -108,6 +113,10 @@
   min-block-size: var(--meridian-diff-file-row-height);
   min-inline-size: var(--meridian-diff-file-row-height);
   overflow-wrap: anywhere;
+}
+
+.meridian-diff__gap-button[data-down] {
+  transform: rotate(180deg);
 }
 
 .meridian-diff__gap-button {

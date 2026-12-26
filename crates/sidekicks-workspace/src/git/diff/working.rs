@@ -15,7 +15,10 @@ use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_store::data_folder::session_storage_folder;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::{DiffError, FilePatch, OPTIONS, SUMMARY_OPTIONS, files, summary};
+use super::{
+    DiffError, FilePatch, NAME_STATUS_OPTIONS, OPTIONS, SUMMARY_OPTIONS, files, pinned_read,
+    summary,
+};
 use crate::git::index_objects::read_stage_entry;
 use crate::git::process::{
     GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read, strip_line_end,
@@ -31,6 +34,9 @@ pub struct WorkingChanges {
     pub base: String,
     /// The pinned commit, absent for plain folders and unborn branches.
     pub head: Option<GitObjectId>,
+    /// The actual compared object, including a plain session's first capture
+    /// or the empty tree of a branch with no commit.
+    pub base_commit_id: GitObjectId,
     /// Every path in checkout order, including those Git could only identify.
     pub files: Vec<FilePatch>,
 }
@@ -53,7 +59,8 @@ impl PlainCapture {
     }
 }
 
-/// The guest uses its own session storage and scratch folder. No Windows paths cross.
+/// The guest reads the same mounted session storage as the snapshot writer
+/// and uses a local scratch folder. No Windows paths cross.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Query {
     root: PathBuf,
@@ -63,6 +70,7 @@ pub(crate) struct Query {
 
 struct Comparison {
     head: Option<GitObjectId>,
+    base_commit_id: GitObjectId,
     output: Vec<u8>,
     unreadable: Vec<FilePatch>,
 }
@@ -82,7 +90,8 @@ pub async fn read_changes(
             summary_paths: None,
         }));
         let mut stream = wsl::open(git.spawner(), place, &request).await?;
-        let (base, head, count): (String, Option<GitObjectId>, usize) = stream.read_reply().await?;
+        let (base, head, base_commit_id, count): (String, Option<GitObjectId>, GitObjectId, usize) =
+            stream.read_reply().await?;
         let mut files = Vec::new();
         let mut remaining = GIT_OUTPUT_MAX_BYTES;
         for _ in 0..count {
@@ -96,7 +105,12 @@ pub async fn read_changes(
             stream.read_exact(&mut file.patch).await?;
             files.push(file);
         }
-        return Ok(WorkingChanges { base, head, files });
+        return Ok(WorkingChanges {
+            base,
+            head,
+            base_commit_id,
+            files,
+        });
     }
     let capture = plain.map(|(data, capture)| capture.folder(data));
     local_read_changes(git, place, root, capture.as_deref()).await
@@ -127,7 +141,7 @@ pub async fn read_summary(
 /// has to fit in one JSON frame. Fails if the checkout or stream cannot be read.
 pub(crate) async fn serve(git: &GitRunner, query: Query, mut stream: WslStream) -> io::Result<()> {
     require_absolute(&query.root)?;
-    let data = &wsl::guest_folders(git.spawner())?.data;
+    let data = &wsl::guest_folders(git.spawner())?.mounted_data;
     let folder = query.plain.map(|capture| capture.folder(data));
     if let Some(include_paths) = query.summary_paths {
         let counts = local_summary(git, None, &query.root, folder.as_deref(), include_paths)
@@ -139,7 +153,12 @@ pub(crate) async fn serve(git: &GitRunner, query: Query, mut stream: WslStream) 
         .await
         .map_err(io::Error::other)?;
     stream
-        .reply(&(changes.base, changes.head, changes.files.len()))
+        .reply(&(
+            changes.base,
+            changes.head,
+            changes.base_commit_id,
+            changes.files.len(),
+        ))
         .await?;
     for file in changes.files {
         stream.reply(&(&file, file.patch.len())).await?;
@@ -170,6 +189,7 @@ async fn local_read_changes(
     Ok(WorkingChanges {
         base,
         head: comparison.head,
+        base_commit_id: comparison.base_commit_id,
         files: changes,
     })
 }
@@ -212,8 +232,7 @@ async fn compare(
         )
     };
     let index = scratch.as_ref().map(|folder| folder.path().join("index"));
-    let command = |arguments: &[&str]| {
-        let mut call = GitCall::read(background_read(root, arguments));
+    let configured = |mut call: GitCall| {
         if let Some(index) = &index {
             call = call.with_environment("GIT_INDEX_FILE", index);
         }
@@ -224,9 +243,24 @@ async fn compare(
         }
         call
     };
+    let command = |arguments: &[&str]| configured(GitCall::read(background_read(root, arguments)));
     let (revision, head) = if plain.is_some() {
-        let revision = build_session_start_ref();
-        git.run(place, command(&["read-tree", &revision])).await?;
+        let name = build_session_start_ref();
+        let base = git
+            .run(
+                place,
+                configured(pinned_read(
+                    root,
+                    &["rev-parse", "--verify", "--end-of-options", &name],
+                )),
+            )
+            .await?;
+        let revision = std::str::from_utf8(&strip_line_end(base.stdout))?.to_owned();
+        git.run(
+            place,
+            configured(pinned_read(root, &["read-tree", &revision])),
+        )
+        .await?;
         (revision, None)
     } else {
         if let Some(index) = &index {
@@ -296,10 +330,7 @@ async fn compare(
         Ok(output) => output,
         Err(error) if error.exit_code().is_some() => {
             let names = git
-                .run(
-                    place,
-                    comparison(&["diff", "--no-renames", "--name-status", "-z"], &excludes),
-                )
+                .run(place, comparison(NAME_STATUS_OPTIONS, &excludes))
                 .await?;
             let mut fields = names.stdout.split(|&byte| byte == 0);
             let held = excludes.len();
@@ -320,6 +351,7 @@ async fn compare(
     };
     Ok(Comparison {
         head,
+        base_commit_id: GitObjectId::new(revision).ok_or(DiffError::Incomplete)?,
         output: output.stdout,
         unreadable,
     })

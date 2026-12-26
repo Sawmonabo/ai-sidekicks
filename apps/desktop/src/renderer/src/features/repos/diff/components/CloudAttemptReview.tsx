@@ -6,7 +6,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { CloudTaskComparisonRef } from "#renderer/routing/panes/address.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { ReviewView } from "../history.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
@@ -15,15 +15,16 @@ import { ComparisonChanges } from "./ComparisonChanges.js";
 
 /** The provider's own diff of one cloud attempt, opened without applying it to the checkout. */
 export function CloudAttemptReview({
-  bridge,
+  view,
   session,
   task,
 }: {
-  readonly bridge: PlatformBridge;
+  readonly view: ReviewView;
   readonly session: SessionStore;
   readonly task: CloudTaskComparisonRef;
 }): React.JSX.Element {
   const clock = useClock();
+  const { bridge } = view;
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     session,
@@ -87,6 +88,8 @@ export function CloudAttemptReview({
   );
   return (
     <ComparisonChanges
+      view={view}
+      source={task}
       state={state}
       readAgain={() => read.refresh("user-request")}
       empty="This attempt changed no files"

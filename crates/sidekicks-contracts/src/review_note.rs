@@ -14,7 +14,7 @@ use crate::git::shared::HostingAddress;
 use crate::internal::branded::branded_uuid_id;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
-use crate::repo::git_reads::GitObjectId;
+use crate::repo::git_reads::{GitObjectId, ReviewCheckout, ReviewComparisonTag};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::instant::WireInstant;
@@ -86,8 +86,8 @@ macro_rules! review_note_comparison {
         pub struct $name {
             /// The scope.
             pub scope: ReviewNoteScope,
-            /// The comparison's base.
-            pub base: NonEmptyText,
+            /// The exact commit or tree that supplied the comparison's original side.
+            pub base: GitObjectId,
             $($own)*
             /// The pull request, in that scope.
             #[serde(
@@ -118,11 +118,16 @@ review_note_comparison! {
 }
 
 review_note_comparison! {
-    /// A comparison on uncommitted lines, naming the working tree's blob; such a note is left out
-    /// of a posted review.
+    /// An uncommitted comparison. A note on it stays out of posted reviews.
     pub struct WorkingTreeReviewNoteComparison {
-        /// The working tree's blob.
-        pub working_tree_blob_id: GitObjectId,
+        /// The working tree's blob, absent only for a deletion.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "GitObjectId")]
+        pub working_tree_blob_id: Option<GitObjectId>,
     }
 }
 
@@ -215,6 +220,10 @@ review_note_located! {
     pub struct SessionReviewNoteAddRequest {
         /// The session.
         pub session_id: SessionId,
+        /// The checkout that supplied the patch.
+        pub checkout: ReviewCheckout,
+        /// The service's authorization for this comparison in this checkout.
+        pub comparison_tag: ReviewComparisonTag,
         /// The note.
         pub note_id: ReviewNoteId,
         /// The person's words.
@@ -312,7 +321,7 @@ methods! {
             mutating: true,
             params: SessionReviewNoteAddRequest,
             result: SessionReviewNoteResponse,
-            refusals: [SessionNotFound, SessionReviewNoteNotFound],
+            refusals: [SessionNotFound, SessionReviewNoteNotFound, GitActionUnavailable],
         },
         /// Replaces a held note's words.
         SessionReviewNoteUpdate = mutation "session.reviewNote.update" {

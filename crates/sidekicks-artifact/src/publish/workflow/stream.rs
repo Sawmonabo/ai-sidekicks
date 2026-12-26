@@ -15,6 +15,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use sidekicks_std::utf8_stream::Utf8Check;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::engine::ports::artifacts::{ArtifactSource, ArtifactStream, StepArtifact};
@@ -29,7 +30,7 @@ use crate::manifest_write::{check_artifact_owner, published_manifest_write};
 use crate::payload_store::ContentHash;
 use crate::publish::{ArtifactPublishService, DaemonPayload, open_spool, produced_media_type};
 use crate::read::read_step_attachment;
-use crate::validation::{FILE_NAME_MEMBER, Utf8Check, keep_leading_bytes, normalize_file_name};
+use crate::validation::{FILE_NAME_MEMBER, keep_leading_bytes, normalize_file_name};
 
 struct CheckedPayload {
     file: File,

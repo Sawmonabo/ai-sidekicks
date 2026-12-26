@@ -1,4 +1,5 @@
 import { useRef } from "react";
+import type { GitDiffRange } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { DiffCommit } from "@ai-sidekicks/contracts/git/local";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { formatDateTime } from "#renderer/lib/wire/figures.js";
@@ -9,9 +10,11 @@ import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboard
 export function CommitPicker({
   commits,
   selected,
+  range,
   change,
 }: {
   readonly commits: readonly DiffCommit[];
+  readonly range: GitDiffRange | undefined;
   readonly selected: DiffCommit["commitId"] | undefined;
   readonly change: (commit?: DiffCommit) => void;
 }): React.JSX.Element {
@@ -23,11 +26,17 @@ export function CommitPicker({
   }
   return (
     <details ref={menu}>
-      <summary>{picked ? `${picked.shortId} ${picked.subject}` : "All commits"}</summary>
+      <summary>
+        {range
+          ? `${range.baseCommitId.slice(0, 8)}…${range.headCommitId.slice(0, 8)}`
+          : picked
+            ? `${picked.shortId} ${picked.subject}`
+            : "All commits"}
+      </summary>
       <button
         type="button"
         className="meridian-clickable-word"
-        aria-pressed={!picked}
+        aria-pressed={!picked && !range}
         onClick={() => pick()}
       >
         All commits

@@ -275,29 +275,39 @@ CREATE INDEX idx_session_review_pending ON session_review_submissions(session_id
 CREATE TABLE session_review_notes (
   session_id            TEXT NOT NULL,
   note_id               TEXT NOT NULL,
-  scope                 TEXT NOT NULL
-                        CHECK (scope IN ('changes', 'branch', 'changeRequest')),
-  base                  TEXT NOT NULL,
+  retired               INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
+  scope                 TEXT CHECK (scope IN ('changes', 'branch', 'changeRequest')),
+  base                  TEXT,
   head_commit_id        TEXT,
-  working_tree_blob_id  TEXT,
+  working_tree_blob_id  TEXT,                   -- absent for a deletion or a committed pair
   request_number        INTEGER CHECK (request_number IS NULL OR request_number >= 1),
-  request_url           TEXT,                   -- the address of the reviewed request
-  path                  TEXT NOT NULL,
-  old_path              TEXT,                   -- the file's earlier path when it was renamed
-  side                  TEXT NOT NULL CHECK (side IN ('added', 'removed')),
-  line                  INTEGER NOT NULL CHECK (line >= 1),
+  request_url           TEXT,
+  path                  TEXT,
+  old_path              TEXT,
+  side                  TEXT CHECK (side IN ('added', 'removed')),
+  line                  INTEGER CHECK (line >= 1),
   start_line            INTEGER CHECK (start_line IS NULL OR start_line BETWEEN 1 AND line),
-  sent                  INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)),
-  quote                 TEXT NOT NULL,          -- the line's text when the note was added
-  body                  TEXT NOT NULL,
-  created_at            TEXT NOT NULL,          -- RFC 3339 UTC, ms precision
-  updated_at            TEXT NOT NULL,
+  quote                 TEXT,
+  body                  TEXT,
+  created_at            TEXT,                   -- RFC 3339 UTC, ms precision
+  updated_at            TEXT,
   PRIMARY KEY (session_id, note_id),
-  CHECK ((head_commit_id IS NULL) <> (working_tree_blob_id IS NULL))
+  CHECK (
+    (retired = 0 AND scope IS NOT NULL AND base IS NOT NULL AND path IS NOT NULL
+     AND side IS NOT NULL AND line IS NOT NULL AND quote IS NOT NULL AND body IS NOT NULL
+     AND created_at IS NOT NULL AND updated_at IS NOT NULL
+     AND ((scope = 'changes' AND head_commit_id IS NULL)
+       OR (scope <> 'changes' AND head_commit_id IS NOT NULL AND working_tree_blob_id IS NULL)))
+    OR
+    (retired = 1 AND scope IS NULL AND base IS NULL AND head_commit_id IS NULL
+     AND working_tree_blob_id IS NULL AND request_number IS NULL AND request_url IS NULL
+     AND path IS NULL AND old_path IS NULL AND side IS NULL AND line IS NULL AND start_line IS NULL
+     AND quote IS NULL AND body IS NULL AND created_at IS NULL AND updated_at IS NULL)
+  )
 ) STRICT, WITHOUT ROWID;
 ```
 
-A note is held here until it is composed into the draft as a steer, posted with a review or discarded. Whether its line is still there (`stranded`) is read from git on each read and never stored: `quote` is taken from that side's file at the note's comparison, and the note reads stranded once that line is gone from the file or no longer says what `quote` holds. Before publishing, the daemon records the original request and host identifiers under the client’s submission key, even for a summary or verdict alone. The session event, the recorded result and removal of the pending payload share a transaction with clearing each confirmed note’s quote and body. The note id prevents a repeated add and the key returns the recorded result on a retry. The session’s purge deletes its notes and submissions in the same write as its other rows.
+The session holds each note until steering, posting or discard. Every exit retires the id and clears the entire note payload in the same write. A repeated add cannot restore those words. A Changes note on a deletion has neither a working blob nor a head commit. The daemon derives `stranded` by verifying the note’s comparison and quoted line on each read. Before publishing, the daemon records the original request and host identifiers under the submission key, even for a summary or verdict alone. The session event, recorded result, retirement of confirmed notes and removal of the pending payload share one transaction. A retry with the same key returns the recorded result. Purging a session deletes its notes, retired ids and submissions with its other rows.
 
 ---
 

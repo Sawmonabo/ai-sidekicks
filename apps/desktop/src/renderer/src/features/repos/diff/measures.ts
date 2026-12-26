@@ -19,12 +19,6 @@ export const DIFF_ROW_HEIGHT_REM: number = scaleStep(TYPE_SCALE_REM, "text-12") 
 export const DIFF_WINDOW_OVERSCAN_ROWS = 14;
 
 /**
- * Context lines one activation of a hunk gap reveals. Expansion is cumulative, so a wider
- * view is reached by pressing again; a gap of hundreds of lines is not opened by a misclick.
- */
-export const DIFF_GAP_EXPANSION_LINE_COUNT = 20;
-
-/**
  * The viewport height assumed before the container is measured, used as the virtualizer's
  * `initialRect`. Generous on purpose: too small paints a short strip that grows a beat
  * later, too large costs one frame of extra rows.

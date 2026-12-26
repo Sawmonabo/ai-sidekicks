@@ -5,15 +5,20 @@ use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
-use crate::git::turn_snapshot::capture::CAPTURE_TIME_TRAILER;
 use sidekicks_contracts::git::local::WorkflowRunSnapshotPoint;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::git_reads::{
+    GitObjectId, ProjectFileGapReadRequest, ProjectFileReadResponse, ProjectFileSide,
+};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
+use crate::git::cat_file::{CatFileAnswerError, read_commit_refs};
+use crate::git::diff::document::{Document, Repository};
 use crate::git::diff::{self, DiffError, FilePatch};
 use crate::git::process::{GitCall, GitError};
+use crate::git::turn_snapshot::capture::CAPTURE_TIME_TRAILER;
 use crate::git::turn_snapshot::capture_folder::{
     CaptureFolder, git_folder_argument, in_git_folder,
 };
@@ -53,6 +58,8 @@ pub enum RunSnapshotRefsError {
 
 /// One run's files with the interval the step attribution covers.
 pub struct WorkflowDiff {
+    /// The exact commit supplying the displayed post-images.
+    pub head: GitObjectId,
     /// The earlier capture.
     pub from: WireInstant,
     /// The later capture.
@@ -64,6 +71,9 @@ pub struct WorkflowDiff {
 /// Why a workflow comparison could not be assembled.
 #[derive(Debug, thiserror::Error)]
 pub enum RunDiffError {
+    /// Git returned malformed snapshot names.
+    #[error(transparent)]
+    Ref(#[from] CatFileAnswerError),
     /// The owner or its folder could not be read.
     #[error(transparent)]
     Context(#[from] RunSnapshotRefsError),
@@ -76,6 +86,41 @@ pub enum RunDiffError {
 }
 
 impl TurnSnapshotService {
+    /// Reopen only the capture that supplied this run's comparison. A missing or moved
+    /// point is stale. Other Git, storage and transport failures propagate.
+    pub async fn read_workflow_gap(
+        &self,
+        place: Option<&Place>,
+        owner_folder: &Path,
+        file: ProjectFileGapReadRequest,
+    ) -> Result<ProjectFileReadResponse, RunDiffError> {
+        let ProjectFileSide::WorkflowRun {
+            workflow_run_id,
+            point,
+            commit_id,
+        } = &file.gap.side
+        else {
+            return Ok(ProjectFileReadResponse::Stale {});
+        };
+        let Some(folder) = self
+            .run_folder(place, RunContextKey::from(*workflow_run_id), owner_folder)
+            .await?
+        else {
+            return Ok(ProjectFileReadResponse::Stale {});
+        };
+        let [selected] = self
+            .workflow_commits(place, &folder, *workflow_run_id, [*point])
+            .await?;
+        if selected.as_ref() != Some(commit_id) {
+            return Ok(ProjectFileReadResponse::Stale {});
+        }
+        Ok(
+            Document::Gap(Repository::Workflow(Box::new(folder)), file.into())
+                .read(&self.recorder.git, place)
+                .await?,
+        )
+    }
+
     /// Compares two points of one workflow in its own repository, including borrowed objects.
     pub async fn read_workflow_diff(
         &self,
@@ -89,14 +134,14 @@ impl TurnSnapshotService {
             .run_folder(place, RunContextKey::from(workflow_run_id), owner_folder)
             .await?
             .ok_or(RunDiffError::Missing)?;
-        let point_ref = |point| {
-            build_snapshot_ref(&RunSnapshotPoint::WorkflowRun {
-                workflow_run_id,
-                point,
-            })
+        // Resolve both refs together. Attribution, patches and later context must use
+        // those same commits even if another capture publishes a new point.
+        let [Some(start), Some(end)] = self
+            .workflow_commits(place, &folder, workflow_run_id, [from, to])
+            .await?
+        else {
+            return Err(RunDiffError::Missing);
         };
-        let start = point_ref(from);
-        let end = point_ref(to);
         let mut times = Vec::new();
         let read = in_git_folder(
             folder.folder(),
@@ -106,8 +151,8 @@ impl TurnSnapshotService {
                 "-s",
                 "--no-walk=unsorted",
                 "--format=%B",
-                &start,
-                &end,
+                start.as_str(),
+                end.as_str(),
                 "--",
             ],
         );
@@ -133,8 +178,8 @@ impl TurnSnapshotService {
         }
         let from = times.first().ok_or(RunDiffError::Missing)?.clone();
         let through = times.pop().ok_or(RunDiffError::Missing)?;
-        let mut arguments = in_git_folder(folder.folder(), &[&USE_REPLACE_REFS_PIN], diff::OPTIONS);
-        arguments.extend([start, end, String::from("--")].map(std::ffi::OsString::from));
+        let mut arguments = in_git_folder(folder.folder(), &[], diff::OPTIONS);
+        arguments.extend([start.as_str(), end.as_str(), "--"].map(std::ffi::OsString::from));
         let mut call = GitCall::read(arguments);
         for (key, value) in folder.write_environment() {
             call = call.with_environment(key, value);
@@ -146,11 +191,47 @@ impl TurnSnapshotService {
             .await
             .map_err(DiffError::from)?;
         Ok(WorkflowDiff {
+            head: end,
             from,
             through,
             patches: diff::files(&result.stdout)?,
         })
     }
+
+    async fn workflow_commits<const N: usize>(
+        &self,
+        place: Option<&Place>,
+        folder: &CaptureFolder,
+        workflow_run_id: WorkflowRunId,
+        points: [WorkflowRunSnapshotPoint; N],
+    ) -> Result<[Option<GitObjectId>; N], RunDiffError> {
+        let names = points.map(|point| {
+            build_snapshot_ref(&RunSnapshotPoint::WorkflowRun {
+                workflow_run_id,
+                point,
+            })
+        });
+        let mut call = GitCall::read(in_git_folder(
+            folder.folder(),
+            &[&USE_REPLACE_REFS_PIN],
+            &["cat-file", "--batch-check"],
+        ))
+        .with_input(format!("{}\n", names.join("\n")).into_bytes());
+        for (key, value) in folder.write_environment() {
+            call = call.with_environment(key, value);
+        }
+        let answer = self
+            .recorder
+            .git
+            .run(place, call)
+            .await
+            .map_err(DiffError::from)?;
+        Ok(read_commit_refs(
+            &answer.stdout,
+            names.each_ref().map(String::as_str),
+        )?)
+    }
+
     /// The capture folder of a run, accounting for a move since its context was written.
     pub(super) async fn run_folder(
         &self,

@@ -8,36 +8,63 @@ use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
-use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::DiffFileUnreadableReason;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::{
-    ProjectFileReadResponse, ProjectFileWindow, ProjectWorkingFileReadRequest, ReviewCheckout,
+    ProjectFileReadResponse, ProjectFileWindow, ReviewCheckout,
 };
 use sidekicks_contracts::wire::attachment::Bytes;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::{
-    FILE_CHANGE_TIMES_MAY_MISS_WRITES, entry_identity, file_facts_of, real_path,
+    FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, entry_identity, file_facts_of, real_path,
 };
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
 use tokio_util::sync::CancellationToken;
 
-use super::{creation_time, file_offer, open_checkout_file, unreadable};
+use super::{file_offer, open_checkout_file, unreadable};
+use crate::git::diff::editor::file_revision;
 
-/// Reads one bounded range. A moved or changed entry is stale. Other disk failures
-/// propagate except for a permission refusal, which the file view can explain.
-pub(super) async fn read(
+/// A handle kept open until the checked name and file facts have been rechecked.
+pub(super) struct CheckedFile<'a> {
+    pub(super) relative: FilesystemPath,
+    pub(super) path: &'a Path,
+    pub(super) file: &'a mut File,
+    pub(super) facts: &'a FileFacts,
+    pub(super) stop: &'a CancellationToken,
+}
+
+/// Both file windows and comparison lines use this reader. A moved or changed
+/// entry is stale. Report a permission refusal separately from other disk errors.
+pub(super) async fn checked(
     root: &Path,
-    checkout: ReviewCheckout,
-    request: ProjectWorkingFileReadRequest,
+    relative: FilesystemPath,
+    reopening: bool,
+    read: impl FnOnce(CheckedFile<'_>) -> io::Result<ProjectFileReadResponse> + Send + 'static,
 ) -> io::Result<ProjectFileReadResponse> {
-    let reopening = request.window.is_some();
     let stop = CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
     let result = read_within_ceiling(root, move |root| {
-        read_window(root, checkout, request, &stop)
+        if !crate::git::is_checkout_path(Path::new(relative.as_str())) || real_path(root)? != root {
+            return Ok(unavailable(reopening));
+        }
+        let path = root.join(relative.as_str());
+        let Some(mut file) = open_checkout_file(root, &path)? else {
+            return Ok(unavailable(reopening));
+        };
+        let facts = file_facts_of(&file)?;
+        let response = read(CheckedFile {
+            relative,
+            path: &path,
+            file: &mut file,
+            facts: &facts,
+            stop: &stop,
+        })?;
+        if file_facts_of(&file)? != facts || entry_identity(&path)?.identity != facts.identity {
+            return Ok(ProjectFileReadResponse::Stale {});
+        }
+        Ok(response)
     })
     .await;
     match result {
@@ -49,32 +76,20 @@ pub(super) async fn read(
     }
 }
 
-fn read_window(
-    root: &Path,
+/// Read a byte range or verify the requested digests on the selected handle.
+pub(super) fn read_window(
+    checked: CheckedFile<'_>,
     checkout: ReviewCheckout,
-    request: ProjectWorkingFileReadRequest,
-    stop: &CancellationToken,
+    window: Option<&ProjectFileWindow>,
 ) -> io::Result<ProjectFileReadResponse> {
-    let window = request.window.as_ref();
-    let relative = Path::new(request.path.as_str());
-    if !crate::git::is_checkout_path(relative) || real_path(root)? != root {
-        return Ok(unavailable(window.is_some()));
-    }
-    let path = root.join(relative);
-    let Some(file) = open_checkout_file(root, &path)? else {
-        return Ok(unavailable(window.is_some()));
-    };
-    let facts = file_facts_of(&file)?;
-    let revision = digest_canonical_json(&serde_json::json!([
-        checkout,
-        request.path,
-        facts.identity.to_string(),
-        creation_time(&file.metadata()?),
-        facts.size.to_string(),
-        facts.modified.to_string(),
-        facts.changed.to_string(),
-    ]))
-    .map_err(io::Error::other)?;
+    let CheckedFile {
+        relative,
+        path,
+        file,
+        facts,
+        stop,
+    } = checked;
+    let revision = file_revision(Some(&checkout), &relative, file, facts)?;
     if let Some(
         ProjectFileWindow::Read {
             revision: expected, ..
@@ -91,53 +106,53 @@ fn read_window(
         if stop.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        read_range(&file, facts.size, offset)
+        read_range(file, facts.size, offset)
     };
-    let response = if let Some(ProjectFileWindow::Verify { ranges, .. }) = window {
-        for range in ranges.as_slice() {
-            let Some((_, digest)) = read(range.offset.get())? else {
+    Ok(
+        if let Some(ProjectFileWindow::Verify { ranges, .. }) = window {
+            for range in ranges.as_slice() {
+                let Some((_, digest)) = read(range.offset.get())? else {
+                    return Ok(ProjectFileReadResponse::Stale {});
+                };
+                if range.digest != digest {
+                    return Ok(ProjectFileReadResponse::Stale {});
+                }
+            }
+            ProjectFileReadResponse::Verified {}
+        } else {
+            let (offset, expected) = match window {
+                Some(ProjectFileWindow::Read { offset, digest, .. }) => {
+                    (offset.get(), digest.as_ref())
+                }
+                _ => (0, None),
+            };
+            let Some((bytes, digest)) = read(offset)? else {
                 return Ok(ProjectFileReadResponse::Stale {});
             };
-            if range.digest != digest {
+            if expected.is_some_and(|previous| *previous != digest) {
                 return Ok(ProjectFileReadResponse::Stale {});
             }
-        }
-        ProjectFileReadResponse::Verified {}
-    } else {
-        let (offset, expected) = match window {
-            Some(ProjectFileWindow::Read { offset, digest, .. }) => (offset.get(), digest.as_ref()),
-            _ => (0, None),
-        };
-        let Some((bytes, digest)) = read(offset)? else {
-            return Ok(ProjectFileReadResponse::Stale {});
-        };
-        if expected.is_some_and(|previous| *previous != digest) {
-            return Ok(ProjectFileReadResponse::Stale {});
-        }
-        let open_file = if window.is_none() {
-            path.to_str()
-                .and_then(|name| FilesystemPath::new(name.to_owned()).ok())
-                .map(|name| file_offer(name, &file))
-                .transpose()?
-        } else {
-            None
-        };
-        ProjectFileReadResponse::Window {
-            checkout,
-            revision,
-            size: SafeInt::new(facts.size).ok_or(io::ErrorKind::InvalidData)?,
-            offset: SafeInt::new(offset).expect("a range starts within the file"),
-            digest,
-            bytes: Bytes::new(bytes.into()).expect("the read is capped at one range"),
-            verify: FILE_CHANGE_TIMES_MAY_MISS_WRITES
-                && facts.size > ARTIFACT_CHUNK_MAX_BYTES as u64,
-            open_file,
-        }
-    };
-    if file_facts_of(&file)? != facts || entry_identity(&path)?.identity != facts.identity {
-        return Ok(ProjectFileReadResponse::Stale {});
-    }
-    Ok(response)
+            let open_file = if window.is_none() {
+                path.to_str()
+                    .and_then(|name| FilesystemPath::new(name.to_owned()).ok())
+                    .map(|name| file_offer(name, file))
+                    .transpose()?
+            } else {
+                None
+            };
+            ProjectFileReadResponse::Window {
+                checkout,
+                revision,
+                size: SafeInt::new(facts.size).ok_or(io::ErrorKind::InvalidData)?,
+                offset: SafeInt::new(offset).expect("a range starts within the file"),
+                digest,
+                bytes: Bytes::new(bytes.into()).expect("the read is capped at one range"),
+                verify: FILE_CHANGE_TIMES_MAY_MISS_WRITES
+                    && facts.size > ARTIFACT_CHUNK_MAX_BYTES as u64,
+                open_file,
+            }
+        },
+    )
 }
 
 fn read_range(mut file: &File, size: u64, offset: u64) -> io::Result<Option<(Vec<u8>, Sha256Hex)>> {

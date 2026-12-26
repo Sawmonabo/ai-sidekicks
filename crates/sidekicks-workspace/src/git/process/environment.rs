@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use sidekicks_platforms::find_executables;
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 use tokio::sync::Mutex;
 
 use super::version::GitBuild;
@@ -179,7 +180,7 @@ async fn read_checkout_common_folder(
             folder.join(GIT_ENTRY_NAME)
         }
     };
-    match tokio::fs::symlink_metadata(&git_folder).await {
+    match read_within_ceiling(&git_folder, |folder| std::fs::symlink_metadata(folder)).await {
         Ok(metadata) if metadata.is_dir() => Ok(Some(git_folder.into_os_string())),
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

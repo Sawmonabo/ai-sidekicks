@@ -146,8 +146,12 @@ describe("diff renderer — the line that ends the file without a newline", () =
   /** The file whose two changed rows carry the same text, narrowed to itself. */
   function terminalNewlineRows(viewMode: "unified" | "split"): readonly HTMLElement[] {
     const container = renderDiff({
-      model: TERMINAL_NEWLINE_DIFF,
-      shownFilePath: TERMINAL_NEWLINE_FIXTURE_FILE.path,
+      model: {
+        ...TERMINAL_NEWLINE_DIFF,
+        files: TERMINAL_NEWLINE_DIFF.files.filter(
+          (file) => file.path === TERMINAL_NEWLINE_FIXTURE_FILE.path,
+        ),
+      },
       viewMode,
     });
     return [...container.querySelectorAll<HTMLElement>(".meridian-diff__row--line")];

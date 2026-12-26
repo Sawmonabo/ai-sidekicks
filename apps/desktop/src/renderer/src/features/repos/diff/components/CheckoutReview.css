@@ -100,6 +100,10 @@
 .meridian-review .meridian-diff__side--base .meridian-diff__gutter {
   display: none;
 }
+.meridian-review .meridian-diff__side--unified,
+.meridian-review .meridian-diff__side--head {
+  padding-inline-start: var(--meridian-diff-row-height);
+}
 .meridian-review__gutter {
   position: absolute;
   inset-block-start: 0;
@@ -112,6 +116,11 @@
   border-radius: var(--meridian-radius-sm);
   color: var(--meridian-accent-text);
   cursor: pointer;
+}
+.meridian-review__gutter > button {
+  inline-size: 100%;
+  block-size: 100%;
+  padding: 0;
 }
 @media (hover: hover) {
   .meridian-diff__row--line:not(:hover, :focus-within) .meridian-review__gutter {

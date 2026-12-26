@@ -75,10 +75,29 @@ type WorkflowRunSnapshotPoint =
   | { epoch: number; point: "start" }
   | { epoch: number; point: "pause"; pauseNumber: number } // an approval pause, counted from 1; epoch counted from 0
   | { epoch: number; point: "end" }; // each re-execution of the run opens the next epoch
+// A range reopens this exact pair if both commits still belong to the selected history.
+// Supply either commitId or range, or omit both for the whole comparison.
+interface GitDiffRange {
+  baseCommitId: string;
+  headCommitId: string;
+  requestUrl?: string; // required for a change request, absent on a branch
+}
 type GitDiffReadRequest =
   | { sessionId: SessionId; scope: "changes"; checkout?: ReviewCheckout }
-  | { sessionId: SessionId; scope: "branch"; base?: string; commitId?: string } // commitId narrows to one commit
-  | { sessionId: SessionId; scope: "changeRequest"; changeRequestNumber: number; commitId?: string }
+  | {
+      sessionId: SessionId;
+      scope: "branch";
+      base?: string;
+      commitId?: string;
+      range?: GitDiffRange;
+    }
+  | {
+      sessionId: SessionId;
+      scope: "changeRequest";
+      changeRequestNumber: number;
+      commitId?: string;
+      range?: GitDiffRange;
+    }
   | {
       sessionId: SessionId;
       scope: "workflowRun";
@@ -87,19 +106,21 @@ type GitDiffReadRequest =
       to: WorkflowRunSnapshotPoint;
     };
 interface GitDiffReadResponse {
+  comparisonTag?: ReviewComparisonTag; // proof for a note in this exact comparison, absent on workflow runs
   checkout?: ReviewCheckout; // supplied for session comparisons, omitted on workflow runs
   head: string;
   base: string;
   headCommitId?: string; // the full branch or request tip, even while viewing one commit
   requestUrl?: string; // the exact request that supplied the commits, on changeRequest
   requestBaseCommitId?: string; // the host's base, even while viewing one commit
-  baseCommitId?: string; // merge base or first parent used in the branch or request comparison
+  baseCommitId?: string; // exact base commit or tree, including a plain project's session start or an unborn branch's empty tree
   files: Array<{
     path: string;
     oldPath?: string; // present exactly on a rename
     // A regular file in the session checkout, in that disk's absolute form. Branch and request
     // comparisons require the checked-out tip and matching blob. Workflow snapshots omit it.
     openFile?: ReviewFileOffer;
+    gap?: ProjectFileGap; // source of unchanged lines, numbered on the new side
     kind: "added" | "deleted" | "renamed" | "modified"; // a copy reads `added`
     modeChanged?: boolean;
     binary?: boolean;
@@ -129,6 +150,23 @@ interface GitDiffReadResponse {
   }>;
 }
 
+// Return the gap intact with the same session, path and checkout. The service
+// verifies its tag and the file on the owning disk. Workflow comparisons omit
+// checkout and use the selected point in the run's own capture folder.
+interface ProjectFileGap {
+  blobId: string;
+  side:
+    | { kind: "workingTree"; entry: Sha256Hex }
+    | { kind: "committed"; commitId: string }
+    | {
+        kind: "workflowRun";
+        workflowRunId: WorkflowRunId;
+        point: WorkflowRunSnapshotPoint;
+        commitId: string;
+      };
+  tag: ProjectFileGapTag;
+}
+
 // A standalone file starts at byte zero. Keep checkout and revision for subsequent
 // ranges and send the range's digest when revisiting it. Only the first range can
 // offer an editor action. Decode text across range boundaries, preserving endings.
@@ -142,8 +180,7 @@ type ProjectFileReadRequest = {
   path: string;
 } & (
   | {
-      blobId?: never;
-      side?: never;
+      gap?: never;
       lines?: never;
       window?:
         | { kind: "read"; revision: Sha256Hex; offset: number; digest?: Sha256Hex }
@@ -154,9 +191,11 @@ type ProjectFileReadRequest = {
           };
     }
   | {
-      blobId: string;
-      side: "workingTree" | "committed";
-      lines?: { from: number; count: number };
+      gap: ProjectFileGap;
+      // From is one-based. Count ranges from zero (total only) to PROJECT_FILE_GAP_LINES.
+      // For a later piece of the same line use count 1 and a positive offset
+      // in multiples of PROJECT_FILE_GAP_PIECE_BYTES. The service aligns text to UTF-8.
+      lines: { from: number; count: number; offset?: number };
       window?: never;
     }
 );
@@ -176,12 +215,15 @@ type ProjectFileReadResponse =
   | {
       outcome: "lines";
       path: string;
-      lines: string[];
+      lines: string[]; // may contain fewer lines than requested
       firstLine: number;
       totalLines: number;
+      lineBytes?: number; // a long line travels alone, with its full length excluding the ending
+      nextOffset?: number; // resume this same line at this byte stride, absent on the last piece
     }
   | { outcome: "binary" }
-  | { outcome: "stale" } // reload after a change to the working source
+  | { outcome: "stale" } // reload the file or comparison when its source no longer matches
+  | { outcome: "unavailable" } // unsupported conversion
   | { outcome: "unreadable"; reason: "permissionDenied" | "notRegularFile" };
 
 // The four ship acts. The preview and the act are built by the same daemon code, so the
@@ -442,9 +484,9 @@ interface GitHostRemoveResponse {
 // comparison it was written against, which is what a press on the note walks back to.
 interface ReviewNoteComparison {
   scope: "changes" | "branch" | "changeRequest";
-  base: string;
-  headCommitId?: string; // exactly one of headCommitId and workingTreeBlobId
-  workingTreeBlobId?: string;
+  base: string; // full object id of the original commit or tree
+  headCommitId?: string; // present only for a committed pair
+  workingTreeBlobId?: string; // present on Changes unless the file was deleted
   requestNumber?: number;
   requestUrl?: string; // accompanies the number on a request comparison
 }
@@ -456,7 +498,7 @@ interface ReviewNote {
   side: "added" | "removed";
   line: number;
   startLine?: number; // a note on a range of lines
-  quote: string; // the line's text, read from that side's file at the comparison when added
+  quote: string; // the reviewed line, up to 8192 UTF-8 bytes including any trailing ellipsis
   body: string;
   stranded: boolean; // that line is gone from that side's file, or no longer says what `quote` holds
   createdAt: string; // RFC 3339 UTC
@@ -466,6 +508,8 @@ interface ReviewNote {
 }
 interface SessionReviewNoteAddRequest {
   sessionId: SessionId;
+  checkout: ReviewCheckout;
+  comparisonTag: string; // supplied by git.diff.read for this checkout and comparison
   noteId: string; // minted by the client, so a retried add makes one note
   comparison: ReviewNoteComparison;
   path: string;
@@ -552,7 +596,15 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 
 **Interrupted submissions.** The session saves a receipt before publishing, including for a verdict or summary without notes. A repeated submission key with the same request returns the recorded result once settled. While the outcome is unknown, the daemon refuses new submissions to that request and edits or removal of the selected notes. `git.review.recover` checks the original host identifiers and can discard unchanged unpublished drafts without posting a second review. If the host cannot establish the outcome, the reviewer checks the original request in a browser and supplies `resolution` to settle only the confirmed items locally.
 
-**The held-note store and its verbs.** A review note is a DRAFT the daemon holds, scoped to the session, in the same session-scoped store as the composer draft and its staged files, so a half-written review reaches the person's other devices; typed unsent text is never written to renderer-local storage. `session.reviewNote.add` adds a note located at a file and a line — its path (the old path on a renamed file), its side, its line or range of lines — with its own words and the `comparison` it was written against, which is what a press on the note walks back to. `session.reviewNote.update` replaces the words only if the version seen when editing began still matches. `session.reviewNote.delete` takes the versions the person confirmed or placed in a saved draft and removes matching notes in one write. Both operations compare the note id, edit time and original words so even edits in the same millisecond remain distinct. Missing or changed notes are omitted from `removedNoteIds`. `session.reviewNote.subscribe` follows the live set. A note leaves in exactly one of three ways — composed into the composer draft as a steer, posted as part of one review through `git.review.submit`, or discarded — and nothing else. The daemon checks each held note against the diff it points into and marks a note whose line no longer exists as stranded: it stays readable, editable and deletable, and is left out of a posted review, as is a note on uncommitted lines. Once a note is posted it stops being a held note and becomes a hosting thread, which takes `git.reviewThread.reply` and `git.reviewThread.resolve` and never the note's edit and delete. What is fixed here is the store — session-scoped, daemon-held, one home per note — and the `noteId` that `git.review.submit`'s result and the adapter's `submitReview` address a note by.
+**The held-note store and its verbs.** Until the reviewer presses Add note, the session keeps unsaved words available across pane changes in memory. The daemon holds each added note beside the session's composer draft and staged files so a half-written review reaches the person's other devices. A press on the note returns to the original comparison, path, side and line or range. On a rename the note keeps both paths.
+
+`session.reviewNote.add` returns the held note on a retry with the same id. For a new id the daemon verifies the checkout and comparison tag before and after reading the line. Changes pins the checked-out commit, the first capture in a plain project or the empty tree on an unborn branch. The working blob must still match, and a deletion must still have no destination file. Branch and pull request notes pin the actual commit pair, including a selected commit's first parent. The daemon quotes the matching patch or reads expanded context from the same checked file as the diff. A stale comparison or missing line refuses the add with `git.action.unavailable`, leaving the draft available. The tag expires on daemon restart.
+
+`session.reviewNote.update` replaces the words only if the version seen when editing began still matches. `session.reviewNote.delete` removes the versions the person confirmed or placed in a saved draft. Both operations compare the note id, edit time and original words so even edits in the same millisecond remain distinct. Missing or changed notes are omitted from `removedNoteIds`.
+
+`session.reviewNote.subscribe` follows the live set. The daemon checks the registered checkout around each batch and reads each file's expanded context from one verified snapshot. If a comparison, path or line becomes unavailable, the affected notes stay readable, editable and deletable as stranded notes. Other notes and pending reviews still arrive. Posting skips stranded notes and uncommitted lines. A range of removed lines requires its original base because the quote covers only the final line.
+
+Steering, posting and discarding retire the note id and clear the stored note payload in the same write. Retrying Add with a retired id returns `session.reviewNote.notFound`. A posted note becomes a hosting thread with `git.reviewThread.reply` and `git.reviewThread.resolve`.
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |

@@ -1,9 +1,5 @@
-// How one hunk's body flattens into rows, computed once per hunk by
-// `features/repos/diff/rows/flat-index.ts` and read many times. The unified arm holds a count, not
-// an array: the identity mapping would otherwise cost one object per line. The split arm holds
-// rows, since positional pairing of delete and insert runs is irregular. The pairing rule lives
-// here (`walkHunkRuns`) for both the row flattening and each line's partner, so the two cannot
-// disagree.
+// Store maximal runs, so a whole-file replacement takes one span and a visible
+// split row can be paired without rebuilding or retaining its neighbors.
 
 import type { DiffLine, DiffLineKind, DiffSide, DiffViewMode } from "../model.js";
 
@@ -15,85 +11,122 @@ export interface HunkBodyRow {
   readonly missingNewline?: DiffSide | "both";
 }
 
-/**
- * One hunk body's flattening, in whichever form describes it without waste: unified is an
- * arithmetic sequence (a count) and split is an irregular table (rows).
- */
+/** Split rows have irregular offsets. Store only the breaks in the arithmetic sequence. */
 export type HunkBodyLayout =
   | { readonly kind: "identity"; readonly rowCount: number }
-  | { readonly kind: "paired"; readonly rows: readonly HunkBodyRow[] };
+  | {
+      readonly kind: "paired";
+      readonly rowCount: number;
+      readonly runs: readonly RowRun[];
+      readonly base: readonly NumberedRun[];
+      readonly head: readonly NumberedRun[];
+    };
 
-/**
- * Flatten one hunk body under one view mode. The row count and the addressing both come from
- * this one value: uneven deletion and insertion runs make the count unpredictable from
- * `lines.length`, so a second count would misplace every row below the first uneven hunk.
- *
- * `unified` is the identity, one row per line. `split` walks maximal runs: deletions followed
- * immediately by insertions pair positionally into `max(deletions, insertions)` rows, the
- * longer run's overhang stays unpaired, and an unpartnered run or a context line is one row
- * per line.
- */
+/** Cache immutable run boundaries through a resize, a fold and a neighboring edit. */
+export class HunkLayouts {
+  readonly #held = new WeakMap<readonly DiffLine[], HunkBodyLayout>();
+
+  public for(lines: readonly DiffLine[], mode: DiffViewMode): HunkBodyLayout {
+    if (mode === "unified") return buildHunkBodyLayout(lines, mode);
+    let paired = this.#held.get(lines);
+    if (!paired) {
+      paired = buildHunkBodyLayout(lines, mode);
+      this.#held.set(lines, paired);
+    }
+    return paired;
+  }
+
+  /** A line maps to either its unified index or its paired row. */
+  public offset(
+    lines: readonly DiffLine[],
+    mode: DiffViewMode,
+    signedLine: number,
+  ): number | undefined {
+    const paired = this.for(lines, "split");
+    if (paired.kind !== "paired") return;
+    const runs = signedLine < 0 ? paired.base : paired.head;
+    const number = Math.abs(signedLine);
+    const run = preceding(runs, number, "number");
+    if (!run || number >= run.number + run.length) return;
+    return (mode === "split" ? run.row : run.lineIndex) + number - run.number;
+  }
+}
+
+/** Flatten a hunk into maximal context, insertion and positional replacement runs. */
 export function buildHunkBodyLayout(
   lines: readonly DiffLine[],
   viewMode: DiffViewMode,
 ): HunkBodyLayout {
-  if (viewMode === "unified") {
-    return { kind: "identity", rowCount: lines.length };
+  if (viewMode === "unified") return { kind: "identity", rowCount: lines.length };
+  const runs: RowRun[] = [];
+  const base: NumberedRun[] = [];
+  const head: NumberedRun[] = [];
+  let row = 0;
+  function numbered(side: DiffSide, lineIndex: number, length: number): void {
+    if (!length) return;
+    const line = lines[lineIndex];
+    const number = side === "base" ? line?.baseLineNumber : line?.headLineNumber;
+    if (number !== undefined)
+      (side === "base" ? base : head).push({ number, length, lineIndex, row });
   }
-  const rows: HunkBodyRow[] = [];
   walkHunkRuns(lines, {
-    onLoneLine: (lineIndex) => {
-      const line = lines[lineIndex];
-      rows.push(
-        line?.noNewlineAtEnd
-          ? { lineIndex, missingNewline: line.kind === "context" ? "both" : "head" }
-          : { lineIndex },
-      );
+    onLoneRun: (start, length) => {
+      const end = start + length - 1;
+      numbered("base", start, length);
+      numbered("head", start, length);
+      runs.push({
+        row,
+        start,
+        ...(lines[end]?.noNewlineAtEnd && {
+          ending: { row: row + length - 1, side: lines[end]?.kind === "context" ? "both" : "head" },
+        }),
+      });
+      row += length;
     },
     onReplacedRun: (run) => {
-      const count = Math.max(run.deleteCount, run.insertCount);
-      const first = rows.length;
-      for (let offset = 0; offset < count; offset += 1) {
-        if (offset >= run.deleteCount) {
-          rows.push({ lineIndex: run.firstInsertIndex + offset });
-        } else if (offset >= run.insertCount) {
-          rows.push({ lineIndex: run.firstDeleteIndex + offset });
-        } else {
-          rows.push({
-            lineIndex: run.firstDeleteIndex + offset,
-            pairedLineIndex: run.firstInsertIndex + offset,
-          });
-        }
-      }
-      // An uneven replacement can leave the last line of one side several rows above
-      // the other. Keep a one-sided notice with its line, and a shared one below both.
-      const base = lines[run.firstDeleteIndex + run.deleteCount - 1]?.noNewlineAtEnd;
-      const head =
-        run.insertCount > 0 && lines[run.firstInsertIndex + run.insertCount - 1]?.noNewlineAtEnd;
-      if (!base && !head) return;
-      const missingNewline = base && head ? "both" : base ? "base" : "head";
-      const last = first + Math.max(base ? run.deleteCount : 0, head ? run.insertCount : 0) - 1;
-      const end = rows[last];
-      if (end) rows[last] = { ...end, missingNewline };
+      const { firstDeleteIndex, firstInsertIndex, deleteCount, insertCount } = run;
+      numbered("base", firstDeleteIndex, deleteCount);
+      numbered("head", firstInsertIndex, insertCount);
+      const oldEnd = lines[firstDeleteIndex + deleteCount - 1]?.noNewlineAtEnd;
+      const newEnd = insertCount > 0 && lines[firstInsertIndex + insertCount - 1]?.noNewlineAtEnd;
+      runs.push({
+        row,
+        start: firstDeleteIndex,
+        replaced: run,
+        ...((oldEnd || newEnd) && {
+          ending: {
+            row: row + Math.max(oldEnd ? deleteCount : 0, newEnd ? insertCount : 0) - 1,
+            side: oldEnd && newEnd ? "both" : oldEnd ? "base" : "head",
+          },
+        }),
+      });
+      row += Math.max(deleteCount, insertCount);
     },
   });
-  return { kind: "paired", rows };
+  return { kind: "paired", rowCount: row, runs, base, head };
 }
 
-/** How many rows one hunk's body occupies. */
+/** How many rows one hunk body occupies. */
 export function hunkBodyRowCount(layout: HunkBodyLayout): number {
-  return layout.kind === "identity" ? layout.rowCount : layout.rows.length;
+  return layout.rowCount;
 }
 
-/**
- * The body row at one offset, or `undefined` outside the hunk's body. The identity arm answers
- * by arithmetic and the paired arm by lookup; neither walks or builds anything.
- */
+/** Materialize only the one row a caller needs. */
 export function hunkBodyRowAt(layout: HunkBodyLayout, offset: number): HunkBodyRow | undefined {
-  if (layout.kind === "paired") {
-    return layout.rows[offset];
-  }
-  return offset >= 0 && offset < layout.rowCount ? { lineIndex: offset } : undefined;
+  if (offset < 0 || offset >= layout.rowCount) return;
+  if (layout.kind === "identity") return { lineIndex: offset };
+  const run = preceding(layout.runs, offset, "row");
+  if (!run) return;
+  const at = offset - run.row;
+  const pair = run.replaced;
+  return {
+    lineIndex: pair && at >= pair.deleteCount ? pair.firstInsertIndex + at : run.start + at,
+    ...(pair &&
+      at < Math.min(pair.deleteCount, pair.insertCount) && {
+        pairedLineIndex: pair.firstInsertIndex + at,
+      }),
+    ...(run.ending?.row === offset && { missingNewline: run.ending.side }),
+  };
 }
 
 /**
@@ -105,7 +138,7 @@ export function hunkBodyRowAt(layout: HunkBodyLayout, offset: number): HunkBodyR
 export function hunkLinePartners(lines: readonly DiffLine[]): Int32Array {
   const partners = new Int32Array(lines.length).fill(-1);
   walkHunkRuns(lines, {
-    onLoneLine: () => undefined,
+    onLoneRun: () => undefined,
     onReplacedRun: (run) => {
       for (let offset = 0; offset < Math.min(run.deleteCount, run.insertCount); offset += 1) {
         partners[run.firstDeleteIndex + offset] = run.firstInsertIndex + offset;
@@ -114,6 +147,36 @@ export function hunkLinePartners(lines: readonly DiffLine[]): Int32Array {
     },
   });
   return partners;
+}
+
+interface NumberedRun {
+  readonly number: number;
+  readonly length: number;
+  readonly row: number;
+  readonly lineIndex: number;
+}
+
+interface RowRun {
+  readonly row: number;
+  readonly start: number;
+  readonly replaced?: ReplacedRun;
+  readonly ending?: { readonly row: number; readonly side: DiffSide | "both" };
+}
+
+function preceding<K extends string, T extends Record<K, number>>(
+  runs: readonly T[],
+  at: number,
+  by: K,
+): T | undefined {
+  let low = 0;
+  let high = runs.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    const run = runs[middle];
+    if (run && run[by] <= at) low = middle + 1;
+    else high = middle;
+  }
+  return runs[low - 1];
 }
 
 /** A run of deletions and the run of insertions right after it, which may be empty. */
@@ -131,15 +194,18 @@ interface ReplacedRun {
 function walkHunkRuns(
   lines: readonly DiffLine[],
   visit: {
-    readonly onLoneLine: (lineIndex: number) => void;
+    readonly onLoneRun: (lineIndex: number, length: number) => void;
     readonly onReplacedRun: (run: ReplacedRun) => void;
   },
 ): void {
   let cursor = 0;
   while (cursor < lines.length) {
-    if (lines[cursor]?.kind !== "delete") {
-      visit.onLoneLine(cursor);
-      cursor += 1;
+    const kind = lines[cursor]?.kind;
+    if (!kind) break;
+    if (kind !== "delete") {
+      const end = runEndFrom(lines, cursor, kind);
+      visit.onLoneRun(cursor, end - cursor);
+      cursor = end;
       continue;
     }
     const firstDeleteIndex = cursor;

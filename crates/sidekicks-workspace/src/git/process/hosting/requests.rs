@@ -14,8 +14,8 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use super::{
     GitHosting, HostingError, Output, account_status, github, invoke, request_order, run, tool_name,
 };
-use crate::git::diff::branch::{merge_base, read_patches};
-use crate::git::diff::{DiffError, FilePatch};
+use crate::git::diff::branch::merge_base;
+use crate::git::diff::{DiffError, FilePatch, read_patches};
 use crate::git::worktree::reads::{UpstreamDistanceRead, read_ref_heads};
 
 #[derive(Deserialize)]

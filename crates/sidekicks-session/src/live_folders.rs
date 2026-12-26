@@ -22,11 +22,10 @@ use notify::{RecommendedWatcher, Watcher};
 use rusqlite::Connection;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
-use sidekicks_std::file::real_location::resolve_real_path;
-use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_store::database::connection::read_pool::{
@@ -37,6 +36,7 @@ use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_workspace::folder::canonical_path::listed_folder_key;
+use sidekicks_workspace::git::diff::document::project_registration;
 use sidekicks_workspace::git::diff::working::PlainCapture;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::fetch::{BackgroundFetch, FetchHold};
@@ -52,7 +52,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::review_note::diff_line::NotedLineReader;
-use crate::review_note::store::{ReviewNoteFolderError, ReviewNoteFolders, SessionReviewNoteStore};
+use crate::review_note::store::{
+    CheckedNoteReader, ReviewNoteFolderError, ReviewNoteFolders, SessionReviewNoteStore,
+};
 
 // The events after which a session may work somewhere else, or stop or start being live.
 const SYNCING_EVENT_TYPES: [SessionEventType; 9] = [
@@ -108,7 +110,7 @@ struct HeldFolder {
 // A live session's folder: where it is watched, and its repository.
 struct LiveFolder {
     target: WatchTarget,
-    project: Option<(PathBuf, RepoMountId)>,
+    is_project: bool,
 }
 
 /// Why the live sessions, or a session's folder, could not be read, synced or followed.
@@ -343,7 +345,7 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
         live: Option<LiveFolder>,
         changes: &watch::Receiver<()>,
     ) -> Result<(), LiveFolderError> {
-        let Some(live) = live.filter(|live| live.project.is_some()) else {
+        let Some(live) = live.filter(|live| live.is_project) else {
             let released = self.lock_held().remove(session_id);
             drop(released);
             return Ok(());
@@ -407,11 +409,11 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
         Ok(())
     }
 
-    // The folder `session_id` works in now, `None` when it works in none on an attached mount.
-    async fn read_folder(
+    // The same registered project must own the whole batch, including a guest checkout.
+    async fn note_project(
         &self,
         session_id: SessionId,
-    ) -> Result<Option<LiveFolder>, LiveFolderError> {
+    ) -> Result<Option<(SessionWorkingFolder, Sha256Hex)>, LiveFolderError> {
         let working = self
             .deps
             .reads
@@ -419,7 +421,10 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
                 read_working_folder(connection, &session_id).map_err(LiveFolderError::Read)
             })
             .await?;
-        Ok(live_folder_of(working))
+        let registration = project_registration(&self.deps.git, &self.deps.reads, &working)
+            .await
+            .map_err(LiveFolderError::Folder)?;
+        Ok(registration.map(|registration| (working, registration)))
     }
 
     fn lock_held(&self) -> MutexGuard<'_, HashMap<SessionId, HeldFolder>> {
@@ -452,38 +457,42 @@ impl<W: Watcher + Send + 'static> ReviewNoteFolders for LiveSessionFolders<W> {
     fn open_line_reader(
         &self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<Option<NotedLineReader>, ReviewNoteFolderError>> {
+    ) -> BoxFuture<'_, Option<CheckedNoteReader<'_>>> {
         async move {
-            let Some(live) = self
-                .read_folder(session_id)
-                .await
-                .map_err(review_note_folder_error)?
-            else {
-                return Ok(None);
-            };
-            let Some((root, lineage_id)) = live.project else {
-                return Ok(None);
-            };
-            // A guest reads its own paths. A Windows path of the same spelling is unrelated.
-            if !matches!(live.target.place, Some(Place::Wsl(_)))
-                && let Err(error) = resolve_real_path(&root).await
-            {
-                if is_gone(&error) {
-                    return Ok(None);
+            let project = match self.note_project(session_id).await {
+                Ok(project) => project?,
+                Err(error) => {
+                    tracing::warn!(%error, "the review checkout is unavailable");
+                    return None;
                 }
-                return Err(ReviewNoteFolderError(Box::new(error)));
-            }
-            let mut reader = NotedLineReader::new(self.deps.git.clone(), live.target.place, root);
-            if live.target.vcs_type == VcsType::None {
+            };
+            let working = &project.0;
+            let repository = working.repository.as_ref()?;
+            let mut reader = NotedLineReader::new(
+                self.deps.git.clone(),
+                working.place.clone(),
+                repository.checkout().to_owned(),
+            );
+            if repository.vcs_type == VcsType::None {
                 reader.use_plain_capture(
                     self.deps.data_folder.clone(),
                     PlainCapture {
                         session_id,
-                        lineage_id,
+                        lineage_id: repository.lineage_id,
                     },
                 );
             }
-            Ok(Some(reader))
+            let recheck = async move {
+                match self.note_project(session_id).await {
+                    Ok(now) => now.as_ref() == Some(&project),
+                    Err(error) => {
+                        tracing::warn!(%error, "the review checkout could not be verified");
+                        false
+                    }
+                }
+            }
+            .boxed();
+            Some(CheckedNoteReader { reader, recheck })
         }
         .boxed()
     }
@@ -492,20 +501,24 @@ impl<W: Watcher + Send + 'static> ReviewNoteFolders for LiveSessionFolders<W> {
         &self,
         session_id: SessionId,
         on_change: Arc<dyn Fn() + Send + Sync>,
-    ) -> BoxFuture<'_, Result<WatchSubscription, ReviewNoteFolderError>> {
+    ) -> BoxFuture<'_, Result<Option<WatchSubscription>, ReviewNoteFolderError>> {
         async move {
-            self.deps
+            match self
+                .deps
                 .watcher
                 .subscribe(&session_id, Arc::new(move |_change| on_change()))
                 .await
-                .map_err(|error| ReviewNoteFolderError(Box::new(error)))
+            {
+                Ok(watch) => Ok(Some(watch)),
+                Err(error @ (WorkingFolderError::Folder(_) | WorkingFolderError::Start(_))) => {
+                    tracing::warn!(%error, "the review folder watch is unavailable");
+                    Ok(None)
+                }
+                Err(error) => Err(ReviewNoteFolderError(Box::new(error))),
+            }
         }
         .boxed()
     }
-}
-
-fn review_note_folder_error(error: LiveFolderError) -> ReviewNoteFolderError {
-    ReviewNoteFolderError(Box::new(error))
 }
 
 // The folder `session_id` works in while it is live, `None` when it is not live or works in no
@@ -531,9 +544,7 @@ fn live_folder_of(working: SessionWorkingFolder) -> Option<LiveFolder> {
             vcs_type: repository.vcs_type,
             place: working.place,
         },
-        project: repository
-            .is_project()
-            .then(|| (repository.checkout().to_owned(), repository.lineage_id)),
+        is_project: repository.is_project(),
     })
 }
 

@@ -6,47 +6,48 @@
 
 import "./DiffRenderer.css";
 
-import { Fragment, useId, useMemo, useRef, useLayoutEffect } from "react";
+import { Fragment, useId, useMemo, useRef } from "react";
 
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { RenderFailureCard } from "#renderer/components/ErrorBoundary/RenderFailureCard.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
+import { isEditableTarget } from "#renderer/lib/editable-target.js";
+import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLocalKeybinding.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
-import {
-  DIFF_FILE_ROW_HEIGHT_PX,
-  DIFF_ROW_HEIGHT_REM,
-  DIFF_VIEWPORT_FALLBACK_HEIGHT_PX,
-  DIFF_WINDOW_OVERSCAN_ROWS,
-} from "../measures.js";
+import { DIFF_FILE_ROW_HEIGHT_PX, DIFF_ROW_HEIGHT_REM } from "../measures.js";
 import type { DiffModel, DiffViewMode } from "../model.js";
-import type { ReviewAnnotations, ReviewLine } from "../review.js";
-import { useLineNotes } from "../hooks/useLineNotes.js";
+import type { ReviewAnnotations } from "../review.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { ReviewSource, ReviewVisit } from "../history.js";
+import type { ReviewJump } from "../hooks/useDiffModelViewState.js";
+import { useDiffPosition } from "../hooks/useDiffPosition.js";
+import { useDiffGaps } from "../hooks/useDiffGaps.js";
+import { pageKey } from "../gap-pages.js";
+import type { useLineNotes } from "../hooks/useLineNotes.js";
 import { DiffRowView } from "./DiffRowView.js";
-import type { DiffGapExpansion } from "../rows/model.js";
-import { DiffRowIndex } from "../rows/flat-index.js";
+import { DiffMeasurements, DiffRowIndex } from "../rows/flat-index.js";
 import { useIntralineSegmentCache } from "../hooks/useIntralineSegmentCache.js";
 import { useDiffSyntax } from "../hooks/useDiffSyntax.js";
-import { useDiffRowHeightPx } from "../hooks/useDiffRowHeightPx.js";
-import { diffFileGutterDigitCount } from "../rows/gutter.js";
+import { diffFileGutterDigitCount, diffGutterDigitCount } from "../rows/gutter.js";
 
 /** Props for `DiffRenderer`. */
 export interface DiffRendererProps {
   readonly model: DiffModel;
   readonly review?: ReviewAnnotations | undefined;
+  readonly editor?: ReturnType<typeof useLineNotes>;
+  readonly onDraftVisible?: (visible: boolean) => void;
   readonly folded?: ReadonlySet<string>;
   readonly toggleFile?: (path: string) => void;
   readonly viewMode: DiffViewMode;
-  readonly expansion: DiffGapExpansion;
-  /**
-   * Show only this file of the model, by its wire-verbatim path. A filter, not a smaller
-   * model, so `fileIndex` on rows and in `onExpandGap` still addresses `model.files`.
-   */
-  readonly shownFilePath?: string | undefined;
-  readonly onExpandGap: (fileIndex: number, hunkIndex: number) => void;
+  readonly bridge?: PlatformBridge;
+  readonly source?: ReviewSource | undefined;
+  readonly visit?: ReviewVisit;
+  readonly jump?: ReviewJump | undefined;
+  readonly selectFile?: (path: string) => void;
   /** The scroller's accessible name. Its host knows what this diff is of. */
+  readonly reload?: (() => void) | undefined;
   readonly label: string;
 }
 
@@ -60,81 +61,85 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
     ReadonlySet<number>
   >(props.model, undefined, () => new Set<number>());
 
-  // Re-flattened only when the diff, expansion, shown file or view mode changes, not per scroll.
+  const { expansion, expand, totals, pages } = useDiffGaps(
+    props.model,
+    props.visit,
+    props.source,
+    props.bridge,
+  );
+  // Changes to the visible window never rebuild the comparison.
   // Split view pairs a deletion with its insertion, so the two modes differ in row count.
+  const measurements = useMemo(() => new DiffMeasurements(), []);
   const index = useMemo(
     () =>
       new DiffRowIndex(
         props.model,
-        props.expansion,
-        props.shownFilePath,
+        expansion,
         props.viewMode,
         failedFiles,
         props.folded,
+        pages ? totals : undefined,
+        measurements,
       ),
-    [props.model, props.expansion, props.shownFilePath, props.viewMode, failedFiles, props.folded],
+    [
+      props.model,
+      expansion,
+      totals,
+      measurements,
+      pages,
+      props.viewMode,
+      failedFiles,
+      props.folded,
+    ],
   );
 
   const intraline = useIntralineSegmentCache(props.model);
   const syntax = useDiffSyntax(props.model);
   // Each file's line-number columns, read once per model.
   const gutterDigitCounts = useMemo(
-    () => props.model.files.map(diffFileGutterDigitCount),
-    [props.model],
+    () =>
+      props.model.files.map((file) =>
+        props.folded?.has(file.path) ? 0 : diffFileGutterDigitCount(file),
+      ),
+    [props.model, props.folded],
   );
-  const rowHeightPx = useDiffRowHeightPx();
-
-  // Rows are measured, not fixed-height: a wrapped line makes a row taller than the estimate.
-  // The window's compensation for a taller row above the fold is its one scroll write past the
-  // opening, and both go through the scroll chokepoint.
-  const { virtualizer, revealRow } = useRowWindow({
-    rowCount: index.rowCount,
-    getScrollElement: () => scrollerRef.current,
-    clock,
-    estimateRowHeightPx: () => rowHeightPx,
-    overscanRows: DIFF_WINDOW_OVERSCAN_ROWS,
-    initialViewportHeightPx: DIFF_VIEWPORT_FALLBACK_HEIGHT_PX,
-  });
-
-  const editor = useLineNotes(props.model, props.review);
-  const target = props.review?.target;
-  const destination = useMemo(() => target && indexOfLine(index, target), [index, target]);
-  const shown = useRef<ReviewLine | undefined>(undefined);
-  const position = useRef<{ model: DiffModel; line: ReviewLine | undefined } | undefined>(
-    undefined,
-  );
-  useLayoutEffect(() => {
-    if (
-      target &&
-      destination !== undefined &&
-      shown.current !== target &&
-      props.shownFilePath === target.path
-    ) {
-      shown.current = target;
-      revealRow(destination);
-    } else if (position.current?.line && position.current.model !== props.model) {
-      const restored = indexOfLine(index, position.current.line);
-      if (restored !== undefined) revealRow(restored, "start");
+  const {
+    destination,
+    landing,
+    within,
+    onContextReady,
+    virtualizer,
+    screen,
+    windowStart,
+    jumpToEnd,
+  } = useDiffPosition(index, scrollerRef, props.visit, props.jump, expand);
+  const nextFile = useLocalKeybinding("review.nextFile");
+  const previousFile = useLocalKeybinding("review.previousFile");
+  function moveFile(event: React.KeyboardEvent<HTMLDivElement>): void {
+    if (event.defaultPrevented || event.repeat || isEditableTarget(event.target)) return;
+    jumpToEnd(event);
+    if (event.defaultPrevented) {
+      event.currentTarget.focus({ preventScroll: true });
+      return;
     }
-    return () => {
-      const first = virtualizer.range?.startIndex;
-      const row = first === undefined || first === 0 ? undefined : index.rowAt(first);
-      const file = row && index.model.files[row.fileIndex];
-      const line = row && index.lineFor(row);
-      const number = line?.headLineNumber ?? line?.baseLineNumber;
-      position.current = {
-        model: props.model,
-        line:
-          file && number !== undefined
-            ? {
-                path: file.path,
-                side: line?.headLineNumber === undefined ? "removed" : "added",
-                line: number,
-              }
-            : undefined,
-      };
-    };
-  }, [index, target, destination, props.model, props.shownFilePath, revealRow, virtualizer]);
+    if (!props.selectFile) return;
+    const forward = nextFile(event.nativeEvent);
+    if (!forward && !previousFile(event.nativeEvent)) return;
+    const first = virtualizer.getVirtualItemForOffset(event.currentTarget.scrollTop);
+    const focused =
+      event.target instanceof Element
+        ? event.target.closest("[role=row][data-index]")?.getAttribute("data-index")
+        : undefined;
+    const source = focused ? Number(focused) : first?.index;
+    const file = source === undefined ? undefined : index.rowAt(windowStart + source)?.fileIndex;
+    if (file === undefined) return;
+    const neighbor = props.model.files[file + (forward ? 1 : -1)];
+    if (neighbor) {
+      event.currentTarget.focus({ preventScroll: true });
+      props.selectFile(neighbor.path);
+    }
+    event.preventDefault();
+  }
 
   if (index.rowCount === 0) {
     return (
@@ -145,11 +150,24 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   }
 
   const virtualRows = virtualizer.getVirtualItems();
+  // Give even the last file room to reach the top when explicitly selected.
+  const start = landing === undefined ? 0 : (virtualizer.measurementsCache[landing]?.start ?? 0);
+  const blockSize = Math.max(
+    virtualizer.getTotalSize(),
+    start +
+      Math.min(
+        within,
+        landing === undefined ? 0 : (virtualizer.measurementsCache[landing]?.size ?? 0),
+      ) +
+      (virtualizer.scrollRect?.height ?? 0),
+  );
   // Gather only the rows in view. A single boundary per file protects its neighbors even
   // when the visible window starts partway through that file.
   const files = new Map<number, React.JSX.Element[]>();
+  const announced = new Set<string>();
   for (const virtualRow of virtualRows) {
-    const row = index.rowAt(virtualRow.index);
+    const rowIndex = windowStart + virtualRow.index;
+    const row = index.rowAt(rowIndex);
     if (row === undefined) {
       continue;
     }
@@ -159,9 +177,9 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
     if (failedFiles.has(fileIndex)) {
       rows.push(
         <div
-          key={virtualRow.index}
+          key={virtualRow.key}
           role="row"
-          aria-rowindex={virtualRow.index + 1}
+          aria-rowindex={rowIndex + 1}
           data-index={virtualRow.index}
           ref={virtualizer.measureElement}
         >
@@ -172,10 +190,22 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
       );
       continue;
     }
+    const file = props.model.files[fileIndex];
+    const page =
+      row.kind === "context" && file
+        ? pageKey({ ...row, file, checkout: props.model.checkout })
+        : undefined;
+    const announceGap =
+      !page || (virtualRow.index >= (virtualizer.range?.startIndex ?? 0) && !announced.has(page));
+    if (page && announceGap) announced.add(page);
+    const total = file?.gap && totals.get(file.gap)?.total;
+    const widest =
+      total === undefined || !file?.tail ? 0 : total + Math.max(0, file.tail.base - file.tail.head);
     rows.push(
       <DiffRowView
-        key={virtualRow.index}
-        rowIndex={virtualRow.index}
+        key={virtualRow.key}
+        rowIndex={rowIndex}
+        windowStart={windowStart}
         row={row}
         index={index}
         intraline={intraline}
@@ -183,12 +213,29 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         viewMode={props.viewMode}
         look="review"
         review={props.review}
-        editor={editor}
-        highlighted={destination === virtualRow.index}
+        editor={props.editor}
+        onDraftVisible={
+          virtualRow.index >= (virtualizer.range?.startIndex ?? 0) &&
+          virtualRow.index <= (virtualizer.range?.endIndex ?? -1)
+            ? props.onDraftVisible
+            : undefined
+        }
+        highlighted={destination === rowIndex}
         folded={props.folded?.has(index.model.files[row.fileIndex]?.path ?? "")}
         toggleFile={props.toggleFile}
-        onExpandGap={props.onExpandGap}
-        gutterDigitCount={gutterDigitCounts[row.fileIndex] ?? 0}
+        reload={props.reload}
+        onExpandGap={(gap, direction, step) => {
+          scrollerRef.current?.focus({ preventScroll: true });
+          expand(gap, direction, step);
+        }}
+        screen={screen}
+        pages={pages}
+        announceGap={announceGap}
+        onContextReady={onContextReady}
+        gutterDigitCount={Math.max(
+          gutterDigitCounts[row.fileIndex] ?? 0,
+          diffGutterDigitCount(widest),
+        )}
         rowElementRef={virtualizer.measureElement}
       />,
     );
@@ -205,6 +252,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
       // table, since the bar is drawn inside the scroller and a table holds only its rows; not a
       // region, which would make every diff in a conversation a landmark.
       tabIndex={0}
+      onKeyDown={moveFile}
       role="group"
       aria-label={props.label}
       // The row height has one home, `measures.ts`; the sheet reads it from here so the
@@ -225,7 +273,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         role="table"
         aria-labelledby={scrollerId}
         aria-rowcount={index.rowCount}
-        style={{ blockSize: virtualizer.getTotalSize() }}
+        style={{ blockSize }}
       >
         <div
           className="meridian-diff__window"
@@ -233,10 +281,10 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         >
           {Array.from(files, ([fileIndex, rows]) =>
             failedFiles.has(fileIndex) ? (
-              <Fragment key={fileIndex}>{rows}</Fragment>
+              <Fragment key={props.model.files[fileIndex]?.path ?? fileIndex}>{rows}</Fragment>
             ) : (
               <ErrorBoundary
-                key={fileIndex}
+                key={props.model.files[fileIndex]?.path ?? fileIndex}
                 subjectKey={props.model}
                 regionName="change"
                 clock={clock}
@@ -252,23 +300,4 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
       </div>
     </div>
   );
-}
-
-/** Look up a line only on a jump or a reload, without expanding the diff into a row array. */
-function indexOfLine(index: DiffRowIndex, target: ReviewLine): number | undefined {
-  const fileIndex = index.model.files.findIndex((file) => file.path === target.path);
-  const start = index.rowIndexOfFile(fileIndex);
-  if (start === undefined) return undefined;
-  for (let cursor = start + 1; cursor < index.rowCount; cursor++) {
-    const row = index.rowAt(cursor);
-    if (!row || row.fileIndex !== fileIndex) break;
-    if (row.kind !== "line") continue;
-    const line = index.lineFor(row);
-    const number =
-      target.side === "added"
-        ? (index.pairedLineFor(row) ?? line).headLineNumber
-        : line.baseLineNumber;
-    if (number === target.line) return cursor;
-  }
-  return undefined;
 }

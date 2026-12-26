@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::diff::document::Snapshots;
 use environment::{GitLaunch, GitLookup, add_checkout_common_folder, git_environment};
 
 mod entries;
@@ -345,6 +346,8 @@ impl GitLimits {
 /// record until the daemon publishes a new capture.
 #[derive(Clone)]
 pub struct GitRunner {
+    /// Bounded, nonpersistent context for reads on this service's own disk.
+    pub(crate) snapshots: Arc<Snapshots>,
     spawner: Spawner,
     launch_policy: LaunchPolicy,
     login_environment: LoginEnvironment,
@@ -359,6 +362,7 @@ impl GitRunner {
     pub fn new(spawner: Spawner, login_environment: LoginEnvironment, limits: GitLimits) -> Self {
         Self {
             spawner,
+            snapshots: Arc::default(),
             launch_policy: LaunchPolicy::AllowBoot,
             login_environment,
             limits,

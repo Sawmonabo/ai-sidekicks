@@ -60,14 +60,17 @@ export interface DiffLine {
   readonly noNewlineAtEnd?: boolean;
 }
 
-/**
- * One hunk plus the hidden context before it, which a gap expansion reveals. Carried on the
- * model, not fetched. An empty list means the hunk abuts its predecessor and no gap row is
- * drawn.
- */
+/** Corresponding starts of an unchanged run on both sides, numbered from one. */
+export interface ContextStart {
+  readonly base: number;
+  readonly head: number;
+}
+
+/** One hunk plus its preceding context, either supplied inline or read from a pinned side. */
 export interface DiffHunk {
-  /** Wire-verbatim hunk header, e.g. `@@ -1,7 +1,9 @@`. Rendered as received. */
+  /** The patch's original range header, kept for identity and never drawn as code. */
   readonly header: string;
+  readonly gap?: ContextStart & { readonly count: number };
   /** The hidden context lines above this hunk, nearest-last. */
   readonly precedingContext: readonly DiffLine[];
   readonly lines: readonly DiffLine[];
@@ -104,6 +107,9 @@ export interface DiffFile {
   /** Each side's own content identity, absent on sides the source did not pin. */
   readonly oldBlobId?: WireDiffFile["oldBlobId"];
   readonly newBlobId?: WireDiffFile["newBlobId"];
+  /** The service authorizes context reads only for these files and this exact comparison. */
+  readonly gap?: WireDiffFile["gap"];
+  readonly tail?: ContextStart;
   readonly newestTurn?: number | undefined;
   readonly counts?: DiffFileChangeCounts;
   /** True where the file's mode changed, whether or not it has lines to draw. */
@@ -126,6 +132,8 @@ export interface DiffFile {
 
 /** A whole diff, as the pane and the inline card render it. */
 export interface DiffModel {
+  /** Proof of the exact comparison a note can be attached to. Never persisted. */
+  readonly comparisonTag?: GitDiffReadResponse["comparisonTag"];
   /** The checkout that supplied this comparison, also required when opening a working file. */
   readonly checkout?: GitDiffReadResponse["checkout"];
   /** The reviewed tip and address stay with the patch through host updates. */
@@ -146,11 +154,6 @@ export type DiffFileNotePlace = "header" | "row";
 export interface DiffFileChangeCounts {
   readonly insertions: number;
   readonly deletions: number;
-}
-
-/** A Changes note pins the working file, or the removed version when the file was deleted. */
-export function workingBlobId(file: DiffFile): DiffFile["newBlobId"] {
-  return file.change.kind === "deleted" ? file.oldBlobId : file.newBlobId;
 }
 
 /**

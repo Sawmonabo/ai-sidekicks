@@ -1,9 +1,14 @@
-import { memo } from "react";
+import { memo, useEffect, useLayoutEffect } from "react";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { pageKey, type GapPages, type GapPage, type GapRange } from "../gap-pages.js";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { diffFileChangeNotes, diffFileUnshownReason, type DiffViewMode } from "../model.js";
-import type { DiffRow } from "../rows/model.js";
+import type { DiffGapRow, DiffRow } from "../rows/model.js";
 import type { DiffRowIndex } from "../rows/flat-index.js";
 import type { IntralineSegmentCache } from "../intraline/segment-cache.js";
 import type { DiffSyntax } from "../syntax.js";
@@ -38,7 +43,14 @@ export type DiffRowLook =
       readonly toggleFile?: ((path: string) => void) | undefined;
       readonly highlighted?: boolean;
       /** Reveal one more band of this row's gap. Only a `gap` row calls it. */
-      readonly onExpandGap: (fileIndex: number, hunkIndex: number) => void;
+      readonly onExpandGap: (row: DiffGapRow, direction: "up" | "down", count: number) => void;
+      readonly pages: GapPages | undefined;
+      readonly screen: number;
+      readonly windowStart: number;
+      readonly announceGap: boolean;
+      readonly onDraftVisible?: ((visible: boolean) => void) | undefined;
+      readonly onContextReady: (row: number, parts: number) => void;
+      readonly reload?: (() => void) | undefined;
       /** Figures each line-number column of this row's file is wide. */
       readonly gutterDigitCount: number;
     }
@@ -80,7 +92,7 @@ export const DiffRowView: React.MemoExoticComponent<
   const rowProps: RowElementProps = {
     role: "row",
     "aria-rowindex": rowIndex + 1,
-    "data-index": props.look === "review" ? rowIndex : undefined,
+    "data-index": props.look === "review" ? rowIndex - props.windowStart : undefined,
     ref: props.rowElementRef,
   } as const;
 
@@ -131,44 +143,72 @@ export const DiffRowView: React.MemoExoticComponent<
     const file = index.model.files[row.fileIndex];
     return (
       <div {...rowProps} className="meridian-diff__row meridian-diff__row--unshown">
-        <span role="cell">{file === undefined ? "" : diffFileUnshownReason(file)}</span>
+        <span role="cell">
+          {row.words ?? (file === undefined ? "" : diffFileUnshownReason(file))}
+        </span>
       </div>
     );
   }
 
-  if (row.kind === "hunk-header") {
-    if (props.look === "flow") {
-      return <FlowSeparatorRow rowProps={rowProps} />;
-    }
-    if (props.review) return <FlowSeparatorRow rowProps={rowProps} />;
-    const hunk = index.model.files[row.fileIndex]?.hunks[row.hunkIndex];
-    return (
-      <div {...rowProps} className="meridian-diff__row meridian-diff__row--hunk">
-        {/* Wire-verbatim: the `@@` header is the daemon's string and its numbers are not
-            re-parsed. */}
-        <span role="cell">{hunk?.header ?? ""}</span>
-      </div>
-    );
+  if (row.kind === "hunk-header") return <FlowSeparatorRow rowProps={rowProps} />;
+
+  if (row.kind === "probe" || row.kind === "context") {
+    if (props.look === "flow" || !props.pages) return <FlowSeparatorRow rowProps={rowProps} />;
+    const file = index.model.files[row.fileIndex];
+    if (!file) return <FlowSeparatorRow rowProps={rowProps} />;
+    const range = {
+      file,
+      checkout: index.model.checkout,
+      ...(row.kind === "context" ? row : { first: 1, count: 0, head: 1, base: 1, piece: 0 }),
+    };
+    return <ContextRow facts={props} pages={props.pages} range={range} rowProps={rowProps} />;
   }
 
   if (row.kind === "gap") {
-    if (props.look === "flow") {
+    if (props.look === "flow" || (!props.pages && index.model.files[row.fileIndex]?.gap)) {
       return <FlowSeparatorRow rowProps={rowProps} />;
     }
-    const { onExpandGap } = props;
+    const { onExpandGap, screen } = props;
+    const count = formatCount(row.hiddenLineCount);
+    const hidden = `${count} hidden ${row.hiddenLineCount === 1 ? "line" : "lines"}`;
+    const whole = row.hiddenLineCount <= screen;
     return (
       <div {...rowProps} className="meridian-diff__row meridian-diff__row--gap">
         <span role="cell">
-          <button
-            type="button"
-            className="meridian-diff__gap-button"
-            onClick={() => {
-              onExpandGap(row.fileIndex, row.hunkIndex);
-            }}
-          >
-            <Glyph name="more" size={GLYPH_SIZE_ROW} />
-            {`Expand ${formatCount(row.hiddenLineCount)} hidden lines`}
-          </button>
+          {whole ? (
+            <button
+              type="button"
+              className="meridian-diff__gap-button"
+              onClick={() => onExpandGap(row, row.edge === "foot" ? "down" : "up", screen)}
+            >
+              Expand {hidden}
+            </button>
+          ) : (
+            <>
+              {row.edge !== "foot" && (
+                <button
+                  type="button"
+                  className="meridian-diff__gap-button"
+                  aria-label={`Show ${formatCount(screen)} lines above`}
+                  onClick={() => onExpandGap(row, "up", screen)}
+                >
+                  <Glyph name="arrow-up" size={GLYPH_SIZE_ROW} />
+                </button>
+              )}
+              {row.edge !== "top" && (
+                <button
+                  type="button"
+                  className="meridian-diff__gap-button"
+                  aria-label={`Show ${formatCount(screen)} lines below`}
+                  data-down=""
+                  onClick={() => onExpandGap(row, "down", screen)}
+                >
+                  <Glyph name="arrow-up" size={GLYPH_SIZE_ROW} />
+                </button>
+              )}
+              {hidden}
+            </>
+          )}
         </span>
       </div>
     );
@@ -219,8 +259,10 @@ export const DiffRowView: React.MemoExoticComponent<
       file={file}
       review={props.review}
       editor={props.editor}
+      onDraftVisible={props.onDraftVisible}
       line={line}
       paired={index.pairedLineFor(row)}
+      split={split}
     />
   );
   if (split) {
@@ -287,6 +329,73 @@ export const DiffRowView: React.MemoExoticComponent<
     </div>
   );
 });
+
+/** Every visible line subscribes to one shared page. Only its first visible row
+ * draws the shared failure, and a retry replaces the whole page together. */
+function ContextRow({
+  facts,
+  pages,
+  range,
+  rowProps,
+}: {
+  readonly facts: DiffRowFacts & Extract<DiffRowLook, { look: "review" }>;
+  readonly pages: GapPages;
+  readonly range: GapRange;
+  readonly rowProps: RowElementProps;
+}): React.JSX.Element {
+  const key = pageKey(range);
+  const clock = useBridgeClock();
+  const { value, publish } = useSubjectScopedState<GapPage>(pages, key, () => ({
+    status: "loading",
+  }));
+  useEffect(() => pages.watch(range, publish), [pages, key, publish]);
+  const { onContextReady, rowIndex } = facts;
+  useLayoutEffect(() => {
+    if (value.status === "loaded" && range.count > 0)
+      onContextReady(rowIndex, value.pieces.get(range.head) ?? 1);
+  }, [value, rowIndex, onContextReady, range.head, range.count]);
+  if (value.status === "loaded" && range.count > 0) {
+    return (
+      <DiffRowView
+        {...facts}
+        editor={range.piece ? undefined : facts.editor}
+        index={value.index}
+        syntax={value.syntax}
+        intraline={undefined}
+        row={{
+          kind: "line",
+          source: "preceding-context",
+          fileIndex: 0,
+          hunkIndex: 0,
+          lineIndex: range.head - range.first,
+        }}
+      />
+    );
+  }
+  const reload = facts.reload;
+  const stale = value.status === "stale";
+  return (
+    <div {...rowProps} className="meridian-diff__row meridian-diff__row--gap">
+      <span role="cell">
+        {facts.announceGap && value.status === "loading" && (
+          <LoadingNotice clock={clock} placement="inline" title="Loading lines…" />
+        )}
+        {facts.announceGap && "words" in value && (
+          <>
+            {value.words}
+            {stale && reload ? (
+              <button type="button" className="meridian-clickable-word" onClick={reload}>
+                Reload
+              </button>
+            ) : (
+              value.status === "failed" && <TryAgainButton onPress={() => pages.retry(range)} />
+            )}
+          </>
+        )}
+      </span>
+    </div>
+  );
+}
 
 /** What every row element carries: its role, its place among the rows, and its measurement. */
 interface RowElementProps {

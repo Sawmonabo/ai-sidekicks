@@ -1,17 +1,14 @@
 // Keep the virtualizer's own measurements bounded, even when a file has more rows than
 // a browser can represent in one scroll box. Shift the measured band around the visible row.
 
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useRowBand } from "./useRowBand.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { FilePages } from "../components/StoredFile/pages.js";
 import type { ComparedRow, VersionComparison } from "../components/StoredFile/version-reader.js";
-import { DIFF_WINDOW_OVERSCAN_ROWS, DIFF_VIEWPORT_FALLBACK_HEIGHT_PX } from "../measures.js";
 import { SYNTAX_WINDOW_LINES } from "../syntax.js";
-import { useDiffRowHeightPx } from "./useDiffRowHeightPx.js";
 
 /** Both working and saved files provide indexed rows. */
 export interface FileSource {
@@ -33,37 +30,16 @@ export function useFileWindow(
   const total = indexed.rowCount;
   const requested =
     comparison?.openingRow ?? (line && line <= current.lineCount ? current.rowOf(line) : 0);
-  const [band, setBand] = useState(() => ({
+  const { virtualizer, start, height, move, moving, advance, jump, remeasure } = useRowBand(
     current,
-    base: centered(requested, total),
-    measured: new Map<number, number>(),
-  }));
-  const start = Math.min(band.base, Math.max(0, total - BAND_ROWS));
-  const count = Math.min(total, BAND_ROWS);
-  const rowKey = useCallback((index: number) => start + index, [start]);
-  const clock = useClock();
-  const height = useDiffRowHeightPx();
-  const { virtualizer, revealRow } = useRowWindow({
-    rowCount: count,
-    getScrollElement: () => scroller.current,
-    clock,
-    estimateRowHeightPx: (index) => band.measured.get(start + index) ?? height,
-    overscanRows: DIFF_WINDOW_OVERSCAN_ROWS,
-    initialViewportHeightPx: DIFF_VIEWPORT_FALLBACK_HEIGHT_PX,
-    initialOffsetPx: Math.max(0, requested - start) * height,
-    rowKey,
-  });
-  // After a band shift even a previously measured height starts as an estimate.
-  // Compensate rows wholly above the fold. The reader keeps their offset inside
-  // the top line, clamped to its new height once the replacement text is drawn.
-  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
-    item.end <= (instance.scrollElement?.scrollTop ?? instance.scrollOffset ?? 0);
-  const landing = useRef<Landing | undefined>(undefined);
-  const remeasure = useRef<(Landing & { offset: number }) | undefined>(undefined);
+    total,
+    requested,
+    scroller,
+  );
   const position = useRef<Position | undefined>(undefined);
 
   function remember(): void {
-    if (!source.reload || landing.current) return;
+    if (!source.reload || moving()) return;
     const offset = scroller.current?.scrollTop;
     if (offset === undefined) return;
     const first = virtualizer.getVirtualItemForOffset(offset);
@@ -74,38 +50,6 @@ export function useFileWindow(
       within: Math.max(0, offset - first.start),
       size: first.size,
     };
-  }
-
-  function move(destination: Landing, restoredSize?: number): void {
-    remeasure.current = undefined;
-    const base = centered(destination.row, total);
-    if (base === start) {
-      if (restoredSize !== undefined) {
-        // Mounted rows whose height stays unchanged keep their measurements. Only
-        // an actual resize will notify the observer again.
-        landing.current = destination;
-        setBand((previous) => ({ ...previous, current, base }));
-      } else if (destination.end) {
-        virtualizer.scrollToIndex(count - 1, { align: "end" });
-      } else {
-        revealRow(destination.row - start, "start");
-      }
-      return;
-    }
-    // Preserve the visible heights while discarding old measurements. Otherwise the
-    // absolute keys in the virtualizer's size cache retain every row ever visited.
-    const measured = new Map<number, number>();
-    for (const item of virtualizer.getVirtualItems()) {
-      const row = start + item.index;
-      if (row >= base && row < base + count) measured.set(row, item.size);
-    }
-    // Reserve the top row's old height before remeasuring an offscreen replacement.
-    if (restoredSize !== undefined && !measured.has(destination.row)) {
-      measured.set(destination.row, restoredSize);
-    }
-    landing.current = destination;
-    virtualizer.measure();
-    setBand({ current, base, measured });
   }
 
   useLayoutEffect(() => {
@@ -120,50 +64,7 @@ export function useFileWindow(
     // A band shift is a continuation of this visit, never another opening.
   }, [current, comparison, requested, total]);
 
-  useLayoutEffect(() => {
-    const pending = landing.current;
-    if (pending) {
-      if (band.current !== current || start !== centered(pending.row, total)) return;
-      landing.current = undefined;
-      if (!total) return;
-      if (pending.end) {
-        virtualizer.scrollToIndex(count - 1, { align: "end" });
-      } else {
-        const location = virtualizer.getOffsetForIndex(pending.row - start, "start");
-        if (location) {
-          virtualizer.scrollToOffset(location[0] + pending.within);
-          if (pending.restoring && pending.within > 0 && scroller.current) {
-            remeasure.current = { ...pending, offset: scroller.current.scrollTop };
-          }
-        }
-      }
-      remember();
-      return;
-    }
-    remember();
-    if (total <= count) return;
-    // A commanded scroll has already moved the element when a fast read settles before
-    // its scroll event. The virtualizer's last notified offset can still be in the old band.
-    const offset = scroller.current?.scrollTop;
-    if (offset === undefined) return;
-    const anchor = virtualizer.getVirtualItemForOffset(offset);
-    if (!anchor) return;
-    const nearStart = start > 0 && anchor.index < BAND_MARGIN;
-    const nearEnd =
-      start + count < total &&
-      (anchor.index >= count - BAND_MARGIN ||
-        (anchor.index > count / 2 && virtualizer.range?.endIndex === count - 1));
-    if (!nearStart && !nearEnd) return;
-    move({ row: start + anchor.index, within: offset - anchor.start });
-  });
-
-  function jump(event: React.KeyboardEvent<HTMLDivElement>): void {
-    if (event.defaultPrevented || event.altKey || event.shiftKey || !total) return;
-    if (event.key !== "Home" && event.key !== "End") return;
-    event.preventDefault();
-    const end = event.key === "End";
-    move({ row: end ? total - 1 : 0, within: 0, end });
-  }
+  useLayoutEffect(() => advance(remember));
 
   const items = virtualizer.getVirtualItems();
   const first = start + (items[0]?.index ?? 0);
@@ -245,20 +146,11 @@ export function useFileWindow(
   };
 }
 
-// Two syntax windows put a bound on the scroll box, including a file made entirely
-// of wrapped continuations. Only the windows that intersect the viewport are read.
 const READ_ROWS = SYNTAX_WINDOW_LINES;
-const BAND_ROWS = 2 * READ_ROWS;
-const BAND_MARGIN = BAND_ROWS / 4;
 
-interface Landing {
+interface Position {
   readonly row: number;
   readonly within: number;
-  readonly end?: boolean;
-  readonly restoring?: boolean;
-}
-
-interface Position extends Landing {
   readonly file: FilePages;
   readonly size: number;
 }
@@ -273,10 +165,6 @@ interface Reading {
 interface Band {
   readonly first: number;
   readonly rows: readonly ComparedRow[];
-}
-
-function centered(row: number, total: number): number {
-  return Math.max(0, Math.min(row - BAND_ROWS / 2, total - BAND_ROWS));
 }
 
 async function readRows(
