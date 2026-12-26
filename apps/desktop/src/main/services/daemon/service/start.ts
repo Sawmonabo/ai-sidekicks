@@ -5,8 +5,8 @@
 
 import { ISOLATED_SERVICE_MODE } from "@ai-sidekicks/contracts/daemon/lifecycle";
 import {
-  privateServiceEnvironment,
   startDetachedProgram,
+  type DaemonOperatingSystem,
 } from "#main/operating-system/detached.js";
 import { privateServiceHome } from "#main/operating-system/ownership.js";
 import { signalWords } from "#shared/signal-words.js";
@@ -30,6 +30,7 @@ export interface IsolatedService {
 export function resolveIsolatedService(
   environment: NodeJS.ProcessEnv,
   isPackaged: boolean,
+  daemon: DaemonOperatingSystem,
 ): IsolatedService | undefined {
   const requestedHome = environment[ISOLATED_HOME_ENV];
   const isExternallyManaged = environment[EXTERNALLY_MANAGED_SERVICE_ENV] === "1";
@@ -37,8 +38,8 @@ export function resolveIsolatedService(
   if (isPackaged || requestedHome === undefined) {
     throw new Error("A private background service needs an unpackaged app and an absolute home.");
   }
-  const home = privateServiceHome(requestedHome);
-  return { home, environment: privateServiceEnvironment(home), isExternallyManaged };
+  const home = privateServiceHome(requestedHome, daemon.isAbsoluteLocalPath);
+  return { home, environment: daemon.privateServiceEnvironment(home), isExternallyManaged };
 }
 
 /**

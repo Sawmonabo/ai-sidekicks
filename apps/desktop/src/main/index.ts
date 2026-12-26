@@ -1,16 +1,10 @@
-// Electron main-process entrypoint. Startup order is load-bearing: a release build's refusal of the
-// remote-debugging switches first, then the renderer scheme's registration at module top level,
-// before `app.ready`, then the profile keyed to the install, the single-instance lock, main's log,
-// the crash reporter, the refusal's log line, the link to the background service with the relay of
-// app diagnostics over it, then the operating system module, the kept
-// appearance, the registry of windows and its lifecycle, and the `sidekicks://` link handler, so a
-// second launch or a link arriving during start, a link that launches the app among them, is
-// heard; inside `whenReady()`, in order, `installRendererProtocol`, `installApplicationMenu`, the
-// Dock icon of a development run, the menu-bar icon, the bridge handlers, the hidden window, whose
-// console document opens every window a person sees, and the background service's start and watch.
-// `index.test.ts` asserts the order of these Electron calls, all but the profile's, which a
-// packaged build skips, and the two icons'. Electron refuses a scheme registered after ready, and a
-// window created before the handler is installed loads against an unhandled scheme.
+// Electron main-process entrypoint. Refuse remote debugging first in a release build. Select the
+// operating system and validate the private home before opening the profile. Register the renderer
+// scheme before ready and install its handler before creating any window.
+//
+// The first instance opens the log, connects diagnostics to the service and prepares the window
+// registry with the kept appearance. Listen for a second launch or a
+// `sidekicks://` link before ready so the console can handle a link that started the app.
 
 import { homedir } from "node:os";
 import path from "node:path";
@@ -43,7 +37,6 @@ import { createClipboardCopies, installBridgeHandlers } from "./bridge/install-h
 import { PASTED_IMAGES_FOLDER_NAME, PastedImages } from "./bridge/native/file-intake.js";
 import { checkFixtureLaunchAgainstCatalog, parseFixtureLaunch } from "./fixture-launch.js";
 import { installApplicationMenu } from "./menu.js";
-import type { MainOperatingSystem } from "./operating-system/contract.js";
 import { selectMainOperatingSystem } from "./operating-system/selection.js";
 import { firstWindowContents } from "./probes/first-window-contents.js";
 import { startGcProbe } from "./probes/gc.js";
@@ -53,7 +46,7 @@ import { createCrashReporterDependencies, startCrashReporter } from "./services/
 import { DaemonLink } from "./services/daemon/link/status.js";
 import { PreviewPages } from "./services/preview/pages.js";
 import { ClientHelperProcess } from "./services/daemon/client/process.js";
-import { isTokenPresented, startClientHelper } from "./services/daemon/client/start.js";
+import { startClientHelper } from "./services/daemon/client/start.js";
 import { readEraseState, type EraseState } from "./services/daemon/data-folder.js";
 import {
   completeDesktopErase,
@@ -111,6 +104,10 @@ const MENU_BAR_IDLE_FACE_FILE = "menu-bar-idleTemplate.png";
 const refusedRemoteDebugging =
   !import.meta.env.DEV && !__TEST_TIER_BUILD__ ? refuseRemoteDebugging(app.commandLine) : [];
 
+// Validate a private launch before Electron opens a profile or main reads settings.
+const operatingSystem = selectMainOperatingSystem(process.platform);
+const isolatedService = resolveIsolatedService(process.env, app.isPackaged, operatingSystem.daemon);
+
 // Runs at module evaluation, before `app.ready`: Electron refuses scheme registration after
 // ready, and a scheme that is not `standard` has no origin, so no IndexedDB or `localStorage`,
 // which hold the app's UI state.
@@ -118,7 +115,6 @@ registerRendererScheme();
 
 // The lock, the crash reports and the logs all live under the profile folder, so it is keyed to
 // the install first: a development build and a shipped one never share a lock or a profile.
-const isolatedService = resolveIsolatedService(process.env, app.isPackaged);
 keyProfileToInstall(app, isolatedService?.home);
 
 // Startup reads and the log's erase check belong to the same home the service starts with.
@@ -249,16 +245,12 @@ function startApplication(): void {
     startConsole = undefined;
     start?.();
   };
-  // Before ready: the operating system module is picked, once, for everything main builds; the
-  // kept scheme reaches the platform before anything paints, and the registry's lifecycle and the
-  // link handler are installed, so a second launch or a link arriving while the app starts is
-  // heard, a link held until the console document reads it. The executor runs now; joined with
-  // ready at once, a failure here, a platform no build runs on among them, is the startup failure
-  // below.
+  // Apply the kept scheme before anything paints and listen for links before ready so a second
+  // launch or a link arriving during startup is held until the console document reads it.
+  // The executor runs now and shares the startup failure handler with ready.
   const windowsReading = new Promise<{
     readonly log: MainDiagnosticLog;
     readonly eraseState: EraseState;
-    readonly operatingSystem: MainOperatingSystem;
     readonly appearance: KeptAppearance;
     readonly openWindows: OpenWindows;
   }>((resolve) => {
@@ -266,7 +258,6 @@ function startApplication(): void {
       throw mainLogOpening.failure;
     }
     const { log, eraseState } = mainLogOpening;
-    const operatingSystem = selectMainOperatingSystem(process.platform);
     operatingSystem.configureNotifications?.(app);
     const { readHostColorScheme } = operatingSystem;
     const appearance = new KeptAppearance({
@@ -294,10 +285,10 @@ function startApplication(): void {
     // macOS hands the link that launched the app to `open-url` before ready; a second launch can
     // arrive while the app starts.
     installAppLinkHandler({ app, windows: openWindows, log, openConsole });
-    resolve({ log, eraseState, operatingSystem, appearance, openWindows });
+    resolve({ log, eraseState, appearance, openWindows });
   });
   Promise.all([windowsReading, app.whenReady()])
-    .then(async ([{ log, eraseState, operatingSystem, appearance, openWindows }]) => {
+    .then(async ([{ log, eraseState, appearance, openWindows }]) => {
       const installLocation = currentInstallLocation();
       // First, so a launch this build cannot play stops before anything is installed.
       const fixtureLaunch = await resolveFixtureLaunch();
@@ -380,8 +371,8 @@ function startApplication(): void {
       // window; the supervisor forks it again after it exits.
       const helperProcess = new ClientHelperProcess({
         start: () => startClientHelper(isolatedService),
-        isPackaged: app.isPackaged,
-        presentsToken: isTokenPresented(),
+        isPackaged: installLocation.isPackaged,
+        presentsToken: operatingSystem.isTokenPresented(installLocation.isPackaged),
         answerPageRequest: (request) => previewPages.answer(request),
         answerFilePathAsk: (window, ask) =>
           answerFilePathAsk({ filePathRefs, pastedImages }, window, ask),
@@ -389,7 +380,7 @@ function startApplication(): void {
           log.write({ level: "warning", source: "main/client-helper", message });
         },
       });
-      const serviceProgram = resolveServiceProgram(installLocation);
+      const serviceProgram = resolveServiceProgram(installLocation, operatingSystem.daemon);
       const supervisor = new DaemonSupervisor({
         backups: offlineBackups(serviceProgram, isolatedService),
         link: daemonLink,

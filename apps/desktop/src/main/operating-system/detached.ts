@@ -1,11 +1,39 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 
-/** Give a private service and its helpers system tools without account settings or credentials. */
-export function privateServiceEnvironment(home: string): Record<string, string> {
-  if (process.platform !== "win32") {
-    return { HOME: home, TMPDIR: home, PATH: "/usr/local/bin:/usr/bin:/bin" };
-  }
+import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
+
+/** What main and the standalone launcher need from the host before starting the daemon. */
+export interface DaemonOperatingSystem {
+  readonly programName: string;
+  readonly isAbsoluteLocalPath: (home: string) => boolean;
+  readonly privateServiceEnvironment: (home: string) => Record<string, string>;
+}
+
+const POSIX_DAEMON: DaemonOperatingSystem = {
+  programName: "sidekicks-daemon",
+  isAbsoluteLocalPath: (home) => path.posix.isAbsolute(home),
+  privateServiceEnvironment: (home) => ({
+    HOME: home,
+    TMPDIR: home,
+    PATH: "/usr/local/bin:/usr/bin:/bin",
+  }),
+};
+
+/** The isolated launcher uses the same host operations before Electron is running. */
+export const DAEMON_OPERATING_SYSTEMS: Readonly<Record<SupportedPlatform, DaemonOperatingSystem>> =
+  {
+    darwin: POSIX_DAEMON,
+    linux: POSIX_DAEMON,
+    win32: {
+      programName: "sidekicks-daemon.exe",
+      // A rooted path alone can use the current drive or name a network share.
+      isAbsoluteLocalPath: (home) => /^[a-z]:[/\\]/i.test(home),
+      privateServiceEnvironment,
+    },
+  };
+
+function privateServiceEnvironment(home: string): Record<string, string> {
   const systemRoot = process.env["SystemRoot"];
   if (!systemRoot) throw new Error("The Windows system folder is unavailable.");
   const system = path.join(systemRoot, "System32");

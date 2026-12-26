@@ -21,6 +21,7 @@ import type { InstalledEditors } from "../bridge/native/editors/installed.js";
 import type { ProgramRunner } from "../bridge/native/editors/program-runner.js";
 import type { OwnerOnlyFileOperatingSystem } from "../services/owner-only-file.js";
 import type { InstallLocation } from "../services/resource-file.js";
+import type { DaemonOperatingSystem } from "./detached.js";
 
 /**
  * How a test build asked to keep out of the way puts its windows up: `hidden` leaves a window as
@@ -57,6 +58,10 @@ export interface MainOperatingSystem
   extends OwnerOnlyFileOperatingSystem, ClipboardOperatingSystem {
   /** The system in Node's spelling, which the app's facts hand every page. */
   readonly platform: SupportedPlatform;
+  /** How to locate the daemon and isolate its home before opening the profile. */
+  readonly daemon: DaemonOperatingSystem;
+  /** Whether this installation presents a token to the daemon. */
+  readonly isTokenPresented: (isPackaged: boolean) => boolean;
   /** Set the app identity before the first window or notification. */
   readonly configureNotifications?: (app: Pick<App, "setAppUserModelId">) => void;
   /** Bind the installed shortcut to the app's notifications once the OS shell is ready. */

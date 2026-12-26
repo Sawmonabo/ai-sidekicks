@@ -7,23 +7,24 @@ import path from "node:path";
 
 import { expect, it } from "vitest";
 
+import { DAEMON_OPERATING_SYSTEMS } from "#main/operating-system/detached.js";
 import { PACKAGE_ROOT } from "#test/helpers/fixture/bundle.js";
 
 import { resolveServiceProgram } from "./program.js";
 
-const DAEMON_PROGRAM_NAME =
-  process.platform === "win32" ? "sidekicks-daemon.exe" : "sidekicks-daemon";
-
 it("starts the Cargo workspace's development build of the daemon in a checkout", () => {
-  const program = resolveServiceProgram({
-    isPackaged: false,
-    // Where the build writes main's entry, and where every launch, test or not, runs it from.
-    mainBundleFolder: path.join(PACKAGE_ROOT, "out", "main"),
-    resourcesPath: "/unused-in-a-checkout",
-  });
+  const program = resolveServiceProgram(
+    {
+      isPackaged: false,
+      // Where the build writes main's entry, and where every launch, test or not, runs it from.
+      mainBundleFolder: path.join(PACKAGE_ROOT, "out", "main"),
+      resourcesPath: "/unused-in-a-checkout",
+    },
+    DAEMON_OPERATING_SYSTEMS.win32,
+  );
 
   expect(program.args).toStrictEqual([]);
-  expect(path.basename(program.command)).toBe(DAEMON_PROGRAM_NAME);
+  expect(path.basename(program.command)).toBe("sidekicks-daemon.exe");
   const buildFolder = path.dirname(program.command);
   expect(path.basename(buildFolder)).toBe("debug");
   // `target/` sits beside the manifest that declares the Cargo workspace.
@@ -33,19 +34,17 @@ it("starts the Cargo workspace's development build of the daemon in a checkout",
 });
 
 it("starts the daemon in the installed app's resources", () => {
-  const program = resolveServiceProgram({
-    isPackaged: true,
-    mainBundleFolder: "/unused-when-packaged",
-    resourcesPath: "/Applications/AI Sidekicks.app/Contents/Resources",
-  });
+  const program = resolveServiceProgram(
+    {
+      isPackaged: true,
+      mainBundleFolder: "/unused-when-packaged",
+      resourcesPath: "/opt/AI Sidekicks/resources",
+    },
+    DAEMON_OPERATING_SYSTEMS.linux,
+  );
 
   expect(program).toStrictEqual({
-    command: path.join(
-      "/Applications/AI Sidekicks.app/Contents/Resources",
-      "service",
-      "bin",
-      DAEMON_PROGRAM_NAME,
-    ),
+    command: path.join("/opt/AI Sidekicks/resources", "service", "bin", "sidekicks-daemon"),
     args: [],
   });
 });

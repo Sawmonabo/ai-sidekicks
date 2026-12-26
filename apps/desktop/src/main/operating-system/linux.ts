@@ -11,12 +11,14 @@ import { linuxClipboardHost } from "../bridge/native/clipboard/linux.js";
 import { LinuxInstalledEditors } from "../bridge/native/editors/linux.js";
 import { isMissingPath } from "../services/missing-path.js";
 import type { MainOperatingSystem } from "./contract.js";
+import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 import { pcMainOperatingSystem } from "./pc.js";
 
 /** Linux: what it shares with Windows, and a rename that needs its folder flushed to reach disk. */
 export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   ...pcMainOperatingSystem((run) => new LinuxInstalledEditors(run)),
   platform: "linux",
+  daemon: DAEMON_OPERATING_SYSTEMS.linux,
   readHostColorScheme,
   get usesNativeViewDrag() {
     return usesWayland();

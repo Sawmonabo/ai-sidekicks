@@ -5,6 +5,7 @@ import { MacMachineClockReader } from "../bridge/machine-clock/mac.js";
 import { macClipboardHost } from "../bridge/native/clipboard/mac.js";
 import { MacInstalledEditors } from "../bridge/native/editors/mac.js";
 import type { MainOperatingSystem } from "./contract.js";
+import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 
 /**
  * macOS: the console fills the window under the traffic lights, an app keeps running with no
@@ -13,6 +14,9 @@ import type { MainOperatingSystem } from "./contract.js";
  */
 export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   platform: "darwin",
+  daemon: DAEMON_OPERATING_SYSTEMS.darwin,
+  // The daemon admits the packaged app by its code signature.
+  isTokenPresented: (isPackaged) => !isPackaged,
   microphoneSettings: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
   requestMicrophone: async () => {
     const status = systemPreferences.getMediaAccessStatus("microphone");

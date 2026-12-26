@@ -17,6 +17,7 @@ import type { MainOperatingSystem } from "./contract.js";
 export type PcMainOperatingSystem = Omit<
   MainOperatingSystem,
   | "platform"
+  | "daemon"
   | "flushesFolderAfterRename"
   | "clipboardHost"
   | "hasPrimarySelection"
@@ -28,6 +29,7 @@ export function pcMainOperatingSystem(
   installedEditors: MainOperatingSystem["installedEditors"],
 ): PcMainOperatingSystem {
   return {
+    isTokenPresented: () => true,
     machineClock: new SystemLocaleClockReader(),
     installedEditors,
     titleBar: {

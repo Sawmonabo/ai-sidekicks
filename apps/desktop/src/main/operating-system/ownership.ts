@@ -4,11 +4,13 @@ import path from "node:path";
 import { DAEMON_DATA_FOLDER_NAME } from "@ai-sidekicks/contracts/daemon/data";
 
 /** Protect profile and settings reads that precede the helper's native instance checks. */
-export function privateServiceHome(home: string): string {
+export function privateServiceHome(
+  home: string,
+  isAbsoluteLocalPath: (home: string) => boolean,
+): string {
   const normalized = path.normalize(home);
   if (
-    !path.isAbsolute(home) ||
-    (process.platform === "win32" && !/^[a-z]:[/\\]/i.test(home)) ||
+    !isAbsoluteLocalPath(home) ||
     home.split(/[/\\]/).includes("..") ||
     path.parse(normalized).root === normalized
   ) {

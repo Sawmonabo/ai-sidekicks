@@ -6,16 +6,17 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { DAEMON_READY_LINE, ISOLATED_SERVICE_MODE } from "@ai-sidekicks/contracts/daemon/lifecycle";
+import { supportedPlatform } from "@ai-sidekicks/contracts/platform/check";
 import { onTestFinished } from "vitest";
 
-import { privateServiceEnvironment } from "#main/operating-system/detached.js";
+import { DAEMON_OPERATING_SYSTEMS } from "#main/operating-system/detached.js";
 import { resolveDevelopmentServiceProgram } from "#main/services/daemon/service/program.js";
 import {
   EXTERNALLY_MANAGED_SERVICE_ENV,
   ISOLATED_HOME_ENV,
 } from "#main/services/daemon/service/start.js";
 import { describeFailure } from "#shared/failure-message.js";
-import { spawnManagedChild } from "./electron/child/spawner.js";
+import { spawnChildCleanedUpAtSettleTime } from "./electron/child/cleanup.js";
 import { MAIN_ENTRY_PATH } from "./fixture/bundle.js";
 import { SPAWNED_TREE_HOST_QUERY_CEILING_MS } from "./process-tree/budget.js";
 
@@ -47,7 +48,9 @@ export type SpawnHarnessService = IsolatedService | { readonly failure: string }
  * the test when the service exits before the test settles.
  */
 export async function startIsolatedService(readyWithinMs: number): Promise<IsolatedService> {
-  const { command, args } = resolveDevelopmentServiceProgram(path.dirname(MAIN_ENTRY_PATH));
+  const platform = supportedPlatform(process.platform);
+  const daemon = DAEMON_OPERATING_SYSTEMS[platform];
+  const { command, args } = resolveDevelopmentServiceProgram(path.dirname(MAIN_ENTRY_PATH), daemon);
   if (!existsSync(command)) {
     throw new Error(
       `The background service is not built (${command}). Run ` +
@@ -57,26 +60,28 @@ export async function startIsolatedService(readyWithinMs: number): Promise<Isola
 
   // Darwin places its sockets under HOME and limits the full path to 104 bytes.
   const root = mkdtempSync(
-    path.join(realpathSync(process.platform === "darwin" ? "/tmp" : tmpdir()), "aisk-"),
+    path.join(realpathSync(platform === "darwin" ? "/tmp" : tmpdir()), "aisk-"),
   );
   const homeDirectory = path.join(root, "home");
   let environment: Record<string, string>;
   const removeRoot = (): void => rmSync(root, { recursive: true, force: true });
   try {
     mkdirSync(homeDirectory, { mode: 0o700 });
-    environment = privateServiceEnvironment(homeDirectory);
+    environment = daemon.privateServiceEnvironment(homeDirectory);
   } catch (failure) {
     removeRoot();
     throw failure;
   }
 
-  const managed = spawnManagedChild({
-    command,
-    args: [...args, ISOLATED_SERVICE_MODE, homeDirectory],
-    cwd: root,
-    env: environment,
-    releaseAfterTermination: removeRoot,
-  });
+  const managed = spawnChildCleanedUpAtSettleTime(
+    {
+      command,
+      args: [...args, ISOLATED_SERVICE_MODE, homeDirectory],
+      cwd: root,
+      env: environment,
+    },
+    removeRoot,
+  );
 
   const ready = Promise.withResolvers<void>();
   let startupOutput = "";

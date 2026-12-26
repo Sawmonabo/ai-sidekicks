@@ -1,10 +1,10 @@
 // Main's start of the client helper, the utility process that holds the desktop's one connection
-// to the daemon, and whether main's links to the daemon present its token. The helper is never
-// forked with `disclaim`, since the daemon admits it only while the app is its responsible process.
+// to the daemon. Never fork with `disclaim`, since the daemon admits the helper only while the
+// app is its responsible process.
 
 import path from "node:path";
 
-import { app, utilityProcess, type UtilityProcess } from "electron";
+import { utilityProcess, type UtilityProcess } from "electron";
 
 import { ISOLATED_HOME_ENV, type IsolatedService } from "../service/start.js";
 
@@ -22,12 +22,4 @@ export function startClientHelper(isolated: IsolatedService | undefined): Utilit
       ? {}
       : { env: { ...isolated.environment, [ISOLATED_HOME_ENV]: isolated.home } }),
   });
-}
-
-/**
- * Whether main's links to the daemon present the token file's token: every one but the packaged
- * Mac app's, which the daemon admits by its code signature.
- */
-export function isTokenPresented(): boolean {
-  return !(app.isPackaged && process.platform === "darwin");
 }
