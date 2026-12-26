@@ -30,10 +30,11 @@ use sidekicks_platforms::{
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::HeldWorkEnd;
+use sidekicks_store::credential_store::items::SecretItems;
 
 use crate::data_acts::mode_outcome::{
-    ModeFolders, hold_data_folder, keychain_unavailable, login_session_secret_items, not_started,
-    run_data_folder_mode, store_unavailable, write_mode_outcome,
+    ModeFolders, hold_data_folder, keychain_unavailable, login_session_secret_items,
+    login_session_store, not_started, run_data_folder_mode, store_unavailable, write_mode_outcome,
 };
 use crate::data_acts::provider_accounts::{helper_mode_services, read_account_homes};
 use crate::provider_table::{PROVIDER_REGISTRATIONS, table_descriptor_lookup};
@@ -67,14 +68,12 @@ pub(crate) fn run_secrets_move_mode(destination: &str) -> ExitCode {
 /// value, or, when the outcome cannot be written, that failure on standard error.
 pub(crate) fn run_keychain_check_mode() -> ExitCode {
     run_data_folder_mode("check", None, |folders| async move {
-        let secret_items = match login_session_secret_items(folders.data_folder) {
-            Ok(secret_items) => secret_items,
-            Err(outcome) => return outcome,
-        };
-        match secret_items
-            .check_destination(SecretsMoveDestination::OperatingSystem)
-            .await
-        {
+        let check =
+            match SecretItems::login_keychain_check(&folders.data_folder, &login_session_store()) {
+                Ok(check) => check,
+                Err(failure) => return not_started("the secrets could not be reached", &failure),
+            };
+        match check.await {
             Ok(()) => DaemonModeOutcome::Result(()),
             Err(refusal) => store_unavailable(refusal),
         }
@@ -87,11 +86,11 @@ async fn move_secrets(
     folders: ModeFolders,
     destination: SecretsMoveDestination,
 ) -> DaemonModeOutcome<()> {
-    let _lock = match hold_data_folder(&folders.data_folder).await {
+    let lock = match hold_data_folder(&folders.data_folder).await {
         Ok(lock) => lock,
         Err(outcome) => return outcome,
     };
-    let secret_items = match login_session_secret_items(folders.data_folder.clone()) {
+    let secret_items = match login_session_secret_items(&lock) {
         Ok(secret_items) => secret_items,
         Err(outcome) => return outcome,
     };

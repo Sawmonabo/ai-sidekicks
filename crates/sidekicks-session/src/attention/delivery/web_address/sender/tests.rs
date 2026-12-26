@@ -4,7 +4,6 @@
 //! receiver's arrivals.
 
 use std::error::Error;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +24,7 @@ use sidekicks_store::credential_store::SecretKeychain;
 use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
 use sidekicks_store::credential_store::os::TestStoreAccess;
 use sidekicks_store::credential_store::service::KeychainService;
+use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use tempfile::TempDir;
@@ -262,6 +262,7 @@ struct Fixture {
     settings: Arc<TestSettings>,
     keychain: Arc<dyn SecretKeychain>,
     store_opens: Arc<AtomicBool>,
+    _secrets_lock: DataFolderLock,
     _secrets_folder: TempDir,
     sender: Option<(Arc<WebAddressSender>, CancellationToken, JoinHandle<()>)>,
 }
@@ -295,16 +296,15 @@ impl Fixture {
             announce: watch::Sender::new(machine_settings),
         });
         let secrets_folder = tempfile::tempdir().expect("the test makes a temporary folder");
+        let secrets_lock =
+            DataFolderLock::take(secrets_folder.path()).expect("the test holds the folder");
         let credentials = CredentialStore::in_memory();
         // The test saves through items of its own, so the sender's items first open the store at
         // the sender's first read, which a test can refuse.
-        let saving = delivery_keychain(
-            secrets_folder.path(),
-            TestStoreAccess::new(credentials.clone()),
-        );
+        let saving = delivery_keychain(&secrets_lock, TestStoreAccess::new(credentials.clone()));
         let access = TestStoreAccess::new(credentials);
         let store_opens = Arc::clone(&access.opens);
-        let keychain = delivery_keychain(secrets_folder.path(), access);
+        let keychain = delivery_keychain(&secrets_lock, access);
         let address = SecretString::from(format!("http://127.0.0.1:{port}/hook"));
         let secret = mint_signing_secret().expect("the system's random source");
         saving
@@ -328,6 +328,7 @@ impl Fixture {
             settings,
             keychain,
             store_opens,
+            _secrets_lock: secrets_lock,
             _secrets_folder: secrets_folder,
             sender: None,
         }
@@ -520,9 +521,12 @@ impl Fixture {
 }
 
 // The delivery secrets' keychain of items kept in `folder` and the store `access` offers.
-fn delivery_keychain(folder: &Path, access: Arc<TestStoreAccess>) -> Arc<dyn SecretKeychain> {
+fn delivery_keychain(
+    folder: &DataFolderLock,
+    access: Arc<TestStoreAccess>,
+) -> Arc<dyn SecretKeychain> {
     let items = SecretItems::new(SecretItemsStart {
-        data_folder: folder.to_path_buf(),
+        data_folder: folder.downgrade(),
         runs_while_logged_out: false,
         access: access as _,
         call_timeout: Duration::from_secs(5),

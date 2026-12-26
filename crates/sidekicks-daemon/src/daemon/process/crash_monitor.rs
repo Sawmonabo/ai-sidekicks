@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crash_handler::CrashHandler;
-use sidekicks_platforms::{PathRules, Spawner};
+use sidekicks_platforms::{EntryIdentity, PathRules, Spawner};
 use sidekicks_std::helper_mode::child::start_helper_mode_child;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use tokio::process::{Child, Command};
 #[cfg(test)]
 use tokio::sync::watch;
@@ -65,6 +66,7 @@ struct MonitorStart {
     program: PathBuf,
     socket_path: PathBuf,
     home_folder: PathBuf,
+    data: RemovalRoot,
     #[cfg(test)]
     progress: watch::Sender<MonitorProgress>,
 }
@@ -120,6 +122,7 @@ impl CrashMonitor {
         program: &Path,
         socket_path: PathBuf,
         home_folder: &Path,
+        data: &RemovalRoot,
     ) -> Self {
         #[cfg(test)]
         let (progress_sender, progress) = watch::channel(MonitorProgress::default());
@@ -128,6 +131,7 @@ impl CrashMonitor {
             program: program.to_path_buf(),
             socket_path: socket_path.clone(),
             home_folder: home_folder.to_path_buf(),
+            data: data.clone(),
             #[cfg(test)]
             progress: progress_sender,
         };
@@ -178,11 +182,12 @@ impl CrashMonitor {
 
 impl MonitorStart {
     // Starts a monitor's child, which is killed if its handle drops. Fails with the spawn's error.
-    async fn spawn_child(&self) -> io::Result<Child> {
+    async fn spawn_child(&self, identity: EntryIdentity) -> io::Result<Child> {
         let mut command = Command::new(&self.program);
         command
             .arg(CRASH_MONITOR_MODE)
             .arg(&self.socket_path)
+            .arg(identity.to_string())
             .env(PathRules::NATIVE.home_environment_name(), &self.home_folder)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
@@ -199,14 +204,25 @@ impl MonitorStart {
         end: &CancellationToken,
     ) -> Result<MonitorAttempt, MonitorAttemptError> {
         let socket_path = self.socket_path.clone();
-        tokio::task::spawn_blocking(move || check_monitor_socket_available(&socket_path))
-            .await
-            .map_err(MonitorAttemptError::SocketCheckEnded)??;
+        // The data lock outlives the watch and every child. A replacement at
+        // the same path must never become a restarted monitor's destination.
+        let data = self.data.clone();
+        let identity = tokio::task::spawn_blocking(move || {
+            check_monitor_socket_available(&socket_path)?;
+            data.held()
+                .and_then(|root| root.identity())
+                .map_err(|source| CrashMonitorError::Folder {
+                    path: data.path().to_owned(),
+                    source,
+                })
+        })
+        .await
+        .map_err(MonitorAttemptError::SocketCheckEnded)??;
         // A spawn the stop cuts short drops, and so kills, the child it may still start.
         let spawned = tokio::select! {
             biased;
             () = end.cancelled() => return Ok(MonitorAttempt::Stopped(None)),
-            spawned = self.spawn_child() => spawned,
+            spawned = self.spawn_child(identity) => spawned,
         };
         let mut child = spawned.map_err(MonitorAttemptError::Start)?;
         let spawned_at = Instant::now();

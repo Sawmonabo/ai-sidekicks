@@ -1,5 +1,5 @@
-//! The crash monitor: the `minidump <socket>` mode, a child of the service that writes a dump of
-//! the service when it crashes, since a crashed process cannot write its own. The service connects
+//! The service starts its crash monitor with `minidump <socket> <data identity>`
+//! to write its dump when it crashes. The service connects
 //! to it in the background, however long its start takes, and attaches the crash handler, which
 //! asks the monitor for the dump on a crash; a panic first sends its message and place, which the
 //! monitor keeps beside the dump. A dump is written under a temporary name, held locked until it is
@@ -12,7 +12,6 @@
 
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,24 +22,23 @@ use std::thread;
 use std::time::Duration;
 
 use crash_handler::{CrashContext, CrashEventResult, CrashHandler, make_crash_event};
-use minidumper::{Client, LoopAction, MinidumpBinary, Server, ServerHandler, SocketName};
+use minidumper::{Client, Server, SocketName};
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{
-    EntryIdentity, LeftoverSweep, SocketPathEntry, SocketPathRefused,
-    check_unix_domain_socket_path, create_held_file, create_private_folder, pin_running_process,
-    read_unix_domain_socket_path_entry, rename_replacing, replace_file_atomically,
+    EntryIdentity, HeldTemporary, SocketPathEntry, SocketPathRefused,
+    check_unix_domain_socket_path, pin_running_process, read_unix_domain_socket_path_entry,
 };
-use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::missing_entry::MissingEntry as _;
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::standard_error::write_error_line;
 use sidekicks_store::data_folder::data_folder;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use tokio_util::sync::CancellationToken;
 
-/// The word the daemon's own program is started with to run the crash monitor; the socket's path
-/// follows it.
+mod dump;
+
+/// Start the daemon's own program as the crash monitor. The socket path and
+/// the identity of the service's open data folder follow this word.
 pub(crate) const CRASH_MONITOR_MODE: &str = "minidump";
 
 /// The folder of crash dumps in the data folder, the service's and the app's alike.
@@ -78,9 +76,6 @@ const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 // a monitor whose service was killed between the monitor's bind and its connect does not keep
 // running.
 const SERVICE_WAIT_BOUND: Duration = Duration::from_secs(20);
-
-// A dump or panic record readable by the person alone.
-const CRASH_FILE_MODE: u32 = 0o600;
 
 // Set by the panic hook before the panic's abort. A crash that reaches the crash handler sets no
 // flag: the monitor ends only after it has written that crash's dump, so the restart that may
@@ -165,29 +160,44 @@ pub(crate) enum PanicRecordSendError {
 // Writes each dump into the dumps folder, the latest panic record beside it, and ends the monitor
 // once its connected service has gone.
 struct DumpWriter {
-    dumps_folder: PathBuf,
+    dumps_folder: StoredTree,
     panic: Mutex<Option<Vec<u8>>>,
     // The dump being written, removed when its write fails.
-    writing: Mutex<Option<PathBuf>>,
+    writing: Mutex<Option<HeldTemporary>>,
+    is_ended: Arc<AtomicBool>,
     // Whether the service has said it is connected; a connection dropped before that is the
     // channel's own handshake failing, which the service retries.
     is_service_connected: Arc<AtomicBool>,
 }
 
-/// Runs the `minidump` mode on the argument after the mode's own, the socket's path, writing dumps
-/// into the data folder's crash dumps folder. Exits 0 once it ends, 1 with why on standard error
-/// when it cannot serve.
+/// Run the monitor for a socket and the data directory held by its parent.
+/// Exit with a diagnostic for invalid arguments or a failed selection or server.
 pub(crate) fn run_crash_monitor(arguments: &[OsString]) -> ExitCode {
-    let [socket_path] = arguments else {
-        write_error_line("the crash monitor is started with its socket's path");
+    let [socket_path, identity] = arguments else {
+        write_error_line("the crash monitor needs its socket path and data folder identity");
+        return ExitCode::FAILURE;
+    };
+    let Some(identity) = identity
+        .to_str()
+        .and_then(|text| text.parse::<EntryIdentity>().ok())
+    else {
+        write_error_line("the crash monitor received an invalid data folder identity");
         return ExitCode::FAILURE;
     };
     let Some(home) = std::env::home_dir() else {
         write_error_line("the crash monitor cannot find the home folder");
         return ExitCode::FAILURE;
     };
-    let dumps_folder = data_folder(&home).join(CRASH_DUMPS_FOLDER_NAME);
-    match serve_crash_monitor(Path::new(socket_path), &dumps_folder) {
+    let path = data_folder(&home);
+    let data = RemovalRoot::open(&path)
+        .and_then(|data| {
+            if data.held()?.identity()? != identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(data)
+        })
+        .map_err(|source| CrashMonitorError::Folder { path, source });
+    match data.and_then(|data| serve_crash_monitor(Path::new(socket_path), &data)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             write_error_line(&format!(
@@ -199,31 +209,32 @@ pub(crate) fn run_crash_monitor(arguments: &[OsString]) -> ExitCode {
     }
 }
 
-/// Serves the monitor's socket at `socket_path`, writing each dump into `dumps_folder`, until it
+/// Serves the monitor's socket at `socket_path`, writing each dump under `data`, until it
 /// has written one, its connected service has gone, or no service has said it is connected within
 /// the monitor's wait. Fails when the path or the folder cannot be used, the wait cannot start or
 /// the server fails.
 pub(crate) fn serve_crash_monitor(
     socket_path: &Path,
-    dumps_folder: &Path,
+    data: &RemovalRoot,
 ) -> Result<(), CrashMonitorError> {
     let name = socket_name(socket_path)?;
-    create_private_folder(dumps_folder).map_err(|source| CrashMonitorError::Folder {
-        path: dumps_folder.to_path_buf(),
-        source,
-    })?;
+    let path = data.path().join(CRASH_DUMPS_FOLDER_NAME);
+    let dumps_folder = data
+        .ensure_diagnostic_folder(&path)
+        .map_err(|source| CrashMonitorError::Folder { path, source })?;
     // The minidumper server unlinks its path before binding.
     check_monitor_socket_available(socket_path)?;
     let mut server =
         Server::with_name(SocketName::path(name)).map_err(CrashMonitorError::Channel)?;
     let is_service_connected = Arc::new(AtomicBool::new(false));
+    let is_ended = Arc::new(AtomicBool::new(false));
     let handler = DumpWriter {
-        dumps_folder: dumps_folder.to_path_buf(),
+        dumps_folder,
+        is_ended: Arc::clone(&is_ended),
         panic: Mutex::new(None),
         writing: Mutex::new(None),
         is_service_connected: Arc::clone(&is_service_connected),
     };
-    let is_ended = Arc::new(AtomicBool::new(false));
     end_unless_a_service_connects(is_service_connected, Arc::clone(&is_ended))
         .map_err(CrashMonitorError::ServiceWait)?;
     server
@@ -422,139 +433,6 @@ fn socket_name(socket_path: &Path) -> Result<&str, CrashMonitorError> {
         })
 }
 
-impl ServerHandler for DumpWriter {
-    /// Makes the dump's file, held locked until the dump is finished and the file closed, with its
-    /// name checked after the lock, which closes the instant between create and lock where a crash
-    /// pass could remove it.
-    fn create_minidump_file(&self) -> Result<(File, PathBuf), io::Error> {
-        let created = create_held_file(|| {
-            let path = self
-                .dumps_folder
-                .join(partial_dump_name(&mint_uuid_v7().to_string()));
-            let file = sidekicks_platforms::create_new_file(&path, CRASH_FILE_MODE)?;
-            Ok((file, path))
-        });
-        let (file, path) = match created {
-            Ok(created) => created,
-            Err(failure) => {
-                // The monitor has no log, so minidumper's own report of the failure reaches no one.
-                write_error_line(&format!(
-                    "the crash dump's file could not be made: {}",
-                    describe_error(&failure)
-                ));
-                return Err(io::Error::new(failure.failure.kind(), failure));
-            }
-        };
-        *lock(&self.writing) = Some(path.clone());
-        Ok((file, path))
-    }
-
-    fn on_minidump_created(&self, result: Result<MinidumpBinary, minidumper::Error>) -> LoopAction {
-        match result {
-            Ok(dump) => {
-                if let Err(failure) = self.finish_dump(&dump) {
-                    write_error_line(&format!(
-                        "the crash dump could not be finished: {}",
-                        describe_error(&failure)
-                    ));
-                }
-            }
-            Err(failure) => {
-                let writing = lock(&self.writing).take();
-                let removal_failures = writing
-                    .into_iter()
-                    .filter_map(|path| remove_leftover(&path));
-                let failure = CleanupFailures::new(
-                    failure,
-                    removal_failures.collect(),
-                    "the crash dump's write",
-                );
-                write_error_line(&format!(
-                    "the crash dump could not be written: {}",
-                    describe_error(&failure)
-                ));
-            }
-        }
-        LoopAction::Exit
-    }
-
-    fn on_message(&self, kind: u32, buffer: Vec<u8>) {
-        if kind == PANIC_MESSAGE_KIND {
-            *lock(&self.panic) = Some(buffer);
-        } else if kind == SERVICE_CONNECTED_MESSAGE_KIND {
-            self.is_service_connected.store(true, Ordering::Relaxed);
-        }
-    }
-
-    fn on_client_disconnected(&self, num_clients: usize) -> LoopAction {
-        if num_clients == 0 && self.is_service_connected.load(Ordering::Relaxed) {
-            LoopAction::Exit
-        } else {
-            LoopAction::Continue
-        }
-    }
-}
-
-impl DumpWriter {
-    // Flushes the dump, writes the panic record beside it, and renames the dump into place; a dump
-    // that cannot be finished is removed with the record written for it, a failed removal kept
-    // beside the cause.
-    fn finish_dump(&self, dump: &MinidumpBinary) -> Result<(), CleanupFailures<io::Error>> {
-        let finished = dump.path.with_extension("");
-        let record_path = panic_record_path(&finished);
-        let mut is_record_written = false;
-        let placed = dump
-            .file
-            .sync_all()
-            .and_then(|()| {
-                let panic = lock(&self.panic).take();
-                match panic {
-                    Some(record) => {
-                        replace_file_atomically(
-                            &record_path,
-                            &record,
-                            CRASH_FILE_MODE,
-                            LeftoverSweep::Swept,
-                        )
-                        .map_err(io::Error::other)?;
-                        is_record_written = true;
-                        Ok(())
-                    }
-                    None => Ok(()),
-                }
-            })
-            .and_then(|()| rename_replacing(&dump.path, &finished));
-        let Err(failure) = placed else {
-            // Unlocked at once, since Windows locks out a crash pass's read until then and may
-            // release a lock left to the close late; the dump is finished and the close releases
-            // the lock anyway, so a failed unlock is only told.
-            if let Err(failure) = dump.file.unlock() {
-                write_error_line(&format!(
-                    "the finished crash dump could not be unlocked: {}",
-                    describe_error(&failure)
-                ));
-            }
-            return Ok(());
-        };
-        let leftovers = [
-            Some(dump.path.as_path()),
-            is_record_written.then_some(&*record_path),
-        ];
-        let removal_failures = leftovers.into_iter().flatten().filter_map(remove_leftover);
-        Err(CleanupFailures::new(
-            failure,
-            removal_failures.collect(),
-            "the crash dump's finish",
-        ))
-    }
-}
-
-// Removes a file a failed dump left, answering the removal's failure; one already gone is no
-// failure.
-fn remove_leftover(path: &Path) -> Option<io::Error> {
-    std::fs::remove_file(path).none_if_missing().err()
-}
-
 // Sets `is_ended` once the monitor's wait passes with no service connected, on a thread of its own,
 // so a monitor whose service was killed between reaching it and saying so does not outlive it.
 fn end_unless_a_service_connects(
@@ -658,6 +536,7 @@ mod tests {
         CAN_BIND_A_SOCKET_LISTENER, LocalSocketListenerExt as _, bind_socket_listener,
         entry_identity, open_file_identity, replace_socket_link, short_socket_folder,
     };
+    use sidekicks_store::data_folder::removal::RemovalRoot;
     use tokio_util::sync::CancellationToken;
 
     use super::{
@@ -672,7 +551,8 @@ mod tests {
         let socket_path = crash_monitor_socket_path(scratch.path(), std::process::id());
         fs::write(&socket_path, b"user file").expect("the socket path holds a file");
 
-        let failure = serve_crash_monitor(&socket_path, scratch.path())
+        let data = RemovalRoot::open(scratch.path()).expect("the data folder opens");
+        let failure = serve_crash_monitor(&socket_path, &data)
             .expect_err("the monitor refuses the occupied path");
 
         assert!(matches!(
@@ -765,7 +645,7 @@ mod tests {
 
         assert!(writer.on_minidump_created(written) == LoopAction::Exit);
 
-        let left: Vec<_> = fs::read_dir(scratch.path())
+        let left: Vec<_> = fs::read_dir(writer.dumps_folder.path())
             .expect("the dumps folder lists")
             .map(|entry| entry.expect("an entry").path())
             .collect();
@@ -880,8 +760,12 @@ mod tests {
 
     // A writer no service has reached yet.
     fn dump_writer(dumps_folder: &std::path::Path) -> DumpWriter {
+        let data = RemovalRoot::open(dumps_folder).expect("the scratch folder opens");
         DumpWriter {
-            dumps_folder: dumps_folder.to_path_buf(),
+            dumps_folder: data
+                .ensure_diagnostic_folder(&dumps_folder.join(super::CRASH_DUMPS_FOLDER_NAME))
+                .expect("the private dumps folder opens"),
+            is_ended: Arc::new(AtomicBool::new(false)),
             panic: Mutex::new(Some(b"{}".to_vec())),
             writing: Mutex::new(None),
             is_service_connected: Arc::new(AtomicBool::new(false)),

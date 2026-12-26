@@ -51,6 +51,7 @@ use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
 use sidekicks_store::credential_store::os::TestStoreAccess;
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::data_folder::lock::DataFolderLock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::test_session_id;
@@ -65,7 +66,7 @@ use super::database::DatabaseFileOpenError;
 use super::start::error::{DaemonStartError, DaemonStartFailure};
 use super::stop::DaemonStopReason;
 use crate::daemon::crash::monitor::{
-    CRASH_DUMPS_FOLDER_NAME, CRASH_MONITOR_MODE, crash_monitor_socket_path, serve_crash_monitor,
+    CRASH_MONITOR_MODE, crash_monitor_socket_path, serve_crash_monitor,
 };
 use crate::daemon::process::start::options::{DaemonStartOptions, ProviderBaseEnvironment};
 use crate::daemon::release_version::this_build_release_version;
@@ -138,11 +139,11 @@ fn crash_monitor_stand_in() {
     let Some(socket_path) = std::env::var_os(MONITOR_SOCKET_VARIABLE).map(PathBuf::from) else {
         return;
     };
-    let dumps_folder = socket_path
+    let folder = socket_path
         .parent()
-        .expect("the socket sits in its run folder")
-        .join(CRASH_DUMPS_FOLDER_NAME);
-    serve_crash_monitor(&socket_path, &dumps_folder).expect("the stand-in monitor serves");
+        .expect("the socket sits in its run folder");
+    let data = RemovalRoot::open(folder).expect("the run folder opens");
+    serve_crash_monitor(&socket_path, &data).expect("the stand-in monitor serves");
 }
 
 impl TestHome {
@@ -310,7 +311,11 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
         spawner: process.spawner.clone(),
         data_folder: home.data_folder(),
         secret_items: SecretItems::new(SecretItemsStart {
-            data_folder: home.data_folder(),
+            data_folder: process
+                .data_folder_lock
+                .as_ref()
+                .expect("the daemon holds its folder")
+                .downgrade(),
             runs_while_logged_out: false,
             access: TestStoreAccess::new(CredentialStore::in_memory()) as _,
             call_timeout: Duration::from_secs(5),

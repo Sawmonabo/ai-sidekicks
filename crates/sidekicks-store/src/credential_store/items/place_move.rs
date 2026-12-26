@@ -6,6 +6,8 @@
 //! call refuses is put back, its record at its start again, so a start finds nothing to finish. A
 //! move begins only here; a start finishes one the record names and never begins one.
 
+use std::path::Path;
+
 use sidekicks_contracts::daemon::secrets_place::{
     PlaceRecord, SecretsMoveDestination, SecretsPlace,
 };
@@ -13,7 +15,13 @@ use sidekicks_contracts::keychain::KeychainRefusalCause;
 
 use crate::credential_store::KeychainRefusal;
 use crate::credential_store::items::state::RecordState;
-use crate::credential_store::items::{Check, SecretItems, mismatch, unreadable_record};
+use crate::credential_store::items::{
+    Check, SecretItems, mismatch, not_offered, os_service_name, probe_account, unreadable_record,
+};
+use crate::credential_store::os::{
+    CredentialStoreAccess, KEYCHAIN_CALL_TIMEOUT, KeychainTurn, OsCredentialStore, SecretsOffer,
+};
+use crate::credential_store::service::KeychainService;
 
 impl SecretItems {
     /// Moves every item into `destination` under the place lock: a move the record names is
@@ -54,18 +62,26 @@ impl SecretItems {
             .map(drop)
     }
 
-    /// Checks that `destination` takes a value now: a write, a read back and a delete under this
-    /// run's own probe account, taking no lock, so it runs while a service holds the data folder.
-    /// Fails with [`KeychainRefusal`] when the place refuses a call or keeps another value.
-    pub async fn check_destination(
-        &self,
-        destination: SecretsMoveDestination,
-    ) -> Result<(), KeychainRefusal> {
-        match self.check(pair_place(destination)).await {
-            Check::Accepted => Ok(()),
-            Check::Mismatch => Err(mismatch()),
-            Check::Refused(refusal) => Err(refusal),
-        }
+    /// Prepare a login keychain check without opening or locking the data folder.
+    /// Fail on missing randomness, then report the store's refusal when the check runs.
+    pub fn login_keychain_check(
+        data_folder: &Path,
+        access: &dyn CredentialStoreAccess,
+    ) -> Result<impl Future<Output = Result<(), KeychainRefusal>> + use<>, getrandom::Error> {
+        let account = probe_account()?;
+        let service = os_service_name(data_folder, KeychainService::Probe);
+        let offer = access.offer();
+        Ok(async move {
+            let SecretsOffer::OperatingSystem(open) = offer else {
+                return Err(not_offered());
+            };
+            let store = OsCredentialStore::new(open, KeychainTurn::new(KEYCHAIN_CALL_TIMEOUT));
+            match Self::check_keychain(&store.keychain(&service), &account).await {
+                Check::Accepted => Ok(()),
+                Check::Mismatch => Err(mismatch()),
+                Check::Refused(refusal) => Err(refusal),
+            }
+        })
     }
 }
 

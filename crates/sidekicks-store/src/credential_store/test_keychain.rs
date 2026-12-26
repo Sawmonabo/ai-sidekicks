@@ -18,6 +18,7 @@ use crate::credential_store::items::{SecretItems, SecretItemsStart};
 use crate::credential_store::os::TestStoreAccess;
 use crate::credential_store::service::KeychainService;
 use crate::credential_store::{KeychainRefusal, SecretKeychain};
+use crate::data_folder::lock::DataFolderAccess;
 
 /// A keychain counting reads and writes, which a test can refuse. Reads can also be refused once
 /// or held at a pause point.
@@ -46,7 +47,7 @@ pub fn test_keychain(
     let data_folder = tempfile::tempdir().expect("the test makes a data folder");
     let credentials = PlatformCredentialStore::in_memory();
     let items = SecretItems::new(SecretItemsStart {
-        data_folder: data_folder.path().to_path_buf(),
+        data_folder: DataFolderAccess::for_test(data_folder.path()),
         runs_while_logged_out: false,
         access: TestStoreAccess::new(credentials.clone()) as _,
         call_timeout: Duration::from_secs(5),

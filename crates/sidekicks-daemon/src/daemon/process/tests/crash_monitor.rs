@@ -4,6 +4,7 @@ use std::time::Duration;
 use sidekicks_platforms::{
     CAN_BIND_A_SOCKET_LISTENER, Spawner, create_missing_private_folders, pin_running_process,
 };
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use tokio_util::sync::CancellationToken;
 
 use super::TestHome;
@@ -44,11 +45,14 @@ async fn a_killed_crash_monitor_is_replaced_by_one_that_answers() {
     let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
     let socket_path = home.monitor_socket_path();
     let deadline = tokio::time::Instant::now() + TEST_WAIT;
+    create_missing_private_folders(&home.data_folder()).expect("the data folder is made");
+    let data = RemovalRoot::open(&home.data_folder()).expect("the data folder opens");
     let monitor = CrashMonitor::start(
         &spawner,
         &home.daemon_program,
         socket_path.clone(),
         home.home.path(),
+        &data,
     );
     let mut progress = monitor.progress();
     let killed_id = tokio::time::timeout(

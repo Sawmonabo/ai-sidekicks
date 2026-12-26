@@ -146,27 +146,28 @@ pub(crate) async fn hold_data_folder(
     })
 }
 
-/// The secret items of `data_folder` in the system's store, as the person's login session reaches
-/// them, since every such mode runs from the person's own command line. Fails with an internal
-/// error when the system gives no random bytes.
+/// The locked folder's secrets as the person's login session reaches them.
+/// Fails with an internal error when the system gives no random bytes.
 pub(crate) fn login_session_secret_items(
-    data_folder: PathBuf,
+    lock: &DataFolderLock,
 ) -> Result<Arc<SecretItems>, DaemonModeOutcome<()>> {
-    mode_secret_items(
-        data_folder,
-        Arc::new(SystemCredentialStore {
-            offer: secret_store_offer(),
-        }),
-    )
+    mode_secret_items(lock, Arc::new(login_session_store()))
+}
+
+/// The login session's store, also available to a check without the folder lock.
+pub(crate) fn login_session_store() -> SystemCredentialStore {
+    SystemCredentialStore {
+        offer: secret_store_offer(),
+    }
 }
 
 /// Builds the offline mode's secret items with the chosen access for this data folder.
 pub(crate) fn mode_secret_items(
-    data_folder: PathBuf,
+    lock: &DataFolderLock,
     access: Arc<dyn CredentialStoreAccess>,
 ) -> Result<Arc<SecretItems>, DaemonModeOutcome<()>> {
     SecretItems::new(SecretItemsStart {
-        data_folder,
+        data_folder: lock.downgrade(),
         runs_while_logged_out: false,
         access,
         call_timeout: KEYCHAIN_CALL_TIMEOUT,

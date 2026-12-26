@@ -18,6 +18,7 @@ use crate::credential_store::file::SecretItemsFile;
 use crate::credential_store::os::{SystemCredentialStore, TestStoreAccess};
 use crate::credential_store::seal::{TestSeal, TestSealAnswer};
 use crate::credential_store::service::KeychainService;
+use crate::data_folder::lock::DataFolderLock;
 
 mod place_move;
 mod seal_pass;
@@ -129,6 +130,7 @@ async fn the_start_picks_and_keeps_the_secrets_place(
 ) {
     let (record_after, has_secrets_file, is_in_store) = kept;
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     if let Some(record) = record {
         std::fs::write(folder.path().join(RECORD), record).expect("the test writes the record");
     }
@@ -136,7 +138,7 @@ async fn the_start_picks_and_keeps_the_secrets_place(
     let access = TestStoreAccess::new(credentials.clone());
     access.opens.store(opens, Ordering::SeqCst);
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &access,
         runs_while_logged_out,
         Duration::from_secs(5),
@@ -173,8 +175,9 @@ async fn the_start_picks_and_keeps_the_secrets_place(
 #[tokio::test]
 async fn a_move_whose_store_is_gone_waits_and_finishes_once_it_returns() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), MOVING_IN).expect("the test writes the record");
-    SecretItemsFile::new(folder.path())
+    SecretItemsFile::new(data_lock.downgrade())
         .keychain(WORKFLOW, None)
         .write("secret", &SecretString::from("value"))
         .await
@@ -182,7 +185,7 @@ async fn a_move_whose_store_is_gone_waits_and_finishes_once_it_returns() {
     let credentials = CredentialStore::in_memory();
     let access = TestStoreAccess::new(credentials.clone());
     access.opens.store(false, Ordering::SeqCst);
-    let items = secret_items(folder.path(), &access, false, Duration::from_secs(5));
+    let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
     let keychain = items.keychain(KeychainService::WorkflowSecrets);
 
     let refused = keychain.read("secret").await.expect_err("the move waits");
@@ -234,7 +237,14 @@ async fn a_place_whose_record_cannot_be_written_serves_no_call(#[case] place: Fi
     if place == FirstPlace::PlainFile {
         seal.answer(TestSealAnswer::Absent);
     }
-    let items = secret_items(&data_folder, &access, false, Duration::from_secs(5));
+    if place == FirstPlace::OperatingSystem {
+        std::fs::create_dir(&data_folder).expect("the data folder exists at start");
+    }
+    let data_lock = DataFolderLock::take(&data_folder).expect("the test holds the folder");
+    let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
+    if place == FirstPlace::OperatingSystem {
+        std::fs::rename(&data_folder, folder.path().join("moved")).expect("the data folder moves");
+    }
     let release = seal.hold_next_seal();
     let block_the_record = async {
         if place != FirstPlace::OperatingSystem {
@@ -259,6 +269,7 @@ async fn a_place_whose_record_cannot_be_written_serves_no_call(#[case] place: Fi
 #[tokio::test]
 async fn the_check_never_touches_an_earlier_probe_item() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let credentials = CredentialStore::in_memory();
     let probe = os_service_name(folder.path(), KeychainService::Probe);
     credentials
@@ -266,7 +277,7 @@ async fn the_check_never_touches_an_earlier_probe_item() {
         .expect("the test leaves a probe item");
     credentials.refuse_next_call(&probe, "store-verify");
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::new(credentials),
         false,
         Duration::from_secs(5),
@@ -288,6 +299,7 @@ async fn the_check_never_touches_an_earlier_probe_item() {
 #[tokio::test]
 async fn a_place_keeping_another_value_is_refused_for_the_run(#[case] place: FirstPlace) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let blocking_store = BlockingCredentialStore::new();
     blocking_store.release();
     let seal = TestSeal::new();
@@ -299,7 +311,7 @@ async fn a_place_keeping_another_value_is_refused_for_the_run(#[case] place: Fir
     let probe = os_service_name(folder.path(), KeychainService::Probe);
     blocking_store.keep_changed_values_for(&probe);
     seal.keep_another_value(true);
-    let items = secret_items(folder.path(), &access, false, Duration::from_secs(5));
+    let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
 
     let first = write_and_read(&items, "secret", "value").await;
     blocking_store.stop_changing_values_for(&probe);
@@ -347,6 +359,7 @@ async fn a_passing_cause_refuses_that_call_and_the_next_one_checks_again(
     #[case] status_served: Status,
 ) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let blocking_store = BlockingCredentialStore::new();
     let seal = TestSeal::new();
     let access = if passing == Passing::StoreWithNoAnswer {
@@ -359,7 +372,7 @@ async fn a_passing_cause_refuses_that_call_and_the_next_one_checks_again(
         Passing::RecordedSealWithNoAnswer | Passing::RecordedSealGone
     ) {
         std::fs::write(folder.path().join(RECORD), SEALED).expect("the test writes the record");
-        file_before(folder.path(), &seal, Before::Sealed(SealKey::Chip)).await;
+        file_before(&data_lock, &seal, Before::Sealed(SealKey::Chip)).await;
     }
     let held = matches!(
         passing,
@@ -369,7 +382,7 @@ async fn a_passing_cause_refuses_that_call_and_the_next_one_checks_again(
     if passing == Passing::RecordedSealGone {
         seal.answer(TestSealAnswer::Absent);
     }
-    let items = secret_items(folder.path(), &access, false, HELD_CALL_TIMEOUT);
+    let items = secret_items(&data_lock, &access, false, HELD_CALL_TIMEOUT);
 
     let scenario = async {
         let refused = write_and_read(&items, "secret", "value").await;
@@ -402,9 +415,10 @@ async fn a_passing_cause_refuses_that_call_and_the_next_one_checks_again(
 #[tokio::test]
 async fn the_erase_deletes_every_item_this_install_made_and_nothing_else() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let other_folder = tempfile::tempdir().expect("the test makes another install's folder");
     std::fs::write(folder.path().join(RECORD), OPERATING_SYSTEM).expect("the test writes it");
-    SecretItemsFile::new(folder.path())
+    SecretItemsFile::new(data_lock.downgrade())
         .keychain(WORKFLOW, None)
         .write("secret", &SecretString::from("value"))
         .await
@@ -435,7 +449,7 @@ async fn the_erase_deletes_every_item_this_install_made_and_nothing_else() {
             .expect("the test fills the store");
     }
     let access = TestStoreAccess::new(credentials.clone());
-    let items = secret_items(folder.path(), &access, false, Duration::from_secs(5));
+    let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
 
     access.opens.store(false, Ordering::SeqCst);
     let refused = items
@@ -487,8 +501,9 @@ async fn an_item_round_trips_through_this_machines_credential_store() {
         "this machine offers its own credential store only on macOS and Windows"
     );
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let items = SecretItems::new(SecretItemsStart {
-        data_folder: folder.path().to_path_buf(),
+        data_folder: data_lock.downgrade(),
         runs_while_logged_out: false,
         access: Arc::new(SystemCredentialStore { offer }),
         call_timeout: Duration::from_secs(30),
@@ -541,8 +556,9 @@ fn a_data_folder_spelled_another_way_names_the_same_items() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_settle_behind_another_calls_prompt_is_served_once_it_ends() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let access = TestStoreAccess::new(CredentialStore::in_memory());
-    let items = secret_items(folder.path(), &access, false, HELD_CALL_TIMEOUT);
+    let items = secret_items(&data_lock, &access, false, HELD_CALL_TIMEOUT);
     let (prompt_answered, answer) = tokio::sync::oneshot::channel::<()>();
     let turn = items.keychain_turn();
     let prompt = tokio::spawn(async move {
@@ -574,15 +590,15 @@ async fn a_settle_behind_another_calls_prompt_is_served_once_it_ends() {
     let _other_answer = prompt.await.expect("the held call's task ends");
 }
 
-// The secret items of `folder` over `access`, each call answered within `call_timeout`.
+// The locked folder's secret items over `access`, each call answered within `call_timeout`.
 fn secret_items(
-    folder: &Path,
+    data_lock: &DataFolderLock,
     access: &Arc<TestStoreAccess>,
     runs_while_logged_out: bool,
     call_timeout: Duration,
 ) -> Arc<SecretItems> {
     SecretItems::new(SecretItemsStart {
-        data_folder: folder.to_path_buf(),
+        data_folder: data_lock.downgrade(),
         runs_while_logged_out,
         access: Arc::clone(access) as _,
         call_timeout,
@@ -608,8 +624,8 @@ async fn write_and_read(
     Ok(kept.map(|kept| kept.expose_secret().to_owned()))
 }
 
-// Files `before` in `folder` through `seal`, sealing with the key `before` names.
-async fn file_before(folder: &Path, seal: &Arc<TestSeal>, before: Before) {
+// Files `before` in the locked folder through `seal`, sealing with the key `before` names.
+async fn file_before(data_lock: &DataFolderLock, seal: &Arc<TestSeal>, before: Before) {
     let filed: &[(&str, Option<SealKey>)] = match before {
         Before::Nothing => &[],
         Before::Plain => &[(EARLIER, None)],
@@ -619,7 +635,7 @@ async fn file_before(folder: &Path, seal: &Arc<TestSeal>, before: Before) {
             ("earlier-with-the-system-key", Some(SealKey::SystemKey)),
         ],
     };
-    let items_file = SecretItemsFile::new(folder);
+    let items_file = SecretItemsFile::new(data_lock.downgrade());
     for (account, key) in filed {
         if let Some(key) = key {
             seal.seal_with(*key, 0);

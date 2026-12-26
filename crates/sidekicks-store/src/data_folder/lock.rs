@@ -7,6 +7,7 @@ use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -84,14 +85,75 @@ pub enum DataFolderLockError {
     },
 }
 
-/// The daemon's hold on its data folder, kept for its whole life; dropping it frees the folder.
+/// The daemon's hold on its data folder. Dropping it closes admission to new work.
+/// An already scheduled mutation keeps the same lock until its worker returns.
 /// The system opens the lock file close-on-exec and not inheritable, so no child holds it.
 pub struct DataFolderLock {
-    _file: File,
+    owner: Arc<LockOwner>,
     root: RemovalRoot,
 }
 
+// Only the lock owner admits work. A worker keeps the file open without keeping
+// the owner alive, so it cannot admit another worker after shutdown.
+struct LockOwner {
+    file: Arc<File>,
+}
+
+/// Access to the selected folder for services that can outlive the daemon's hold.
+pub struct DataFolderAccess {
+    owner: Weak<LockOwner>,
+    root: RemovalRoot,
+    #[cfg(any(test, feature = "test-support"))]
+    _test_lock: Option<DataFolderLock>,
+}
+
+impl DataFolderAccess {
+    /// The original directory, independent of the lifetime of its file lock.
+    pub(crate) fn root(&self) -> &RemovalRoot {
+        &self.root
+    }
+
+    /// Admit a blocking mutation only while the original owner is live. Give
+    /// the worker the lock before scheduling it so a timeout cannot release it.
+    pub(crate) async fn mutate<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&RemovalRoot) -> T + Send + 'static,
+    ) -> io::Result<T> {
+        let owner = self.owner.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        let file = Arc::clone(&owner.file);
+        drop(owner);
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lock = file;
+            work(&root)
+        })
+        .await
+        .map_err(io::Error::other)
+    }
+
+    /// A standalone test service has no daemon to own the lock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(folder: &Path) -> Self {
+        let lock = DataFolderLock::take(folder).expect("the test holds the data folder");
+        let access = lock.downgrade();
+        Self {
+            _test_lock: Some(lock),
+            ..access
+        }
+    }
+}
+
 impl DataFolderLock {
+    /// Give a service access to this folder without extending the lock's lifetime.
+    pub fn downgrade(&self) -> DataFolderAccess {
+        DataFolderAccess {
+            owner: Arc::downgrade(&self.owner),
+            root: self.root.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            _test_lock: None,
+        }
+    }
+
     /// The original data folder held across storage operations and retries.
     pub fn root(&self) -> &RemovalRoot {
         &self.root
@@ -148,7 +210,12 @@ impl DataFolderLock {
             source: io::Error::new(error.failure.kind(), error),
         })?;
         root.verify().map_err(lock_error)?;
-        Ok(Self { _file: file, root })
+        Ok(Self {
+            owner: Arc::new(LockOwner {
+                file: Arc::new(file),
+            }),
+            root,
+        })
     }
 }
 

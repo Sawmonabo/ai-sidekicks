@@ -25,6 +25,7 @@ use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
 use sidekicks_store::credential_store::os::TestStoreAccess;
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
+use sidekicks_store::data_folder::lock::DataFolderAccess;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_workspace::machine_settings::FixedMachineSettings;
 use tempfile::TempDir;
@@ -211,7 +212,7 @@ impl TestKeychain {
             .opens
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let items = SecretItems::new(SecretItemsStart {
-            data_folder: folder.path().to_path_buf(),
+            data_folder: DataFolderAccess::for_test(folder.path()),
             runs_while_logged_out: false,
             access: access as _,
             call_timeout: Duration::from_secs(5),

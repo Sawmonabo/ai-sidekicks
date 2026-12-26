@@ -8,7 +8,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sidekicks_platforms::{ConditionalWrite, HeldFolder, LeftoverSweep, open_file_identity};
+use sidekicks_platforms::{
+    ConditionalWrite, HeldFolder, LeftoverSweep, RegularFileChange, open_file_identity,
+};
 use tokio::task::JoinError;
 
 use super::bounded_read::FileSnapshot;
@@ -201,6 +203,30 @@ pub fn write_and_flush(target: &Path, contents: &[u8], mode: u32) -> Result<(), 
     sidekicks_platforms::replace_file_atomically(target, contents, mode, LeftoverSweep::Unswept)
         .map_err(|error| write_failure(target, error))?;
     flush_folder_of(target)
+}
+
+/// Create or replace through a locked temporary in the selected parent.
+/// Return false on a skip and report a failed directory flush after publication.
+pub fn write_and_flush_swept(
+    parent: &HeldFolder,
+    target: &Path,
+    contents: &[u8],
+    mode: u32,
+    check: impl FnOnce() -> io::Result<RegularFileChange>,
+) -> Result<bool, AtomicWriteError> {
+    let written = parent
+        .write_swept_file_while(target, contents, mode, check)
+        .map_err(|error| write_failure(target, error))?;
+    if written {
+        let folder = target.parent().expect("the published file has a parent");
+        parent
+            .flush(folder)
+            .map_err(|failure| AtomicWriteError::FlushFolder {
+                path: target.to_path_buf(),
+                failure,
+            })?;
+    }
+    Ok(written)
 }
 
 /// Creates or replaces `target` while `is_current` still holds just before publication.

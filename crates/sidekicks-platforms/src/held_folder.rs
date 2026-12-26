@@ -148,8 +148,9 @@ impl HeldFolder {
         entry_names(self.folder)
     }
 
-    /// Identify the open folder even if its path no longer names it.
-    pub(crate) fn identity(&self) -> io::Result<crate::EntryIdentity> {
+    /// Identify the open folder even if its path no longer names it. Fail on a
+    /// metadata error. Keep the handle open to prevent identity reuse.
+    pub fn identity(&self) -> io::Result<crate::EntryIdentity> {
         crate::open_file_identity(&self.folder)
     }
 
@@ -265,8 +266,9 @@ impl HeldFolder {
         }
     }
 
+    /// Create a regular file relative to this directory. Refuse an occupied name.
     #[cfg(unix)]
-    fn create_file(
+    pub(crate) fn create_file(
         &self,
         name: &Path,
         access: nix::fcntl::OFlag,

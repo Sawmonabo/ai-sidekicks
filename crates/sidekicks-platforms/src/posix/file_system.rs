@@ -26,17 +26,16 @@ use crate::regular_write::{WritePermissions, finish_regular_write, staging_name,
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
 
 pub(crate) mod private_stage;
+mod temporary;
 
 /// Whether a path inside a folder [`make_unreadable`] made unreadable still opens, to name what is
 /// or is not there: a mode-000 folder lets no path through it.
 #[cfg(any(test, feature = "test-support"))]
 pub const CAN_OPEN_INSIDE_UNREADABLE_FOLDER: bool = false;
 
-/// Whether a folder holding a file another handle keeps open, as [`create_held_file`] holds one,
+/// Whether a folder holding a file another handle keeps open, as [`crate::HeldTemporary`] does,
 /// refuses a rename until the file is closed: never on macOS and Linux, which rename a folder
 /// whatever is open inside it.
-///
-/// [`create_held_file`]: crate::create_held_file
 #[cfg(any(test, feature = "test-support"))]
 pub const DOES_HELD_FILE_REFUSE_RENAME: bool = false;
 
@@ -511,14 +510,27 @@ pub(crate) fn remove_selected_file(
     let (folder, name) = open_parent(root, name, false)?;
     verify_parent(Some(selected), root, &folder)?;
     let staging = StagingFolder::create(&folder, staging_name()?)?;
-    // A write after the caller's approval must not become the approved version.
-    let facts = crate::file_facts_of(file)?;
-    if !check()? {
-        return Ok(false);
+    staging.remove_while(selected, root, name, file, check)
+}
+
+impl StagingFolder<'_> {
+    fn remove_while(
+        &self,
+        selected: &HeldFolder,
+        root: &Path,
+        name: &Path,
+        file: &File,
+        check: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        // A write after the caller's approval must not become the approved version.
+        let facts = crate::file_facts_of(file)?;
+        if !check()? {
+            return Ok(false);
+        }
+        selected.require_named_entry(root)?;
+        self.retire(name, file, Some(facts))?;
+        Ok(true)
     }
-    selected.require_named_entry(root)?;
-    staging.retire(name, file, Some(facts))?;
-    Ok(true)
 }
 
 /// Removes a checked regular file beneath a real folder, following no links in its parents.

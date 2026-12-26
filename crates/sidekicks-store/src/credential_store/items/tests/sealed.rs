@@ -27,6 +27,7 @@ use crate::credential_store::items::{SecretItems, SecretItemsStart, cannot_open}
 use crate::credential_store::os::{SystemCredentialStore, TestStoreAccess};
 use crate::credential_store::seal::{TestSeal, TestSealAnswer};
 use crate::credential_store::service::KeychainService;
+use crate::data_folder::lock::DataFolderLock;
 
 pub(super) const NO_SEAL_SERVICE: &str =
     r#"{"place":{"kind":"plainFile","reason":"noSealService"}}"#;
@@ -178,15 +179,16 @@ async fn the_start_picks_and_keeps_the_linux_secrets_place(
     #[case] status_after: Status,
 ) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     if let Some(record) = record {
         std::fs::write(folder.path().join(RECORD), record).expect("the test writes the record");
     }
     let seal = TestSeal::new();
-    file_before(folder.path(), &seal, before).await;
+    file_before(&data_lock, &seal, before).await;
     let bytes_before = std::fs::read(folder.path().join(ITEMS)).ok();
     seal_now.apply(&seal);
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_secs(5),
@@ -233,14 +235,15 @@ async fn the_start_picks_and_keeps_the_linux_secrets_place(
 #[tokio::test]
 async fn a_sealed_file_under_a_plain_record_moves_the_record_and_seals_nothing() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), NO_SEAL_SERVICE).expect("the test writes it");
     let seal = TestSeal::new();
-    file_before(folder.path(), &seal, Before::Sealed(SealKey::Chip)).await;
+    file_before(&data_lock, &seal, Before::Sealed(SealKey::Chip)).await;
     let bytes_before = std::fs::read(folder.path().join(ITEMS)).expect("the file is there");
     let seals_before = seal.seals();
     seal.answer(TestSealAnswer::Absent);
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_secs(5),
@@ -324,11 +327,12 @@ async fn a_latched_cause_refuses_every_call_until_the_relink(
         return;
     }
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     if let Some(record) = record {
         std::fs::write(folder.path().join(RECORD), record).expect("the test writes the record");
     }
     let seal = TestSeal::new();
-    file_before(folder.path(), &seal, Before::Sealed(SealKey::Chip)).await;
+    file_before(&data_lock, &seal, Before::Sealed(SealKey::Chip)).await;
     let bytes_before = std::fs::read(folder.path().join(ITEMS)).expect("the file is there");
     let seals_before = seal.seals();
     let darkened = match latch {
@@ -345,7 +349,7 @@ async fn a_latched_cause_refuses_every_call_until_the_relink(
         }
     };
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_secs(5),
@@ -435,24 +439,25 @@ async fn a_cause_a_restart_does_not_mend_is_checked_again_each_call(
     #[case] status_now: serde_json::Value,
 ) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), SEALED).expect("the test writes the record");
     let seal = TestSeal::new();
     match not_latched {
         NotLatched::KeyFormThisSystemdCannotOpen => {
-            file_before(folder.path(), &seal, Before::Sealed(SealKey::ChipPinned)).await;
+            file_before(&data_lock, &seal, Before::Sealed(SealKey::ChipPinned)).await;
             SealNow::forgets(SealKey::Chip).apply(&seal);
         }
-        NotLatched::PlainForm => file_before(folder.path(), &seal, Before::Plain).await,
+        NotLatched::PlainForm => file_before(&data_lock, &seal, Before::Plain).await,
         NotLatched::LeftoverSweep => {
-            file_before(folder.path(), &seal, Before::Sealed(SealKey::Chip)).await;
+            file_before(&data_lock, &seal, Before::Sealed(SealKey::Chip)).await;
             // A folder under a leftover's name, which a file's removal refuses.
-            std::fs::create_dir(folder.path().join("secrets.json.cut-short.tmp"))
+            std::fs::create_dir(folder.path().join("secrets.json.a1b2c3.tmp"))
                 .expect("the test makes the leftover");
         }
     }
     let seals_before = seal.seals();
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_secs(5),
@@ -478,12 +483,13 @@ async fn a_cause_a_restart_does_not_mend_is_checked_again_each_call(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_status_keeps_the_cause_while_a_call_checks_again() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), SEALED).expect("the test writes the record");
     let seal = TestSeal::new();
-    file_before(folder.path(), &seal, Before::Sealed(SealKey::Chip)).await;
+    file_before(&data_lock, &seal, Before::Sealed(SealKey::Chip)).await;
     SealNow::forgets(SealKey::SystemKey).apply(&seal);
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_secs(5),
@@ -521,11 +527,12 @@ async fn the_status_keeps_the_cause_while_a_call_checks_again() {
 #[tokio::test]
 async fn the_erase_deletes_a_sealed_file_opening_nothing() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), SEALED).expect("the test writes the record");
     let seal = TestSeal::new();
-    file_before(folder.path(), &seal, Before::Sealed(SealKey::Chip)).await;
+    file_before(&data_lock, &seal, Before::Sealed(SealKey::Chip)).await;
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_secs(5),
@@ -585,9 +592,10 @@ async fn the_relink_empties_a_sealed_file_that_cannot_open_and_picks_again(
     #[case] is_emptied: bool,
 ) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), SEALED).expect("the test writes the record");
     let seal = TestSeal::new();
-    file_before(folder.path(), &seal, Before::Sealed(SealKey::Chip)).await;
+    file_before(&data_lock, &seal, Before::Sealed(SealKey::Chip)).await;
     let bytes_before = std::fs::read(folder.path().join(ITEMS)).expect("the file is there");
     seal_now.apply(&seal);
     let call_timeout = match held {
@@ -595,7 +603,7 @@ async fn the_relink_empties_a_sealed_file_that_cannot_open_and_picks_again(
         Held::AtTheRelink | Held::AtAnEarlierCall => HELD_CALL_TIMEOUT,
     };
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         call_timeout,
@@ -641,8 +649,9 @@ async fn an_item_round_trips_through_systemds_credential_service() {
         "this machine offers systemd's credential service only on Linux"
     );
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let items = SecretItems::new(SecretItemsStart {
-        data_folder: folder.path().to_path_buf(),
+        data_folder: data_lock.downgrade(),
         runs_while_logged_out: false,
         access: Arc::new(SystemCredentialStore { offer }),
         call_timeout: Duration::from_secs(30),

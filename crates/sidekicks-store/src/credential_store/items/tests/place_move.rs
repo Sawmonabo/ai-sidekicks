@@ -19,6 +19,7 @@ use crate::credential_store::file::SecretItemsFile;
 use crate::credential_store::items::os_service_name;
 use crate::credential_store::os::TestStoreAccess;
 use crate::credential_store::service::KeychainService;
+use crate::data_folder::lock::DataFolderLock;
 
 // How a case keeps the move back from landing.
 #[derive(Clone, Copy)]
@@ -42,12 +43,13 @@ enum Refusal {
 #[tokio::test]
 async fn a_move_back_the_keychain_refuses_changes_nothing(#[case] refusal: Refusal) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let record = match refusal {
         Refusal::Locked | Refusal::ItemRefused => LOGGED_OUT,
         Refusal::PlainFileRecord => NO_SEAL_SERVICE,
     };
     std::fs::write(folder.path().join(RECORD), record).expect("the test writes the record");
-    SecretItemsFile::new(folder.path())
+    SecretItemsFile::new(data_lock.downgrade())
         .keychain(WORKFLOW, None)
         .write("secret", &SecretString::from("value"))
         .await
@@ -60,7 +62,7 @@ async fn a_move_back_the_keychain_refuses_changes_nothing(#[case] refusal: Refus
         Refusal::ItemRefused => credentials.refuse_next_call(&workflow, "secret"),
         Refusal::PlainFileRecord => {}
     }
-    let items = secret_items(folder.path(), &access, false, Duration::from_secs(5));
+    let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
 
     let moved = items.move_to(SecretsMoveDestination::OperatingSystem).await;
 
@@ -69,7 +71,7 @@ async fn a_move_back_the_keychain_refuses_changes_nothing(#[case] refusal: Refus
         read_text(&folder.path().join(RECORD)).as_deref(),
         Some(record)
     );
-    let kept = SecretItemsFile::new(folder.path())
+    let kept = SecretItemsFile::new(data_lock.downgrade())
         .keychain(WORKFLOW, None)
         .read("secret")
         .await
@@ -92,6 +94,7 @@ async fn a_move_back_the_keychain_refuses_changes_nothing(#[case] refusal: Refus
 #[tokio::test]
 async fn a_move_into_the_files_serves_a_logged_out_start(#[case] record: &str) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), record).expect("the test writes the record");
     let credentials = CredentialStore::in_memory();
     let workflow = os_service_name(folder.path(), KeychainService::WorkflowSecrets);
@@ -100,14 +103,14 @@ async fn a_move_into_the_files_serves_a_logged_out_start(#[case] record: &str) {
             .write(&workflow, "secret", &SecretString::from("value"))
             .expect("the in-memory store answers");
     } else {
-        SecretItemsFile::new(folder.path())
+        SecretItemsFile::new(data_lock.downgrade())
             .keychain(WORKFLOW, None)
             .write("secret", &SecretString::from("value"))
             .await
             .expect("the test fills the file");
     }
     let access = TestStoreAccess::new(credentials.clone());
-    let items = secret_items(folder.path(), &access, false, Duration::from_secs(5));
+    let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
 
     items
         .move_to(SecretsMoveDestination::LoggedOutServiceFile)
@@ -118,7 +121,7 @@ async fn a_move_into_the_files_serves_a_logged_out_start(#[case] record: &str) {
         read_text(&folder.path().join(RECORD)).as_deref(),
         Some(LOGGED_OUT)
     );
-    let kept = SecretItemsFile::new(folder.path())
+    let kept = SecretItemsFile::new(data_lock.downgrade())
         .keychain(WORKFLOW, None)
         .read("secret")
         .await
@@ -128,7 +131,11 @@ async fn a_move_into_the_files_serves_a_logged_out_start(#[case] record: &str) {
         Some("value")
     );
     assert_eq!(stored(&credentials, &workflow, "secret"), None);
-    let logged_out = secret_items(folder.path(), &access, true, Duration::from_secs(5));
+    drop(items);
+    drop(data_lock);
+    let data_lock =
+        DataFolderLock::take(folder.path()).expect("the logged-out service takes the folder");
+    let logged_out = secret_items(&data_lock, &access, true, Duration::from_secs(5));
     let served = logged_out
         .keychain(KeychainService::WorkflowSecrets)
         .read("secret")

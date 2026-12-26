@@ -17,14 +17,15 @@
 //! never waits. A write or a removal holds its item from its seal through its file write in a task
 //! of its own, so it lands whole even after its caller stops waiting, and before the next call on
 //! that item. Each write replaces the whole file at once, and the first call on the file deletes
-//! the temporary files a write cut short left behind, since each holds every value. An items file
-//! that cannot be read refuses every call and is never rewritten, because rewriting it would lose
-//! every secret it holds. The text read and the text written are held in buffers that wipe
-//! themselves when dropped.
+//! the temporary files a write cut short left behind, since each holds every value. An uncertain
+//! write makes the next call sweep again. An unreadable items file refuses every call and is
+//! never rewritten, because rewriting it would lose every secret it holds. The text read and the
+//! text written are held in buffers that wipe themselves when dropped.
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,18 +36,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::keychain::KeychainRefusalCause;
-use sidekicks_platforms::{SealFailure, SealHeader, SealKey};
-use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::file::atomic_write::{
-    AtomicWriteError, remove_file_durably, write_file_atomically,
+use sidekicks_platforms::{
+    FileFacts, RegularFileChange, SealFailure, SealHeader, SealKey, file_facts_of,
 };
+use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush_swept};
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::missing_entry::MissingEntry;
-use tokio::sync::{Mutex, MutexGuard, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use zeroize::Zeroizing;
 
 use crate::credential_store::seal::SecretSeal;
 use crate::credential_store::{KeychainRefusal, SecretKeychain, StoredItems, tracked_removal};
+use crate::data_folder::lock::DataFolderAccess;
+use crate::data_folder::removal::RemovalRoot;
 
 /// The file holding this installation's credential-store items in file mode.
 pub const ITEMS_FILE_NAME: &str = "secrets.json";
@@ -129,6 +131,52 @@ struct ItemsText {
     items: Items,
 }
 
+// Keep the file read for an update open until the final change check.
+struct SelectedFile {
+    file: File,
+    facts: FileFacts,
+}
+
+impl SelectedFile {
+    fn open(root: &RemovalRoot) -> io::Result<Option<Self>> {
+        Ok(root
+            .held()?
+            .open_isolated_file(root.path(), Path::new(ITEMS_FILE_NAME))?
+            .map(|(file, facts)| Self { file, facts }))
+    }
+
+    fn verify(&self, root: &RemovalRoot) -> io::Result<()> {
+        if Self::open(root)?.is_none_or(|current| current.facts != self.facts)
+            || file_facts_of(&self.file)? != self.facts
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    fn remove(self, root: &RemovalRoot, absent: Option<oneshot::Sender<()>>) -> io::Result<()> {
+        let parent = root.held()?;
+        if !parent.remove_regular_file_while(
+            root.path(),
+            Path::new(ITEMS_FILE_NAME),
+            &self.file,
+            || {
+                root.verify()?;
+                Ok(file_facts_of(&self.file)? == self.facts)
+            },
+        )? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        drop(self);
+        if let Some(absent) = absent {
+            // The unlink landed even if its folder flush now fails.
+            absent.send(()).unwrap_or(());
+            parent.flush(root.path())?;
+        }
+        Ok(())
+    }
+}
+
 // The file's text as written, each stored value exposed for the write alone.
 #[derive(Serialize)]
 struct ItemsTextWritten<'items> {
@@ -139,11 +187,13 @@ struct ItemsTextWritten<'items> {
 /// The daemon's one `secrets.json` in its data folder. Every keychain on the file shares
 /// its path, file lock and per-item locks, whichever form it keeps the file in.
 pub(crate) struct SecretItemsFile {
+    /// The directory selected when the process took the data folder lock.
+    data_folder: DataFolderAccess,
     /// The file's full path.
     file_path: PathBuf,
     /// Held by each call for its whole read and write; `true` once the leftovers of a write cut
     /// short have been removed.
-    calls: Mutex<bool>,
+    calls: Arc<Mutex<bool>>,
     /// Writes and removals hold the item from sealing through the file write. A read holds
     /// the same item until it has the stored value, so it sees even a write that landed late.
     items: Arc<KeyedLock<(String, String)>>,
@@ -161,12 +211,12 @@ pub(crate) struct FileSecretKeychain {
 }
 
 impl SecretItemsFile {
-    /// The items file in `data_folder`, an absolute path to a folder that exists and only this
-    /// account can read, as the daemon makes its data folder at start.
-    pub(crate) fn new(data_folder: &Path) -> Arc<Self> {
+    /// The items file in the data folder held since the process took its lock.
+    pub(crate) fn new(data_folder: DataFolderAccess) -> Arc<Self> {
         Arc::new(Self {
-            file_path: data_folder.join(ITEMS_FILE_NAME),
-            calls: Mutex::new(false),
+            file_path: data_folder.root().path().join(ITEMS_FILE_NAME),
+            data_folder,
+            calls: Arc::new(Mutex::new(false)),
             items: Arc::new(KeyedLock::new()),
         })
     }
@@ -199,7 +249,7 @@ impl SecretItemsFile {
         &self,
         services: &[&str],
     ) -> Result<Option<ItemsSnapshot>, KeychainRefusal> {
-        Ok(self.read_text().await?.map(|text| {
+        Ok(self.read_text().await?.map(|(text, _)| {
             let form = text.form;
             let keys = text
                 .items
@@ -220,43 +270,34 @@ impl SecretItemsFile {
     /// Deletes the file, every item in it with it, and the leftovers of any write cut short; one
     /// already gone is no failure. Fails with [`KeychainRefusal`] when the file system refuses.
     pub(crate) async fn remove_all(&self) -> Result<(), KeychainRefusal> {
-        let _held = self.hold().await?;
-        tokio::fs::remove_file(&self.file_path)
+        let mut clean = Arc::clone(&self.calls).lock_owned().await;
+        self.data_folder
+            .mutate(move |root| {
+                sweep(root, &mut clean)?;
+                if let Some(selected) = SelectedFile::open(root).map_err(file_failure)? {
+                    *clean = false;
+                    selected.remove(root, None).map_err(file_failure)?;
+                    *clean = true;
+                }
+                Ok(())
+            })
             .await
-            .none_if_missing()
-            .map(drop)
-            .map_err(file_failure)
+            .map_err(file_failure)?
     }
 
-    // Waits for the file behind every call already holding or waiting for it, then removes the
-    // leftovers of a write cut short once per daemon run.
-    async fn hold(&self) -> Result<MutexGuard<'_, bool>, KeychainRefusal> {
-        let mut has_removed_leftovers = self.calls.lock().await;
-        if !*has_removed_leftovers {
-            self.remove_leftover_temporary_files().await?;
-            *has_removed_leftovers = true;
+    // A timeout drops the wait, but the sweep retains its place ahead of later calls.
+    async fn hold(&self) -> Result<OwnedMutexGuard<bool>, KeychainRefusal> {
+        let mut clean = Arc::clone(&self.calls).lock_owned().await;
+        if *clean {
+            return Ok(clean);
         }
-        Ok(has_removed_leftovers)
-    }
-
-    // A write cut short leaves `secrets.json.<random>.tmp` beside the file.
-    async fn remove_leftover_temporary_files(&self) -> Result<(), KeychainRefusal> {
-        let folder = self
-            .file_path
-            .parent()
-            .expect("the items file's path ends in its name after the data folder")
-            .to_path_buf();
-        let removed = tokio::task::spawn_blocking(move || remove_leftovers_in(&folder)).await;
-        let failure: Box<dyn Error + Send + Sync> = match removed {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(failure)) => failure.into(),
-            Err(interrupted) => interrupted.into(),
-        };
-        Err(KeychainRefusal::new(
-            KeychainRefusalCause::Unavailable,
-            "the leftovers of an items file write cut short could not be removed",
-        )
-        .with_failure(failure))
+        self.data_folder
+            .mutate(move |root| {
+                sweep(root, &mut clean)?;
+                Ok(clean)
+            })
+            .await
+            .map_err(sweep_failure)?
     }
 
     /// The form the file on disk names, or `None` when there is none. Fails with
@@ -267,7 +308,7 @@ impl SecretItemsFile {
             .read_text()
             .await
             .map_err(ItemsReadFailure::Unreadable)?;
-        Ok(text.map(|text| text.form))
+        Ok(text.map(|(text, _)| text.form))
     }
 
     /// Every item of the sealed file with its blob, opening none. Fails with
@@ -277,7 +318,7 @@ impl SecretItemsFile {
         let _held = self.hold().await.map_err(ItemsReadFailure::Refused)?;
         let items = match self.read_text().await {
             Ok(None) => Items::new(),
-            Ok(Some(read)) if read.form == ItemsForm::Sealed => read.items,
+            Ok(Some((read, _))) if read.form == ItemsForm::Sealed => read.items,
             Ok(Some(_plain)) => return Err(ItemsReadFailure::Refused(self.other_form())),
             Err(unreadable) => return Err(ItemsReadFailure::Unreadable(unreadable)),
         };
@@ -338,8 +379,8 @@ impl SecretItemsFile {
         probe: SealHeader,
         time: Duration,
     ) -> Result<SealPass, KeychainRefusal> {
-        let _held = self.hold().await?;
-        let Some(text) = self.read_text().await? else {
+        let held = self.hold().await?;
+        let Some((text, selected)) = self.read_text().await? else {
             return Ok(SealPass::Unchanged);
         };
         let mut sealed = Items::new();
@@ -385,20 +426,35 @@ impl SecretItemsFile {
         if !is_changed && text.form == ItemsForm::Sealed {
             return Ok(SealPass::Unchanged);
         }
-        self.write_items(&sealed, ItemsForm::Sealed, None).await?;
+        self.write_items(&sealed, ItemsForm::Sealed, held, Some(selected), None)
+            .await?;
         Ok(SealPass::Sealed)
     }
 
     // The file's text in whatever form it names, `None` when it does not exist yet. A file that
     // cannot be read refuses the call and is left as it is.
-    async fn read_text(&self) -> Result<Option<ItemsText>, KeychainRefusal> {
-        let text = match tokio::fs::read(&self.file_path).await.none_if_missing() {
-            Ok(Some(text)) => Zeroizing::new(text),
-            Ok(None) => return Ok(None),
-            Err(failure) => return Err(file_failure(failure)),
+    async fn read_text(&self) -> Result<Option<(ItemsText, SelectedFile)>, KeychainRefusal> {
+        let root = self.data_folder.root().clone();
+        let Some((text, selected)) = tokio::task::spawn_blocking(move || {
+            let Some(selected) = SelectedFile::open(&root)? else {
+                return Ok(None);
+            };
+            let length = usize::try_from(selected.facts.size).map_err(io::Error::other)?;
+            let mut bytes = Zeroizing::new(Vec::new());
+            bytes.try_reserve_exact(length).map_err(io::Error::other)?;
+            bytes.resize(length, 0);
+            (&selected.file).read_exact(&mut bytes)?;
+            selected.verify(&root)?;
+            Ok::<_, io::Error>(Some((bytes, selected)))
+        })
+        .await
+        .map_err(file_failure)?
+        .map_err(file_failure)?
+        else {
+            return Ok(None);
         };
         match serde_json::from_slice::<ItemsText>(&text) {
-            Ok(read) => Ok(Some(read)),
+            Ok(read) => Ok(Some((read, selected))),
             // The parser's message can quote the file's text, which holds secret values, so it is
             // never kept.
             Err(_quotes_the_text) => Err(KeychainRefusal::new(
@@ -413,10 +469,13 @@ impl SecretItemsFile {
 
     // Every service's stored values in the file, nothing when it does not exist yet. A file that
     // cannot be read, or is in another form than `form`, refuses the call and is left as it is.
-    async fn read_items(&self, form: ItemsForm) -> Result<Items, KeychainRefusal> {
+    async fn read_items(
+        &self,
+        form: ItemsForm,
+    ) -> Result<(Items, Option<SelectedFile>), KeychainRefusal> {
         match self.read_text().await? {
-            None => Ok(Items::new()),
-            Some(read) if read.form == form => Ok(read.items),
+            None => Ok((Items::new(), None)),
+            Some((read, selected)) if read.form == form => Ok((read.items, Some(selected))),
             Some(_other_form) => Err(self.other_form()),
         }
     }
@@ -439,13 +498,10 @@ impl SecretItemsFile {
         &self,
         items: &Items,
         form: ItemsForm,
+        mut clean: OwnedMutexGuard<bool>,
+        selected: Option<SelectedFile>,
         absent: Option<oneshot::Sender<()>>,
     ) -> Result<(), KeychainRefusal> {
-        let confirm = || {
-            if let Some(absent) = absent {
-                absent.send(()).unwrap_or(());
-            }
-        };
         let exposed: BTreeMap<&str, BTreeMap<&str, &str>> = items
             .iter()
             .filter(|(_, entries)| !entries.is_empty())
@@ -457,28 +513,56 @@ impl SecretItemsFile {
                 (service.as_str(), values)
             })
             .collect();
-        if exposed.is_empty() {
-            let removed = remove_file_durably(&self.file_path).await;
-            // A refused flush can follow a successful unlink. Check the same
-            // file under the store lock before reporting the refusal.
-            if removed.is_ok() || matches!(tokio::fs::try_exists(&self.file_path).await, Ok(false))
-            {
-                confirm();
-            }
-            return removed.map_err(file_failure);
-        }
-        let written = ItemsTextWritten {
-            form,
-            items: exposed,
+        let text = if exposed.is_empty() {
+            None
+        } else {
+            let written = ItemsTextWritten {
+                form,
+                items: exposed,
+            };
+            let length = json_utf8_byte_length(&written).map_err(file_failure)?;
+            let mut text = Zeroizing::new(Vec::with_capacity(length));
+            serde_json::to_writer(&mut *text, &written).map_err(file_failure)?;
+            Some(text)
         };
-        let length = json_utf8_byte_length(&written).map_err(file_failure)?;
-        let mut text = Zeroizing::new(Vec::with_capacity(length));
-        serde_json::to_writer(&mut *text, &written).map_err(file_failure)?;
-        let written = write_file_atomically(&self.file_path, text, ITEMS_FILE_MODE).await;
-        if matches!(written, Ok(()) | Err(AtomicWriteError::FlushFolder { .. })) {
-            confirm();
-        }
-        written.map_err(file_failure)
+        let path = self.file_path.clone();
+        // The worker owns the lock until publication or discard finishes. A failed
+        // discard can leave a second copy even when the original is untouched.
+        *clean = false;
+        self.data_folder
+            .mutate(move |root| {
+                let Some(text) = text else {
+                    let selected = selected
+                        .ok_or_else(|| file_failure(io::Error::from(io::ErrorKind::NotFound)))?;
+                    selected.remove(root, absent).map_err(file_failure)?;
+                    *clean = true;
+                    return Ok(());
+                };
+                let parent = root.held().map_err(file_failure)?;
+                let written = write_and_flush_swept(parent, &path, &text, ITEMS_FILE_MODE, || {
+                    if let Some(selected) = &selected {
+                        selected.verify(root)?;
+                        Ok(RegularFileChange::Replace)
+                    } else {
+                        Ok(RegularFileChange::Create)
+                    }
+                });
+                if matches!(
+                    written,
+                    Ok(true) | Err(AtomicWriteError::FlushFolder { .. })
+                ) {
+                    *clean = true;
+                    if let Some(absent) = absent {
+                        absent.send(()).unwrap_or(());
+                    }
+                }
+                if !written.map_err(file_failure)? {
+                    return Err(file_failure(io::Error::from(io::ErrorKind::InvalidData)));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(file_failure)?
     }
 
     // Keeps `value` under `service` and `account`: sealed first through `seal`, outside the file's
@@ -499,13 +583,13 @@ impl SecretItemsFile {
             None => value.clone(),
         };
         let form = form_of(seal);
-        let _held = self.hold().await?;
-        let mut items = self.read_items(form).await?;
+        let held = self.hold().await?;
+        let (mut items, selected) = self.read_items(form).await?;
         items
             .entry(service.to_owned())
             .or_default()
             .insert(account.to_owned(), stored);
-        self.write_items(&items, form, None).await
+        self.write_items(&items, form, held, selected, None).await
     }
 
     // Removes the item under `service` and `account` from the file in `form`; `false` when none
@@ -517,13 +601,14 @@ impl SecretItemsFile {
         form: ItemsForm,
         absent: oneshot::Sender<()>,
     ) -> Result<bool, KeychainRefusal> {
-        let _held = self.hold().await?;
-        let mut items = self.read_items(form).await?;
+        let held = self.hold().await?;
+        let (mut items, selected) = self.read_items(form).await?;
         let was_held = items
             .get_mut(service)
             .is_some_and(|entries| entries.remove(account).is_some());
         if was_held {
-            self.write_items(&items, form, Some(absent)).await?;
+            self.write_items(&items, form, held, selected, Some(absent))
+                .await?;
         } else {
             absent.send(()).unwrap_or(());
         }
@@ -641,7 +726,7 @@ impl SecretKeychain for FileSecretKeychain {
                     .acquire((self.service.clone(), account.to_owned()))
                     .await;
                 let _held = self.items_file.hold().await?;
-                let mut items = self.items_file.read_items(self.form()).await?;
+                let (mut items, _) = self.items_file.read_items(self.form()).await?;
                 items
                     .get_mut(&self.service)
                     .and_then(|entries| entries.remove(account))
@@ -670,7 +755,7 @@ impl SecretKeychain for FileSecretKeychain {
     fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
         Box::pin(async move {
             let _held = self.items_file.hold().await?;
-            let items = self.items_file.read_items(self.form()).await?;
+            let (items, _) = self.items_file.read_items(self.form()).await?;
             Ok(items
                 .get(&self.service)
                 .map_or_default(|entries| entries.keys().cloned().collect()))
@@ -725,40 +810,33 @@ fn file_failure(failure: impl Into<Box<dyn Error + Send + Sync>>) -> KeychainRef
     .with_failure(failure)
 }
 
-// Removes every `secrets.json.*.tmp` in `folder`; one already gone is no failure. Every removal is
-// tried, the first failure returned with the others beside it.
-fn remove_leftovers_in(folder: &Path) -> Result<(), CleanupFailures<io::Error>> {
-    let prefix = format!("{ITEMS_FILE_NAME}.");
-    let mut failures = Vec::new();
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(failure) => return Err(CleanupFailures::new(failure, Vec::new(), LEFTOVER_REMOVAL)),
-    };
-    for entry in entries {
-        let removed = entry.and_then(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(&prefix) && name.ends_with(".tmp") {
-                std::fs::remove_file(entry.path())
-                    .none_if_missing()
-                    .map(drop)
-            } else {
-                Ok(())
-            }
-        });
-        if let Err(failure) = removed {
-            failures.push(failure);
-        }
+// Keep the sweep pending if even one selected temporary could not be removed.
+fn sweep(root: &RemovalRoot, clean: &mut bool) -> Result<(), KeychainRefusal> {
+    if *clean {
+        return Ok(());
     }
-    let mut failures = failures.into_iter();
-    match failures.next() {
-        None => Ok(()),
-        Some(first) => Err(CleanupFailures::new(
+    let mut failures = root
+        .held()
+        .map_err(sweep_failure)?
+        .remove_atomic_write_leftovers(root.path(), |target| target == ITEMS_FILE_NAME)
+        .into_iter();
+    if let Some(first) = failures.next() {
+        return Err(sweep_failure(CleanupFailures::new(
             first,
             failures.collect(),
             LEFTOVER_REMOVAL,
-        )),
+        )));
     }
+    *clean = true;
+    Ok(())
+}
+
+fn sweep_failure(failure: impl Into<Box<dyn Error + Send + Sync>>) -> KeychainRefusal {
+    KeychainRefusal::new(
+        KeychainRefusalCause::Unavailable,
+        "the leftovers of an items file write cut short could not be removed",
+    )
+    .with_failure(failure)
 }
 
 #[cfg(test)]

@@ -117,6 +117,7 @@ impl DaemonProcess {
             taken_in_orphans,
         } = options;
         let removal_root = data_folder_lock.root().clone();
+        let secrets_folder = data_folder_lock.downgrade();
         self.data_folder_lock = Some(data_folder_lock);
         if let Some(taken_in_orphans) = taken_in_orphans {
             taken_in_orphans
@@ -300,7 +301,7 @@ impl DaemonProcess {
         })?);
         let authorizer = Arc::new(Authorizer::load_built_in()?);
         let secret_items = SecretItems::new(SecretItemsStart {
-            data_folder: data_folder.clone(),
+            data_folder: secrets_folder,
             runs_while_logged_out,
             access: credential_store,
             call_timeout: KEYCHAIN_CALL_TIMEOUT,

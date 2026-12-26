@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +13,7 @@ use sidekicks_contracts::worktree::lifecycle::{
     WorktreeState,
 };
 use sidekicks_platforms::{
-    DOES_HELD_FILE_REFUSE_RENAME, create_held_file, harness_test_name, scratch_volume,
+    DOES_HELD_FILE_REFUSE_RENAME, HeldFolder, HeldTemporary, harness_test_name, scratch_volume,
 };
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
@@ -593,9 +592,12 @@ async fn a_discard_of_a_tree_a_program_holds_open_is_refused_where_the_system_re
     let fixture = RemovalFixture::new().await;
     let tree = fixture.kept.add_tree("held", "held").await;
     let folder = PathBuf::from(tree.fs_root.as_str());
-    let (_held, _) = create_held_file(|| {
-        let path = folder.join(format!("held-{}.log", mint_uuid_v7()));
-        Ok((File::create_new(&path)?, path))
+    let parent = HeldFolder::open_stored(&folder, &folder).expect("the worktree opens");
+    let logs = parent
+        .create_held_private_child(&folder, "logs".as_ref())
+        .expect("a private child is made");
+    let _held = HeldTemporary::create_private(&logs, &folder.join("logs"), || {
+        PathBuf::from(format!("held-{}.log", mint_uuid_v7()))
     })
     .expect("a file in the tree is held open");
 

@@ -206,6 +206,7 @@ mod tests {
     use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
     use sidekicks_store::credential_store::os::TestStoreAccess;
     use sidekicks_store::credential_store::place::{record_path, write_record};
+    use sidekicks_store::data_folder::lock::DataFolderAccess;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use tempfile::TempDir;
@@ -252,7 +253,7 @@ mod tests {
         let access = TestStoreAccess::new(CredentialStore::in_memory());
         access.opens.store(false, Ordering::SeqCst);
         let secret_items = SecretItems::new(SecretItemsStart {
-            data_folder: data.clone(),
+            data_folder: DataFolderAccess::for_test(&data),
             runs_while_logged_out: false,
             access: access as _,
             call_timeout: Duration::from_secs(5),

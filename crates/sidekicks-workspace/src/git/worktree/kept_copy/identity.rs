@@ -1,17 +1,19 @@
 //! The kept directory and the original, published tree and Git record it belongs to.
 //! Validate the row id and file-system identities before using any of these names for cleanup.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read as _};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::{
-    DirectoryIdentity, EntryIdentity, HeldFolder, LeftoverSweep, RegularFileOpen,
-    atomic_write_target_of, create_file_atomically, entry_identity, open_regular_file,
-    remove_regular_file, remove_tree, rename_without_replacing,
+    DirectoryIdentity, EntryIdentity, HeldFolder, LeftoverSweep, RegularFileChange,
+    check_no_nested_mounts, entry_identity, real_path, rename_without_replacing,
 };
-use sidekicks_std::file::atomic_write::write_and_flush;
+use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::file::atomic_write::write_and_flush_swept;
+use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 use super::original::{EntryStamp, RecordLinks, require_pointer, require_record};
@@ -21,7 +23,6 @@ use super::{
 };
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::turn_snapshot::capture_steps::joined;
-use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name};
 use crate::git::worktree::put_back::unmarked_names::NameClaims;
 use crate::git::worktree::reads::read_pointer;
 
@@ -121,12 +122,13 @@ impl CopyIdentity {
                     }
                     _ => {}
                 }
-                folder_identity(parent)?;
-                fs::create_dir(&kept)?;
+                let owner = HeldFolder::open_stored(parent, parent)?;
+                let folder = owner
+                    .create_held_private_child(parent, kept.file_name().ok_or_else(changed)?)?;
                 let claim = Self {
                     id,
                     stage: None,
-                    folder: folder_identity(&kept)?,
+                    folder: folder.identity()?,
                     original,
                     copy: original,
                     pointer,
@@ -136,18 +138,25 @@ impl CopyIdentity {
                     retired: false,
                     names: None,
                 };
-                let bytes = claim.bytes()?;
-                let write = create_file_atomically(
-                    &kept.join(COPY_IDENTITY),
-                    &bytes,
-                    0o600,
-                    LeftoverSweep::Unswept,
-                );
+                let write = claim.bytes().and_then(|bytes| {
+                    folder
+                        .write_swept_file_while(&kept.join(COPY_IDENTITY), &bytes, 0o600, || {
+                            owner.require_named_entry(parent)?;
+                            Ok(RegularFileChange::Create)
+                        })
+                        .map_err(io::Error::other)
+                });
+                let write = write.and_then(|published| published.then_some(()).ok_or_else(changed));
                 if let Err(error) = write {
-                    if folder_identity(&kept)? == claim.folder {
-                        fs::remove_dir(&kept)?;
-                    }
-                    return Err(io::Error::other(error));
+                    let cleanup = owner
+                        .require_named_entry(parent)
+                        .and_then(|()| folder.remove_empty(&kept));
+                    return Err(CleanupFailures::new(
+                        error,
+                        cleanup.err().into_iter().collect(),
+                        "claiming the kept directory",
+                    )
+                    .into_io_error());
                 }
                 Ok(claim)
             })
@@ -171,10 +180,19 @@ impl CopyIdentity {
     /// Remove only an unpublished copy bearing this kept row's exact stage
     /// identity. Blocks and refuses a missing generation or changed claim.
     pub(super) fn remove_stage(self, kept: &Path, path: &Path) -> io::Result<()> {
+        let held = self.hold_stage(path)?;
+        let claim = HeldClaim::open(kept, self.id)?;
+        if claim.identity != self {
+            return Err(changed());
+        }
+        held.remove_tree(path, None)
+    }
+
+    fn hold_stage(self, path: &Path) -> io::Result<HeldFolder> {
         let name = super::folder_move::stage_name(self.id);
         let parent = path.parent().ok_or_else(changed)?;
         let expected = self.stage.ok_or_else(changed)?;
-        if path.file_name() != Some(std::ffi::OsStr::new(&name))
+        if path.file_name() != Some(OsStr::new(&name))
             || expected.folder.is_ambiguous()
             || ChildFolderIdentity::read(path)? != expected
         {
@@ -182,10 +200,7 @@ impl CopyIdentity {
         }
         let held = HeldFolder::open_stored(parent, path)?;
         held.require_identity(path, expected.folder)?;
-        if Self::read(kept, self.id)? != self {
-            return Err(changed());
-        }
-        held.remove_tree(path, None)
+        Ok(held)
     }
 
     /// Records the staged tree's separate identity before a cross-volume publication.
@@ -246,11 +261,23 @@ impl CopyIdentity {
 
     /// Replaces the current claim after verifying its old value. Blocks and fails on a race.
     pub(in super::super) fn update(self, kept: &Path, old: &Self) -> io::Result<()> {
-        if Self::read(kept, self.id)? != *old {
+        let claim = HeldClaim::open(kept, self.id)?;
+        if claim.identity != *old {
             return Err(changed());
         }
         let bytes = self.bytes()?;
-        write_and_flush(&kept.join(COPY_IDENTITY), &bytes, 0o600).map_err(io::Error::other)
+        let written = write_and_flush_swept(
+            &claim.folder,
+            &kept.join(COPY_IDENTITY),
+            &bytes,
+            0o600,
+            || {
+                claim.verify(kept)?;
+                Ok(RegularFileChange::Replace)
+            },
+        )
+        .map_err(io::Error::other)?;
+        written.then_some(()).ok_or_else(changed)
     }
 
     fn bytes(&self) -> io::Result<Vec<u8>> {
@@ -263,21 +290,7 @@ impl CopyIdentity {
 
     /// Reads a bounded claim, refusing a foreign id or a changed folder. Blocks on its file.
     pub(in super::super) fn read(kept: &Path, id: RemovedWorktreeId) -> io::Result<Self> {
-        let folder = folder_identity(kept)?;
-        let RegularFileOpen::Opened(file) = open_regular_file(kept, Path::new(COPY_IDENTITY))?
-        else {
-            return Err(changed());
-        };
-        let mut bytes = Vec::new();
-        file.take(CLAIM_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > CLAIM_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let expected: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        if expected.id != id || expected.folder != folder {
-            return Err(changed());
-        }
-        Ok(expected)
+        Ok(HeldClaim::open(kept, id)?.identity)
     }
 
     /// Reads the claim on restart. A shutdown before its publication or after its removal
@@ -396,6 +409,72 @@ impl CopyIdentity {
     }
 }
 
+// Keep both directories and the exact marker open through publication or removal.
+struct HeldClaim {
+    parent: HeldFolder,
+    folder: HeldFolder,
+    marker: FileSnapshot,
+    identity: CopyIdentity,
+}
+
+impl HeldClaim {
+    fn open(kept: &Path, id: RemovedWorktreeId) -> io::Result<Self> {
+        let path = kept.parent().ok_or_else(changed)?;
+        let parent = HeldFolder::open_stored(path, path)?;
+        let folder = HeldFolder::open_stored(path, kept)?;
+        let marker = FileSnapshot::read_isolated(&folder, &kept.join(COPY_IDENTITY), CLAIM_BYTES)?
+            .ok_or_else(changed)?;
+        let identity: CopyIdentity =
+            serde_json::from_slice(&marker.bytes).map_err(io::Error::other)?;
+        if identity.id != id || identity.folder != folder.identity()? {
+            return Err(changed());
+        }
+        parent.require_named_entry(path)?;
+        Ok(Self {
+            parent,
+            folder,
+            marker,
+            identity,
+        })
+    }
+
+    fn directory(&self, kept: &Path) -> io::Result<HeldFolder> {
+        let parent = kept.parent().ok_or_else(changed)?;
+        self.parent.require_named_entry(parent)?;
+        let current = HeldFolder::open_stored(parent, kept)?;
+        if current.identity()? != self.folder.identity()? {
+            return Err(changed());
+        }
+        Ok(current)
+    }
+
+    fn verify(&self, kept: &Path) -> io::Result<()> {
+        self.directory(kept)?;
+        if !self
+            .marker
+            .matches_isolated(&self.folder, &kept.join(COPY_IDENTITY))?
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+/// The original claim and the directories selected before taking down the public name.
+pub(super) struct SelectedCopy {
+    claim: HeldClaim,
+    children: Vec<(PathBuf, HeldFolder)>,
+}
+
+fn is_marker(target: &str) -> bool {
+    target == COPY_IDENTITY
+}
+
+fn marker_leftover(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| LeftoverSweep::recognizes(name, is_marker))
+}
+
 impl KeptDeletion {
     /// Takes the listed tree off its public name before deleting any part of it. A pending
     /// discard cannot authorize this move. Fails on a foreign or changed claim.
@@ -403,7 +482,7 @@ impl KeptDeletion {
         self,
         kept: &Path,
         id: RemovedWorktreeId,
-    ) -> io::Result<Option<CopyIdentity>> {
+    ) -> io::Result<Option<SelectedCopy>> {
         if matches!(self, Self::Pending(None)) {
             return Ok(None);
         }
@@ -426,76 +505,139 @@ impl KeptDeletion {
                 {
                     return Ok(None);
                 }
-                let claim = CopyIdentity::read(&kept, id)?;
+                let claim = HeldClaim::open(&kept, id)?;
                 if let Self::Pending(expected) = self
-                    && (expected != Some(claim.folder) || published.is_some() || removing.is_some())
+                    && (expected != Some(claim.identity.folder)
+                        || published.is_some()
+                        || removing.is_some())
                 {
                     return Err(changed());
                 }
-                if let Some(entry) = published {
-                    if !entry.is_folder || entry.identity != claim.copy {
-                        return Err(changed());
-                    }
-                    rename_without_replacing(&tree, &deleting)?;
-                    if folder_identity(&deleting)? != claim.copy {
-                        return Err(changed());
-                    }
-                }
-                if removing.is_some_and(|entry| !entry.is_folder || entry.identity != claim.copy) {
+                if published.is_some() && removing.is_some() {
                     return Err(changed());
                 }
-                Ok(Some(claim))
-            })
-            .await,
-        )
-    }
-}
-
-impl CopyIdentity {
-    /// Removes only entries in the claimed folder. The claim goes last so an interrupted
-    /// deletion can be retried without trusting a folder name alone.
-    pub(super) async fn remove(self, kept: &Path) -> io::Result<()> {
-        let kept = kept.to_path_buf();
-        joined(
-            tokio::task::spawn_blocking(move || {
-                if Self::read(&kept, self.id)? != self {
-                    return Err(changed());
-                }
-                for entry in fs::read_dir(&kept)? {
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    if name == COPY_IDENTITY {
+                check_no_nested_mounts(&real_path(&kept)?)?;
+                let mut children = Vec::new();
+                let stage = super::folder_move::stage_name(id);
+                for name in claim.directory(&kept)?.entry_names()? {
+                    let name = name?;
+                    let path = kept.join(&name);
+                    if name == COPY_IDENTITY || marker_leftover(&name) {
                         continue;
                     }
-                    if is_leftover_name(&name, Some(KEPT_TREE_ENTRY), LeftoverKind::Copying) {
-                        self.remove_stage(&kept, &entry.path())?;
+                    if (path == tree && published.is_some())
+                        || (path == deleting && removing.is_some())
+                    {
                         continue;
                     }
-                    let is_owned = matches!(
+                    let child = if name == OsStr::new(&stage) {
+                        claim.identity.hold_stage(&path)?
+                    } else if matches!(
                         name.to_str(),
                         Some(
                             KEPT_RECORD_ENTRY
                                 | KEPT_REF_STORE_ENTRY
                                 | KEPT_LFS_ENTRY
                                 | KEPT_OBJECTS_ENTRY
-                                | KEPT_TREE_DELETING_ENTRY
                         )
-                    ) || name.to_str().and_then(atomic_write_target_of)
-                        == Some(COPY_IDENTITY);
-                    if !is_owned
-                        || folder_identity(&kept)? != self.folder
-                        || (name == KEPT_TREE_DELETING_ENTRY
-                            && folder_identity(&entry.path())? != self.copy)
+                    ) {
+                        HeldFolder::open_stored(&kept, &path)?
+                    } else {
+                        return Err(changed());
+                    };
+                    children.push((path, child));
+                }
+                for (path, child) in &children {
+                    child.require_named_entry(path)?;
+                }
+                if let Some(entry) = published.as_ref().or(removing.as_ref()) {
+                    let path = if published.is_some() {
+                        &tree
+                    } else {
+                        &deleting
+                    };
+                    let held = HeldFolder::open_stored(&kept, path)?;
+                    if !entry.is_folder
+                        || entry.identity != claim.identity.copy
+                        || held.identity()? != entry.identity
                     {
                         return Err(changed());
                     }
-                    remove_tree(&entry.path())?;
+                    claim.verify(&kept)?;
+                    held.require_named_entry(path)?;
+                    if published.is_some() {
+                        rename_without_replacing(&tree, &deleting)?;
+                    }
+                    held.require_named_entry(&deleting)?;
+                    children.push((deleting, held));
                 }
-                if Self::read(&kept, self.id)? != self {
+                claim.verify(&kept)?;
+                Ok(Some(SelectedCopy { claim, children }))
+            })
+            .await,
+        )
+    }
+}
+
+impl SelectedCopy {
+    /// Remove only entries held under the original claim. Take the marker last
+    /// so an interrupted deletion can be retried without trusting a name alone.
+    pub(super) async fn remove(self, kept: &Path) -> io::Result<()> {
+        let kept = kept.to_path_buf();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let Self { claim, children } = self;
+                claim.verify(&kept)?;
+                for (path, child) in &children {
+                    child.require_named_entry(path)?;
+                }
+                for name in claim.directory(&kept)?.entry_names()? {
+                    let name = name?;
+                    let path = kept.join(&name);
+                    if name == COPY_IDENTITY || children.iter().any(|(entry, _)| entry == &path) {
+                        continue;
+                    }
+                    if !marker_leftover(&name) {
+                        return Err(changed());
+                    }
+                    let removed = claim.folder.remove_atomic_leftover_while(
+                        &kept,
+                        Path::new(&name),
+                        is_marker,
+                        || {
+                            claim.verify(&kept)?;
+                            Ok(true)
+                        },
+                    )?;
+                    if !removed && entry_identity(&path).none_if_missing()?.is_some() {
+                        return Err(changed());
+                    }
+                }
+                for (path, child) in children {
+                    claim.verify(&kept)?;
+                    child.remove_tree(&path, None)?;
+                }
+                for entry in claim.directory(&kept)?.entry_names()? {
+                    if entry? != COPY_IDENTITY {
+                        return Err(changed());
+                    }
+                }
+                if !claim.folder.remove_regular_file_while(
+                    &kept,
+                    Path::new(COPY_IDENTITY),
+                    claim.marker.file(),
+                    || {
+                        claim.verify(&kept)?;
+                        Ok(true)
+                    },
+                )? {
                     return Err(changed());
                 }
-                remove_regular_file(&kept, Path::new(COPY_IDENTITY))?;
-                fs::remove_dir(&kept)
+                drop(claim.marker);
+                claim
+                    .parent
+                    .require_named_entry(kept.parent().ok_or_else(changed)?)?;
+                claim.folder.remove_empty(&kept)
             })
             .await,
         )

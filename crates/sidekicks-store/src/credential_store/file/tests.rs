@@ -10,6 +10,7 @@ use sidekicks_platforms::{SealHeader, SealKey};
 use super::{FileSecretKeychain, SealPass, SecretItemsFile};
 use crate::credential_store::SecretKeychain;
 use crate::credential_store::seal::TestSeal;
+use crate::data_folder::lock::DataFolderLock;
 
 const SERVICE: &str = "ai-sidekicks-workflow-secrets";
 const OTHER_SERVICE: &str = "ai-sidekicks-notification-secrets";
@@ -39,8 +40,9 @@ async fn an_unreadable_items_file_refuses_every_call_and_is_left_byte_for_byte(
     #[case] text: &str,
 ) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let seal = is_sealed.then(TestSeal::new);
-    let items_file = SecretItemsFile::new(folder.path());
+    let items_file = SecretItemsFile::new(data_lock.downgrade());
     std::fs::write(items_file.file_path(), text).expect("the test writes the file");
     let keychain = keychain(&items_file, seal.as_ref(), SERVICE);
     let value = SecretString::from("new-value");
@@ -77,8 +79,9 @@ async fn an_unreadable_items_file_refuses_every_call_and_is_left_byte_for_byte(
 #[tokio::test]
 async fn joined_writes_from_two_services_on_one_file_are_both_kept(#[case] is_sealed: bool) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let seal = is_sealed.then(TestSeal::new);
-    let items_file = SecretItemsFile::new(folder.path());
+    let items_file = SecretItemsFile::new(data_lock.downgrade());
     let workflow_secrets = keychain(&items_file, seal.as_ref(), SERVICE);
     let other_secrets = keychain(&items_file, seal.as_ref(), OTHER_SERVICE);
     let (first, second) = (
@@ -120,9 +123,10 @@ async fn joined_writes_from_two_services_on_one_file_are_both_kept(#[case] is_se
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_seal_lands_before_the_retry_and_never_overwrites_it() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let seal = TestSeal::new();
     let keychain = Arc::new(keychain(
-        &SecretItemsFile::new(folder.path()),
+        &SecretItemsFile::new(data_lock.downgrade()),
         Some(&seal),
         SERVICE,
     ));
@@ -171,7 +175,8 @@ async fn a_late_seal_lands_before_the_retry_and_never_overwrites_it() {
 #[tokio::test]
 async fn a_pass_that_would_seal_downward_is_abandoned(#[case] key: SealKey, #[case] pcr_mask: u64) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
-    keychain(&SecretItemsFile::new(folder.path()), None, SERVICE)
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
+    keychain(&SecretItemsFile::new(data_lock.downgrade()), None, SERVICE)
         .write("secret", &SecretString::from("value"))
         .await
         .expect("the test fills the file");
@@ -181,7 +186,7 @@ async fn a_pass_that_would_seal_downward_is_abandoned(#[case] key: SealKey, #[ca
     let probe = SealHeader::read(&SealHeader::test_blob(SealKey::Chip, 0, b"probe"))
         .expect("the test blob has a header");
 
-    let pass = SecretItemsFile::new(folder.path())
+    let pass = SecretItemsFile::new(data_lock.downgrade())
         .seal_again(Arc::clone(&seal) as _, probe, Duration::from_secs(5))
         .await
         .expect("the file reads");
@@ -198,10 +203,11 @@ async fn a_pass_that_would_seal_downward_is_abandoned(#[case] key: SealKey, #[ca
 #[tokio::test]
 async fn the_first_call_removes_a_cut_short_writes_leftover() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     let leftover = folder.path().join("secrets.json.a1b2c3.tmp");
     std::fs::write(&leftover, b"{}").expect("the test writes a leftover");
 
-    let keychain = keychain(&SecretItemsFile::new(folder.path()), None, SERVICE);
+    let keychain = keychain(&SecretItemsFile::new(data_lock.downgrade()), None, SERVICE);
     let read = keychain
         .read("secret")
         .await

@@ -78,6 +78,7 @@ use crate::credential_store::service::KeychainService;
 use crate::credential_store::{
     KeychainRefusal, SecretKeychain, StoredItems, holds_value, tracked_removal,
 };
+use crate::data_folder::lock::DataFolderAccess;
 
 mod erase;
 mod place_move;
@@ -95,8 +96,8 @@ const INSTALL_MARK_BYTES: usize = 4;
 
 /// What the daemon's start hands its secret items.
 pub struct SecretItemsStart {
-    /// The daemon's data folder, which holds the place record and the items file.
-    pub data_folder: PathBuf,
+    /// The original data folder selected when the process took its lock.
+    pub data_folder: DataFolderAccess,
     /// Whether this is a Mac's service running while the person is logged out, which cannot reach
     /// the login keychain.
     pub runs_while_logged_out: bool,
@@ -186,7 +187,7 @@ impl SecretItems {
             access,
             call_timeout,
         } = start;
-        let probe_account = format!("store-verify-{}", random_hex(PROBE_ACCOUNT_BYTES)?);
+        let probe_account = probe_account()?;
         let keychain_turn = KeychainTurn::new(call_timeout);
         let (os_store, seal) = match access.offer() {
             SecretsOffer::OperatingSystem(open) => (
@@ -198,13 +199,13 @@ impl SecretItems {
         };
         let view = Arc::new(Mutex::new(PlaceView::default()));
         Ok(Arc::new(Self {
-            record_path: place::record_path(&data_folder),
+            record_path: place::record_path(data_folder.root().path()),
             runs_while_logged_out,
             description: access.description(),
             keychain_turn,
             os_store,
-            items_file: SecretItemsFile::new(&data_folder),
-            data_folder,
+            data_folder: data_folder.root().path().to_owned(),
+            items_file: SecretItemsFile::new(data_folder),
             seal,
             probe_account,
             call_timeout,
@@ -587,22 +588,26 @@ impl SecretItems {
     // Writes a random value under this run's probe account in `place`, reads it back, compares
     // and deletes it.
     async fn check(&self, place: SecretsPlace) -> Check {
-        let value = match random_value() {
-            Ok(value) => value,
-            Err(refusal) => return Check::Refused(refusal),
-        };
         let keychain = match self.place_keychain(place, KeychainService::Probe) {
             Ok(keychain) => keychain,
             Err(refusal) => return Check::Refused(refusal),
         };
-        if let Err(refusal) = keychain.write(&self.probe_account, &value).await {
+        Self::check_keychain(keychain.as_ref(), &self.probe_account).await
+    }
+
+    async fn check_keychain(keychain: &dyn SecretKeychain, account: &str) -> Check {
+        let value = match random_value() {
+            Ok(value) => value,
+            Err(refusal) => return Check::Refused(refusal),
+        };
+        if let Err(refusal) = keychain.write(account, &value).await {
             return Check::Refused(refusal);
         }
-        let kept = match keychain.read(&self.probe_account).await {
+        let kept = match keychain.read(account).await {
             Ok(kept) => kept,
             Err(refusal) => return Check::Refused(refusal),
         };
-        if let Err(refusal) = keychain.remove(&self.probe_account).await {
+        if let Err(refusal) = keychain.remove(account).await {
             tracing::warn!(
                 error = &refusal as &(dyn Error + 'static),
                 "the store check's item could not be deleted; an erase removes it"
@@ -704,6 +709,10 @@ impl SecretKeychain for ItemsKeychain {
             keychain.cleanup_accounts(registered, can_remove, unlisted)
         }))
     }
+}
+
+fn probe_account() -> Result<String, getrandom::Error> {
+    Ok(format!("store-verify-{}", random_hex(PROBE_ACCOUNT_BYTES)?))
 }
 
 // A random value for a check.

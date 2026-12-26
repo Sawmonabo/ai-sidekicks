@@ -1,0 +1,109 @@
+//! Keep temporary names relative to the directory selected before creation.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd as _;
+use std::path::Path;
+
+use nix::fcntl::{OFlag, renameat};
+use nix::sys::stat::Mode;
+
+use super::{StagingFolder, rename_exclusive, require_entry};
+use crate::held_file::TemporaryAccess;
+use crate::{HeldFolder, RegularFileChange};
+
+impl HeldFolder {
+    /// Create a fresh child in this directory or fail without opening an occupied entry.
+    pub(crate) fn create_temporary_child(
+        &self,
+        folder: &Path,
+        name: &Path,
+        access: TemporaryAccess,
+        _flush: bool,
+    ) -> io::Result<File> {
+        self.require_named_entry(folder)?;
+        let mode = match access {
+            TemporaryAccess::Private => Mode::S_IRUSR | Mode::S_IWUSR,
+            TemporaryAccess::Mode(bits) => Mode::from_bits_truncate(bits),
+        };
+        self.create_file(name, OFlag::O_WRONLY, mode)
+    }
+
+    /// Rename only the checked temporary within its original parent.
+    /// Fail on displacement, rename failure or a refused replacement.
+    pub(crate) fn publish_temporary(
+        &self,
+        folder: &Path,
+        name: &Path,
+        file: &File,
+        target: &Path,
+        ready: impl FnOnce() -> io::Result<RegularFileChange>,
+    ) -> io::Result<bool> {
+        self.require_named_entry(folder)?;
+        let change = ready()?;
+        if change == RegularFileChange::Skip {
+            return Ok(false);
+        }
+        require_entry(&self.folder, name, file)?;
+        if change == RegularFileChange::Replace {
+            renameat(&self.folder, name, &self.folder, target)?;
+        } else {
+            let descriptor = self.folder.as_raw_fd();
+            rename_exclusive(descriptor, name, descriptor, target)?;
+        }
+        Ok(true)
+    }
+
+    /// Retire the selected file through the same guarded move as other held
+    /// removals. Refuse a second name, a displaced child or a changed folder.
+    pub(crate) fn discard_temporary(
+        &self,
+        folder: &Path,
+        name: &Path,
+        file: &File,
+        access: TemporaryAccess,
+    ) -> io::Result<()> {
+        let check = || {
+            if crate::file_facts_of(file)?.link_count != 1 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(true)
+        };
+        if let TemporaryAccess::Mode(_) = access
+            && let Some(target) = name.to_str().and_then(crate::atomic_write_target_of)
+        {
+            return self
+                .retire_atomic_file_while(folder, name, file, target, check)
+                .map(drop);
+        }
+        self.remove_regular_file_while(folder, name, file, check)
+            .map(drop)
+    }
+
+    /// A mixed folder may sweep only this target. Keep its spelling even
+    /// during the guarded move. Refuse changed selections or a failed lock.
+    pub(crate) fn retire_atomic_file_while(
+        &self,
+        folder: &Path,
+        name: &Path,
+        file: &File,
+        target: &str,
+        check: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        self.require_named_entry(folder)?;
+        let (stage, _) = crate::atomic_write::temporary_for(
+            folder,
+            target.as_ref(),
+            crate::held_file::RETIREMENT_SUFFIX,
+            |child| {
+                let name = child.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+                StagingFolder::create(&self.folder, name.to_owned())
+            },
+        )?;
+        // Claim the stage before the owner's final check. A loss here
+        // leaves the original temporary in reach of its own sweep.
+        stage.folder.try_lock()?;
+        require_entry(&self.folder, &stage.name, &stage.folder)?;
+        stage.remove_while(self, folder, name, file, check)
+    }
+}

@@ -10,11 +10,13 @@ use std::time::SystemTime;
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{Mode, fstatat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
+use sha2::{Digest as _, Sha256};
 
 use super::{
     MountPolicy, StagingFolder, entry_names, open_in_folder, open_tree_folder, rename_exclusive,
     require_entry, unlink_entry,
 };
+use crate::held_file::{AtomicLeftover, LeftoverRemoval};
 use crate::posix::private_folder::{verify_owned_file, verify_private_file, verify_private_parent};
 use crate::regular_write::{StageCheck, StageSelection, WritePermissions, staging_name};
 use crate::{
@@ -147,13 +149,17 @@ impl<'a> StagingFolder<'a> {
         // Without a lock a sweeper cannot safely claim this retirement.
         // Preserve ordinary removal on systems that lack directory locks.
         let retirement = match facts {
-            Some(facts) if self.folder.try_lock().is_ok() => {
-                retired_name(self.parent, &self.folder, &facts)?
+            // Atomic retirement already holds the lock before admission.
+            Some(facts)
+                if AtomicLeftover::is_retirement(&self.name) || self.folder.try_lock().is_ok() =>
+            {
+                retired_name(self.parent, &self.folder, &self.name, &facts)?
             }
             _ => "retired".to_owned(),
         };
         let retired = Path::new(&retirement);
         verify_private_parent(&self.folder)?;
+        require_entry(self.parent, &self.name, &self.folder)?;
         verify(self.parent, name, false)?;
         rename_exclusive(
             self.parent.as_raw_fd(),
@@ -324,10 +330,68 @@ pub(crate) fn open_stage(
     selection: StageSelection<'_>,
 ) -> io::Result<Option<(EntryIdentity, SystemTime)>> {
     let stage = open_tree_folder(&parent.folder, name)?;
-    let selected = select_payload(&parent.folder, &stage, selection)?;
+    let selected = select_payload(&parent.folder, &stage, name, selection)?;
     parent.require_named_entry(root)?;
     require_entry(&parent.folder, name, &stage)?;
     Ok(selected.map(|payload| (payload.facts.identity, payload.changed_at)))
+}
+
+/// A shared sweep needs a recognized payload. An exclusive owner can
+/// also reclaim an empty reservation after verifying its original claim.
+/// Refuse changed, unsafe or unrecognized contents.
+pub(crate) fn remove_atomic_retirement(
+    parent: &HeldFolder,
+    root: &Path,
+    name: &Path,
+    identity: EntryIdentity,
+    exclusive: Option<&dyn Fn() -> io::Result<bool>>,
+) -> io::Result<LeftoverRemoval> {
+    let stage = open_tree_folder(&parent.folder, name)?;
+    if crate::open_file_identity(&stage)? != identity {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let selection = StageSelection::Retirements;
+    if !is_empty(&stage)? {
+        let payload = select_payload(&parent.folder, &stage, name, selection)?
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let removed = remove_payload(parent, root, name, stage, payload, selection, &|_, _| {
+            exclusive.map_or(Ok(true), |check| check())
+        })?;
+        return Ok(if removed {
+            LeftoverRemoval::Removed
+        } else {
+            LeftoverRemoval::Skipped
+        });
+    }
+
+    // Between mkdir and the lock, or after unlink and before rmdir,
+    // there is no payload from which to prove a retirement. Never infer
+    // emptiness from sole_entry, which also rejects multiple children.
+    require_entry(&parent.folder, name, &stage)?;
+    let Some(check) = exclusive else {
+        return Ok(LeftoverRemoval::UnclaimedEmpty);
+    };
+    verify_private_parent(&stage)?;
+    match stage.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(LeftoverRemoval::Skipped),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    if !check()? {
+        return Ok(LeftoverRemoval::Skipped);
+    }
+    parent.verify_record_target(root, name, None)?;
+    verify_private_parent(&stage)?;
+    if !is_empty(&stage)? {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    unlink_entry(&parent.folder, name, &stage, UnlinkatFlags::RemoveDir)?;
+    Ok(LeftoverRemoval::Removed)
+}
+
+fn is_empty(stage: &File) -> io::Result<bool> {
+    let mut names = entry_names(open_tree_folder(stage, Path::new("."))?)?;
+    Ok(names.next().transpose()?.is_none())
 }
 
 /// Remove only the selected private file under the stage lock. A live
@@ -340,17 +404,37 @@ pub(crate) fn remove_idle_stage(
     check: StageCheck<'_>,
 ) -> io::Result<bool> {
     let stage = open_tree_folder(&parent.folder, name)?;
-    let Some(payload) = select_payload(&parent.folder, &stage, selection)? else {
+    let Some(payload) = select_payload(&parent.folder, &stage, name, selection)? else {
         return Ok(false);
     };
+    remove_payload(parent, root, name, stage, payload, selection, check)
+}
+
+fn remove_payload(
+    parent: &HeldFolder,
+    root: &Path,
+    name: &Path,
+    stage: File,
+    payload: Payload,
+    selection: StageSelection<'_>,
+    check: StageCheck<'_>,
+) -> io::Result<bool> {
     match stage.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(false),
         Err(TryLockError::Error(error)) => return Err(error),
     }
     verify_private_parent(&stage)?;
-    if sole_entry(&stage)?.as_ref() != Some(&payload.name)
-        || !check(payload.facts.identity, payload.changed_at)?
+    if name.to_str().is_some_and(AtomicLeftover::is_retirement) {
+        let file = payload.file.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+        match file.try_lock_shared() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    if !check(payload.facts.identity, payload.changed_at)?
+        || sole_entry(&stage)?.as_ref() != Some(&payload.name)
     {
         return Ok(false);
     }
@@ -383,6 +467,7 @@ pub(crate) fn remove_idle_stage(
 fn select_payload(
     parent: &File,
     stage: &File,
+    stage_name: &Path,
     selection: StageSelection<'_>,
 ) -> io::Result<Option<Payload>> {
     verify_private_parent(stage)?;
@@ -413,7 +498,8 @@ fn select_payload(
         verify_owned_file(&file)?;
         Payload::from_open(file, &name)?
     };
-    if retired && name != Path::new(&retired_name(parent, stage, &payload.facts)?) {
+    let stage_name = stage_name.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    if retired && name != Path::new(&retired_name(parent, stage, stage_name, &payload.facts)?) {
         return Ok(None);
     }
     Ok(Some(payload))
@@ -431,11 +517,29 @@ fn sole_entry(stage: &File) -> io::Result<Option<PathBuf>> {
 
 // Rename can change ctime. Bind the claim to the destination, the private
 // stage and the selected file's facts unaffected by the move.
-fn retired_name(parent: &File, stage: &File, file: &FileFacts) -> io::Result<String> {
+fn retired_name(
+    parent: &File,
+    stage: &File,
+    stage_name: &str,
+    file: &FileFacts,
+) -> io::Result<String> {
     let parent = crate::open_file_identity(parent)?;
     let directory = crate::open_file_identity(stage)?;
-    Ok(format!(
+    let facts = format!(
         "{RETIRED_PREFIX}{:x}-{:x}-{:x}-{:x}-{:x}-{:x}",
         parent.volume, parent.file, directory.file, file.identity.file, file.size, file.modified,
+    );
+    if !AtomicLeftover::is_retirement(stage_name) {
+        return Ok(facts);
+    }
+    // Bind the exact temporary spelling without lengthening the component
+    // for long target names. A renamed stage cannot change its owning sweep.
+    let mut digest = Sha256::new();
+    digest.update(facts.as_bytes());
+    digest.update([0]);
+    digest.update(stage_name.as_bytes());
+    Ok(format!(
+        "{RETIRED_PREFIX}atomic-{}",
+        base16ct::lower::encode_string(&digest.finalize())
     ))
 }

@@ -38,6 +38,7 @@ use crate::windows::real_path::verbatim_path;
 use crate::{AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileChange};
 
 pub(crate) mod children;
+mod temporary;
 
 // Deny everyone file reads and directory listings.
 #[cfg(any(test, feature = "test-support"))]
@@ -51,7 +52,7 @@ const EVERYONE_WRITE_DENIAL: &str = "*S-1-1-0:(WD,AD)";
 #[cfg(any(test, feature = "test-support"))]
 pub const CAN_OPEN_INSIDE_UNREADABLE_FOLDER: bool = true;
 
-/// A file held by [`crate::create_held_file`] prevents renaming its folder on Windows.
+/// A file held by [`crate::HeldTemporary`] prevents renaming its folder on Windows.
 #[cfg(any(test, feature = "test-support"))]
 pub const DOES_HELD_FILE_REFUSE_RENAME: bool = true;
 
@@ -253,7 +254,7 @@ impl<'a> StageAccess<'a> {
                 .access_mode(access)
                 .create_new(true)
                 .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_WRITE_THROUGH)
+                .custom_flags(if flush { FILE_FLAG_WRITE_THROUGH } else { 0 })
                 .open(path);
         }
         // Clients can open a published service record before this handle closes.

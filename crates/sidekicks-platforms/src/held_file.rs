@@ -1,26 +1,31 @@
-//! A file its writer holds locked while another process may sweep its name: the writer makes it
-//! under a fresh name, locks it and checks the name still names it, trying a fresh name when a
-//! sweep took it, and the sweeper removes it only while holding the lock itself, so a writer never
-//! ends up holding a file without a name.
+//! Keep the creating handle and parent through publication or cleanup. Where
+//! a sweep can run, lock before writing and retry a lost name. Sweepers take
+//! a conflicting lock and check the same entry before removing it.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::AtomicWriteError;
+use crate::atomic_write::TEMPORARY_SUFFIX;
 use crate::entry_identity::{EntryIdentity, require_named_entry};
+use crate::held_folder::check_child_name;
 use crate::open_file_identity;
 #[cfg(unix)]
 use crate::posix::entry_identity::{is_marked_for_deletion, named_identity};
+#[cfg(unix)]
+use crate::posix::private_folder::verify_private_file as verify_temporary_access;
 #[cfg(unix)]
 use crate::posix::private_folder::{open_private_lock_file, verify_private_lock_file};
 #[cfg(target_os = "windows")]
 use crate::windows::entry_identity::{is_marked_for_deletion, named_identity};
 #[cfg(target_os = "windows")]
+use crate::windows::folder_security::FolderSecurity;
+#[cfg(target_os = "windows")]
 use crate::windows::private_folder::{open_private_lock_file, verify_private_lock_file};
+use crate::{AtomicWriteError, HeldFolder, LeftoverSweep, RegularFileChange};
 
 // A sweep can remove the writer's file between its creation and its lock.
 const HELD_CREATE_ATTEMPTS: usize = 8;
@@ -31,6 +36,93 @@ const HELD_CREATE_ATTEMPTS: usize = 8;
 pub struct PrivateFileLock {
     _file: File,
     _parent: File,
+}
+
+/// A named temporary with its creating handle and original directory. Until
+/// committed, a failed or abandoned operation removes only this selection.
+#[derive(Debug)]
+pub struct HeldTemporary {
+    /// The creating handle used to fill the temporary.
+    pub(crate) file: File,
+    parent: HeldFolder,
+    path: PathBuf,
+    access: TemporaryAccess,
+    sweep: LeftoverSweep,
+    pending: bool,
+}
+
+/// Ordinary writes keep their creation mode. Private records require owner-only access.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TemporaryAccess {
+    /// Use the requested mode less the umask, inheriting permissions on Windows.
+    Mode(u32),
+    /// Create and verify a private record before writing any contents.
+    Private,
+}
+
+/// Reserve directory stages separately from ordinary file temporaries.
+pub(crate) const RETIREMENT_SUFFIX: &str = ".rtd";
+
+/// The exact target of an atomic writer's direct child.
+#[derive(Clone, Copy)]
+pub(crate) enum AtomicLeftover<'a> {
+    /// A locked or abandoned file.
+    File(&'a str),
+    /// A private directory used to retire an abandoned file.
+    Retirement,
+}
+
+/// Shared sweeps can ignore an empty directory but must account for a
+/// temporary file or retirement still held by a writer.
+#[derive(PartialEq, Eq)]
+pub(crate) enum LeftoverRemoval {
+    /// This operation removed the entry.
+    Removed,
+    /// The entry disappeared, was busy, or its owner refused cleanup.
+    Skipped,
+    /// Only the exclusive owner may clean an empty retirement directory.
+    #[cfg(unix)]
+    UnclaimedEmpty,
+}
+
+impl<'a> AtomicLeftover<'a> {
+    /// Select only a name the writer can mint for an admitted target.
+    pub(crate) fn select(name: &'a str, is_target: impl Fn(&str) -> bool) -> Option<Self> {
+        let (name, retirement) = if let Some(name) = name.strip_suffix(TEMPORARY_SUFFIX) {
+            (name, false)
+        } else if cfg!(unix) {
+            (name.strip_suffix(RETIREMENT_SUFFIX)?, true)
+        } else {
+            return None;
+        };
+        let (target, random) = name.rsplit_once('.')?;
+        if target.is_empty()
+            || random.len() != 6
+            || !random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            || !is_target(target)
+        {
+            return None;
+        }
+        Some(if retirement {
+            Self::Retirement
+        } else {
+            Self::File(target)
+        })
+    }
+
+    /// Whether this is a directory stage with an exact atomic target.
+    #[cfg(unix)]
+    pub(crate) fn is_retirement(name: &'a str) -> bool {
+        matches!(Self::select(name, |_| true), Some(Self::Retirement))
+    }
+}
+
+impl LeftoverSweep {
+    /// Recognize an atomic file or retirement directory for an admitted
+    /// target. Removal must still verify its type, identity and idle state.
+    pub fn recognizes(name: &str, is_target: impl Fn(&str) -> bool) -> bool {
+        AtomicLeftover::select(name, is_target).is_some()
+    }
 }
 
 impl PrivateFileLock {
@@ -71,75 +163,328 @@ impl PrivateFileLock {
     }
 }
 
-/// Makes a file through `create` (a new file under a fresh name at each call), locks it until it
-/// is closed and checks the name still names it, trying a fresh name when a sweep removed the file
-/// in the instant before the lock. Fails when a create, the lock or the check fails, or every try
-/// lost its name, removing the file it made and keeping the removal's own failure beside it.
-pub fn create_held_file<Name: AsRef<Path>>(
-    mut create: impl FnMut() -> io::Result<(File, Name)>,
-) -> Result<(File, Name), AtomicWriteError> {
-    for _ in 0..HELD_CREATE_ATTEMPTS {
-        let (file, name) = create().map_err(|failure| AtomicWriteError {
-            failure,
-            removal_failure: None,
-        })?;
-        let is_lost = file
-            .lock()
-            .and_then(|()| is_name_lost(name.as_ref(), &file));
-        if matches!(is_lost, Ok(false)) {
-            return Ok((file, name));
+impl HeldTemporary {
+    /// Create a locked private file under a fresh direct name. Fail on an
+    /// occupied name, an unsafe directory, or repeated loss to the sweeper.
+    pub fn create_private(
+        parent: &HeldFolder,
+        folder: &Path,
+        mut fresh_name: impl FnMut() -> PathBuf,
+    ) -> Result<Self, AtomicWriteError> {
+        Self::create_with(
+            parent,
+            folder,
+            TemporaryAccess::Private,
+            LeftoverSweep::Swept,
+            || {
+                let name = fresh_name();
+                let file =
+                    parent.create_temporary(folder, &name, TemporaryAccess::Private, false)?;
+                Ok((file, folder.join(name)))
+            },
+        )
+    }
+
+    /// Lock and check a new file before allowing a writer to use it. Retry
+    /// only a lost name, never a changed parent or an unsafe file.
+    pub(crate) fn create_with(
+        parent: &HeldFolder,
+        folder: &Path,
+        access: TemporaryAccess,
+        sweep: LeftoverSweep,
+        mut create: impl FnMut() -> io::Result<(File, PathBuf)>,
+    ) -> Result<Self, AtomicWriteError> {
+        for _ in 0..HELD_CREATE_ATTEMPTS {
+            let held = HeldFolder {
+                folder: parent.folder.try_clone()?,
+            };
+            let (file, path) = create()?;
+            let mut temporary = Self {
+                file,
+                path,
+                parent: held,
+                access,
+                sweep,
+                pending: true,
+            };
+            let ready = (|| {
+                if sweep == LeftoverSweep::Swept {
+                    temporary.file.lock()?;
+                }
+                parent.require_named_entry(folder)?;
+                if is_name_lost(&temporary.path, &temporary.file)? {
+                    return Ok(false);
+                }
+                temporary.verify()?;
+                Ok(true)
+            })();
+            match ready {
+                Ok(true) => return Ok(temporary),
+                Ok(false) => {
+                    // A different entry at this name belongs to someone else.
+                    temporary.pending = false;
+                }
+                Err(failure) => return Err(temporary.failed(failure)),
+            }
         }
-        // Closed before the removal, which Windows needs to remove a file once marked for it.
-        drop(file);
-        let removal_failure = match fs::remove_file(name.as_ref()) {
-            Err(failure) if failure.kind() != io::ErrorKind::NotFound => Some(failure),
-            _removed => None,
-        };
-        match is_lost {
-            Err(failure) => {
-                return Err(AtomicWriteError {
-                    failure,
-                    removal_failure,
-                });
-            }
-            Ok(_lost) if removal_failure.is_some() => {
-                return Err(AtomicWriteError {
-                    failure: lost_names_failure(),
-                    removal_failure,
-                });
-            }
-            Ok(_lost) => {}
+        Err(lost_names_failure().into())
+    }
+
+    /// The name last selected or published in the original folder.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The original handle, including the writer's lock.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Reject a displaced name or folder, an extra link or unsafe private access.
+    pub fn verify(&self) -> io::Result<()> {
+        let folder = self.folder();
+        self.parent.require_named_entry(folder)?;
+        require_named_entry(&self.path, &self.file)?;
+        if crate::file_facts_of(&self.file)?.link_count != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if matches!(self.access, TemporaryAccess::Private) {
+            self.parent
+                .verify_record_target(folder, self.name(), Some(&self.file))?;
+            #[cfg(unix)]
+            verify_temporary_access(&self.file)?;
+            #[cfg(target_os = "windows")]
+            FolderSecurity::check_private_file(&self.file)?;
+        }
+        Ok(())
+    }
+
+    /// Move to a fresh direct name. Retain ownership for rollback until
+    /// committed. Fail on a collision, lost selection, refusal or rename error.
+    pub fn publish_new_while(
+        &mut self,
+        name: &Path,
+        ready: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.publish(name, || {
+            ready()?;
+            Ok(RegularFileChange::Create)
+        })
+        .map(|_| ())
+    }
+
+    /// Release the writer lock after publication. Closing the handle also
+    /// releases it, but Windows readers may otherwise have to wait.
+    pub fn keep(mut self) {
+        self.pending = false;
+        if self.sweep == LeftoverSweep::Swept
+            && let Err(error) = self.file.unlock()
+        {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "a published file could not be unlocked"
+            );
         }
     }
-    Err(AtomicWriteError {
-        failure: lost_names_failure(),
-        removal_failure: None,
-    })
+
+    /// Remove the selected entry if still named here. Leave any replacement
+    /// alone. Fail on a displaced folder or removal error, without retrying on drop.
+    pub fn discard(mut self) -> io::Result<()> {
+        self.pending = false;
+        self.remove()
+    }
+
+    /// Complete an individual write. Retire an unused temporary on skip
+    /// or failure, preserving any cleanup error beside the original.
+    pub(crate) fn finish(
+        mut self,
+        target: &Path,
+        check: impl FnOnce() -> io::Result<RegularFileChange>,
+    ) -> Result<bool, AtomicWriteError> {
+        let name = Path::new(target.file_name().expect("a staged target has a name"));
+        let written = self.publish(name, check);
+        if matches!(written, Ok(true)) {
+            self.keep();
+            return Ok(true);
+        }
+        crate::regular_write::finish_regular_write(written, || self.discard())
+    }
+
+    fn publish(
+        &mut self,
+        name: &Path,
+        ready: impl FnOnce() -> io::Result<RegularFileChange>,
+    ) -> io::Result<bool> {
+        check_child_name(name.as_os_str())?;
+        let written =
+            self.parent
+                .publish_temporary(self.folder(), self.name(), &self.file, name, || {
+                    let change = ready()?;
+                    self.verify()?;
+                    Ok(change)
+                })?;
+        if written {
+            self.path.set_file_name(name);
+        }
+        Ok(written)
+    }
+
+    /// Keep a failed cleanup beside the error that ended the write.
+    pub(crate) fn failed(self, failure: io::Error) -> AtomicWriteError {
+        AtomicWriteError {
+            failure,
+            removal_failure: self.discard().err(),
+        }
+    }
+
+    fn folder(&self) -> &Path {
+        self.path.parent().expect("a temporary file has a parent")
+    }
+
+    fn name(&self) -> &Path {
+        Path::new(
+            self.path
+                .file_name()
+                .expect("a temporary has a direct name"),
+        )
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        self.parent.require_named_entry(self.folder())?;
+        if is_name_lost(&self.path, &self.file)? {
+            return self.parent.require_named_entry(self.folder());
+        }
+        // A refused permission check can itself have ended the write. Require
+        // identity and isolation for cleanup without accepting the file as private.
+        if crate::file_facts_of(&self.file)?.link_count != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.parent
+            .discard_temporary(self.folder(), self.name(), &self.file, self.access)
+    }
 }
 
-/// Removes the file at `path` unless another handle holds it locked, removing the name while its
-/// own lock is still held, so a writer whose lock waited on it finds its name gone; answers whether
-/// another handle held it (a file already gone was not held). Opens the file for writing too, since
-/// NFS grants an exclusive lock only on such a handle. Fails with the open's, the lock's or the
-/// removal's error.
-pub fn remove_unless_held(path: &Path) -> io::Result<bool> {
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(failure) => return Err(failure),
-    };
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(true),
-        Err(TryLockError::Error(failure)) => return Err(failure),
+impl Drop for HeldTemporary {
+    fn drop(&mut self) {
+        if self.pending
+            && let Err(error) = self.remove()
+        {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "an abandoned temporary file could not be removed"
+            );
+        }
     }
-    // A writer that locked between a release here and the removal would lose its file.
-    match fs::remove_file(path) {
-        Err(failure) if failure.kind() != io::ErrorKind::NotFound => return Err(failure),
-        _removed => {}
+}
+
+impl HeldFolder {
+    /// Create only a direct child. Refuse an unsafe private parent before
+    /// opening even an empty file, and an occupied name for either mode.
+    pub(crate) fn create_temporary(
+        &self,
+        folder: &Path,
+        name: &Path,
+        access: TemporaryAccess,
+        flush: bool,
+    ) -> io::Result<File> {
+        check_child_name(name.as_os_str())?;
+        if matches!(access, TemporaryAccess::Private) {
+            self.verify_record_target(folder, name, None)?;
+        }
+        self.create_temporary_child(folder, name, access, flush)
     }
-    drop(file);
-    Ok(false)
+
+    /// Remove one idle temporary under the owner's exclusive claim. The
+    /// check must confirm that claim, including for an empty retirement
+    /// directory. Return false when skipped and fail on unsafe selections.
+    pub fn remove_atomic_leftover_while(
+        &self,
+        folder: &Path,
+        name: &Path,
+        is_target: impl Fn(&str) -> bool,
+        check: impl Fn() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let selected = name
+            .to_str()
+            .and_then(|name| AtomicLeftover::select(name, is_target))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(
+            self.remove_atomic_leftover(folder, name, selected, Some(&check))?
+                == LeftoverRemoval::Removed,
+        )
+    }
+
+    /// Keep the selection through the lock and the last mutation. Without
+    /// exclusive ownership, a directory must contain the retirement proof.
+    pub(crate) fn remove_atomic_leftover(
+        &self,
+        folder: &Path,
+        name: &Path,
+        selected: AtomicLeftover<'_>,
+        exclusive: Option<&dyn Fn() -> io::Result<bool>>,
+    ) -> io::Result<LeftoverRemoval> {
+        check_child_name(name.as_os_str())?;
+        self.require_named_entry(folder)?;
+        let remove = || {
+            let entry = crate::entry_identity(&folder.join(name))?;
+            let _target = match selected {
+                AtomicLeftover::File(target) if !entry.is_folder => target,
+                #[cfg(unix)]
+                AtomicLeftover::Retirement if entry.is_folder => {
+                    return crate::posix::file_system::private_stage::remove_atomic_retirement(
+                        self,
+                        folder,
+                        name,
+                        entry.identity,
+                        exclusive,
+                    );
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            };
+            let Some((file, facts)) = self.open_isolated_file(folder, name)? else {
+                return Ok(LeftoverRemoval::Skipped);
+            };
+            if entry.identity != facts.identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // An exclusive writer cannot acquire the lock until this
+            // handle closes, even if the writer just created this file.
+            match file.try_lock_shared() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(LeftoverRemoval::Skipped),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+            let approved = || {
+                Ok(exclusive.map_or(Ok(true), |check| check())?
+                    && crate::file_facts_of(&file)? == facts)
+            };
+            #[cfg(unix)]
+            let removed = self.retire_atomic_file_while(folder, name, &file, _target, approved)?;
+            #[cfg(target_os = "windows")]
+            let removed = self.remove_regular_file_while(folder, name, &file, approved)?;
+            Ok(if removed {
+                LeftoverRemoval::Removed
+            } else {
+                LeftoverRemoval::Skipped
+            })
+        };
+        let removed = match remove() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Missing authority or a failed callback is not evidence
+                // that the selected temporary was removed elsewhere.
+                match crate::entry_identity(&folder.join(name)) {
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+                        LeftoverRemoval::Skipped
+                    }
+                    _ => return Err(error),
+                }
+            }
+            Err(error) if crate::is_resource_busy(&error) => LeftoverRemoval::Skipped,
+            result => result?,
+        };
+        self.require_named_entry(folder)?;
+        Ok(removed)
+    }
 }
 
 /// Whether another handle holds the file at `path` locked, as a writer holds one it is writing; a
@@ -204,11 +549,9 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{
-        HELD_CREATE_ATTEMPTS, create_held_file, is_named_identity_lost, remove_unless_held,
-    };
+    use super::{HELD_CREATE_ATTEMPTS, HeldTemporary, TemporaryAccess, is_named_identity_lost};
     use crate::entry_identity::EntryIdentity;
-    use crate::{create_new_file, entry_identity, open_file_identity};
+    use crate::{HeldFolder, LeftoverSweep, create_new_file, entry_identity, open_file_identity};
 
     const HELD: EntryIdentity = EntryIdentity { volume: 1, file: 7 };
 
@@ -224,38 +567,45 @@ mod tests {
         let name = |call: usize| scratch.path().join(format!("held-{call}"));
         let mut calls = 0;
 
-        let made = create_held_file(|| {
-            if calls == HELD_CREATE_ATTEMPTS {
-                return Err(io::Error::other("a create past the bound"));
-            }
-            let path = name(calls);
-            calls += 1;
-            let file = create_new_file(&path, 0o600)?;
-            if calls <= lost {
-                // The sweep wins the window: the file is not yet locked, so it goes.
-                assert!(
-                    !remove_unless_held(&path)?,
-                    "the sweep found the file unheld"
-                );
-            }
-            Ok((file, path))
-        });
+        let parent = HeldFolder::open(scratch.path()).expect("the folder opens");
+        let made = HeldTemporary::create_with(
+            &parent,
+            scratch.path(),
+            TemporaryAccess::Mode(0o600),
+            LeftoverSweep::Swept,
+            || {
+                if calls == HELD_CREATE_ATTEMPTS {
+                    return Err(io::Error::other("a create past the bound"));
+                }
+                let path = name(calls);
+                calls += 1;
+                let file = create_new_file(&path, 0o600)?;
+                if calls <= lost {
+                    // The sweep wins the window: the file is not yet locked, so it goes.
+                    fs::remove_file(&path)?;
+                }
+                Ok((file, path))
+            },
+        );
 
         let left: Vec<_> = fs::read_dir(scratch.path())
             .expect("the scratch folder lists")
             .map(|entry| entry.expect("an entry reads").path())
             .collect();
         if lost < HELD_CREATE_ATTEMPTS {
-            let (file, path) = made.expect("a fresh name is kept");
+            let made = made.expect("a fresh name is kept");
+            let path = made.path();
+            let file = made.file();
             assert_eq!(calls, lost + 1);
             assert_eq!(path, name(lost));
             assert_eq!(left, [name(lost)]);
             assert_eq!(
-                entry_identity(&path).expect("the name reads").identity,
-                open_file_identity(&file).expect("the file reads")
+                entry_identity(path).expect("the name reads").identity,
+                open_file_identity(file).expect("the file reads")
             );
-            let probe = File::open(&path).expect("the made file opens");
+            let probe = File::open(path).expect("the made file opens");
             assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+            made.keep();
         } else {
             let failure = made.expect_err("every name was lost");
             assert!(failure.removal_failure.is_none(), "{failure}");

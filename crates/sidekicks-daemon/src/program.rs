@@ -2,7 +2,7 @@
 //! was started by and then from its arguments. A link named for the clone's askpass, the command
 //! wrapper or the command askpass runs that, before any runtime starts; otherwise the first words
 //! choose a helper mode, `shell <daemon pid>`, `console <pid>`, `console input <pid>`, `environment
-//! <marker>`, `banners`, `wsl [stop <process>]`, `mcp-stdio`, `index`, `minidump <socket>`,
+//! <marker>`, `banners`, `wsl [stop <process>]`, `mcp-stdio`, `index`, `minidump <socket> <data identity>`,
 //! `database copy`, `database backups [folder]`, `database restore <folder> [id]`,
 //! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell`,
 //! `ingest measure|draw <file bytes>` or `hook provider --provider <id> --event <event> [--hooks <file>]`.

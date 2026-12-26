@@ -201,7 +201,7 @@ pub(super) fn collect(
         control,
         failures,
         |folder, name| {
-            if temporary_target(&name) == Some(REPORT_KEY_FILE_NAME) {
+            if atomic_write_target_of(&name) == Some(REPORT_KEY_FILE_NAME) {
                 remove_idle(folder, &name, control)?;
             }
             Ok(())
@@ -215,7 +215,7 @@ pub(super) fn collect(
         failures,
         |folder, name| {
             if (!control.keep && is_crash_report_file(&name))
-                || temporary_target(&name).is_some_and(is_crash_report_file)
+                || atomic_write_target_of(&name).is_some_and(is_crash_report_file)
             {
                 remove_idle(folder, &name, control)?;
             }
@@ -303,29 +303,20 @@ fn visit(
     }
 }
 
-// Tempfile writes a six-character alphanumeric suffix between target and .tmp.
-fn temporary_target(name: &str) -> Option<&str> {
-    temporary_parts(name).map(|(target, _)| target)
-}
-
-fn temporary_parts(name: &str) -> Option<(&str, &str)> {
-    let target = atomic_write_target_of(name)?;
-    let random = name
-        .strip_prefix(target)?
-        .strip_prefix('.')?
-        .strip_suffix(".tmp")?;
-    (random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-        .then_some((target, random))
-}
-
-// The disk-backed report snapshot requests six lowercase hex digits.
+// The disk-backed snapshot uses a narrower subset of the writer's suffix.
 fn is_snapshot_temporary(name: &str) -> bool {
-    temporary_parts(name).is_some_and(|(target, random)| {
-        is_report(target)
-            && random
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    })
+    let Some(target) = atomic_write_target_of(name) else {
+        return false;
+    };
+    is_report(target)
+        && name
+            .strip_suffix(".tmp")
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(_, random)| {
+                random
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            })
 }
 
 // A lock failure preserves all the corresponding files and is reported just once.
@@ -335,7 +326,7 @@ fn clean_monitor(
     held: &mut HashMap<String, bool>,
     control: &PassControl,
 ) -> io::Result<()> {
-    let target = temporary_target(name);
+    let target = atomic_write_target_of(name);
     let is_partial = is_partial_dump_name(name);
     let stem = if is_partial {
         name.split_once('.').map(|(stem, _)| stem)

@@ -60,11 +60,8 @@ async fn crashes_become_stripped_reports_and_none_while_off() {
     if let Some(socket) = std::env::var_os(CHILD_SOCKET) {
         let data_folder =
             PathBuf::from(std::env::var_os(CHILD_DATA_FOLDER).expect("the folder is passed"));
-        serve_crash_monitor(
-            Path::new(&socket),
-            &data_folder.join(CRASH_DUMPS_FOLDER_NAME),
-        )
-        .expect("the monitor serves its child");
+        let data = RemovalRoot::open(&data_folder).expect("the data folder opens");
+        serve_crash_monitor(Path::new(&socket), &data).expect("the monitor serves its child");
         return;
     }
     let scratch = tempfile::tempdir().expect("a scratch folder");

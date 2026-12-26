@@ -14,10 +14,9 @@ use sidekicks_contracts::daemon::backup::{
 };
 use sidekicks_platforms::{
     DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, LeftoverSweep, RegularFileOpen,
-    atomic_write_target_of, check_no_nested_mounts, create_file_atomically,
-    create_missing_private_folders, create_new_file, create_new_private_folder, entry_identity,
-    file_facts_of, flush_folder, open_regular_file, real_path, remove_regular_file, remove_tree,
-    rename_without_replacing,
+    check_no_nested_mounts, create_file_atomically, create_missing_private_folders,
+    create_new_file, create_new_private_folder, entry_identity, file_facts_of, flush_folder,
+    open_regular_file, real_path, remove_regular_file, remove_tree, rename_without_replacing,
 };
 use sidekicks_recovery::database_file::newest_backup::{BackupOrder, standalone_database};
 use sidekicks_recovery::database_file::{
@@ -186,7 +185,7 @@ impl WritingBackup {
     /// Clear only the unfinished generation from this attempt.
     pub(super) fn abandon(self: Arc<Self>) -> io::Result<()> {
         self.verify()?;
-        let Some(selected) = Candidate::read(&self.folder)? else {
+        let Some(selected) = Candidate::read(&self.folder, Some(&|| self.verify()))? else {
             return Err(io::Error::other(
                 "the unfinished backup has unrelated files",
             ));
@@ -364,9 +363,15 @@ pub(super) fn published_file(folder: &Path, name: &str) -> io::Result<FileFacts>
 }
 
 impl Candidate {
-    fn read(folder: &Path) -> io::Result<Option<Self>> {
+    // Under the destination lock, recover only interrupted record writes in
+    // a marked generation. The final comparison must never clean a new entry.
+    fn read(
+        folder: &Path,
+        admission: Option<&dyn Fn() -> io::Result<()>>,
+    ) -> io::Result<Option<Self>> {
         let generation = DirectoryIdentity::read(folder)?;
         let mut files = BTreeMap::new();
+        let mut leftovers = Vec::new();
         let staged = staging_name();
         for entry in fs::read_dir(folder)? {
             let entry = entry?;
@@ -374,6 +379,13 @@ impl Candidate {
             let Some(text) = name.to_str() else {
                 return Ok(None);
             };
+            if LeftoverSweep::recognizes(text, is_write_target) {
+                if admission.is_none() {
+                    return Ok(None);
+                }
+                leftovers.push((name, entry_identity(&entry.path())?.identity));
+                continue;
+            }
             if !is_backup_name(text, &staged) || !entry.file_type()?.is_file() {
                 return Ok(None);
             }
@@ -386,6 +398,37 @@ impl Candidate {
             }
             files.insert(name, facts);
         }
+        if let Some(verify) = admission
+            && !leftovers.is_empty()
+        {
+            let Some(marker) = files.get(OsStr::new(BACKUP_OWNER)) else {
+                return Ok(None);
+            };
+            if marker.size != 0 || !is_backup_folder(folder)? {
+                return Ok(None);
+            }
+            check_no_nested_mounts(&real_path(folder)?)?;
+            let held = HeldFolder::open_stored(folder, folder)?;
+            for (name, original) in leftovers {
+                let removed = held.remove_atomic_leftover_while(
+                    folder,
+                    Path::new(&name),
+                    is_write_target,
+                    || {
+                        verify()?;
+                        Ok(generation == DirectoryIdentity::read(folder)?
+                            && *marker == published_file(folder, BACKUP_OWNER)?
+                            && original == entry_identity(&folder.join(&name))?.identity)
+                    },
+                );
+                match removed {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(None),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         Ok(Some(Self { generation, files }))
     }
 }
@@ -394,16 +437,15 @@ fn staging_name() -> String {
     format!("{BACKUP_DATABASE_FILE_NAME}.tmp")
 }
 
+// The final manifest arrives by renaming the pending record. Only the
+// records passed to write_record can own a temporary or retirement.
+fn is_write_target(name: &str) -> bool {
+    matches!(name, BACKUP_HOME_FILE_NAME | STAGED_MANIFEST)
+}
+
 fn is_backup_name(name: &str, staged: &str) -> bool {
-    let is_record = |text| {
-        matches!(
-            text,
-            BACKUP_HOME_FILE_NAME | BACKUP_MANIFEST_FILE_NAME | STAGED_MANIFEST
-        )
-    };
-    name == BACKUP_OWNER
-        || is_record(name)
-        || atomic_write_target_of(name).is_some_and(is_record)
+    matches!(name, BACKUP_OWNER | BACKUP_MANIFEST_FILE_NAME)
+        || is_write_target(name)
         || [BACKUP_DATABASE_FILE_NAME, staged].iter().any(|base| {
             name.strip_prefix(*base).is_some_and(|suffix| {
                 matches!(
@@ -423,7 +465,7 @@ fn remove_selected(
 ) -> io::Result<()> {
     check_no_nested_mounts(&real_path(folder)?)?;
     destination.verify()?;
-    if !is_backup_folder(folder)? || Candidate::read(folder)?.as_ref() != Some(selected) {
+    if !is_backup_folder(folder)? || Candidate::read(folder, None)?.as_ref() != Some(selected) {
         return Err(io::Error::other("the backup changed before cleanup"));
     }
     remove_tree(folder)
@@ -445,7 +487,9 @@ pub(super) async fn prune(
             &destination.folder,
             BackupScan::Retention,
             |folder, manifest| {
-                let Some(candidate) = Candidate::read(&folder)? else {
+                let Some(candidate) =
+                    Candidate::read(&folder, Some(&|| published.verify(&destination)))?
+                else {
                     return Ok(());
                 };
                 if manifest

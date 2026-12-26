@@ -92,11 +92,10 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
         if let Err(error) = check_isolated_data_state(&folders.data_folder).await {
             return not_started("the isolated erase was refused", error.as_ref());
         }
-        let secret_items =
-            match mode_secret_items(folders.data_folder.clone(), Arc::new(PlainItemsFile)) {
-                Ok(secret_items) => secret_items,
-                Err(outcome) => return outcome,
-            };
+        let secret_items = match mode_secret_items(&lock, Arc::new(PlainItemsFile)) {
+            Ok(secret_items) => secret_items,
+            Err(outcome) => return outcome,
+        };
         if let Err(error) = super::storage::prepare(&folders.data_folder).await {
             return not_started("service storage could not be erased safely", &error);
         }
@@ -110,7 +109,7 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
         )
         .await;
     }
-    let secret_items = match login_session_secret_items(folders.data_folder.clone()) {
+    let secret_items = match login_session_secret_items(&lock) {
         Ok(secret_items) => secret_items,
         Err(outcome) => return outcome,
     };
@@ -553,7 +552,7 @@ mod tests {
             .await
             .expect("the data folder is held");
         let secret_items = SecretItems::new(SecretItemsStart {
-            data_folder: data.clone(),
+            data_folder: lock.downgrade(),
             runs_while_logged_out: false,
             access: TestStoreAccess::new(CredentialStore::in_memory()) as _,
             call_timeout: Duration::from_secs(5),

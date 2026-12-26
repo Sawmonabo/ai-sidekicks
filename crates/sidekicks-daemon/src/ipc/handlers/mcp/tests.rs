@@ -42,6 +42,7 @@ use sidekicks_session::directory::run_activity::ProjectSessionActivityReader;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
 use sidekicks_store::credential_store::os::TestStoreAccess;
+use sidekicks_store::data_folder::lock::DataFolderAccess;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope};
 use sidekicks_store::events::log_service::EventLogAppendOptions;
@@ -304,11 +305,12 @@ async fn mcp_methods_over(
         probe_gate: Arc::new(McpMachineProbeGate::default()),
     }));
     let secret_items = SecretItems::new(SecretItemsStart {
-        data_folder: database
-            .path()
-            .parent()
-            .expect("the test database sits in a folder")
-            .to_path_buf(),
+        data_folder: DataFolderAccess::for_test(
+            database
+                .path()
+                .parent()
+                .expect("the test database sits in a folder"),
+        ),
         runs_while_logged_out: false,
         access: TestStoreAccess::new(CredentialStore::in_memory()) as _,
         call_timeout: READ_BOUND,

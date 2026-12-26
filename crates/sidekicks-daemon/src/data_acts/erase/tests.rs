@@ -93,8 +93,9 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
     credentials
         .write(&secret_service, "deploy", &SecretString::from("planted"))
         .expect("an item is stored");
+    let data_lock = DataFolderLock::take(&data).expect("the service holds the folder");
     let secret_items = SecretItems::new(SecretItemsStart {
-        data_folder: data.clone(),
+        data_folder: data_lock.downgrade(),
         runs_while_logged_out: false,
         access: TestStoreAccess::new(credentials.clone()) as _,
         call_timeout: Duration::from_secs(5),
@@ -133,6 +134,7 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
     let sign_out_started = Arc::clone(&sign_out_signal);
     // The sign-outs end only once the gate opens, so a second erase arrives while the first runs.
     let (gate, gate_open) = watch::channel(false);
+    let data_lock = Mutex::new(Some(data_lock));
     let erase = Arc::new(DataErase::new(DataEraseDeps {
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("spawner"),
@@ -142,8 +144,10 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
         stop_work: Arc::new(move || {
             let whole = stop_data.join("daemon.db").exists();
             record(&stop_calls, format!("work stops (folder whole: {whole})"));
-            let lock = DataFolderLock::take(&stop_data).map_err(std::io::Error::other);
-            async move { lock }.boxed()
+            let held = lock(&data_lock)
+                .take()
+                .expect("the service transfers its lock once");
+            async move { Ok(held) }.boxed()
         }),
         end_sign_ins: Arc::new(move || {
             let whole = sign_in_data.join("accounts").exists();
@@ -301,8 +305,9 @@ async fn a_refused_item_keeps_the_data_folder_and_is_answered_as_kept() {
         .write(&secret_service, "deploy", &SecretString::from("planted"))
         .expect("an item is stored");
     let access = TestStoreAccess::new(credentials.clone());
+    let data_lock = DataFolderLock::take(&data).expect("the service holds the folder");
     let secret_items = SecretItems::new(SecretItemsStart {
-        data_folder: data.clone(),
+        data_folder: data_lock.downgrade(),
         runs_while_logged_out: false,
         access: access as _,
         call_timeout: Duration::from_secs(5),
@@ -318,7 +323,7 @@ async fn a_refused_item_keeps_the_data_folder_and_is_answered_as_kept() {
     let outcome = erase_data(
         &secret_items,
         &data,
-        DataFolderLock::take(&data).expect("the erase holds the data folder"),
+        data_lock,
         &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current()).expect("spawner"),
         None,
         || async { Ok(()) }.boxed(),
@@ -340,7 +345,8 @@ async fn an_erase_that_ends_before_it_answers_fails_and_admits_the_next() {
     let data_folder = tempfile::tempdir().expect("the data folder is made");
     let data = data_folder.path().join(".ai-sidekicks");
     fs::create_dir(&data).expect("the service folder is made");
-    let secret_items = empty_secret_items(&data);
+    let data_lock = DataFolderLock::take(&data).expect("the service holds the folder");
+    let secret_items = empty_secret_items(&data_lock);
     let sign_outs = Arc::new(Mutex::new(0_usize));
     let sign_out_count = Arc::clone(&sign_outs);
     let erase = Arc::new(DataErase::new(DataEraseDeps {
@@ -447,11 +453,14 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
         .returning(|_intent, _deadline| async {}.boxed());
     let ended = Arc::new(Notify::new());
     let end_signal = Arc::clone(&ended);
+    let data_lock = DataFolderLock::take(&data).expect("the service holds the folder");
+    let secret_items = empty_secret_items(&data_lock);
+    let data_lock = Mutex::new(Some(data_lock));
     let erase = Arc::new(DataErase::new(DataEraseDeps {
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("spawner"),
-        data_folder: data.clone(),
-        secret_items: empty_secret_items(&data),
+        data_folder: data,
+        secret_items,
         providers: Arc::new(registry_of_first_provider(Arc::new(driver))),
         revoke_hosted_account: Arc::new(|| Box::pin(async {})),
         sign_out_accounts: Arc::new(|| {
@@ -467,8 +476,10 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
             async { Some(Box::new(|| {}) as Box<dyn FnOnce() + Send>) }.boxed()
         }),
         stop_work: Arc::new(move || {
-            let lock = DataFolderLock::take(&data).map_err(std::io::Error::other);
-            async move { lock }.boxed()
+            let held = lock(&data_lock)
+                .take()
+                .expect("the service transfers its lock once");
+            async move { Ok(held) }.boxed()
         }),
         close_data_folder: Arc::new(|| async { Ok(()) }.boxed()),
         end_process: Arc::new(move || end_signal.notify_one()),
@@ -522,10 +533,10 @@ fn make_database(data: &Path) -> rusqlite::Connection {
     .expect("the database opens")
 }
 
-// Secret items over an empty in-memory store, kept in `data`.
-fn empty_secret_items(data: &Path) -> Arc<SecretItems> {
+// Secret items over an empty in-memory store in the locked folder.
+fn empty_secret_items(data_lock: &DataFolderLock) -> Arc<SecretItems> {
     SecretItems::new(SecretItemsStart {
-        data_folder: data.to_path_buf(),
+        data_folder: data_lock.downgrade(),
         runs_while_logged_out: false,
         access: TestStoreAccess::new(CredentialStore::in_memory()) as _,
         call_timeout: Duration::from_secs(5),

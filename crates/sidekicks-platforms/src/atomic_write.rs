@@ -1,23 +1,22 @@
 //! Writes a file so that a crash at any moment leaves it whole or as it was, never half written: a
-//! temporary file beside it is written and flushed to disk, then renamed over the target, or linked
-//! to the target's name only where no file stands there. A write for a record that lives only while
+//! temporary file beside it is written and flushed to disk, then renamed over the target or
+//! moved to an unoccupied name. A write for a record that lives only while
 //! its process does skips the flush, so a process crash still leaves the file whole or as it was,
 //! while a system crash or power loss may leave it empty or partial. In a folder a sweep of
 //! leftovers covers, the temporary file is held locked from its creation until it takes the
 //! target's name, so the sweep never takes a live write's. Flushing the folder, which makes the
-//! rename or link itself durable, is the caller's.
+//! rename itself durable, is the caller's.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use tempfile::{NamedTempFile, TempPath};
-
+use crate::held_file::{AtomicLeftover, TemporaryAccess};
 use crate::regular_write::{WritePermissions, write_regular_file};
 use crate::{
-    DaemonRunFolder, EntryIdentity, HeldFolder, RegularFileChange, ReplacementMode,
-    create_held_file, create_new_file, flush_open_file, remove_unless_held, rename_replacing,
+    DaemonRunFolder, EntryIdentity, HeldFolder, HeldTemporary, RegularFileChange, ReplacementMode,
+    flush_open_file,
 };
 
 /// The suffix of the temporary file a write makes before its rename, which a watch for renamed
@@ -58,7 +57,7 @@ pub enum ConditionalWrite<'file> {
 #[derive(Debug, thiserror::Error)]
 #[error("{failure}{}", removal_note(.removal_failure.as_ref()))]
 pub struct AtomicWriteError {
-    /// Making, locking, writing, flushing, renaming or linking the temporary file failed, or, for a
+    /// Making, locking, writing, flushing or renaming the temporary file failed, or, for a
     /// write its check refused, removing it.
     #[source]
     pub failure: io::Error,
@@ -268,7 +267,7 @@ pub fn replace_file_atomically(
     mode: u32,
     sweep: LeftoverSweep,
 ) -> Result<(), AtomicWriteError> {
-    let (held, temporary_path) = write_temporary(
+    let temporary = write_temporary(
         target,
         contents,
         mode,
@@ -276,7 +275,7 @@ pub fn replace_file_atomically(
         true,
         <File as Write>::write_all,
     )?;
-    rename_over_target(held, temporary_path, target)
+    publish_temporary(temporary, target, RegularFileChange::Replace)
 }
 
 /// Replaces `target` with `contents` as [`replace_file_atomically`] does, but with no flush of the
@@ -289,7 +288,7 @@ pub fn replace_file_atomically_without_flush(
     mode: u32,
     sweep: LeftoverSweep,
 ) -> Result<(), AtomicWriteError> {
-    let (held, temporary_path) = write_temporary(
+    let temporary = write_temporary(
         target,
         contents,
         mode,
@@ -297,7 +296,7 @@ pub fn replace_file_atomically_without_flush(
         false,
         <File as Write>::write_all,
     )?;
-    rename_over_target(held, temporary_path, target)
+    publish_temporary(temporary, target, RegularFileChange::Replace)
 }
 
 /// Stage through the selected parent, then check the contents and destination before
@@ -466,28 +465,77 @@ pub fn remove_atomic_write_leftovers(
     folder: &Path,
     is_target: impl Fn(&str) -> bool,
 ) -> Vec<io::Error> {
-    let entries = match fs::read_dir(folder) {
-        Ok(entries) => entries,
+    let parent = match HeldFolder::open_stored(folder, folder) {
+        Ok(parent) => parent,
         Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(failure) => return vec![failure],
+    };
+    sweep_leftovers(&parent, folder, is_target, |_| Ok(()))
+}
+
+impl HeldFolder {
+    /// Require the selected temporary names to be gone before recording a
+    /// successful sweep. Report live writers as busy and retain each failure.
+    pub fn remove_atomic_write_leftovers(
+        &self,
+        folder: &Path,
+        is_target: impl Fn(&str) -> bool,
+    ) -> Vec<io::Error> {
+        sweep_leftovers(self, folder, is_target, |name| match crate::entry_identity(
+            &folder.join(name),
+        ) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::ErrorKind::ResourceBusy.into()),
+        })
+    }
+}
+
+fn sweep_leftovers(
+    parent: &HeldFolder,
+    folder: &Path,
+    is_target: impl Fn(&str) -> bool,
+    after: impl Fn(&Path) -> io::Result<()>,
+) -> Vec<io::Error> {
+    // Retrying a strict sweep must start at the beginning. A duplicated
+    // descriptor would share its directory offset with the original.
+    let entries = HeldFolder::open_stored(folder, folder).and_then(|listing| {
+        crate::regular_write::verify_parent(Some(parent), folder, &listing.folder)?;
+        listing.entry_names()
+    });
+    let entries = match entries {
+        Ok(entries) => entries,
         Err(failure) => return vec![failure],
     };
     let mut failures = Vec::new();
     for entry in entries {
-        let entry = match entry {
+        let name = match entry {
             Ok(entry) => entry,
             Err(failure) => {
                 failures.push(failure);
                 break;
             }
         };
-        let name = entry.file_name();
-        let is_leftover = name
+        if let Some(selected) = name
             .to_str()
-            .and_then(atomic_write_target_of)
-            .is_some_and(&is_target);
-        if is_leftover && let Err(failure) = remove_unless_held(&entry.path()) {
-            failures.push(failure);
+            .and_then(|name| AtomicLeftover::select(name, &is_target))
+        {
+            let name = Path::new(&name);
+            let removed = parent.remove_atomic_leftover(folder, name, selected, None);
+            match removed {
+                #[cfg(unix)]
+                Ok(crate::held_file::LeftoverRemoval::UnclaimedEmpty) => {}
+                Ok(_) => {
+                    if let Err(failure) = after(name) {
+                        failures.push(failure);
+                    }
+                }
+                Err(failure) => failures.push(failure),
+            }
         }
+    }
+    if let Err(error) = parent.require_named_entry(folder) {
+        failures.push(error);
     }
     failures
 }
@@ -495,8 +543,10 @@ pub fn remove_atomic_write_leftovers(
 /// The file name of the target a crash-safe write's temporary file named `file_name` is for, as
 /// [`replace_file_atomically`] names it; `None` for a name no such write makes.
 pub fn atomic_write_target_of(file_name: &str) -> Option<&str> {
-    let (target, random) = file_name.strip_suffix(TEMPORARY_SUFFIX)?.rsplit_once('.')?;
-    (!target.is_empty() && !random.is_empty()).then_some(target)
+    match AtomicLeftover::select(file_name, |_| true)? {
+        AtomicLeftover::File(target) => Some(target),
+        AtomicLeftover::Retirement => None,
+    }
 }
 
 // `create_file_atomically`, its temporary file filled by `write`.
@@ -507,65 +557,42 @@ fn create_file_atomically_through(
     sweep: LeftoverSweep,
     write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<(), AtomicWriteError> {
-    let (held, temporary_path) = write_temporary(target, contents, mode, sweep, true, write)?;
-    match temporary_path.persist_noclobber(target) {
-        Ok(()) => {
-            release(held);
-            Ok(())
-        }
-        Err(refused) => {
-            drop(held);
-            Err(remove_temporary_after(refused.error, refused.path))
-        }
-    }
+    let temporary = write_temporary(target, contents, mode, sweep, true, write)?;
+    publish_temporary(temporary, target, RegularFileChange::Create)
 }
 
-// Renames the flushed temporary file over `target`, releasing its lock once it holds the target's
-// name; a failed rename removes it.
-fn rename_over_target(
-    held: Option<File>,
-    mut temporary_path: TempPath,
+fn publish_temporary(
+    temporary: HeldTemporary,
     target: &Path,
+    change: RegularFileChange,
 ) -> Result<(), AtomicWriteError> {
-    if let Err(failure) = rename_replacing(&temporary_path, target) {
-        drop(held);
-        return Err(remove_temporary_after(failure, temporary_path));
-    }
-    // The temporary name is the target's now, so nothing is left to remove.
-    temporary_path.disable_cleanup(true);
-    release(held);
-    Ok(())
-}
-
-// Unlocks a file that has taken the target's name at once, since Windows locks out every other
-// handle's read until then and may release a lock left to the close late. The write is done, and
-// the close releases the lock anyway, so a failed unlock is logged and is not the caller's.
-fn release(held: Option<File>) {
-    if let Some(file) = held
-        && let Err(failure) = file.unlock()
-    {
-        tracing::warn!(
-            error = &failure as &(dyn std::error::Error + 'static),
-            "a crash-safe write's file could not be unlocked after its rename"
-        );
-    }
-}
-
-// The folder a write to `target` makes its temporary file in, and the file's name up to its random
-// part.
-fn temporary_place(target: &Path) -> (&Path, String) {
-    let file_name = target
-        .file_name()
-        .expect("the caller's target ends in a file name");
-    let folder = target
+    let temporary_folder = temporary
+        .path()
         .parent()
-        .expect("a path ending in a file name has the folder before it");
-    (folder, format!("{}.", file_name.to_string_lossy()))
+        .expect("a temporary has a parent")
+        .to_owned();
+    temporary
+        .finish(target, || {
+            let folder = target_folder(target)?;
+            if temporary_folder != crate::real_path(folder)? {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Ok(change)
+        })
+        .map(|_| ())
 }
 
-// A temporary file beside `target` filled with `contents` by `write` and, where `should_flush`,
-// flushed to disk, with its handle still open and locked where `sweep` covers the folder, closed
-// elsewhere; a failure removes it.
+fn target_folder(target: &Path) -> io::Result<&Path> {
+    let folder = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    })
+}
+
+// Resolve ordinary callers' directory links, then use that selection
+// throughout. A name without a parent component is in the working directory.
 fn write_temporary(
     target: &Path,
     contents: &[u8],
@@ -573,56 +600,114 @@ fn write_temporary(
     sweep: LeftoverSweep,
     should_flush: bool,
     write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
-) -> Result<(Option<File>, TempPath), AtomicWriteError> {
-    let (folder, prefix) = temporary_place(target);
-    let mut names = tempfile::Builder::new();
-    names.prefix(&prefix).suffix(TEMPORARY_SUFFIX);
-    let create = || {
-        names
-            .make_in(folder, |path| create_new_file(path, mode))
-            .map(NamedTempFile::into_parts)
-    };
-    let (mut file, temporary_path) = match sweep {
-        LeftoverSweep::Swept => create_held_file(create)?,
-        LeftoverSweep::Unswept => create().map_err(|failure| AtomicWriteError {
-            failure,
-            removal_failure: None,
-        })?,
-    };
-    let written = write(&mut file, contents).and_then(|()| {
-        if should_flush {
-            flush_open_file(&file)
-        } else {
+) -> Result<HeldTemporary, AtomicWriteError> {
+    let resolved = crate::real_path(target_folder(target)?)?;
+    let parent = HeldFolder::open(&resolved)?;
+    let name = target.file_name().expect("the target has a name");
+    let temporary = parent.stage_temporary(
+        &resolved.join(name),
+        TemporaryAccess::Mode(mode),
+        sweep,
+        should_flush,
+    )?;
+    temporary.fill(contents, should_flush, write)
+}
+
+impl HeldFolder {
+    /// Write and flush a locked sibling with the ordinary atomic write mode,
+    /// then check the destination under the original parent. A skip cleans up
+    /// and returns false, while a creation collision or failed cleanup returns an error.
+    pub fn write_swept_file_while(
+        &self,
+        target: &Path,
+        contents: &[u8],
+        mode: u32,
+        check: impl FnOnce() -> io::Result<RegularFileChange>,
+    ) -> Result<bool, AtomicWriteError> {
+        self.stage_temporary(
+            target,
+            TemporaryAccess::Mode(mode),
+            LeftoverSweep::Swept,
+            true,
+        )?
+        .fill(contents, true, <File as Write>::write_all)?
+        .finish(target, check)
+    }
+
+    /// Stage a private record for publication alongside another held file.
+    /// Keep its lock across both renames. Fail on an unsafe or displaced
+    /// parent, a failed write or a flush error.
+    pub fn stage_private_record(
+        &self,
+        target: &Path,
+        contents: &[u8],
+    ) -> Result<HeldTemporary, AtomicWriteError> {
+        let temporary =
+            self.stage_temporary(target, TemporaryAccess::Private, LeftoverSweep::Swept, true)?;
+        temporary.fill(contents, true, <File as Write>::write_all)
+    }
+
+    fn stage_temporary(
+        &self,
+        target: &Path,
+        access: TemporaryAccess,
+        sweep: LeftoverSweep,
+        flush: bool,
+    ) -> Result<HeldTemporary, AtomicWriteError> {
+        let name = target
+            .file_name()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let folder = target.parent().expect("a target name has a directory");
+        HeldTemporary::create_with(self, folder, access, sweep, || {
+            temporary_for(folder, name, TEMPORARY_SUFFIX, |child| {
+                self.create_temporary(folder, child, access, flush)
+            })
+        })
+    }
+}
+
+/// Keep the same target association and component length if removal itself
+/// needs a private directory. Return only a successfully created entry, or
+/// the create failure after any collision retries.
+pub(crate) fn temporary_for<T>(
+    folder: &Path,
+    name: &std::ffi::OsStr,
+    suffix: &str,
+    mut create: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(T, PathBuf)> {
+    let mut prefix = name.to_owned();
+    prefix.push(".");
+    // The builder supplies names and collision retries only. A TempPath
+    // must never remove a replacement when a lock or a write fails.
+    let temporary = tempfile::Builder::new()
+        .prefix(&prefix)
+        .suffix(suffix)
+        .disable_cleanup(true)
+        .make_in(folder, |path| {
+            let child = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            create(Path::new(child))
+        })?;
+    let (entry, path) = temporary.into_parts();
+    Ok((entry, path.to_path_buf()))
+}
+
+impl HeldTemporary {
+    fn fill(
+        mut self,
+        contents: &[u8],
+        should_flush: bool,
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<Self, AtomicWriteError> {
+        let written = write(&mut self.file, contents).and_then(|()| {
+            if should_flush {
+                flush_open_file(&self.file)?;
+            }
             Ok(())
+        });
+        match written {
+            Ok(()) => Ok(self),
+            Err(failure) => Err(self.failed(failure)),
         }
-    });
-    match written {
-        Ok(()) => Ok((
-            (sweep == LeftoverSweep::Swept).then_some(file),
-            temporary_path,
-        )),
-        Err(failure) => {
-            // The handle closes before the removal, which Windows needs to remove the file.
-            drop(file);
-            Err(remove_temporary_after(failure, temporary_path))
-        }
-    }
-}
-
-// Removes the temporary file after `failure`, keeping the removal's own failure beside it.
-fn remove_temporary_after(failure: io::Error, temporary_path: TempPath) -> AtomicWriteError {
-    AtomicWriteError {
-        failure,
-        removal_failure: remove_temporary(temporary_path),
-    }
-}
-
-// Removes the temporary file, answering the removal's failure; a file already gone is no failure.
-fn remove_temporary(temporary_path: TempPath) -> Option<io::Error> {
-    match temporary_path.close() {
-        Ok(()) => None,
-        Err(removal_failure) if removal_failure.kind() == io::ErrorKind::NotFound => None,
-        Err(removal_failure) => Some(removal_failure),
     }
 }
 

@@ -82,6 +82,10 @@ impl DaemonProcess {
             daemon_program,
             monitor_socket_path,
             home_folder,
+            self.data_folder_lock
+                .as_ref()
+                .expect("the data folder is locked before preparing the environment")
+                .root(),
         ));
         let shell_lines = Arc::new(ShellLineReadingBound::new(
             read_command_argument_limit().map_err(DaemonStartError::CommandArgumentLimit)?,

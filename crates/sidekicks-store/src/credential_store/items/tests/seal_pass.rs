@@ -21,6 +21,7 @@ use crate::credential_store::items::sealed_file::pass_unanswered;
 use crate::credential_store::os::TestStoreAccess;
 use crate::credential_store::seal::{TestSeal, TestSealAnswer};
 use crate::credential_store::service::KeychainService;
+use crate::data_folder::lock::DataFolderLock;
 
 // How a case's pass is refused.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,8 +40,9 @@ enum PassRefusal {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seal_pass_its_caller_left_lands_once() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), NO_SEAL_SERVICE).expect("the test writes it");
-    let plain = SecretItemsFile::new(folder.path()).keychain(WORKFLOW, None);
+    let plain = SecretItemsFile::new(data_lock.downgrade()).keychain(WORKFLOW, None);
     for account in [EARLIER, "second", "third", "fourth", "fifth"] {
         plain
             .write(account, &SecretString::from("earlier value"))
@@ -52,7 +54,7 @@ async fn a_seal_pass_its_caller_left_lands_once() {
     // 1.2 s wait; the probe's are not delayed.
     seal.delay_seals_under(WORKFLOW, Duration::from_millis(300));
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_millis(1_200),
@@ -94,13 +96,14 @@ async fn a_seal_pass_its_caller_left_lands_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seal_with_no_answer_ends_the_pass_and_lets_the_file_go() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), NO_SEAL_SERVICE).expect("the test writes it");
     let seal = TestSeal::new();
-    file_before(folder.path(), &seal, Before::Plain).await;
+    file_before(&data_lock, &seal, Before::Plain).await;
     let bytes_before = std::fs::read(folder.path().join(ITEMS)).expect("the file is there");
     seal.delay_seals_under(WORKFLOW, Duration::from_secs(30));
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         HELD_CALL_TIMEOUT,
@@ -166,11 +169,12 @@ async fn a_refused_seal_pass_starts_no_other_this_run(
         return;
     }
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     if let Some(record) = record {
         std::fs::write(folder.path().join(RECORD), record).expect("the test writes the record");
     }
     let seal = TestSeal::new();
-    file_before(folder.path(), &seal, Before::Plain).await;
+    file_before(&data_lock, &seal, Before::Plain).await;
     match refusal {
         PassRefusal::ItemSeal => seal.refuse_seals_under(WORKFLOW),
         // The probe's blob is built with the chip once asked for; the items' then come back
@@ -179,7 +183,7 @@ async fn a_refused_seal_pass_starts_no_other_this_run(
         PassRefusal::FileRead => {}
     }
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_secs(5),
@@ -235,11 +239,12 @@ async fn a_refused_seal_pass_starts_no_other_this_run(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cause_is_forgotten_once_the_items_open_again() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), SEALED).expect("the test writes the record");
     let seal = TestSeal::new();
     seal.seal_with(SealKey::SystemKey, 0);
-    let sealed =
-        SecretItemsFile::new(folder.path()).keychain(WORKFLOW, Some(Arc::clone(&seal) as _));
+    let sealed = SecretItemsFile::new(data_lock.downgrade())
+        .keychain(WORKFLOW, Some(Arc::clone(&seal) as _));
     for account in [EARLIER, "second", "third", "fourth", "fifth"] {
         sealed
             .write(account, &SecretString::from("earlier value"))
@@ -248,7 +253,7 @@ async fn a_cause_is_forgotten_once_the_items_open_again() {
     }
     seal.answer(TestSealAnswer::Absent);
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_millis(1_200),
@@ -285,8 +290,9 @@ async fn a_cause_is_forgotten_once_the_items_open_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_erase_refuses_within_its_time_while_a_pass_holds_the_file() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), NO_SEAL_SERVICE).expect("the test writes it");
-    let plain = SecretItemsFile::new(folder.path()).keychain(WORKFLOW, None);
+    let plain = SecretItemsFile::new(data_lock.downgrade()).keychain(WORKFLOW, None);
     let accounts = [
         EARLIER, "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
         "tenth",
@@ -302,7 +308,7 @@ async fn an_erase_refuses_within_its_time_while_a_pass_holds_the_file() {
     // 600 ms wait and the erase's own 600 ms after it; the probe's is not delayed.
     seal.delay_seals_under(WORKFLOW, Duration::from_millis(150));
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         HELD_CALL_TIMEOUT,
@@ -345,13 +351,14 @@ async fn a_re_seal_that_fails_on_the_file_starts_no_other_this_run() {
         return;
     }
     let folder = tempfile::tempdir().expect("the test makes a folder");
+    let data_lock = DataFolderLock::take(folder.path()).expect("the test holds the folder");
     std::fs::write(folder.path().join(RECORD), SEALED).expect("the test writes the record");
     let seal = TestSeal::new();
-    file_before(folder.path(), &seal, Before::Sealed(SealKey::SystemKey)).await;
+    file_before(&data_lock, &seal, Before::Sealed(SealKey::SystemKey)).await;
     seal.seal_with(SealKey::Chip, 0);
     let unwritable = make_unwritable(folder.path()).expect("the folder is made unwritable");
     let items = secret_items(
-        folder.path(),
+        &data_lock,
         &TestStoreAccess::sealing(Arc::clone(&seal)),
         false,
         Duration::from_secs(5),
