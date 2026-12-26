@@ -1,3 +1,4 @@
+import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
 import { SessionPositions } from "../hooks/useSessionPositions.js";
 import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { memo, useCallback, useContext, useRef, type MemoExoticComponent } from "react";
@@ -74,6 +75,13 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
     const canOpen = canOpenSession(row);
     const archive = isArchived ? "Unarchive" : "Archive";
     const primary = useRef<HTMLButtonElement>(null);
+    const title = useRef<HTMLSpanElement>(null);
+    const coarse = useContext(CoarsePointerContext);
+    const openMenu = (event: React.MouseEvent<HTMLElement>): void => {
+      cancelOpen();
+      const box = title.current;
+      menu.open(event, coarse && box !== null && box.scrollWidth > box.clientWidth);
+    };
     // A shortcut label can replace a focused action. Move back to the same
     // row's stop before the button leaves the document.
     const holdAction = useCallback((button: HTMLButtonElement | null) => {
@@ -94,14 +102,8 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
             onKeyDown={(event) =>
               moveWithinRow(event, ":scope > button, :scope > .meridian-session-row__age > button")
             }
-            onContextMenu={
-              hasMenu && canAct
-                ? (event) => {
-                    cancelOpen();
-                    menu.open(event);
-                  }
-                : undefined
-            }
+            data-hold-menu={coarse && hasMenu && canAct ? "" : undefined}
+            onContextMenu={hasMenu && canAct ? openMenu : undefined}
           >
             <button
               className="meridian-session-row__open"
@@ -111,7 +113,9 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               aria-current={isCurrent ? "page" : undefined}
               aria-haspopup={hasMenu && canAct ? "menu" : undefined}
               disabled={!canOpen && !(hasMenu && canAct)}
-              draggable={canAct && (row.shape === "chat" ? canConvertSession(row) : canEdit)}
+              draggable={
+                !coarse && canAct && (row.shape === "chat" ? canConvertSession(row) : canEdit)
+              }
               onDragStart={(event) => {
                 if (!isDirectoryCurrent()) {
                   event.preventDefault();
@@ -125,10 +129,12 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                 dragging.current = undefined;
               }}
               onClick={(event) => {
-                cancelOpen();
                 if (!canOpen) {
-                  menu.open(event);
-                } else if (
+                  openMenu(event);
+                  return;
+                }
+                cancelOpen();
+                if (
                   event.getModifierState(HOST_KEYBOARD_CONVENTION.applicationModifier) &&
                   !views.isOnScreen(sessionId)
                 ) {
@@ -142,7 +148,11 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
             >
               <StatusDot state={activity} unseen={unseen} />
               <HoverLabel text={label} textRole={detail === undefined ? "visible-text" : "spoken"}>
-                <span className="meridian-session-row__title" data-untitled={isUntitled}>
+                <span
+                  ref={title}
+                  className="meridian-session-row__title"
+                  data-untitled={isUntitled}
+                >
                   {text}
                 </span>
               </HoverLabel>
@@ -194,23 +204,28 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               )}
             </span>
             {hasMenu ? (
-              <button
-                className="meridian-session-row__menu"
-                tabIndex={-1}
-                ref={canAct ? holdAction : undefined}
-                disabled={!canAct}
-                type="button"
-                aria-label="Session menu"
-                onClick={(event) => {
-                  cancelOpen();
-                  menu.open(event);
-                }}
-              >
-                <Glyph name="more" size={GLYPH_SIZE_CHROME} />
-              </button>
+              <HoverLabel text="Session menu" textRole="name">
+                <button
+                  className="meridian-session-row__menu"
+                  tabIndex={-1}
+                  ref={canAct ? holdAction : undefined}
+                  disabled={!canAct}
+                  type="button"
+                  onClick={openMenu}
+                >
+                  <Glyph name="more" size={GLYPH_SIZE_CHROME} />
+                </button>
+              </HoverLabel>
             ) : null}
             {menu.anchor === undefined ? null : (
-              <SessionMenu row={row} target={{ anchor: menu.anchor, dismiss: menu.dismiss }} />
+              <SessionMenu
+                row={row}
+                target={{
+                  anchor: menu.anchor,
+                  dismiss: menu.dismiss,
+                  title: menu.showTitle ? text : undefined,
+                }}
+              />
             )}
           </div>
         </SessionName>

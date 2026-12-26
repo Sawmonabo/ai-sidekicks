@@ -1,6 +1,6 @@
 .meridian-composer-worktree-setup {
   min-width: 0;
-  max-height: 35vh;
+  max-height: calc(0.35 * var(--meridian-visible-height));
   overflow: auto;
   overflow-wrap: anywhere;
   font-size: var(--meridian-text-xs);

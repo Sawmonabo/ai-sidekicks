@@ -793,7 +793,7 @@
 }
 .meridian-workflow-popup__content {
   padding: var(--meridian-space-3);
-  max-block-size: min(70vh, var(--available-height));
+  max-block-size: min(0.7 * var(--meridian-visible-height), var(--available-height));
   overflow: auto;
   min-inline-size: min(18rem, 90vw);
   max-inline-size: min(32rem, 90vw);
@@ -819,7 +819,10 @@
 }
 .meridian-workflow-dialog {
   position: fixed;
-  inset: 50% auto auto 50%;
+  inset: var(--meridian-visible-center) auto auto 50%;
+  box-sizing: border-box;
+  max-block-size: calc(var(--meridian-visible-height) - 2 * var(--meridian-space-3));
+  overflow: auto;
   transform: translate(-50%, -50%);
   padding: var(--meridian-space-4);
 }

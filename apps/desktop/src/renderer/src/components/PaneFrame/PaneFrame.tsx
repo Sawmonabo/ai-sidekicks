@@ -9,6 +9,8 @@
 // wrapping the chrome from outside would put a box around the section.
 import "./PaneFrame.css";
 
+import { Menu } from "@base-ui/react/menu";
+import { MoveMenuPopup } from "../OverlayPopups/MoveMenuPopup.js";
 import { useContext, useId } from "react";
 
 import { Glyph } from "../Glyph/Glyph.js";
@@ -123,6 +125,14 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
           </HoverLabel>
           <span className="meridian-pane__controls">
             {props.actions}
+            {hostControls?.moves?.length ? (
+              <Menu.Root>
+                <Menu.Trigger className="meridian-clickable-word" aria-label="Move pane">
+                  Move
+                </Menu.Trigger>
+                <MoveMenuPopup choices={hostControls.moves} />
+              </Menu.Root>
+            ) : null}
             {hostControls?.window ? (
               <HoverLabel text={hostControls.window.label} textRole="name">
                 <button

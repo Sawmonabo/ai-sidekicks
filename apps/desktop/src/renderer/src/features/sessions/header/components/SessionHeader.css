@@ -71,3 +71,16 @@
 .meridian-session-header__pane[aria-disabled="false"] .meridian-session-header__removed {
   color: var(--meridian-diff-delete-sign);
 }
+
+@media (pointer: coarse) {
+  .meridian-session-header {
+    overflow-x: auto;
+    flex-shrink: 0;
+    app-region: no-drag;
+  }
+
+  .meridian-session-header__identity {
+    min-inline-size: var(--meridian-touch-size);
+    touch-action: auto;
+  }
+}

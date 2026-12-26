@@ -12,7 +12,9 @@
 
 import "./TabStrip.css";
 
-import { useMemo, useRef, useState } from "react";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
+import { CoarsePointerContext } from "../OwnerWindow/context.js";
+import { useContext, useMemo, useRef, useState } from "react";
 
 import { Glyph } from "../Glyph/Glyph.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
@@ -70,6 +72,7 @@ export function TabStrip<Key extends string>(props: TabStripProps<Key>): React.J
   const { tabs, activeKey, clock, onSelect, onClose, onReorder, menuRowsOf } = props;
   const keys = useMemo(() => tabs.map((tab) => tab.key), [tabs]);
   const announce = useAnnounce();
+  const coarse = useContext(CoarsePointerContext);
   const stripScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>();
   const [menuTarget, setMenuTarget] = useState<TabMenuTarget<Key> | undefined>(undefined);
   const faces = useRef(new Map<Key, HTMLButtonElement>());
@@ -125,6 +128,7 @@ export function TabStrip<Key extends string>(props: TabStripProps<Key>): React.J
             <li
               key={tab.key}
               ref={tabDrag.itemRef(tab.key)}
+              data-hold-menu=""
               className={tabClassName(isActive, tab.isEnded === true)}
               onMouseDown={(event) => {
                 // The middle button's own press would start the platform's autoscroll.
@@ -183,9 +187,23 @@ export function TabStrip<Key extends string>(props: TabStripProps<Key>): React.J
                   <span className="meridian-visually-hidden"> {tab.quietMarkWords}</span>
                 )}
               </button>
+              {coarse ? (
+                <HoverLabel text={`Tab menu for ${tab.label}`} textRole="name">
+                  <button
+                    type="button"
+                    className="meridian-tab__control"
+                    aria-haspopup="menu"
+                    onClick={(event) =>
+                      setMenuTarget({ key: tab.key, anchor: event.currentTarget })
+                    }
+                  >
+                    <Glyph name="more" size={GLYPH_SIZE_ROW} />
+                  </button>
+                </HoverLabel>
+              ) : null}
               <button
                 type="button"
-                className="meridian-tab__close"
+                className="meridian-tab__control"
                 aria-label={`Close ${tab.label}`}
                 onClick={() => {
                   closeTab(tab.key);

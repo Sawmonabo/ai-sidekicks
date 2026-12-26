@@ -146,11 +146,14 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
       {isFocused && source === "header" ? <FocusedCommands commands={commands} /> : null}
       <Menu.Root open={isOpen} onOpenChange={(open) => (open ? setOpen(true) : dismiss())}>
         {target === undefined ? (
-          <Menu.Trigger aria-label="Session menu" className="meridian-disclosure-trigger">
-            <Glyph name="more" />
-          </Menu.Trigger>
+          <HoverLabel text="Session menu" textRole="name">
+            <Menu.Trigger className="meridian-disclosure-trigger">
+              <Glyph name="more" />
+            </Menu.Trigger>
+          </HoverLabel>
         ) : null}
         <OverlayMenuPopup className="meridian-session-menu" anchor={target?.anchor}>
+          {target?.title ? <p>{target.title}</p> : null}
           {choice === "move" && row.shape === "project" && isLive ? (
             <MoveToGroup row={row} />
           ) : (choice === "close" && isLive) || (choice === "delete" && canDelete) ? (
@@ -258,6 +261,7 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
 interface SessionMenuProps {
   readonly row: SessionListEntry;
   readonly target?: {
+    readonly title?: string | undefined;
     readonly anchor: NonNullable<Menu.Positioner.Props["anchor"]>;
     readonly dismiss: () => void;
   };

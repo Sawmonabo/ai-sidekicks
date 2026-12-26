@@ -181,6 +181,10 @@ export function useViewDrag(
       if (!element) return;
       element.draggable = true;
       element.dataset["dragView"] = view.id;
+      return () => {
+        element.removeAttribute("draggable");
+        delete element.dataset["dragView"];
+      };
     },
     events: {
       onPointerDownCapture: (event) => {

@@ -1,5 +1,5 @@
 .meridian-rewind {
-  max-block-size: 40vh;
+  max-block-size: calc(0.4 * var(--meridian-visible-height));
   overflow-y: auto;
   overflow-wrap: anywhere;
   padding: var(--meridian-space-2);

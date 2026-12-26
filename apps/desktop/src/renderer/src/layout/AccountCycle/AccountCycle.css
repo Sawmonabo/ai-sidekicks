@@ -1,10 +1,10 @@
 .meridian-account-cycle {
   position: fixed;
-  inset-block-start: 50%;
+  inset-block-start: var(--meridian-visible-center);
   inset-inline-start: 50%;
   transform: translate(-50%, -50%);
   max-inline-size: calc(100% - var(--meridian-space-6));
-  max-block-size: calc(100% - var(--meridian-space-6));
+  max-block-size: calc(var(--meridian-visible-height) - var(--meridian-space-6));
   overflow: auto;
   overflow-wrap: anywhere;
   padding: var(--meridian-space-2);

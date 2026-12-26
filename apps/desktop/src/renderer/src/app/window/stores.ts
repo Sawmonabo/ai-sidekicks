@@ -172,11 +172,35 @@ export class WindowStores {
   public viewDragCandidates(): readonly string[] {
     const drag = this.#drag;
     if (!drag) return [];
-    const ids: string[] = [];
-    for (const [id, { store }] of this.#heldByWindowId) {
-      if (store !== drag.source && id !== drag.floating && isConsoleWindowId(id)) ids.push(id);
+    return this.viewDestinations(drag.source).map(({ openWindow }) => openWindow.windowId);
+  }
+
+  /** Eligible console windows for a view move, whether pressed or dragged. */
+  public viewDestinations(source: WindowStore): readonly OpenWindowStore[] {
+    // Keep menu positions stable across focus changes. The platform alone orders hits.
+    const targets: OpenWindowStore[] = [];
+    for (const [id, target] of this.#heldByWindowId) {
+      if (
+        target.store !== source &&
+        id !== this.#drag?.floating &&
+        isConsoleWindowId(id) &&
+        !target.openWindow.window.closed
+      ) {
+        targets.push(target);
+      }
     }
-    return ids;
+    return targets;
+  }
+
+  /** Join at the end. Position presses can move the view to any other gap there. */
+  public moveToWindow(source: WindowStore, view: SessionView, target: OpenWindowStore): void {
+    if (this.#drag || !this.viewDestinations(source).some(({ store }) => store === target.store))
+      return;
+    this.startDrag(source, view);
+    this.finishDrag({
+      windowId: target.openWindow.windowId,
+      index: target.store.getState().layout.views.length,
+    });
   }
 
   /** Display the view in its own window as the pointer crosses onto the desktop. */
@@ -588,7 +612,7 @@ export class WindowStores {
         this.#publish();
       }
     });
-    this.#heldByWindowId.set(openWindow.windowId, { store, stopHearingRoute });
+    this.#heldByWindowId.set(openWindow.windowId, { openWindow, store, stopHearingRoute });
     return store;
   }
 
@@ -609,7 +633,6 @@ interface DraggedView {
 }
 
 /** One window's store and what stops hearing its route. */
-interface HeldWindowStore {
-  readonly store: WindowStore;
+interface HeldWindowStore extends OpenWindowStore {
   readonly stopHearingRoute: Unsubscribe;
 }

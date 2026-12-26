@@ -45,6 +45,8 @@ export interface WaitingRows {
   readonly isServiceUnreachable: boolean;
   /** The pointer drag that moves a waiting row within the stack. */
   readonly drag: ReorderDrag<string>;
+  /** Only queued items the person can rearrange, in the drag's order. */
+  readonly movableKeys: readonly string[];
   /** Moves a waiting row one place up (`-1`) or down (`1`), as ↑ and ↓ on its grip do. */
   readonly moveRow: (rowKey: string, step: -1 | 1) => void;
   /** The last refused act, under the row it was pressed on; cleared at the next press. */

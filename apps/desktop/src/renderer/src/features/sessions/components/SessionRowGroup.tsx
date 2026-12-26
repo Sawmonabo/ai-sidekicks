@@ -150,6 +150,7 @@ function SectionHeader({
             {...target}
             type="button"
             aria-expanded={!isFolded}
+            data-hold-menu={group !== undefined && isDirectoryCurrent() ? "" : undefined}
             onContextMenu={group === undefined || !isDirectoryCurrent() ? undefined : menu.open}
             onClick={(event) => {
               if (group !== undefined && event.detail > 1) {

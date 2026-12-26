@@ -13,7 +13,7 @@
 }
 
 .meridian-command-discovery__scroller {
-  max-height: var(--meridian-enumeration-max-height);
+  max-height: min(var(--meridian-enumeration-max-height), var(--meridian-visible-height) / 2);
   overflow-y: auto;
 }
 

@@ -7,3 +7,12 @@ import { createContext, type Context } from "react";
 export const OwnerWindowContext: Context<Window | undefined> = createContext<Window | undefined>(
   undefined,
 );
+
+/** One primary pointer reading for all controls, including those in portals. */
+export const CoarsePointerContext: Context<boolean> = createContext(false);
+
+/** Extra clearance above and below anchored popups in the visible viewport, in CSS pixels. */
+export const WindowInsetsContext: Context<{ top: number; bottom: number }> = createContext({
+  top: 0,
+  bottom: 0,
+});

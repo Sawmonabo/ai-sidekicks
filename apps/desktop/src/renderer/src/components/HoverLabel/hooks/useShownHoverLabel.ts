@@ -31,6 +31,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { getComputedStyle, isElement } from "@floating-ui/utils/dom";
 
+import { isTextEntryTarget } from "#renderer/lib/editable-target.js";
 import { clipsItsContents } from "#renderer/lib/clipping-ancestors.js";
 import { watchElementsResize, type ElementResizeWatch } from "#renderer/lib/element-resize.js";
 import {
@@ -153,6 +154,8 @@ export function useShownHoverLabel(
     };
     // Captured on the document, ahead of the page's own handlers and the tooltip's.
     const onKeyDown = (event: KeyboardEvent): void => {
+      endHold();
+      isLiftAfterHold = false;
       const anchor = tracked.shown;
       if (
         !isBareEscape(event) ||
@@ -228,7 +231,7 @@ export function useShownHoverLabel(
     // Told from pointer events, since iOS raises no context menu event on a held touch.
     const view = ownerDocument.defaultView;
     if (view) resize.current = watchElementsResize(view, readShown);
-    let hold: { timer: number; x: number; y: number } | undefined;
+    let hold: { timer: number; x: number; y: number; menu: Element | null } | undefined;
     let isLiftAfterHold = false;
     const endHold = (): void => {
       if (hold !== undefined) {
@@ -250,15 +253,42 @@ export function useShownHoverLabel(
         tracked.pressed = undefined;
         readShown();
       }
-      const trigger = isElement(event.target) ? triggerOf(event.target) : undefined;
-      if (event.pointerType !== "touch" || trigger === undefined || view === null) {
+      if (
+        event.pointerType !== "touch" ||
+        view === null ||
+        !isElement(event.target) ||
+        isTextEntryTarget(event.target)
+      ) {
+        return;
+      }
+      const trigger = triggerOf(event.target);
+      const menu = event.target.closest("[data-hold-menu]");
+      if (!menu && !trigger) {
         return;
       }
       hold = {
+        menu,
         x: event.clientX,
         y: event.clientY,
         timer: view.setTimeout(() => {
           hold = undefined;
+          // Platforms without a native long-press event take the same context-menu
+          // route as a right click. The row still owns its commands and availability.
+          if (menu) {
+            if (menu.isConnected && menu.hasAttribute("data-hold-menu")) {
+              menu.dispatchEvent(
+                new view.MouseEvent("contextmenu", {
+                  bubbles: true,
+                  cancelable: true,
+                  button: 2,
+                  clientX: event.clientX,
+                  clientY: event.clientY,
+                }),
+              );
+            }
+            isLiftAfterHold = true;
+            return;
+          }
           if (!labelAnchor(trigger)) return;
           isLiftAfterHold = true;
           tracked.pressed = trigger;
@@ -271,21 +301,34 @@ export function useShownHoverLabel(
         hold !== undefined &&
         Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > HOLD_SLOP_PX
       ) {
+        if (hold.menu) isLiftAfterHold = true;
         endHold();
       }
     };
+    // Suppress a second native menu arriving after the fallback answered the hold.
+    const onContextCapture = (event: MouseEvent): void => {
+      if (lastPointerType !== "touch" || !isLiftAfterHold || isTextEntryTarget(event.target))
+        return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
     // A held-touch menu the page draws answers the hold's context menu event first and wins.
     const onContextMenu = (event: MouseEvent): void => {
-      if (lastPointerType === "touch" && event.defaultPrevented) {
+      if (
+        lastPointerType === "touch" &&
+        event.defaultPrevented &&
+        !isTextEntryTarget(event.target)
+      ) {
         endHold();
-        if (isLiftAfterHold) {
-          isLiftAfterHold = false;
+        isLiftAfterHold = true;
+        if (tracked.pressed !== undefined) {
           tracked.pressed = undefined;
           readShown();
         }
       }
     };
     const onScroll = (): void => {
+      endHold();
       if (tracked.pressed !== undefined) {
         tracked.pressed = undefined;
         readShown();
@@ -338,6 +381,8 @@ export function useShownHoverLabel(
     ownerDocument.addEventListener("pointermove", onPointerMove, { capture: true, passive: true });
     ownerDocument.addEventListener("pointerup", endHold, { capture: true });
     ownerDocument.addEventListener("pointercancel", endHold, { capture: true });
+    view?.addEventListener("blur", endHold);
+    ownerDocument.addEventListener("contextmenu", onContextCapture, true);
     ownerDocument.addEventListener("contextmenu", onContextMenu);
     ownerDocument.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => {
@@ -356,6 +401,8 @@ export function useShownHoverLabel(
       ownerDocument.removeEventListener("pointermove", onPointerMove, { capture: true });
       ownerDocument.removeEventListener("pointerup", endHold, { capture: true });
       ownerDocument.removeEventListener("pointercancel", endHold, { capture: true });
+      view?.removeEventListener("blur", endHold);
+      ownerDocument.removeEventListener("contextmenu", onContextCapture, true);
       ownerDocument.removeEventListener("contextmenu", onContextMenu);
       ownerDocument.removeEventListener("scroll", onScroll, { capture: true });
     };

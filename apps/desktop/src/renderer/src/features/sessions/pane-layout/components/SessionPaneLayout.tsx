@@ -11,7 +11,17 @@
 
 import "./SessionPaneLayout.css";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
+import type { MoveChoice } from "#renderer/lib/reorder-drag.js";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { isElement, isHTMLElement } from "@floating-ui/utils/dom";
 
 import { PaneEdgeDragContext } from "#renderer/components/PaneEdge/drag-context.js";
@@ -501,6 +511,46 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     }
   }, []);
 
+  const coarse = useContext(CoarsePointerContext);
+  const moves = useMemo(() => {
+    if (!coarse || isFull) return undefined;
+    const options = new Map<string, readonly MoveChoice[]>();
+    for (const [index, id] of rowKeys.entries()) {
+      options.set(id, [
+        { label: "Move left", move: index > 0 ? () => commitRowMove(id, index - 1) : undefined },
+        {
+          label: "Move right",
+          move: index + 1 < rowKeys.length ? () => commitRowMove(id, index + 1) : undefined,
+        },
+        {
+          label: "Move across conversation",
+          move: () => commitPaneDrop(layout, id, { kind: "across-conversation" }, announce),
+        },
+      ]);
+    }
+    if (terminal && isStacked) {
+      const up = state.terminalPlace === "below";
+      options.set(terminal.paneId, [
+        {
+          label: up ? "Move up" : "Move down",
+          move: () => commitTerminalMove(terminal.paneId, up ? 0 : 1),
+        },
+      ]);
+    }
+    return options;
+  }, [
+    coarse,
+    isFull,
+    rowKeys,
+    commitRowMove,
+    layout,
+    announce,
+    terminal,
+    isStacked,
+    state.terminalPlace,
+    commitTerminalMove,
+  ]);
+
   const slotFor = (pane: SessionPane, placement: PaneSlotPlacement): React.JSX.Element => {
     const drag = placement === "row" ? rowDrag : terminalDrag;
     return (
@@ -516,6 +566,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
         registry={props.registry}
         paneContextFor={props.paneContextFor}
         isSessionOpen={props.isSessionOpen}
+        moves={moves?.get(pane.paneId)}
         registerItem={drag.itemRef(pane.paneId)}
         registerDragHandle={drag.handleRef(pane.paneId)}
         measureWidthCeilingPx={measureWidthCeilingPx}

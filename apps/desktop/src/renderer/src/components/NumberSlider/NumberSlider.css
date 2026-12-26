@@ -11,7 +11,7 @@
 .meridian-number-slider__control {
   display: flex;
   align-items: center;
-  block-size: var(--meridian-space-5);
+  block-size: max(var(--meridian-touch-floor, 0px), var(--meridian-space-5));
   touch-action: none;
   user-select: none;
 }

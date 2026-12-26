@@ -10,7 +10,7 @@
 .meridian-toast-stack {
   /* Leave the outer shadows inside the scroll port and its scrollbar within reach. */
   position: fixed;
-  inset-block-end: 0;
+  inset-block-end: var(--meridian-visible-bottom);
   inset-inline-end: 0;
   box-sizing: content-box;
   padding: var(--meridian-space-6);
@@ -19,7 +19,9 @@
   align-items: flex-end;
   gap: var(--meridian-space-2);
   max-inline-size: min(64ch, calc(100% - 2 * var(--meridian-space-6)));
-  max-block-size: calc(100% - 2 * var(--meridian-space-6) - env(titlebar-area-height, 0px));
+  max-block-size: calc(
+    var(--meridian-visible-height) - 2 * var(--meridian-space-6) - env(titlebar-area-height, 0px)
+  );
   overflow-y: auto;
   overscroll-behavior: contain;
 }

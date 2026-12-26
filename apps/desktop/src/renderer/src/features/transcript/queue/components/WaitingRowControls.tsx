@@ -7,6 +7,10 @@
 // under it. A refused act reads `Couldn't <act>` under the row. A send the service has not
 // answered yet has no item to act on, so it carries none of them.
 
+import { useContext } from "react";
+import { Menu } from "@base-ui/react/menu";
+import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
+import { MoveMenuPopup } from "#renderer/components/OverlayPopups/MoveMenuPopup.js";
 import type { QueueItemState } from "@ai-sidekicks/contracts/run/queue";
 
 import { handBackOf, isHandOffSeed } from "../item-words.js";
@@ -69,7 +73,8 @@ export function WaitingRowNotice(props: WaitingRowControlsProps): React.JSX.Elem
  */
 export function WaitingRowGrip(props: WaitingRowControlsProps): React.JSX.Element | null {
   const { rowKey, waitingRow, waitingRows } = props;
-  const { drag, moveRow, lastMove } = waitingRows;
+  const { drag, moveRow, lastMove, movableKeys } = waitingRows;
+  const coarse = useContext(CoarsePointerContext);
   // The moved row names its new place; the move's own record is its attempt, so a second move to
   // the same place is said again.
   const movedHere = lastMove?.rowKey === rowKey ? lastMove : undefined;
@@ -82,20 +87,46 @@ export function WaitingRowGrip(props: WaitingRowControlsProps): React.JSX.Elemen
   ) {
     return null;
   }
+  const disabled = waitingRows.queue.pendingItemIds.has(waitingRow.item.id);
+  const onKeyDown = (event: React.KeyboardEvent): void => {
+    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      event.preventDefault();
+      moveRow(rowKey, event.key === "ArrowUp" ? -1 : 1);
+    }
+  };
+  const grip = {
+    disabled,
+    className: "meridian-waiting-row__grip",
+    "aria-label": "Move",
+    ref: drag.handleRef(rowKey),
+  };
+  if (!coarse) return <button type="button" {...grip} onKeyDown={onKeyDown} />;
+  const index = movableKeys.indexOf(rowKey);
   return (
-    <button
-      type="button"
-      ref={drag.handleRef(rowKey)}
-      disabled={waitingRows.queue.pendingItemIds.has(waitingRow.item.id)}
-      className="meridian-waiting-row__grip"
-      aria-label="Move"
-      onKeyDown={(event) => {
-        if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-          event.preventDefault();
-          moveRow(rowKey, event.key === "ArrowUp" ? -1 : 1);
-        }
-      }}
-    />
+    <Menu.Root>
+      <Menu.Trigger
+        {...grip}
+        onKeyDown={(event) => {
+          onKeyDown(event);
+          if (event.defaultPrevented) event.preventBaseUIHandler();
+        }}
+      />
+      <MoveMenuPopup
+        choices={[
+          {
+            label: "Move up",
+            move: !disabled && index > 0 ? () => moveRow(rowKey, -1) : undefined,
+          },
+          {
+            label: "Move down",
+            move:
+              !disabled && index >= 0 && index + 1 < movableKeys.length
+                ? () => moveRow(rowKey, 1)
+                : undefined,
+          },
+        ]}
+      />
+    </Menu.Root>
   );
 }
 

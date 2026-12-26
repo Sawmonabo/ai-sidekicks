@@ -27,6 +27,7 @@
   align-content: center;
   /* Use the header's vertical padding for a failed refresh so the rows keep their space. */
   min-block-size: calc(var(--meridian-space-6) + 2 * var(--meridian-space-3));
+  flex-shrink: 0;
   padding-inline: var(--meridian-space-3);
   color: var(--meridian-text-muted);
 }
@@ -96,7 +97,7 @@
 }
 
 .meridian-session-list__scroll {
-  --meridian-session-row-height: var(--meridian-space-6);
+  --meridian-session-row-height: max(var(--meridian-touch-floor, 0px), var(--meridian-space-6));
   --meridian-session-list-fade: calc(var(--meridian-session-row-height) / 2);
   flex: 1;
   min-height: 0;
@@ -160,7 +161,7 @@
 
 .meridian-session-list__fold {
   width: 100%;
-  min-block-size: var(--meridian-space-6);
+  min-block-size: var(--meridian-session-row-height);
   gap: var(--meridian-space-2);
   text-align: start;
   color: var(--meridian-text);

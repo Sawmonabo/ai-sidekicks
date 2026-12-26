@@ -40,7 +40,7 @@ import {
   BOUNDED_ENUMERATION_HEIGHT_REM,
   RADIUS_SCALE_PX,
   RAIL_BUTTON_SIZE_REM,
-  RAIL_WIDTH_REM,
+  TOUCH_TARGET_REM,
   REFLOW_MIN_WIDTH_PX,
   ROW_GUTTER_REM,
   SESSIONS_TRACK_WIDTH_REM,
@@ -293,8 +293,19 @@ function invariantBlock(): string {
   lines.push(declaration("glass-blur", `${GLASS_BLUR_PX}px`));
   lines.push(declaration("shadow-float", FLOAT_SHADOW));
   lines.push(declaration("leading-edge", `${LEADING_EDGE_WIDTH_PX}px`));
-  lines.push(declaration("rail-button-size", `${RAIL_BUTTON_SIZE_REM}rem`));
-  lines.push(declaration("rail-width", `${RAIL_WIDTH_REM}rem`));
+  lines.push(declaration("touch-size", `${TOUCH_TARGET_REM}rem`));
+  lines.push(
+    declaration(
+      "rail-button-size",
+      `max(${RAIL_BUTTON_SIZE_REM}rem, var(--meridian-touch-floor, 0px))`,
+    ),
+  );
+  lines.push(
+    declaration(
+      "rail-width",
+      "calc(var(--meridian-rail-button-size) + 2 * var(--meridian-space-2))",
+    ),
+  );
   lines.push(declaration("sessions-track-width", `${SESSIONS_TRACK_WIDTH_REM}rem`));
   lines.push(declaration("inspector-width", `${INSPECTOR_WIDTH_REM}rem`));
   lines.push(declaration("agents-pane-width", `${AGENTS_PANE_WIDTH_REM}rem`));

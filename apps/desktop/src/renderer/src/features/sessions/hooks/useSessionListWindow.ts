@@ -1,5 +1,6 @@
 import { defaultRangeExtractor, type Range } from "@tanstack/react-virtual";
 import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
@@ -12,7 +13,7 @@ import {
   WINDOWED_ROW_INDEX_ATTRIBUTE,
 } from "#renderer/lib/windowed-row-markers.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
-import { scaleStep, SPACE_SCALE_REM } from "#renderer/styles/palette.js";
+import { scaleStep, SPACE_SCALE_REM, TOUCH_TARGET_REM } from "#renderer/styles/palette.js";
 import {
   sessionListOrder,
   sessionRowKey,
@@ -61,7 +62,8 @@ export function useSessionListWindow({
   const [menu, holdMenu] = useState<string>();
   const [claim, setClaim] = useState<Claim>();
   const rootPx = useRootFontSizePx();
-  const estimate = rootPx * scaleStep(SPACE_SCALE_REM, "space-6");
+  const coarse = useContext(CoarsePointerContext);
+  const estimate = rootPx * (coarse ? TOUCH_TARGET_REM : scaleStep(SPACE_SCALE_REM, "space-6"));
   const [height, setHeight] = useState(0);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const capacity = Math.max(1, Math.floor(height / estimate));
@@ -124,13 +126,13 @@ export function useSessionListWindow({
       : windowed
         ? placements.find(({ index }) => actions.includes(index))?.index
         : actions[0];
-  const measuredAt = useRef(rootPx);
+  const measuredAt = useRef(estimate);
   useLayoutEffect(() => {
-    if (!windowed || measuredAt.current === rootPx) return;
-    measuredAt.current = rootPx;
+    if (!windowed || measuredAt.current === estimate) return;
+    measuredAt.current = estimate;
     virtualizer.measure();
     for (const row of virtualizer.elementsCache.values()) virtualizer.measureElement(row);
-  }, [rootPx, virtualizer, windowed]);
+  }, [estimate, virtualizer, windowed]);
 
   // An inline editor or a whole row can leave without a blur event. Recover
   // only focus that belonged to the list and has no new destination.

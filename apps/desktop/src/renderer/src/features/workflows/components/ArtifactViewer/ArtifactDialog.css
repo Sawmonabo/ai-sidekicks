@@ -1,6 +1,6 @@
 .meridian-workflow-artifact {
   max-inline-size: calc(100vw - 2 * var(--meridian-space-6));
-  max-block-size: calc(100vh - 2 * var(--meridian-space-6));
+  max-block-size: calc(var(--meridian-visible-height) - 2 * var(--meridian-space-6));
   inline-size: 90ch;
   overflow-wrap: anywhere;
   overflow: auto;

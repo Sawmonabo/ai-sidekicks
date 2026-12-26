@@ -12,10 +12,12 @@ export function useRowMenu(
   isCurrent: () => boolean,
 ): {
   readonly anchor: Anchor | undefined;
-  readonly open: (event: MouseEvent<HTMLElement>) => void;
+  readonly showTitle: boolean;
+  readonly open: (event: MouseEvent<HTMLElement>, showTitle?: boolean) => void;
   readonly dismiss: () => void;
 } {
   const [anchor, setAnchor] = useState<Anchor>();
+  const [showTitle, setShowTitle] = useState(false);
   const hold = useContext(SessionMenuAnchor);
   const available = isCurrent();
   useLayoutEffect(() => {
@@ -29,10 +31,12 @@ export function useRowMenu(
   }, [anchor, hold, key, available]);
   return {
     anchor: available ? anchor : undefined,
-    open(event) {
+    showTitle,
+    open(event, clipped = false) {
       event.preventDefault();
       if (!isCurrent()) return;
       const { clientX, clientY, currentTarget } = event;
+      setShowTitle(clipped);
       setAnchor(
         event.button === 2
           ? { getBoundingClientRect: () => DOMRect.fromRect({ x: clientX, y: clientY }) }

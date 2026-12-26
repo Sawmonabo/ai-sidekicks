@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
+import { observeElementResize } from "#renderer/lib/element-resize.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 
 import "./SendToDraft.css";
@@ -22,12 +23,21 @@ export function SendToDraft(props: {
   useLayoutEffect(() => {
     const element = button.current;
     if (!element) return;
-    const { width, height } = element.getBoundingClientRect();
-    const { x, y } = props.end;
-    const left = Math.max(0, Math.min(x - width / 2, ownerWindow.innerWidth - width));
-    const top = y + height <= ownerWindow.innerHeight ? y : y - 2 * height;
-    element.style.left = String(left) + "px";
-    element.style.top = String(Math.max(0, Math.min(top, ownerWindow.innerHeight - height))) + "px";
+    const place = (): void => {
+      const { width, height } = element.getBoundingClientRect();
+      const { x, y } = props.end;
+      const left = Math.max(0, Math.min(x - width / 2, ownerWindow.innerWidth - width));
+      const top = y + height <= ownerWindow.innerHeight ? y : y - 2 * height;
+      element.style.left = String(left) + "px";
+      element.style.top = `clamp(var(--meridian-visible-top), ${String(top)}px, calc(var(--meridian-visible-top) + var(--meridian-visible-height) - ${String(height)}px))`;
+    };
+    place();
+    const stop = observeElementResize(element, place);
+    ownerWindow.addEventListener("resize", place);
+    return () => {
+      stop();
+      ownerWindow.removeEventListener("resize", place);
+    };
   }, [props.end, ownerWindow]);
   const send = async (): Promise<void> => {
     const text = await props.read();

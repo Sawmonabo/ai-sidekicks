@@ -2,6 +2,7 @@
 // `main.tsx` and the browser-mode test tiers import this module, so a component under test is
 // drawn with the same global rules as the window.
 
+import "./viewport.css";
 import "./visually-hidden.css";
 import "./figure.css";
 import "./action-buttons.css";

@@ -16,6 +16,18 @@
   app-region: no-drag;
 }
 
+/* An anchored popup sits immediately inside its positioner, which publishes the
+   room on the chosen side of the trigger after collision detection. */
+:where(.meridian-overlay > .meridian-overlay) {
+  box-sizing: border-box;
+  max-inline-size: min(var(--available-width, 100vw), 100vw);
+  max-block-size: min(
+    var(--available-height, 100vh) - 2 * var(--meridian-space-1),
+    var(--meridian-visible-height)
+  );
+  overflow: auto;
+}
+
 :where(.meridian-dialog__backdrop) {
   position: fixed;
   inset: 0;
@@ -24,13 +36,17 @@
 
 :where(.meridian-dialog) {
   position: fixed;
-  top: 50%;
+  top: var(--meridian-visible-center);
+  box-sizing: border-box;
+  max-block-size: calc(var(--meridian-visible-height) - 2 * var(--meridian-space-3));
+  overflow: auto;
   left: 50%;
   transform: translate(-50%, -50%);
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-3);
-  max-width: 52ch;
+  max-width: min(52ch, 100vw - 2 * var(--meridian-space-3));
+  overflow-wrap: anywhere;
   padding: var(--meridian-space-5);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-lg);
@@ -54,5 +70,43 @@
 :where(.meridian-dialog__actions) {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: var(--meridian-space-2);
+}
+
+/* Press alternatives to dragging a tab, pane, divider or waiting message. */
+.meridian-move-menu {
+  display: flex;
+  flex-direction: column;
+  margin-block: var(--meridian-space-1);
+  padding: var(--meridian-space-1);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface-raised);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-move-menu__row {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  overflow-wrap: anywhere;
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border-radius: var(--meridian-radius-sm);
+  color: var(--meridian-text);
+  cursor: default;
+}
+
+.meridian-move-menu__row[data-highlighted] {
+  background: var(--meridian-surface-sunken);
+}
+
+/* A row with nothing to act on. */
+.meridian-move-menu__row[data-disabled] {
+  color: var(--meridian-text-faint);
+}
+
+.meridian-move-menu__separator {
+  margin-block: var(--meridian-space-1);
+  border-block-start: 1px solid var(--meridian-edge);
 }

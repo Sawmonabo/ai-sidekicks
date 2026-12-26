@@ -27,13 +27,14 @@
 .meridian-palette__popup {
   position: fixed;
   /* Above center, so the first result is not below the gaze. */
-  top: 12vh;
+  top: calc(var(--meridian-visible-top) + 0.12 * var(--meridian-visible-height));
   left: 50%;
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
   width: min(40rem, calc(100vw - var(--meridian-space-8)));
-  max-height: min(30rem, 70vh);
+  max-height: min(30rem, 0.7 * var(--meridian-visible-height));
+  overflow-y: auto;
   background: var(--meridian-surface-raised);
   color: var(--meridian-text);
   border: 1px solid var(--meridian-edge);

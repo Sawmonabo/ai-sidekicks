@@ -8,6 +8,7 @@ import { useContext } from "react";
 import { useAirspaceRegistration } from "#renderer/hooks/useAirspaceRegistration.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { OverlayFinalFocusContext } from "./final-focus.js";
+import { useCollisionPadding } from "./useCollisionPadding.js";
 import { overlayClassName } from "./overlay-class-name.js";
 
 /** Props for `OverlayPopoverPopup`. */
@@ -32,6 +33,7 @@ export function OverlayPopoverPopup(props: OverlayPopoverPopupProps): React.JSX.
   return (
     <Popover.Portal container={props.container ?? ownerWindow.document.body}>
       <Popover.Positioner
+        collisionPadding={useCollisionPadding()}
         className={overlayClassName(undefined)}
         side={props.side}
         sideOffset={props.sideOffset}

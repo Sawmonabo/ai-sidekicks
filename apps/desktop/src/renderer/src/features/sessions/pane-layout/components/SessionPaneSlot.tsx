@@ -47,6 +47,7 @@ export interface SessionPaneSlotProps {
   readonly registerItem: (element: HTMLElement | null) => void;
   /** Registers the pane's header as the grip it is dragged by; absent while it cannot move. */
   readonly registerDragHandle: ((element: HTMLElement | null) => void) | undefined;
+  readonly moves?: PaneControls["moves"];
   /** The widest a pane may be dragged, in CSS px, measured at the moment of asking. */
   readonly measureWidthCeilingPx: (watch?: ElementResizeWatch) => number;
   readonly isLastSized: boolean;
@@ -89,6 +90,7 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
     const controls = useMemo<PaneControls>(
       () => ({
         titleId,
+        moves: props.moves,
         ...(pane.kind === "diff"
           ? {
               fileColumn: {
@@ -129,6 +131,7 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
         onToggleFullWidth,
         pane.paneId,
         props.registerDragHandle,
+        props.moves,
         rule.isResizable,
         isFullWidth,
         titleId,

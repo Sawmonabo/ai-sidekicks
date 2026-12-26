@@ -9,7 +9,13 @@
 }
 
 .meridian-input-ask {
-  max-block-size: min(50vh, calc(var(--meridian-session-flow-height, 100vh) / 2));
+  max-block-size: calc(
+    min(
+        var(--meridian-visible-height),
+        var(--meridian-session-flow-height, var(--meridian-visible-height))
+      ) /
+      2
+  );
   overflow: auto;
   overscroll-behavior: contain;
 }

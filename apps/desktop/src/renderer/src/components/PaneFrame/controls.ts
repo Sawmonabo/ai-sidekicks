@@ -10,6 +10,7 @@
 
 import { createContext } from "react";
 
+import type { MoveChoice } from "#renderer/lib/reorder-drag.js";
 import { type PaneOpener } from "#renderer/routing/panes/address.js";
 
 /** The acts a host can perform on the pane its chrome frames. */
@@ -25,6 +26,8 @@ export interface PaneControls {
    * reorder panes.
    */
   readonly registerDragHandle?: (element: HTMLElement | null) => void;
+  /** Moves also available by pressing the header control on a touch screen. */
+  readonly moves?: readonly MoveChoice[] | undefined;
   /** Whether this pane holds the whole width, and the toggle; absent where it cannot take it. */
   readonly fullWidth?: PaneFullWidthControl;
   /** A file column the pane layout remembers beside the pane widths. */

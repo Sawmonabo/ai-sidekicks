@@ -6,6 +6,7 @@ import { Combobox } from "@base-ui/react/combobox";
 
 import { useAirspaceRegistration } from "#renderer/hooks/useAirspaceRegistration.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { useCollisionPadding } from "./useCollisionPadding.js";
 import { overlayClassName } from "./overlay-class-name.js";
 
 /** What the popup renders, and the class name the caller styles it with. */
@@ -22,7 +23,10 @@ export function OverlayComboboxPopup(props: OverlayComboboxPopupProps): React.JS
   const airspaceRef = useAirspaceRegistration();
   return (
     <Combobox.Portal container={props.container ?? ownerWindow.document.body}>
-      <Combobox.Positioner className={overlayClassName(undefined)}>
+      <Combobox.Positioner
+        collisionPadding={useCollisionPadding()}
+        className={overlayClassName(undefined)}
+      >
         <Combobox.Popup ref={airspaceRef} className={overlayClassName(props.className)}>
           {props.children}
         </Combobox.Popup>

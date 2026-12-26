@@ -99,3 +99,10 @@
 .meridian-pane--transcript > .meridian-pane__body {
   overflow: clip;
 }
+
+@media (pointer: coarse) {
+  .meridian-pane__head {
+    flex-shrink: 0;
+    overflow-x: auto;
+  }
+}

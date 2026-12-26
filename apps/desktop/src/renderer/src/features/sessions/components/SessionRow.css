@@ -37,6 +37,7 @@
   .meridian-session-row__menu {
     display: inline-flex;
     align-self: center;
+    justify-content: center;
   }
 }
 
@@ -108,4 +109,33 @@
   .meridian-session-row__age:has(button:enabled)
   > span {
   visibility: hidden;
+}
+
+/* Keep the age readable alongside the action, even on a device that emulates hover. */
+@media (pointer: coarse) {
+  .meridian-session-row__age:has(> button) {
+    display: flex;
+    gap: var(--meridian-space-1);
+  }
+
+  .meridian-session-row__age > button:enabled {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .meridian-session-row:is(:hover, :focus-within)
+    .meridian-session-row__age:has(button:enabled)
+    > span {
+    visibility: visible;
+  }
+
+  @container (inline-size < 16rem) {
+    .meridian-session-row {
+      padding-inline: 0;
+      column-gap: 0;
+    }
+    .meridian-session-row__open {
+      gap: var(--meridian-space-1);
+    }
+  }
 }

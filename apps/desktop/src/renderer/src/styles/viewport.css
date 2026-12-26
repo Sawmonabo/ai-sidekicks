@@ -1,0 +1,42 @@
+/* Window portals can sit outside the frame. Give them the same usable height as the frame. */
+:root {
+  --meridian-safe-top: env(safe-area-inset-top, 0px);
+  --meridian-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --meridian-visible-top: calc(var(--meridian-safe-top) + var(--meridian-unseen-above, 0px));
+  --meridian-visible-bottom: calc(var(--meridian-safe-bottom) + var(--meridian-unseen-below, 0px));
+  --meridian-visible-height: max(
+    0px,
+    calc(100vh - var(--meridian-visible-top) - var(--meridian-visible-bottom))
+  );
+  --meridian-visible-center: calc(var(--meridian-visible-top) + var(--meridian-visible-height) / 2);
+}
+
+/* Preserve larger targets and let controls carry long labels in their own layout. */
+@media (pointer: coarse) {
+  :root {
+    --meridian-touch-floor: var(--meridian-touch-size);
+  }
+
+  :root
+    :is(
+      button,
+      a[href],
+      summary,
+      select,
+      input:not([type="hidden"], [type="file"], [type="range"]),
+      .meridian-form__input,
+      [role="button"],
+      [role="menuitem"],
+      [role="menuitemradio"],
+      [role="menuitemcheckbox"],
+      [role="tab"],
+      [role="option"],
+      [role="switch"],
+      [role="checkbox"],
+      [role="radio"]
+    ):not([hidden], [aria-hidden="true"], .meridian-visually-hidden, .meridian-caption__brand) {
+    box-sizing: border-box;
+    min-block-size: var(--meridian-touch-size);
+    min-inline-size: var(--meridian-touch-size);
+  }
+}

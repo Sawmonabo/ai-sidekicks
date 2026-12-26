@@ -1,8 +1,7 @@
 .meridian-session-menu {
   margin-block: var(--meridian-space-1);
   padding: var(--meridian-space-1);
-  max-inline-size: 40ch;
-  max-block-size: var(--available-height, 100vb);
+  max-inline-size: min(var(--available-width, 100vw), 40ch);
   overflow-y: auto;
   overflow-wrap: anywhere;
   background: var(--meridian-surface-raised);
@@ -12,6 +11,9 @@
 }
 
 .meridian-session-menu__row {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
   padding: var(--meridian-space-1) var(--meridian-space-2);
   color: var(--meridian-text);
   border-radius: var(--meridian-radius-sm);

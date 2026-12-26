@@ -2,6 +2,8 @@ import "./SessionViews.css";
 import { isHTMLElement } from "@floating-ui/utils/dom";
 import { useId, useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 
+import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
+import type { MoveChoice } from "#renderer/lib/reorder-drag.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
@@ -54,18 +56,36 @@ export function SessionViews({
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>(undefined, {
     isEnabled: views.length > 1 || isFrameFolded,
   });
+  const coarse = useContext(CoarsePointerContext);
+  const move = (id: string, index: number): void => {
+    const current = frameStore.getState().layout;
+    const view = current.views.find((each) => each.id === id);
+    if (!view || index < 0 || index >= current.views.length) return;
+    frameStore.insertView(view, index);
+    announce(
+      `Moved session to position ${String(index + 1)} of ${String(current.views.length)}.`,
+      "polite",
+    );
+  };
+  const movesFor = (view: SessionView, index: number): readonly MoveChoice[] | undefined => {
+    if (!coarse || !routeSessionId(view.route)) return undefined;
+    const moves: MoveChoice[] = [];
+    if (index > 0) moves.push({ label: "Move left", move: () => move(view.id, index - 1) });
+    if (index + 1 < views.length)
+      moves.push({ label: "Move right", move: () => move(view.id, index + 1) });
+    for (const [number, target] of windows.viewDestinations(frameStore).entries()) {
+      const title = target.openWindow.window.document.title;
+      moves.push({
+        label: `Move to window ${String(number + 1)}${title ? " · " + title : ""}`,
+        move: () => windows.moveToWindow(frameStore, view, target),
+      });
+    }
+    return moves;
+  };
   const reorder = useReorderDrag(
     "horizontal",
     views.map((view) => view.id),
-    (id, index) => {
-      const view = views.find((each) => each.id === id);
-      if (!view) return;
-      frameStore.insertView(view, index);
-      announce(
-        `Moved session to position ${String(index + 1)} of ${String(views.length)}.`,
-        "polite",
-      );
-    },
+    move,
     clock,
     {
       isHandleRequired: true,
@@ -91,6 +111,7 @@ export function SessionViews({
             isFocused={!isBehindList && index === focused}
             neighbor={views[index + 1]}
             shareUnit={shareUnit}
+            moves={movesFor(view, index)}
             register={reorder.itemRef(view.id)}
             grip={drag.native ? drag.handle(view) : reorder.handleRef(view.id)}
           />
@@ -108,6 +129,7 @@ interface ViewProps {
   readonly isFocused: boolean;
   readonly neighbor: SessionView | undefined;
   readonly shareUnit: number;
+  readonly moves: readonly MoveChoice[] | undefined;
   readonly register: (node: HTMLElement | null) => void;
   readonly grip: (node: HTMLElement | null) => void;
 }
@@ -120,6 +142,7 @@ function View({
   isFocused,
   neighbor,
   shareUnit,
+  moves,
   register,
   grip,
 }: ViewProps): React.JSX.Element {
@@ -203,7 +226,8 @@ function View({
           routeWriteCount: view.routeWriteCount ?? 0,
           isFocused,
           isCommandTarget: isFocused && actions.isCommandTarget,
-          titleGrip: sessionId ? grip : () => undefined,
+          moves,
+          titleGrip: sessionId && !moves ? grip : () => undefined,
           closeView: () => windows.closeView(frameStore, view.id),
           ...(paneWindows ? { paneWindows } : {}),
         }}

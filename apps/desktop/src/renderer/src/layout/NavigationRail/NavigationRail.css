@@ -3,6 +3,8 @@
  * inset that vanishes in fullscreen. A separate caption leaves the rail below the buttons. */
 .meridian-rail {
   display: flex;
+  min-block-size: 0;
+  overflow-y: auto;
   flex-direction: column;
   align-items: center;
   padding-block: var(--meridian-rail-inset, env(titlebar-area-height, var(--meridian-space-3)))

@@ -49,11 +49,11 @@ export function TabMenu<Key extends string>(props: TabMenuProps<Key>): React.JSX
         }
       }}
     >
-      <OverlayMenuPopup anchor={target?.anchor} className="meridian-tab-menu">
+      <OverlayMenuPopup anchor={target?.anchor} className="meridian-move-menu">
         {rows.map((row) => (
           <HoverLabel key={row.label} text={row.disabledReason ?? ""} textRole="description">
             <Menu.Item
-              className="meridian-tab-menu__row"
+              className="meridian-move-menu__row"
               disabled={row.disabledReason !== undefined}
               onClick={() => {
                 onRowPressed();
@@ -64,13 +64,13 @@ export function TabMenu<Key extends string>(props: TabMenuProps<Key>): React.JSX
             </Menu.Item>
           </HoverLabel>
         ))}
-        {rows.length === 0 ? null : <Menu.Separator className="meridian-tab-menu__separator" />}
+        {rows.length === 0 ? null : <Menu.Separator className="meridian-move-menu__separator" />}
         {MOVE_ROWS.map((row) => {
           const destination = row.destinationOf(index, keys.length);
           return (
             <Menu.Item
               key={row.label}
-              className="meridian-tab-menu__row"
+              className="meridian-move-menu__row"
               disabled={destination === undefined}
               onClick={() => {
                 if (target !== undefined && destination !== undefined) {

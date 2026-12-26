@@ -4,7 +4,9 @@
 
 import type { ReactNode } from "react";
 
-import { OwnerWindowContext } from "./context.js";
+import { useCoarsePointer } from "#renderer/hooks/useCoarsePointer.js";
+import { useWindowInsets } from "./useWindowInsets.js";
+import { OwnerWindowContext, CoarsePointerContext, WindowInsetsContext } from "./context.js";
 
 /** The window a tree is drawn in, and the tree. */
 export interface OwnerWindowProviderProps {
@@ -14,7 +16,13 @@ export interface OwnerWindowProviderProps {
 
 /** Names the window the tree below is drawn in. */
 export function OwnerWindowProvider(props: OwnerWindowProviderProps): React.JSX.Element {
+  const coarse = useCoarsePointer(props.window);
+  const insets = useWindowInsets(props.window);
   return (
-    <OwnerWindowContext.Provider value={props.window}>{props.children}</OwnerWindowContext.Provider>
+    <OwnerWindowContext.Provider value={props.window}>
+      <CoarsePointerContext.Provider value={coarse}>
+        <WindowInsetsContext.Provider value={insets}>{props.children}</WindowInsetsContext.Provider>
+      </CoarsePointerContext.Provider>
+    </OwnerWindowContext.Provider>
   );
 }

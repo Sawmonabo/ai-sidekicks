@@ -71,7 +71,8 @@
   white-space: nowrap;
 }
 
-.meridian-tab__close {
+.meridian-tab__control {
+  justify-content: center;
   display: inline-flex;
   align-items: center;
   padding: var(--meridian-space-1);
@@ -82,40 +83,15 @@
   cursor: pointer;
 }
 
-.meridian-tab__close:hover {
+.meridian-tab__control:hover {
   color: var(--meridian-text);
 }
 
-/* A tab's menu: the pane's rows and the four move rows on the raised ground, a space step clear
-   of the tab. */
-.meridian-tab-menu {
-  display: flex;
-  flex-direction: column;
-  margin-block: var(--meridian-space-1);
-  padding: var(--meridian-space-1);
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface-raised);
-  font-size: var(--meridian-text-sm);
-}
-
-.meridian-tab-menu__row {
-  padding: var(--meridian-space-1) var(--meridian-space-2);
-  border-radius: var(--meridian-radius-sm);
-  color: var(--meridian-text);
-  cursor: default;
-}
-
-.meridian-tab-menu__row[data-highlighted] {
-  background: var(--meridian-surface-sunken);
-}
-
-/* A row with nothing to act on. */
-.meridian-tab-menu__row[data-disabled] {
-  color: var(--meridian-text-faint);
-}
-
-.meridian-tab-menu__separator {
-  margin-block: var(--meridian-space-1);
-  border-block-start: 1px solid var(--meridian-edge);
+@media (pointer: coarse) {
+  .meridian-tab-strip {
+    flex-shrink: 0;
+  }
+  .meridian-tab {
+    flex-shrink: 0;
+  }
 }

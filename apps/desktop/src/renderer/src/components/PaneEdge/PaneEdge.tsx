@@ -12,6 +12,9 @@ import "./PaneEdge.css";
 
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 
+import { Menu } from "@base-ui/react/menu";
+import { MoveMenuPopup } from "../OverlayPopups/MoveMenuPopup.js";
+import { CoarsePointerContext } from "../OwnerWindow/context.js";
 import { PaneEdgeDragContext } from "./drag-context.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { watchElementsResize, type ElementResizeWatch } from "#renderer/lib/element-resize.js";
@@ -50,6 +53,9 @@ export interface PaneEdgeProps {
 export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
   const { measureLimits, controls, onPreview, onSet, onResizingChange, growKey } = props;
   const layout = useContext(PaneEdgeDragContext);
+  const coarse = useContext(CoarsePointerContext);
+  const [showMoves, setShowMoves] = useState(false);
+  const canPress = useRef(false);
   const reportDrag = layout?.onResizingChange;
   const edgeRef = useRef<HTMLDivElement>(null);
   const isWidth = growKey === "ArrowLeft" || growKey === "ArrowRight";
@@ -109,6 +115,7 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
 
   const endDrag = useCallback(
     (isKept: boolean) => {
+      if (!isKept) canPress.current = false;
       const drag = dragRef.current;
       if (drag === undefined) {
         return;
@@ -150,9 +157,27 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
     [previewRef],
   );
 
+  const nudge = useCallback(
+    (direction: -1 | 1, large = false) => {
+      const now = measure();
+      const edge = edgeRef.current;
+      if (!now || !edge || dragRef.current) return;
+      const stepRem = large ? PANE_EDGE_LARGE_STEP_REM : PANE_EDGE_STEP_REM;
+      const stepPx = stepRem * rootFontSizePx(edge.ownerDocument);
+      const next = clamp(now.sizePx + direction * stepPx, now);
+      if (next !== now.sizePx) onSet(next);
+    },
+    [measure, onSet],
+  );
+
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (dragRef.current || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (coarse && (event.key === "Enter" || event.key === " ")) {
+        event.preventDefault();
+        setShowMoves(true);
+        return;
+      }
       if (event.key === "Home" && !event.shiftKey) {
         event.preventDefault();
         onSet(undefined);
@@ -163,14 +188,9 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
         return;
       }
       event.preventDefault();
-      const stepRem = event.shiftKey ? PANE_EDGE_LARGE_STEP_REM : PANE_EDGE_STEP_REM;
-      const now = measure();
-      if (!now) return;
-      const stepPx = stepRem * rootFontSizePx(event.currentTarget.ownerDocument);
-      const next = clamp(now.sizePx + direction * stepPx, now);
-      if (next !== now.sizePx) onSet(next);
+      nudge(direction, event.shiftKey);
     },
-    [growKey, measure, onSet],
+    [coarse, growKey, nudge, onSet],
   );
 
   const onPointerDown = useCallback(
@@ -186,6 +206,7 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       }
       const start = measure();
       if (!start) return;
+      canPress.current = coarse;
       edge.setPointerCapture(event.pointerId);
       const pointerId = event.pointerId;
       const listeners = new ownerWindow.AbortController();
@@ -209,7 +230,7 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       onPreview(start.sizePx);
       setHeld("pressed");
     },
-    [endDragRef, isWidth, measure, onPreview],
+    [coarse, endDragRef, isWidth, measure, onPreview],
   );
 
   const onPointerMove = useCallback(
@@ -219,6 +240,10 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
         return;
       }
       const travel = (isWidth ? event.clientX : event.clientY) - drag.startPointer;
+      if (canPress.current) {
+        if (Math.abs(travel) < rootFontSizePx(event.currentTarget.ownerDocument) / 2) return;
+        canPress.current = false;
+      }
       // The pointer moving the way the grow key points grows the size.
       const grows = growKey === "ArrowLeft" || growKey === "ArrowUp" ? -travel : travel;
       const limits = measure();
@@ -232,41 +257,71 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
   );
 
   return (
-    <div
-      ref={edgeRef}
-      className="meridian-pane-edge"
-      data-orientation={isWidth ? "vertical" : "horizontal"}
-      data-place={
-        props.place ?? (growKey === "ArrowLeft" || growKey === "ArrowUp" ? "start" : "end")
-      }
-      data-held={held}
-      role="separator"
-      tabIndex={0}
-      aria-labelledby={props.labelledBy}
-      aria-controls={props.controls}
-      aria-orientation={isWidth ? "vertical" : "horizontal"}
-      aria-valuenow={reading === undefined ? undefined : Math.round(reading.sizePx)}
-      aria-valuemin={reading === undefined ? undefined : Math.round(reading.minimumPx)}
-      aria-valuemax={reading === undefined ? undefined : Math.round(reading.maximumPx)}
-      onKeyDown={onKeyDown}
-      // The ceiling moves with the window, so a person arriving reads the limits as they are now.
-      onFocus={() => {
-        setReading(measure());
-      }}
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerCancel={(event) => {
-        if (dragRef.current?.pointerId === event.pointerId) endDrag(false);
-      }}
-      onPointerUp={(event) => {
-        if (dragRef.current?.pointerId === event.pointerId) {
-          endDrag(true);
+    <>
+      <div
+        ref={edgeRef}
+        aria-haspopup={coarse ? "menu" : undefined}
+        onClick={
+          coarse
+            ? () => {
+                if (canPress.current && !dragRef.current) setShowMoves(true);
+                canPress.current = false;
+              }
+            : undefined
         }
-      }}
-      onDoubleClick={() => {
-        onSet(undefined);
-      }}
-    />
+        className="meridian-pane-edge"
+        data-orientation={isWidth ? "vertical" : "horizontal"}
+        data-place={
+          props.place ?? (growKey === "ArrowLeft" || growKey === "ArrowUp" ? "start" : "end")
+        }
+        data-held={held}
+        role="separator"
+        tabIndex={0}
+        aria-labelledby={props.labelledBy}
+        aria-controls={props.controls}
+        aria-orientation={isWidth ? "vertical" : "horizontal"}
+        aria-valuenow={reading === undefined ? undefined : Math.round(reading.sizePx)}
+        aria-valuemin={reading === undefined ? undefined : Math.round(reading.minimumPx)}
+        aria-valuemax={reading === undefined ? undefined : Math.round(reading.maximumPx)}
+        onKeyDown={onKeyDown}
+        // The ceiling moves with the window, so a person arriving reads the limits as they are now.
+        onFocus={() => {
+          setReading(measure());
+        }}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerCancel={(event) => {
+          if (dragRef.current?.pointerId === event.pointerId) endDrag(false);
+        }}
+        onPointerUp={(event) => {
+          if (dragRef.current?.pointerId === event.pointerId) {
+            endDrag(true);
+          }
+        }}
+        onDoubleClick={() => {
+          onSet(undefined);
+        }}
+      />
+      {coarse && showMoves ? (
+        <Menu.Root open onOpenChange={(open) => setShowMoves(open)}>
+          <MoveMenuPopup
+            anchor={edgeRef}
+            side={isWidth ? "right" : "bottom"}
+            choices={[
+              {
+                label: isWidth ? "Narrower" : "Shorter",
+                move: reading && reading.sizePx > reading.minimumPx ? () => nudge(-1) : undefined,
+              },
+              {
+                label: isWidth ? "Wider" : "Taller",
+                move: reading && reading.sizePx < reading.maximumPx ? () => nudge(1) : undefined,
+              },
+              { label: "Reset size", move: () => onSet(undefined) },
+            ]}
+          />
+        </Menu.Root>
+      ) : null}
+    </>
   );
 }
 

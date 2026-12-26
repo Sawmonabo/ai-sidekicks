@@ -152,12 +152,9 @@ export const LEADING_EDGE_WIDTH_PX = 2;
 /** The navigation rail's square button, in rem: its hit target. */
 export const RAIL_BUTTON_SIZE_REM = 2.25;
 
-/**
- * The navigation rail's width, in rem: its button with one `space-2` margin either side, 52 px at
- * the default text size. Root-relative like every chrome width, so it grows with the text size.
- */
-export const RAIL_WIDTH_REM: number =
-  RAIL_BUTTON_SIZE_REM + 2 * scaleStep(SPACE_SCALE_REM, "space-2");
+/** The largest chrome glyph with a finger's reach on both sides, in rem. */
+export const TOUCH_TARGET_REM: number =
+  scaleStep(TYPE_SCALE_REM, "text-xl") + 2 * scaleStep(SPACE_SCALE_REM, "space-3");
 
 /**
  * One step of a scale, in the scale's own unit, such as `SPACE_SCALE_REM` or `RADIUS_SCALE_PX`.

@@ -23,6 +23,12 @@ import { prefersReducedMotion } from "./reduced-motion.js";
 import { announceScriptedMotion } from "./scripted-motion.js";
 import { writeScrollOffset } from "./scroll/chokepoint.js";
 
+/** One press that performs a drag's move. A move past an end is unavailable. */
+export interface MoveChoice {
+  readonly label: string;
+  readonly move: (() => void) | undefined;
+}
+
 /** Which way the items run: a row (`horizontal`) or a stack (`vertical`). */
 export type ReorderAxis = "horizontal" | "vertical";
 
@@ -304,7 +310,13 @@ export class ReorderDrag<Key extends string> {
   }
 
   #press(key: Key, element: HTMLElement, event: PointerEvent): void {
-    if (event.button !== 0 || this.#gesture !== undefined || !this.#order.includes(key)) {
+    // A swipe scrolls the list. Touch users have the same moves on the grip's menu.
+    if (
+      event.pointerType === "touch" ||
+      event.button !== 0 ||
+      this.#gesture !== undefined ||
+      !this.#order.includes(key)
+    ) {
       return;
     }
     const handle = this.#handles.get(key);

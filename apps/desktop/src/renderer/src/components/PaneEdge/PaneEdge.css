@@ -76,3 +76,22 @@
 .meridian-pane-edge[data-held]::after {
   opacity: 1;
 }
+
+/* A pressable grip at the midpoint leaves the controls at both ends clear. */
+@media (pointer: coarse) {
+  .meridian-pane-edge::before {
+    content: "";
+    position: absolute;
+    inset: 50% auto auto 50%;
+    translate: -50% -50%;
+    inline-size: var(--meridian-touch-size);
+    block-size: var(--meridian-touch-size);
+    background: var(--meridian-edge-strong) content-box;
+    box-sizing: border-box;
+    padding: var(--meridian-space-2)
+      calc((var(--meridian-touch-size) - var(--meridian-space-1)) / 2);
+  }
+  .meridian-pane-edge[data-orientation="horizontal"]::before {
+    rotate: 90deg;
+  }
+}

@@ -106,7 +106,7 @@
   flex-direction: column;
   gap: var(--meridian-space-2);
   max-inline-size: min(64ch, var(--available-width, 100vi));
-  max-block-size: min(60vh, var(--available-height, 100vb));
+  max-block-size: min(0.6 * var(--meridian-visible-height), var(--available-height, 100vb));
   padding: var(--meridian-space-3);
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);

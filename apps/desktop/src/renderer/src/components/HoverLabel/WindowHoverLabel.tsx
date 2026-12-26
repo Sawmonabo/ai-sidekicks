@@ -8,6 +8,7 @@
 import { useRef } from "react";
 import { Tooltip } from "@base-ui/react/tooltip";
 
+import { useCollisionPadding } from "../OverlayPopups/useCollisionPadding.js";
 import { overlayClassName } from "../OverlayPopups/overlay-class-name.js";
 import { useAirspaceRegistration } from "#renderer/hooks/useAirspaceRegistration.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -36,6 +37,7 @@ export function WindowHoverLabel(): React.JSX.Element {
     >
       <Tooltip.Portal container={ownerWindow.document.body}>
         <Tooltip.Positioner
+          collisionPadding={useCollisionPadding()}
           ref={labelBoxRef}
           className={overlayClassName(undefined)}
           anchor={shown?.anchor}

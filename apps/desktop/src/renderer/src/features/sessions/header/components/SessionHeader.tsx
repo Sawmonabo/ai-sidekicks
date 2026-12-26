@@ -1,5 +1,7 @@
 import "./SessionHeader.css";
 
+import { Menu } from "@base-ui/react/menu";
+import { MoveMenuPopup } from "#renderer/components/OverlayPopups/MoveMenuPopup.js";
 import type { SessionPaneControl, SessionPaneControls } from "../panes.js";
 import type { ReactNode } from "react";
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
@@ -96,6 +98,14 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
           </PaneButton>
         )}
         {entry === undefined ? null : <SessionMenu key={entry.sessionId} row={entry} />}
+        {views.moves?.length && actions?.edit?.kind !== "rename" ? (
+          <Menu.Root>
+            <Menu.Trigger className="meridian-clickable-word" aria-label="Move session view">
+              Move
+            </Menu.Trigger>
+            <MoveMenuPopup choices={views.moves} />
+          </Menu.Root>
+        ) : null}
         {views.canCloseView ? (
           <HoverLabel text="Close session view" textRole="name">
             <button type="button" className="meridian-disclosure-trigger" onClick={views.closeView}>
