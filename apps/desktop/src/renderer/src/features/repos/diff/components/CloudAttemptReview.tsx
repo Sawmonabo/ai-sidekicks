@@ -10,7 +10,7 @@ import type { ReviewView } from "../history.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
-import { parseUnifiedPatch } from "../patch-parse.js";
+import { parseAttemptPatch } from "../patch-parse.js";
 import { ComparisonChanges } from "./ComparisonChanges.js";
 
 /** The provider's own diff of one cloud attempt, opened without applying it to the checkout. */
@@ -79,7 +79,7 @@ export function CloudAttemptReview({
               { signal },
             ),
           );
-          return parseUnifiedPatch(reply.diff, {
+          return parseAttemptPatch(reply.diff, {
             baseRef: "Cloud task",
             headRef: `Attempt ${formatCount(reply.attempt)}`,
           });

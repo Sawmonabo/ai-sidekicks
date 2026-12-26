@@ -719,7 +719,7 @@ pub(crate) fn read_claude_user_rows(
                 || live.is_some_and(|(_, writes, run)| writes.is_open(call_id, Some(run)))))
         .then(|| frame.tool_use_result())
         .flatten()
-        .and_then(|result| serde_json::from_str(result.get()).ok());
+        .and_then(|raw| Some((raw, serde_json::from_str(raw.get()).ok()?)));
         if let Some((_, file_tool_writes, run)) = live {
             file_tool_writes.settle_result(
                 session_id,
@@ -727,7 +727,7 @@ pub(crate) fn read_claude_user_rows(
                 call_id,
                 is_error,
                 is_lone_result,
-                tool_use_result.as_ref(),
+                tool_use_result.as_ref().map(|(_, value)| value),
             );
         }
         let Some(mut opened) = opened else {
@@ -735,7 +735,7 @@ pub(crate) fn read_claude_user_rows(
         };
         let patch = file_tool
             .zip(tool_use_result.as_ref())
-            .and_then(|(tool, result)| read_claude_patch_file(tool, result));
+            .and_then(|(tool, (raw, result))| read_claude_patch_file(tool, result, raw));
         if is_tracing
             && let Some(trace) = opened.take_trace(session_id, call_id, || {
                 read_raw_value(block.content.as_deref())

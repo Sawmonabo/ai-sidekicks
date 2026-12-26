@@ -148,6 +148,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
       file.change.kind !== "deleted" &&
       !file.binary &&
       !file.unreadable &&
+      !file.patchUnavailable &&
       (file.gap
         ? Boolean(
             (file.tail && target.line >= file.tail.head) ||

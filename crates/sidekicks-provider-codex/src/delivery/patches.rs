@@ -5,10 +5,11 @@
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::git::hosting::DiffSide;
 use sidekicks_contracts::transcript::content::{
     TranscriptPatchAbsentReason, TranscriptPatchUnreadableReason,
 };
-use sidekicks_provider::driver::unified_diff::{count_unified_diff, mark_every_line};
+use sidekicks_provider::driver::unified_diff::{read_unified_diff, whole_file_patch};
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_store::transcript::whole_patch::WholePatchFile;
 
@@ -82,34 +83,16 @@ fn read_codex_patch_file(change: &Value) -> Option<WholePatchFile> {
             }
         }
         Some(CodexPatchChangeKind::Update(CodexFileMove::InPlace)) => {
-            read_unified_diff(named_path, old_path, diff)
+            read_unified_diff(named_path, old_path, diff, None, || diff.clone())
         }
         // Codex's app-server appends the move to a moved file's diff; its own terminal app strips
         // that exact line, and so does this read.
         Some(CodexPatchChangeKind::Update(CodexFileMove::To(new_path))) => {
-            let diff = strip_codex_move_suffix(diff, new_path.as_str());
-            read_unified_diff(named_path, old_path, diff)
+            let patch = strip_codex_move_suffix(diff, new_path.as_str());
+            read_unified_diff(named_path, old_path, patch, None, || diff.clone())
         }
-        Some(CodexPatchChangeKind::Add) => {
-            let (patch, additions) = mark_every_line(diff, '+');
-            WholePatchFile::Read {
-                path: named_path,
-                old_path,
-                patch,
-                additions,
-                deletions: 0,
-            }
-        }
-        Some(CodexPatchChangeKind::Delete) => {
-            let (patch, deletions) = mark_every_line(diff, '-');
-            WholePatchFile::Read {
-                path: named_path,
-                old_path,
-                patch,
-                additions: 0,
-                deletions,
-            }
-        }
+        Some(CodexPatchChangeKind::Add) => whole_file_patch(path, DiffSide::New, diff),
+        Some(CodexPatchChangeKind::Delete) => whole_file_patch(path, DiffSide::Old, diff),
     })
 }
 
@@ -139,20 +122,5 @@ pub(crate) fn read_change_kind(change: &Map<String, Value>) -> Option<CodexPatch
                 .map_or(CodexFileMove::Unreadable, CodexFileMove::To),
         })),
         _ => None,
-    }
-}
-
-fn read_unified_diff(
-    path: FilesystemPath,
-    old_path: Option<FilesystemPath>,
-    patch: &str,
-) -> WholePatchFile {
-    let counts = count_unified_diff(patch);
-    WholePatchFile::Read {
-        path,
-        old_path,
-        patch: patch.to_owned(),
-        additions: counts.additions,
-        deletions: counts.deletions,
     }
 }

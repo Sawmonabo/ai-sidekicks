@@ -27,7 +27,7 @@ import {
   DIFF_NO_NEWLINE_AT_END_LABEL,
   DIFF_SKIPPED_LINES_LABEL,
   DIFF_SKIPPED_LINES_MARK,
-  flowFileCounts,
+  diffFileCountLabels,
 } from "../rows/row-text.js";
 
 /**
@@ -101,7 +101,7 @@ export const DiffRowView: React.MemoExoticComponent<
     const file = index.model.files[row.fileIndex];
     // In the flow, files without lines carry notes beneath their headers. Multi-file patches
     // keep the counts beside each name to distinguish them from the call's totals.
-    const counts = props.look === "flow" && file ? flowFileCounts(file) : undefined;
+    const counts = props.look === "flow" && file ? diffFileCountLabels(file) : undefined;
     const changeNotes =
       file === undefined || props.look === "flow" ? "" : diffFileChangeNotes(file, "header");
     return (

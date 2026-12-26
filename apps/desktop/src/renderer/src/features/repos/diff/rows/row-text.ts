@@ -47,18 +47,13 @@ export interface DiffFileCountLabels {
 
 /** Keep a real one-sided change intact, but omit the empty pair on a file without lines. */
 export function diffFileCountLabels(file: DiffFile): DiffFileCountLabels | undefined {
-  if (file.binary) return undefined;
+  if (file.binary || file.patchUnavailable) return undefined;
   const counts = diffFileChangeCounts(file);
   if (!file.hunks.length && !counts.insertions && !counts.deletions) return undefined;
   return {
     insertions: `+${formatCount(counts.insertions)}`,
     deletions: `−${formatCount(counts.deletions)}`,
   };
-}
-
-/** The flow counts only lines of the supplied patch, both when drawn and when copied. */
-export function flowFileCounts(file: DiffFile): DiffFileCountLabels | undefined {
-  return file.hunks.length ? diffFileCountLabels(file) : undefined;
 }
 
 /** Copy the undrawn rows as preformatted lines, including empty lines and indentation. */
@@ -123,7 +118,7 @@ function* flowLines(
     if (row.kind === "file-header") {
       const file = flowRows.index.model.files[row.fileIndex];
       if (!file) throw new Error("A copied diff row has no file.");
-      const counts = flowFileCounts(file);
+      const counts = diffFileCountLabels(file);
       const path = visiblePart(element?.querySelector(".meridian-diff__flow-path"), file.path);
       const numbers = counts
         ? visiblePart(

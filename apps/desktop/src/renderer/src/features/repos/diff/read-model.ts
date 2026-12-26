@@ -21,7 +21,7 @@ import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.j
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import type { DiffFile, DiffFileChange, DiffModel } from "./model.js";
-import { parseUnifiedPatch, type ComparedStates } from "./patch-parse.js";
+import { parseFilePatch, unreadablePatch, type ComparedStates } from "./patch-parse.js";
 
 /** A comparison refreshed by the window that owns it. */
 export function createComparisonRead(
@@ -108,8 +108,7 @@ export function diffModelFromRead(
 /**
  * The model a tool call's left-out patches draw, from the `transcript.patch.list` pages read from
  * the call's first file on, in order. A page the one before ended inside a file (its `next` offset
- * past zero) opens with the rest of that file's patch or raw text. Throws where such a page opens
- * with a file of another arm, which no daemon sends.
+ * past zero) opens with the rest of that file's patch or raw text, or reports it damaged.
  */
 export function diffModelFromPatchList(
   pages: readonly TranscriptPatchListResponse[],
@@ -122,8 +121,8 @@ export function diffModelFromPatchList(
 }
 
 function diffFileFromWire(file: WireDiffFile, comparedStates: ComparedStates): DiffFile {
-  const parsed =
-    file.patch === undefined ? [] : parseUnifiedPatch(file.patch, comparedStates).files;
+  // Git can represent a change of type with two patches in one wire file.
+  const parsed = file.patch ? parseFilePatch(file.patch, comparedStates) : [];
   return {
     path: file.path,
     change: changeOf(file),
@@ -136,10 +135,12 @@ function diffFileFromWire(file: WireDiffFile, comparedStates: ComparedStates): D
     ...(file.unreadable === undefined ? {} : { unreadable: file.unreadable }),
     ...(file.step === undefined ? {} : { stepName: file.step.nodeName }),
     ...(file.patch === undefined ? {} : { patch: file.patch }),
-    ...contextRanges(
-      file,
-      parsed.flatMap((part) => part.hunks),
-    ),
+    ...(parsed === undefined
+      ? unreadablePatch(file.patch ?? "")
+      : contextRanges(
+          file,
+          parsed.flatMap((part) => part.hunks),
+        )),
   };
 }
 
@@ -203,7 +204,12 @@ function withRestOf(file: TranscriptPatchFile, rest: TranscriptPatchFile): Trans
   if (file.unavailable === "unreadable" && rest.unavailable === "unreadable") {
     return { ...file, rawPatch: file.rawPatch + rest.rawPatch };
   }
-  throw new Error(`The patch list continued ${file.path} with a file of another kind.`);
+  // The store can report damage on a later read. Never display or copy a partial file.
+  return {
+    path: file.path,
+    ...(file.oldPath !== undefined && { oldPath: file.oldPath }),
+    unavailable: "damaged",
+  };
 }
 
 /**
@@ -217,11 +223,19 @@ function diffFileFromPatchFile(
   const moved: DiffFileChange | undefined =
     file.oldPath === undefined ? undefined : { kind: "renamed", renamedFrom: file.oldPath };
   if (file.unavailable === undefined) {
-    const parsed =
-      file.patch === "" ? undefined : parseUnifiedPatch(file.patch, comparedStates).files[0];
+    const parts = file.patch === "" ? [] : parseFilePatch(file.patch, comparedStates);
+    if (!parts || parts.length > 1) {
+      return {
+        path: file.path,
+        change: moved ?? { kind: "modified" },
+        ...unreadablePatch(file.patch),
+      };
+    }
+    const parsed = parts[0];
     return {
       path: file.path,
       change: moved ?? parsed?.change ?? { kind: "modified" },
+      counts: { insertions: file.additions, deletions: file.deletions },
       ...(parsed?.modeChanged === true ? { modeChanged: true } : {}),
       ...(parsed?.binary === true ? { binary: true } : {}),
       ...(file.patch === "" ? {} : { patch: file.patch }),

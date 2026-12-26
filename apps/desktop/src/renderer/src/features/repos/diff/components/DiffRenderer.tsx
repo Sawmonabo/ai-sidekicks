@@ -59,7 +59,13 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   const clock = useBridgeClock();
   const { value: failedFiles, publish: setFailedFiles } = useSubjectScopedState<
     ReadonlySet<number>
-  >(props.model, undefined, () => new Set<number>());
+  >(props.model, undefined, () => {
+    const failed = new Set<number>();
+    props.model.files.forEach((file, index) => {
+      if (file.patchUnavailable?.reason === "unreadable") failed.add(index);
+    });
+    return failed;
+  });
 
   const { expansion, expand, totals, pages } = useDiffGaps(
     props.model,

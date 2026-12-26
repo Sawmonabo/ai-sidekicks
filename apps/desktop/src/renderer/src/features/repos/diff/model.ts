@@ -86,7 +86,7 @@ export type DiffFileChange =
   | { readonly kind: "renamed"; readonly renamedFrom: string };
 
 /**
- * Why a tool call's patch for a file cannot be drawn: none came, one came in a form this version
+ * Why a file's patch cannot be drawn: none came, one came in a form this version
  * cannot read (kept as the provider sent it), or the log cannot read its stored text back.
  */
 export type DiffPatchUnavailable =
@@ -118,7 +118,7 @@ export interface DiffFile {
   readonly binary?: boolean;
   /** Why the daemon could not read the file's contents, where it could not. */
   readonly unreadable?: DiffFileUnreadableReason;
-  /** Why a tool call's patch for the file cannot be drawn, where it cannot. */
+  /** Why this patch cannot be drawn. Review isolates it and the flow keeps its raw text. */
   readonly patchUnavailable?: DiffPatchUnavailable;
   /** On a workflow run's comparison, the name of the step that changed the file. */
   readonly stepName?: string;
@@ -150,7 +150,7 @@ export interface DiffModel {
 /** Review names the change on the header and list row. The flow uses the empty body instead. */
 export type DiffFileNotePlace = "header" | "row" | "flow";
 
-/** How many lines of each kind a file changes. Derived, never stored. */
+/** How many lines of each kind a file changes, as reported or counted from its hunks. */
 export interface DiffFileChangeCounts {
   readonly insertions: number;
   readonly deletions: number;

@@ -25,40 +25,121 @@ const ABSENT_FILE_NAME = "/dev/null";
 const GIT_PATH_PREFIXES = ["a/", "b/"] as const;
 
 /**
+ * Parse the sections of one saved file. A parser failure stays with that file. The parser
+ * also accepts arbitrary text as metadata, so require a hunk or an actual header change.
+ */
+export function parseFilePatch(
+  text: string,
+  comparedStates: ComparedStates,
+): readonly DiffFile[] | undefined {
+  try {
+    const { files } = parseUnifiedPatch(text, comparedStates);
+    if (
+      files.length > 0 &&
+      files.every(
+        (file) =>
+          file.hunks.length > 0 ||
+          file.binary ||
+          file.modeChanged ||
+          file.change.kind !== "modified",
+      )
+    )
+      return files;
+  } catch {
+    // A parser error can contain a private path or a line of the patch.
+  }
+  return undefined;
+}
+
+/** An attempt arrives as one Git patch. Hunk lines cannot start with a Git section header. */
+export function parseAttemptPatch(text: string, comparedStates: ComparedStates): DiffModel {
+  const files: DiffFile[] = [];
+  if (text.trim() === "") return { ...comparedStates, files };
+  // Keep any preamble with the first file, as the parser does for a single patch.
+  const sections = text.split(/(?<=\n)(?=diff --git )/u);
+  if (sections.length > 1 && !text.startsWith("diff --git ")) {
+    sections.splice(0, 2, sections.slice(0, 2).join(""));
+  }
+  for (const section of sections) {
+    const parsed = parseFilePatch(section, comparedStates);
+    if (parsed && parsed.length > 1) {
+      // A plain unified patch can contain multiple files without Git section markers.
+      for (const file of parsed) files.push(file);
+      continue;
+    }
+    const file = parsed?.[0] ?? failedSection(section);
+    const previous = files.at(-1);
+    // Git emits a type change as two consecutive sections for the same path. A
+    // damaged half may no longer carry its kind, but the path still identifies the pair.
+    if (
+      previous?.patch !== undefined &&
+      previous.path === file.path &&
+      ((previous.change.kind === "deleted" && file.change.kind === "added") ||
+        previous.patchUnavailable ||
+        file.patchUnavailable)
+    ) {
+      const patch = previous.patch + section;
+      files[files.length - 1] = {
+        path: file.path,
+        change: { kind: "modified" },
+        modeChanged: true,
+        patch,
+        ...((previous.binary || file.binary) && { binary: true }),
+        ...(previous.patchUnavailable || file.patchUnavailable
+          ? unreadablePatch(patch)
+          : { hunks: [...previous.hunks, ...file.hunks] }),
+      };
+    } else {
+      files.push({ ...file, patch: section });
+    }
+  }
+  return { ...comparedStates, files };
+}
+
+/** Keep a failed file's entire source available for copying, without any partial rows. */
+export function unreadablePatch(rawPatch: string): Pick<DiffFile, "patchUnavailable" | "hunks"> {
+  return { patchUnavailable: { reason: "unreadable", rawPatch }, hunks: [] };
+}
+
+/**
  * Turn unified patch text into the model both diff views render. `parsePatch` handles the
  * multi-file case, git extended headers and malformed-input rejection; the mapping after it
  * must be exact because a line's two numbers advance on different sides.
  */
 export function parseUnifiedPatch(patchText: string, comparedStates: ComparedStates): DiffModel {
   const files: DiffFile[] = [];
-  // Consumed in the order `parsePatch` returns hunks: the nth declared header belongs to the
-  // nth parsed hunk across every file.
-  const declaredHeaders = declaredHunkHeaders(patchText);
   // diff 9 recognizes only Git's short binary header. Translate the full-patch marker
   // for this parse alone so the parser still assigns it to its own file, and a copy
   // keeps the original bytes. Hunk lines always carry a prefix before their text.
   const structuredPatches = parsePatch(
     patchText.replace(/\nGIT binary patch(?=\r?\n|$)/gu, "\nBinary files "),
   );
-  let hunkOrdinal = 0;
+  const lines = patchText.split(PATCH_LINE_BREAK_PATTERN);
+  let cursor = 0;
   for (const structuredPatch of structuredPatches) {
     files.push({
       path: patchFilePath(structuredPatch),
       ...extendedHeaderChange(structuredPatch),
       hunks: structuredPatch.hunks.map((hunk) => {
-        const header = declaredHeaders[hunkOrdinal];
-        hunkOrdinal += 1;
-        if (header === undefined) {
-          // The parser reads every line that starts `@@` as a hunk, and the header scan only a
-          // well-formed one, so the scan can fall short but never run over. A throw, not a
-          // fallback: a header composed from the numbers would look like a declared one.
-          throw new Error(
-            `the patch declares fewer \`@@\` headers (` +
-              `${String(declaredHeaders.length)}) than it parsed hunks`,
-          );
-        }
+        cursor = nextHunk(lines, cursor);
+        const header = lines[cursor] ?? "";
+        const declared = HUNK_HEADER_PATTERN.exec(header);
+        if (!declared) throw new Error("The patch declares fewer `@@` headers than parsed hunks.");
+        cursor += 1 + hunk.lines.length;
+        // diff 9 can turn a missing single line into a zero-length range. A truncated
+        // patch must not look like a successful one-sided change.
+        if (
+          (hunk.oldLines === 0 && hunk.newLines === 0) ||
+          hunk.oldLines !== Number(declared[1] ?? 1) ||
+          hunk.newLines !== Number(declared[2] ?? 1) ||
+          hunk.oldStart < 1 ||
+          hunk.newStart < 1 ||
+          !Number.isSafeInteger(hunk.oldStart + hunk.oldLines) ||
+          !Number.isSafeInteger(hunk.newStart + hunk.newLines)
+        )
+          throw new Error("The patch has an invalid hunk range.");
         return {
-          header,
+          header: withoutTrailingCarriageReturn(header),
           // Empty: a unified patch has no representation for hidden context.
           precedingContext: [],
           lines: hunkLines(hunk.lines, hunk.oldStart, hunk.newStart),
@@ -66,6 +147,7 @@ export function parseUnifiedPatch(patchText: string, comparedStates: ComparedSta
       }),
     });
   }
+  if (nextHunk(lines, cursor) !== lines.length) throw new Error("The patch has an unread hunk.");
   return {
     baseRef: comparedStates.baseRef,
     headRef: comparedStates.headRef,
@@ -78,7 +160,7 @@ export function parseUnifiedPatch(patchText: string, comparedStates: ComparedSta
  * as `-@@ -1 +1 @@` (which starts with its prefix) never matches. Both line counts are
  * optional, since a one-line range omits them; the section context after `@@` is not matched.
  */
-const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
+const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/u;
 
 /**
  * Where a patch's lines end, split exactly as the adopted parser splits them (`/\n/` only,
@@ -88,19 +170,32 @@ const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
  */
 const PATCH_LINE_BREAK_PATTERN = /\n/;
 
-/**
- * Every `@@` header the patch text declares, in order, verbatim including the section
- * context after the closing `@@`. Read from the raw text because `StructuredPatchHunk` keeps
- * only four numbers and the body lines.
- */
-function declaredHunkHeaders(patchText: string): readonly string[] {
-  const headers: string[] = [];
-  for (const line of patchText.split(PATCH_LINE_BREAK_PATTERN)) {
-    if (HUNK_HEADER_PATTERN.test(line)) {
-      headers.push(withoutTrailingCarriageReturn(line));
+// Recover the file name independently of a broken hunk. Never use a provider
+// header as an editor or gap-read grant.
+function failedSection(section: string): DiffFile {
+  const header = /(?:^|\n)(diff --git [^\n]*|--- [^\n]*\n\+\+\+ [^\n]*)/u.exec(section)?.[1];
+  const file = header && parsePatch(withoutTrailingCarriageReturn(header))[0];
+  if (!file) throw new Error("The patch has no file header.");
+  return {
+    path: patchFilePath(file),
+    ...extendedHeaderChange(file),
+    ...unreadablePatch(section),
+  };
+}
+
+// Between parsed hunks, only a paired file header may look like signed body lines.
+// diff 9 skips other signed lines as metadata, even on an otherwise empty addition.
+function nextHunk(lines: readonly string[], start: number): number {
+  for (let index = start; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    if (line.startsWith("@@")) return index;
+    if (/^---\s/u.test(line) && /^\+\+\+\s/u.test(lines[index + 1] ?? "")) {
+      index += 1;
+    } else if (/^[+-]/u.test(line)) {
+      throw new Error("The patch has lines outside a hunk.");
     }
   }
-  return headers;
+  return lines.length;
 }
 
 /**

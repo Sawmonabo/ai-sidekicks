@@ -9373,6 +9373,7 @@ dependencies = [
  "blake3",
  "bytes",
  "console",
+ "diffy",
  "futures",
  "getrandom 0.4.3",
  "heck",
