@@ -24,7 +24,8 @@ export function SessionsScreen(
   const hasNoActiveSessions =
     directory.status === "served" &&
     directory.sessions.every(
-      (row) => isRetiredSession(row) || !isProjectListed(projectOfSession(projects, row)),
+      (row) =>
+        isRetiredSession(row) || !isProjectListed(projectOfSession(projects, row, "lastListed")),
     );
   const pickerOpen = useWindowStore(
     props.frameStore,

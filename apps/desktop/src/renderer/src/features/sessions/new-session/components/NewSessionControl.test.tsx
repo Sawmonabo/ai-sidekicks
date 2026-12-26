@@ -35,7 +35,10 @@ function mount(
         <NewSessionControl
           bridge={picking}
           frameStore={frameStore}
-          recentProjects={[{ ...PROJECT, folderPath: "/dev/Web", vcsType: "git" }]}
+          recentProjects={{
+            entries: [{ ...PROJECT, folderPath: "/dev/Web", vcsType: "git" }],
+            isCurrent: () => true,
+          }}
           destinations={{ openSession, openDraft, openClone: vi.fn() }}
         />
       </LiveAnnouncerProvider>

@@ -20,7 +20,11 @@ import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
-import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list.js";
+import {
+  canUseProjectFolder,
+  lastProjectListing,
+  projectLists,
+} from "#renderer/store/projects/list.js";
 import { canOpenSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
@@ -58,10 +62,36 @@ export function SessionList(
   const listed = useLatestRef(directory);
   const projectFeed = projectListFeedFor(bridge);
   const projectList = useProjectList(projectFeed);
-  const projects = projectList.status === "served" ? projectList.projects : NO_PROJECTS;
+  const projects = lastProjectListing(projectList) ?? NO_PROJECTS;
+  // A stream can end without another render before a press or a drop reaches the list.
+  function isProjectListCurrent(): boolean {
+    return (
+      projectList.status === "served" &&
+      projectList.isCurrent?.() !== false &&
+      projectLists.stateOf(projectFeed) === projectList
+    );
+  }
+  const hasProjectList = isProjectListCurrent();
   const sessions = directory.status === "served" ? directory.sessions : NO_SESSIONS;
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
+  const projectRefusalRef = useCallback<React.RefCallback<HTMLDivElement>>(
+    (line) => {
+      if (!line) return;
+      return () => {
+        const { sessionsTrackList, newSessionPicker, isModalDialogOpen } = frameStore.getState();
+        if (
+          sessionsTrackList === "sessions" &&
+          !newSessionPicker &&
+          !isModalDialogOpen &&
+          line.contains(line.ownerDocument.activeElement)
+        ) {
+          search.current?.focus({ preventScroll: true });
+        }
+      };
+    },
+    [frameStore],
+  );
   const { isOnScreen } = useSessionViews();
   const destinations = useSessionDestinations();
   const pending = useContext(PendingClonesContext);
@@ -115,7 +145,10 @@ export function SessionList(
     () => sessionDirectoryRows(sessions, projects, query, edit),
     [sessions, projects, query, edit],
   );
-  const recentProjects = useMemo(() => projects.filter(canUseProjectFolder), [projects]);
+  const recentProjects = useMemo(
+    () => (hasProjectList ? projects.filter(canUseProjectFolder) : NO_PROJECTS),
+    [hasProjectList, projects],
+  );
   const prefixes = useMemo(() => projectPrefixes(projects), [projects]);
   const needle = query.trim().toLowerCase();
   const matchingClones = useMemo(
@@ -136,7 +169,26 @@ export function SessionList(
   const { isFolded, toggle } = useSessionFolds(props.uiStateStore, needle);
   const chatCount = directory.status === "served" ? directory.chatCount : undefined;
   const showChats = chatCount !== undefined && chatCount > 0;
-  const showProjectFailure = projectList.status === "failed";
+  const showProjectFailure =
+    projectList.status === "failed" && projectList.lastProjects === undefined;
+  const projectRefusal =
+    projectList.status === "failed" ? (
+      <div
+        ref={projectRefusalRef}
+        className={showProjectFailure ? undefined : "meridian-session-list__refresh"}
+      >
+        <InlineRefusal
+          isQuiet
+          code="projects-unavailable"
+          detail={showProjectFailure ? "Couldn't load projects" : "Couldn't refresh"}
+          onTryAgain={
+            projectList.retryStanding === "spent"
+              ? () => projectLists.reread(projectFeed)
+              : undefined
+          }
+        />
+      </div>
+    ) : null;
   const reading = useMemo<SessionListReading>(
     () => ({
       clones: matchingClones,
@@ -188,7 +240,7 @@ export function SessionList(
               frameStore={frameStore}
               bridge={bridge}
               destinations={destinations}
-              recentProjects={recentProjects}
+              recentProjects={{ entries: recentProjects, isCurrent: isProjectListCurrent }}
             />
             {!groups.hasSessions && pending.length === 0 ? (
               <SessionListNothing directory={directory} onReadAgain={recheckDirectory} />
@@ -228,23 +280,12 @@ export function SessionList(
               <h2>
                 <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
                 Projects
-                {projectList.status === "served" && groups.unlisted.length === 0 && (
+                {hasProjectList && groups.unlisted.length === 0 && (
                   <span>{formatCount(groups.projects.length)}</span>
                 )}
               </h2>
             ) : null}
-            {projectList.status === "failed" ? (
-              <InlineRefusal
-                isQuiet
-                code="projects-unavailable"
-                detail="Couldn't load projects"
-                onTryAgain={
-                  projectList.retryStanding === "spent"
-                    ? () => projectLists.reread(projectFeed)
-                    : undefined
-                }
-              />
-            ) : null}
+            {showProjectFailure && projectRefusal}
           </>
         );
       case "section":
@@ -253,6 +294,7 @@ export function SessionList(
         return (
           <SessionRowGroup
             item={item}
+            isProjectListCurrent={isProjectListCurrent}
             target={target}
             current={current}
             nowMilliseconds={nowMilliseconds}
@@ -309,6 +351,7 @@ export function SessionList(
           )}
         </div>
         <ListActionButton label="Close sessions list" glyph="chevron-left" onClick={close} />
+        {!showProjectFailure && projectRefusal}
       </div>
       <div ref={rows.scroll} className="meridian-session-list__scroll">
         <SessionMenuAnchor value={rows.holdMenu}>

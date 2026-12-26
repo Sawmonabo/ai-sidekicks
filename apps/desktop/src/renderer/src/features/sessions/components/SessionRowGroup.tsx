@@ -21,6 +21,7 @@ import { SessionRow } from "./SessionRow.js";
 /** Every drawn row keeps its group's drop destination even when its header is outside the window. */
 export function SessionRowGroup(props: {
   readonly item: Extract<SessionListItem, { kind: "session" | "section" | "more" }>;
+  readonly isProjectListCurrent: () => boolean;
   readonly target: WindowedRowTargetProps;
   readonly onToggle: (section: SessionSection) => void;
   readonly onShowMore: (item: Extract<SessionListItem, { kind: "more" }>) => void;
@@ -38,6 +39,7 @@ export function SessionRowGroup(props: {
   function canDrop(row: SessionListEntry): boolean {
     return (
       project !== undefined &&
+      props.isProjectListCurrent() &&
       isProjectListed(project) &&
       (row.shape === "chat" ? canConvertSession(row) : row.projectId === project.projectId)
     );
@@ -78,6 +80,7 @@ export function SessionRowGroup(props: {
       {item.kind === "section" ? (
         <SectionHeader
           section={item.section}
+          isProjectListCurrent={props.isProjectListCurrent}
           target={target}
           onToggle={props.onToggle}
           nowMilliseconds={nowMilliseconds}
@@ -110,11 +113,13 @@ export function SessionRowGroup(props: {
 
 function SectionHeader({
   section,
+  isProjectListCurrent,
   target,
   onToggle,
   nowMilliseconds,
 }: {
   readonly section: SessionSection;
+  readonly isProjectListCurrent: () => boolean;
   readonly target: WindowedRowTargetProps;
   readonly onToggle: (section: SessionSection) => void;
   readonly nowMilliseconds: number;
@@ -123,6 +128,7 @@ function SectionHeader({
   const { edit, setEdit, perform } = useSessionActions();
   const destinations = useSessionDestinations();
   const menu = useRowMenu(section.key);
+  const hasProjectList = isProjectListCurrent();
   const tally = group === undefined ? project?.sessionTally : undefined;
   const isRenaming =
     group !== undefined && edit?.kind === "renameGroup" && edit.groupId === group.groupId;
@@ -158,7 +164,11 @@ function SectionHeader({
               ? null
               : TALLY_STATES.map((state) =>
                   tally[state] === 0 ? null : (
-                    <span key={state} className="meridian-session-list__tally">
+                    <span
+                      key={state}
+                      className="meridian-session-list__tally"
+                      aria-hidden={!hasProjectList || undefined}
+                    >
                       <StatusDot state={state} />
                       {formatCount(tally[state])}
                       <span className="meridian-visually-hidden">{STATUS_DOT_WORDS[state]}</span>
@@ -186,14 +196,20 @@ function SectionHeader({
             >
               Rename group…
             </Menu.Item>
-            <Menu.Item
-              className="meridian-session-menu__row"
-              onClick={() =>
-                destinations.openDraft({ ...projectDestinationOf(project), groupId: group.groupId })
-              }
-            >
-              New session in group
-            </Menu.Item>
+            {hasProjectList && (
+              <Menu.Item
+                className="meridian-session-menu__row"
+                onClick={() => {
+                  if (!isProjectListCurrent()) return;
+                  destinations.openDraft({
+                    ...projectDestinationOf(project),
+                    groupId: group.groupId,
+                  });
+                }}
+              >
+                New session in group
+              </Menu.Item>
+            )}
             <Menu.Item
               className="meridian-session-menu__row"
               onClick={() => perform("session.group.ungroup", { groupId: group.groupId })}

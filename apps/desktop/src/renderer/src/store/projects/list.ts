@@ -20,7 +20,12 @@ export type ProjectListState =
       readonly projects: readonly ProjectListEntry[];
       readonly isCurrent?: () => boolean;
     }
-  | { readonly status: "failed"; readonly retryStanding: RetryStanding };
+  | {
+      readonly status: "failed";
+      readonly retryStanding: RetryStanding;
+      /** Keep the sessions list grouped during retries without authorizing a new destination. */
+      readonly lastProjects: readonly ProjectListEntry[] | undefined;
+    };
 
 /**
  * One delivery on the project feed: the whole list as it now stands, or word it was lost, with
@@ -40,14 +45,24 @@ export type ProjectListFrame =
  */
 export type ProjectListFeed = Feed<ProjectListFrame>;
 
-/** The listed project a session runs in, absent for a chat or until both listings have arrived. */
+/** Last complete listing on this feed, including an empty answer, for display and row order. */
+export function lastProjectListing(
+  state: ProjectListState,
+): readonly ProjectListEntry[] | undefined {
+  if (state.status === "served") return state.projects;
+  return state.status === "failed" ? state.lastProjects : undefined;
+}
+
+/** The listed project a session runs in. Only the sessions list uses a previous answer. */
 export function projectOfSession(
   projects: ProjectListState,
   session: SessionListEntry | undefined,
+  reading: "served" | "lastListed" = "served",
 ): ProjectListEntry | undefined {
-  return session?.shape === "project" && projects.status === "served"
-    ? projects.projects.find((listed) => listed.projectId === session.projectId)
-    : undefined;
+  if (session?.shape !== "project" || (reading === "served" && projects.status !== "served")) {
+    return undefined;
+  }
+  return lastProjectListing(projects)?.find((listed) => listed.projectId === session.projectId);
 }
 
 /** A project can be chosen unless a read has already ruled out its folder. */
@@ -81,14 +96,18 @@ export function projectFolderLabel(
 /** Reading until the list arrives, then each list, or failed once the feed is lost. */
 const PROJECT_LIST_FOLD: FeedFold<ProjectListFrame, ProjectListState> = {
   initial: { status: "reading" },
-  open: () => (_state, frame) =>
+  open: () => (state, frame) =>
     frame.kind === "list"
       ? {
           status: "served",
           projects: frame.projects,
           ...(frame.isCurrent && { isCurrent: frame.isCurrent }),
         }
-      : { status: "failed", retryStanding: frame.retryStanding },
+      : {
+          status: "failed",
+          retryStanding: frame.retryStanding,
+          lastProjects: lastProjectListing(state),
+        },
 };
 
 /** The app's project lists, one per window's feed, each shared by the views reading it. */

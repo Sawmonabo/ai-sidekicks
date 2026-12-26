@@ -10,6 +10,9 @@ export type NewSessionProject = ProjectDestination;
 export interface NewSessionControlProps {
   readonly bridge: PlatformBridge;
   readonly frameStore: WindowStore;
-  readonly recentProjects: readonly ProjectFolder[];
+  readonly recentProjects: {
+    readonly entries: readonly ProjectFolder[];
+    readonly isCurrent: () => boolean;
+  };
   readonly destinations: Pick<SessionDestinations, "openClone" | "openSession" | "openDraft">;
 }
