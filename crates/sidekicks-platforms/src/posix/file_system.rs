@@ -302,13 +302,20 @@ fn unlink_entry(
 
 /// Open the new directory inside private staging before exposing it to other writers.
 /// A concurrent creation at the requested name wins without becoming our selection.
-pub(crate) fn create_held_child(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(crate) fn create_held_child(parent: &File, name: &OsStr, private: bool) -> io::Result<File> {
     let staging = StagingFolder::create(parent, staging_name()?)?;
     let temporary = Path::new("child");
-    mkdirat(&staging.folder, temporary, Mode::S_IRWXU)?;
+    let mode = if private {
+        Mode::S_IRWXU
+    } else {
+        Mode::from_bits_truncate(0o777)
+    };
+    mkdirat(&staging.folder, temporary, mode)?;
     let child = open_tree_folder(&staging.folder, temporary)?;
     let publish = || {
-        verify_private_parent(&child)?;
+        if private {
+            verify_private_parent(&child)?;
+        }
         verify_private_parent(&staging.folder)?;
         require_entry(&staging.folder, temporary, &child)?;
         rename_exclusive(
@@ -324,7 +331,7 @@ pub(crate) fn create_held_child(parent: &File, name: &OsStr) -> io::Result<File>
         {
             tracing::warn!(
                 kind = ?cleanup.kind(),
-                "an unpublished private directory could not be removed"
+                "an unpublished directory could not be removed"
             );
         }
         return Err(error);

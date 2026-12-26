@@ -211,7 +211,7 @@ impl UserOnlyDescriptor {
     /// grants that user full file access and passes to everything the folder holds. Fails with the
     /// system's error.
     pub(crate) fn for_folder(user_sid: &str) -> io::Result<Self> {
-        Self::from_sddl(&format!("D:P(A;OICI;FA;;;{user_sid})"))
+        Self::from_sddl(&format!("O:{user_sid}D:P(A;OICI;FA;;;{user_sid})"))
     }
 
     /// The descriptor the SDDL text `sddl` writes. Fails if the system refuses the text.

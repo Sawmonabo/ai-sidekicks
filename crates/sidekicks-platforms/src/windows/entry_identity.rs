@@ -109,8 +109,14 @@ pub(crate) fn is_marked_for_deletion(file: &File) -> io::Result<bool> {
 /// Opens the entry itself for metadata reads without following a link. Fails with the system's
 /// open error.
 pub(crate) fn open_entry(path: &Path) -> io::Result<File> {
+    open_entry_with_access(path, FILE_READ_ATTRIBUTES)
+}
+
+/// Open a file or directory itself for the requested metadata access.
+/// Refuse unsupported rights and propagate any native open error.
+pub(crate) fn open_entry_with_access(path: &Path, access: u32) -> io::Result<File> {
     OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)

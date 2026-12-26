@@ -276,7 +276,7 @@ impl FolderCopy {
             match self
                 .to
                 .held()
-                .create_held_private_child(&self.destination, name)
+                .create_held_copy_child(&self.destination, name)
             {
                 Ok(child) => Some((child, Some(entry.metadata.permissions()))),
                 Err(error) if keep_existing(&error, policy) => {

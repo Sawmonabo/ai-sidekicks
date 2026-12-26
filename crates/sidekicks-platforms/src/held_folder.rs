@@ -397,10 +397,26 @@ impl HeldFolder {
     /// Create a private directory and retain its original handle through publication.
     /// Refuse an occupied name, a displaced parent or a replacement child.
     pub fn create_held_private_child(&self, parent: &Path, name: &OsStr) -> io::Result<Self> {
+        self.create_child(parent, name, true)
+    }
+
+    /// Create one directory with ordinary inherited access. Return its
+    /// creation handle or fail on collision, redirection or a displaced name.
+    pub fn create_held_child(&self, parent: &Path, name: &OsStr) -> io::Result<Self> {
+        self.create_child(parent, name, false)
+    }
+
+    /// Start a copied directory with owner-only mode until its source mode
+    /// is applied. Windows copies inherit the target directory's ACL.
+    pub fn create_held_copy_child(&self, parent: &Path, name: &OsStr) -> io::Result<Self> {
+        self.create_child(parent, name, cfg!(unix))
+    }
+
+    fn create_child(&self, parent: &Path, name: &OsStr, private: bool) -> io::Result<Self> {
         check_child_name(name)?;
         self.require_named_entry(parent)?;
         let child = Self {
-            folder: create_held_child(&self.folder, name)?,
+            folder: create_held_child(&self.folder, name, private)?,
         };
         self.require_named_entry(parent)?;
         child.require_named_entry(&parent.join(name))?;
@@ -428,11 +444,15 @@ impl HeldFolder {
                 FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
             };
 
-            crate::windows::entry_identity::reopen_with_access(
-                &self.folder,
+            let folder = crate::windows::entry_identity::open_entry_with_access(
+                path,
                 FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-            )?
-            .set_permissions(permissions.clone())?;
+            )?;
+            if crate::open_file_identity(&folder)? != self.identity()? {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            self.require_named_entry(path)?;
+            folder.set_permissions(permissions.clone())?;
         }
         let applied = self.folder.metadata()?.permissions();
         #[cfg(unix)]

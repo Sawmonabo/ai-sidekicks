@@ -28,11 +28,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::regular_file_open::LogAccess;
-use crate::windows::process_user::UserOnlyDescriptor;
+use crate::windows::process_user::{UserOnlyDescriptor, read_user_sid_text};
 use crate::windows::wide_text::wide_text;
 
 enum ChildAccess {
-    CreateDirectory,
+    CreateDirectory { private: bool },
     CreateJunction,
     CreateFile { temporary: bool },
     Log(LogAccess),
@@ -41,10 +41,38 @@ enum ChildAccess {
     Remove { list: bool },
 }
 
-/// Create a directory inheriting its parent's access list and return the creating handle.
+/// Create a directory with inherited or user-only access and retain the creating handle.
 /// Refuse an occupied name without opening it as a new selection.
-pub(crate) fn create_held_child(parent: &File, name: &OsStr) -> io::Result<File> {
-    open_child(parent, &mut wide_text(name)?, ChildAccess::CreateDirectory)
+pub(crate) fn create_held_child(parent: &File, name: &OsStr, private: bool) -> io::Result<File> {
+    let mut name = wide_text(name)?;
+    let folder = open_child(parent, &mut name, ChildAccess::CreateDirectory { private })?;
+    if private && let Err(failure) = crate::windows::private_folder::verify_private_parent(&folder)
+    {
+        // Only the failure path takes DELETE. Pin the same child against
+        // replacement. The disposition itself refuses a nonempty directory.
+        let mut discard = || {
+            let selected = open_child(parent, &mut name, ChildAccess::Remove { list: false })?;
+            if crate::open_file_identity(&selected)? != crate::open_file_identity(&folder)? {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            super::discard_open_file(
+                &selected,
+                None,
+                super::FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+            )
+        };
+        if let Err(cleanup) = discard() {
+            return Err(io::Error::new(
+                failure.kind(),
+                crate::AtomicWriteError {
+                    failure,
+                    removal_failure: Some(cleanup),
+                },
+            ));
+        }
+        return Err(failure);
+    }
+    Ok(folder)
 }
 
 /// Reserve a new, empty junction directory with inherited access. Allow
@@ -245,13 +273,18 @@ fn open_child(folder: &File, name: &mut [u16], mode: ChildAccess) -> io::Result<
     let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let mut descriptor = None;
     let (access, share, disposition, options, attributes) = match mode {
-        ChildAccess::CreateDirectory => (
-            READ_CONTROL,
-            sharing,
-            FILE_CREATE,
-            FILE_DIRECTORY_FILE,
-            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        ),
+        ChildAccess::CreateDirectory { private } => {
+            if private {
+                descriptor = Some(UserOnlyDescriptor::for_folder(&read_user_sid_text()?)?);
+            }
+            (
+                READ_CONTROL,
+                sharing,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE,
+                OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            )
+        }
         ChildAccess::CreateJunction => (
             FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
             FILE_SHARE_READ,

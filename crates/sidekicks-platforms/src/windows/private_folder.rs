@@ -225,7 +225,9 @@ pub(crate) fn hold_private_parent(
     Ok((folder.join(name), guard))
 }
 
-fn verify_private_parent(guard: &File) -> io::Result<()> {
+/// Require the private folder owner and inheritable grant on this handle.
+/// Refuse reparses, ignored descriptors and any security read failure.
+pub(super) fn verify_private_parent(guard: &File) -> io::Result<()> {
     let metadata = guard.metadata()?;
     if !metadata.is_dir()
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0

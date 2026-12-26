@@ -485,7 +485,7 @@ pub(in super::super) async fn write_back_ref_store(
         } else {
             let held = HeldFolder::open_stored(parent, parent)
                 .and_then(|root| {
-                    root.create_held_private_child(
+                    root.create_held_copy_child(
                         parent,
                         destination.file_name().expect("a record name"),
                     )
