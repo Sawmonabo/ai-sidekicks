@@ -19,7 +19,7 @@ use nix::unistd::{UnlinkatFlags, unlinkat};
 
 use crate::held_folder::{FolderRemoval, check_child_name};
 use crate::posix::c_string::c_string;
-use crate::posix::private_folder::verify_private_parent;
+use crate::posix::private_folder::{verify_private_file, verify_private_parent};
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
 use crate::regular_write::{WritePermissions, finish_regular_write, staging_name, verify_parent};
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
@@ -411,12 +411,17 @@ pub(crate) fn write_regular_file(
         openat(&staging.folder, temporary, flags, initial_mode).map_err(io::Error::from)?;
     let mut file = File::from(descriptor);
     let written = (|| -> io::Result<bool> {
+        if matches!(permissions, WritePermissions::RunFile(_)) {
+            verify_private_file(&file)?;
+        }
         write(&mut file)?;
         if let ReplacementMode::Exact(bits) = mode {
             file.set_permissions(fs::Permissions::from_mode(bits))?;
         }
         let ready = crate::file_facts_of(&file)?;
-        crate::flush_open_file(&file)?;
+        if permissions.should_flush() {
+            crate::flush_open_file(&file)?;
+        }
         let change = check()?;
         if change == RegularFileChange::Skip {
             return Ok(false);
@@ -430,6 +435,9 @@ pub(crate) fn write_regular_file(
             return Err(io::ErrorKind::InvalidData.into());
         }
         verify_private_parent(&staging.folder)?;
+        if matches!(permissions, WritePermissions::RunFile(_)) {
+            verify_private_file(&file)?;
+        }
         require_entry(&staging.folder, temporary, &file)?;
         if !permit(mode)? {
             return Ok(false);

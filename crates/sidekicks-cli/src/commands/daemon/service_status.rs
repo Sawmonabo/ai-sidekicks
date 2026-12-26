@@ -138,12 +138,11 @@ pub(super) fn write_status_fixture(root: &std::path::Path, bytes: &[u8]) -> Daem
         token_path: folder_path.join("daemon.token"),
         folder_path,
     };
-    sidekicks_std::file::atomic_write::write_without_flush(
-        &run.status_path,
-        bytes,
-        sidekicks_platforms::RUN_FOLDER_FILE_MODE,
-    )
-    .expect("the status file is written");
+    drop(
+        sidekicks_platforms::RunFile::Status
+            .replace(&run, bytes)
+            .expect("the status file is written"),
+    );
     run
 }
 

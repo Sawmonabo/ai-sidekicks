@@ -1,8 +1,7 @@
 //! Replaces a file so that a crash at any moment leaves the old contents or the new, never half of
 //! either and never neither: the platform's crash-safe replace writes and renames it, and then the
 //! folder itself is flushed where the system can flush one, since until then the rename lives only
-//! in memory and a power loss can undo it. [`write_without_flush`] flushes neither, for a record
-//! read only while its process lives, which a process crash leaves whole or as it was.
+//! in memory and a power loss can undo it.
 //! [`remove_file_durably`] removes a file with the same folder flush, so no power loss brings it
 //! back.
 
@@ -204,25 +203,6 @@ pub fn write_and_flush(target: &Path, contents: &[u8], mode: u32) -> Result<(), 
     flush_folder_of(target)
 }
 
-/// Replaces `target` with `contents` as [`write_and_flush`] does, but flushes neither the file nor
-/// its folder, so a system crash or power loss may leave it empty, partial or as it was; for a
-/// record its readers take only while its process lives. Fails as [`write_and_flush`] does, never
-/// with [`AtomicWriteError::FlushFolder`].
-pub fn write_without_flush(
-    target: &Path,
-    contents: &[u8],
-    mode: u32,
-) -> Result<(), AtomicWriteError> {
-    // No sweep of leftovers runs in the folders these writes go to.
-    sidekicks_platforms::replace_file_atomically_without_flush(
-        target,
-        contents,
-        mode,
-        LeftoverSweep::Unswept,
-    )
-    .map_err(|error| write_failure(target, error))
-}
-
 /// Creates or replaces `target` while `is_current` still holds just before publication.
 /// Check cancellation and any deadline after the final filesystem checks.
 /// Returns the confirmed file, or `None` when a writer wins or the check refuses. A failed
@@ -264,9 +244,11 @@ pub fn write_and_flush_while(
         })
 }
 
-// The platform write's failure, with any failure to remove its temporary file, as the write of
-// `target`.
-fn write_failure(target: &Path, error: sidekicks_platforms::AtomicWriteError) -> AtomicWriteError {
+/// Attach a destination to the platform write failure, keeping any temporary cleanup error.
+pub fn write_failure(
+    target: &Path,
+    error: sidekicks_platforms::AtomicWriteError,
+) -> AtomicWriteError {
     AtomicWriteError::Write {
         path: target.to_path_buf(),
         failure: CleanupFailures::new(

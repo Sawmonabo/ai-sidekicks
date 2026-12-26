@@ -342,12 +342,11 @@ pub(crate) fn run_folder(token: &str) -> (tempfile::TempDir, DaemonRunFolder) {
         .run_folder()
         .expect("the run folder resolves");
     sidekicks_platforms::create_private_run_folder(&run.folder_path).expect("a private run folder");
-    sidekicks_std::file::atomic_write::write_without_flush(
-        &run.token_path,
-        token.as_bytes(),
-        sidekicks_platforms::RUN_FOLDER_FILE_MODE,
-    )
-    .expect("the token is written");
+    drop(
+        sidekicks_platforms::RunFile::Token
+            .replace(&run, token.as_bytes())
+            .expect("the token is written"),
+    );
     (root, run)
 }
 

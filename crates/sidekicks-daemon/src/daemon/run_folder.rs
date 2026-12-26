@@ -6,10 +6,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_platforms::{
-    DaemonRunFolder, EntryIdentity, RUN_FOLDER_FILE_MODE, RunFolderRefused, SocketPathEntry,
+    DaemonRunFolder, EntryIdentity, PublishedAddress, RunFile, RunFolderRefused, SocketPathEntry,
     check_private_run_folder, connect_socket, create_private_run_folder, read_socket_path_entry,
 };
-use sidekicks_std::file::atomic_write::{AtomicWriteError, write_file_atomically};
+use sidekicks_std::file::atomic_write::{AtomicWriteError, write_failure};
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::random_hex::random_hex;
 use tokio::task::JoinError;
@@ -107,13 +107,50 @@ pub(crate) async fn bind_socket(
         }
         Err(error) => return Err(RunFolderError::Bind(error)),
     };
-    if let Err(error) =
-        write_file_atomically(&run_folder.token_path, session_token, RUN_FOLDER_FILE_MODE).await
-    {
+    if let Err(error) = write_run_file(run_folder, RunFile::Token, session_token).await {
         gateway.stop().await;
         return Err(error.into());
     }
     Ok(gateway)
+}
+
+/// Publish a service token or status on the blocking pool. Fail on interruption,
+/// an unsafe or failed write or a failed flush.
+pub(super) async fn write_run_file(
+    run: &DaemonRunFolder,
+    file: RunFile,
+    contents: impl AsRef<[u8]> + Send + 'static,
+) -> Result<(), AtomicWriteError> {
+    let folder = run.clone();
+    tokio::task::spawn_blocking(move || {
+        write_run_file_blocking(&folder, file, contents.as_ref()).map(drop)
+    })
+    .await
+    .map_err(|failure| AtomicWriteError::Interrupted {
+        path: file.path(run),
+        failure,
+    })?
+}
+
+/// Publish on this thread, retaining the bridge address for cleanup. Report a
+/// failed write separately from a failed flush or confirmation after publication.
+pub(super) fn write_run_file_blocking(
+    run: &DaemonRunFolder,
+    file: RunFile,
+    contents: &[u8],
+) -> Result<Option<PublishedAddress>, AtomicWriteError> {
+    let Some(publication) = file
+        .replace(run, contents)
+        .map_err(|error| write_failure(&file.path(run), error))?
+    else {
+        return Ok(None);
+    };
+    publication
+        .finish(run)
+        .map_err(|failure| AtomicWriteError::FlushFolder {
+            path: file.path(run),
+            failure,
+        })
 }
 
 /// Removes the socket file at `path` when nobody answers on it, `entry` being what stands there.

@@ -250,10 +250,23 @@ impl DaemonRunFolder {
         let Some((file, facts)) = parent.open_isolated_file(&self.folder_path, name)? else {
             return Ok(());
         };
-        self.verify_file(parent, path, &file)?;
-        parent.remove_regular_file_while(&self.folder_path, name, &file, || {
-            self.verify_file(parent, path, &file)?;
-            if crate::file_facts_of(&file)? != facts {
+        self.remove_selected_file(parent, path, &file, facts)
+    }
+
+    /// Remove a selected file while it still owns this name and has its original facts.
+    /// Fail on a changed file, unsafe name, changed access or removal error.
+    pub(crate) fn remove_selected_file(
+        &self,
+        parent: &HeldFolder,
+        path: &Path,
+        file: &File,
+        facts: crate::FileFacts,
+    ) -> io::Result<()> {
+        self.verify_file(parent, path, file)?;
+        let name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        parent.remove_regular_file_while(&self.folder_path, name, file, || {
+            self.verify_file(parent, path, file)?;
+            if crate::file_facts_of(file)? != facts {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             Ok(true)

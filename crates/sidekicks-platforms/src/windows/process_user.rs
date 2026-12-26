@@ -199,6 +199,13 @@ impl UserOnlyDescriptor {
         Self::from_sddl(&format!("D:P(A;;GA;;;{})", read_user_sid_text()?))
     }
 
+    /// Give only this user access to a new service file. Set the owner explicitly
+    /// since a token can default to Administrators. Fail on a token or descriptor error.
+    pub(crate) fn for_run_file() -> io::Result<Self> {
+        let user = read_user_sid_text()?;
+        Self::from_sddl(&format!("O:{user}D:P(A;;FA;;;{user})"))
+    }
+
     /// The descriptor for a new folder of the user whose id, as SDDL text, is `user_sid`: a
     /// protected access list, so nothing the folder's parent passes down is added, whose one entry
     /// grants that user full file access and passes to everything the folder holds. Fails with the

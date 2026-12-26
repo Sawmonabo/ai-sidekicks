@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::error::Error;
 use std::io;
 use std::sync::Arc;
 
@@ -24,10 +25,9 @@ use sidekicks_ipc::registry::{
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_platforms::{
     DaemonInstance, DaemonRunFolder, LocalSocketListener, LocalSocketListenerExt as _,
-    LocalSocketStream, ProcessRecord, RUN_FOLDER_FILE_MODE, Spawner,
+    LocalSocketStream, ProcessRecord, RunFile, Spawner,
 };
 use sidekicks_provider::bearer_token::BearerToken;
-use sidekicks_std::file::atomic_write::write_file_atomically;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, Notify, OnceCell};
 use tokio::task::JoinSet;
@@ -37,11 +37,11 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::socket::{Callers, Socket, accept_with_capacity};
 use super::{Bridge, CONNECTION_DEADLINE, Caller};
-use crate::daemon::run_folder::prepare_run_folder;
+use crate::daemon::run_folder::{prepare_run_folder, write_run_file_blocking};
 use crate::ipc::local_gateway::{CONNECTION_CLOSE_WAIT, GuestGateway};
 
 /// Requests on the private host-to-guest channel.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Request {
     /// Bind the endpoint on demand and confirm it is ready.
@@ -55,9 +55,10 @@ impl Operation for Request {
 }
 
 /// Each distribution owns its own endpoint, process reader and secret.
+#[derive(Clone)]
 pub(crate) struct GuestBridge {
     instance: DaemonInstance,
-    endpoint: OnceCell<Endpoint>,
+    endpoint: Arc<OnceCell<Endpoint>>,
 }
 
 struct Endpoint {
@@ -85,32 +86,45 @@ impl GuestBridge {
     pub(crate) fn new(instance: DaemonInstance) -> Self {
         Self {
             instance,
-            endpoint: OnceCell::new(),
+            endpoint: Arc::new(OnceCell::new()),
         }
     }
 
     /// Checks the process locally before forwarding a single connection to the daemon.
     pub(crate) async fn serve(&self, arguments: Value, mut stream: WslStream) -> io::Result<()> {
         let request = serde_json::from_value(arguments)?;
-        let endpoint = self
-            .endpoint
-            .get_or_try_init(|| self.bind(&request))
-            .await?;
+        if self.endpoint.get().is_none_or(|endpoint| {
+            matches!(request, Request::Ensure) && endpoint.socket.get().is_none()
+        }) {
+            // A reset cancels this request. Keep the once-cell initializer alive
+            // through publication so a retry waits for the same listeners, even
+            // when a short temporary address would let it bind a different socket.
+            let owner = self.clone();
+            tokio::spawn(async move { owner.initialize(request).await }).await??;
+        }
         match request {
-            Request::Ensure => {
-                // A terminal start retries HTTP and wakes an accept waiting on RPC alone.
-                endpoint
-                    .socket
-                    .get_or_try_init(|| async { Socket::bind(&self.instance.run_folder()?).await })
-                    .await?;
-                endpoint.listening.notify_one();
-                stream.reply(&()).await
+            Request::Ensure => stream.reply(&()).await,
+            Request::Accept => {
+                let endpoint = self.endpoint.get().expect("the endpoint has initialized");
+                endpoint.relay(stream).await
             }
-            Request::Accept => endpoint.relay(stream).await,
         }
     }
 
-    async fn bind(&self, request: &Request) -> io::Result<Endpoint> {
+    async fn initialize(&self, request: Request) -> io::Result<()> {
+        let endpoint = self.endpoint.get_or_try_init(|| self.bind(request)).await?;
+        if matches!(request, Request::Ensure) {
+            // A terminal start retries HTTP and wakes an accept waiting on RPC alone.
+            endpoint
+                .socket
+                .get_or_try_init(|| async { Socket::bind(&self.instance.run_folder()?).await })
+                .await?;
+            endpoint.listening.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn bind(&self, request: Request) -> io::Result<Endpoint> {
         let folder = self.instance.run_folder()?;
         prepare_run_folder(&folder)
             .await
@@ -122,21 +136,25 @@ impl GuestBridge {
             Arc::new(sidekicks_shell::wsl::terminal_process_ids),
             Arc::clone(guest_services()),
         );
-        let token = BearerToken::mint().map_err(io::Error::other)?;
-        let gateway = Mutex::new(DaemonRunFolder::bind_bridge(&folder.socket_path)?);
-        write_file_atomically(
-            &folder.token_path,
-            token.text().to_string(),
-            RUN_FOLDER_FILE_MODE,
-        )
-        .await
-        .map_err(io::Error::other)?;
+        let run = folder.clone();
+        let (gateway, token) = tokio::task::spawn_blocking(move || {
+            let token = BearerToken::mint().map_err(io::Error::other)?;
+            let gateway = DaemonRunFolder::bind_bridge(&run.socket_path)?;
+            write_run_file_blocking(&run, RunFile::Token, token.text().as_bytes())
+                .map(drop)
+                .map_err(io::Error::other)?;
+            Ok::<_, io::Error>((Mutex::new(gateway), token))
+        })
+        .await??;
         let socket = OnceCell::new();
         // Bind the optional HTTP socket once. A failure here leaves RPC available.
         if matches!(request, Request::Accept)
             && let Err(error) = socket.get_or_try_init(|| Socket::bind(&folder)).await
         {
-            tracing::warn!(%error, "the distribution's terminal bridge could not bind");
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the distribution's terminal bridge could not bind"
+            );
         }
         Ok(Endpoint {
             callers: Callers::new(reader, &check),
@@ -288,13 +306,19 @@ async fn listen(bridge: Arc<Bridge>, gateway: GuestGateway, place: WslPlace) {
                 let place = place.clone();
                 calls.spawn(async move {
                     if let Err(error) = gateway.serve(stream, place).await {
-                        tracing::debug!(%error, "a distribution's local connection closed");
+                        tracing::debug!(
+                            error = &error as &(dyn Error + 'static),
+                            "a distribution's local connection closed"
+                        );
                     }
                 });
             }
             Ok(None) => return,
             Err(error) => {
-                tracing::warn!(%error, "a distribution's terminal connection ended early");
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "a distribution's terminal connection ended early"
+                );
                 tokio::time::sleep(super::overview::HOLD).await;
             }
         }

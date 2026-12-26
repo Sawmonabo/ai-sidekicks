@@ -31,7 +31,8 @@ use crate::windows::known_folder::{native_account_home, system_folder};
 use crate::windows::process_user::{account_sid_text, read_user_sid_text};
 use crate::windows::volume::is_local_drive_path;
 use crate::{
-    ServiceOwner, check_private_run_folder, create_private_run_folder, daemon_run_folder, real_path,
+    RunFile, ServiceOwner, check_private_run_folder, create_private_run_folder, daemon_run_folder,
+    real_path,
 };
 
 mod hold;
@@ -172,12 +173,8 @@ impl ScheduledService for Scheduler {
             }
             let folder = daemon_run_folder()?;
             if let Some(parent) = folder.hold_private_if_present().map_err(io::Error::other)? {
-                let program_file = folder.bridge_program()?.map(|(path, _)| path);
-                for path in [&folder.token_path, &folder.status_path]
-                    .into_iter()
-                    .chain(program_file.as_ref())
-                {
-                    folder.remove_file(&parent, path)?;
+                for file in [RunFile::Token, RunFile::Status, RunFile::BridgeProgram] {
+                    folder.remove_file(&parent, &file.path(&folder))?;
                 }
             }
             Ok(())

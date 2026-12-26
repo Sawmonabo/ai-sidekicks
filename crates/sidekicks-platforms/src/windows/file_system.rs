@@ -172,12 +172,14 @@ pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Re
 enum StageAccess<'a> {
     Inherit,
     Private,
+    RunFile,
     Preserve(&'a File, FolderSecurity),
 }
 
 impl<'a> StageAccess<'a> {
     fn select(permissions: WritePermissions<'a>) -> io::Result<Self> {
         match permissions {
+            WritePermissions::RunFile(_) => Ok(Self::RunFile),
             WritePermissions::Conditional(ConditionalWrite::Replace(file), _) => {
                 Ok(Self::Preserve(file, FolderSecurity::read(file)?))
             }
@@ -195,7 +197,9 @@ impl<'a> StageAccess<'a> {
     fn verify(&self, stage: &File) -> io::Result<bool> {
         match self {
             Self::Inherit => Ok(true),
-            Self::Private => FolderSecurity::check_private_file(stage).map(|()| true),
+            Self::Private | Self::RunFile => {
+                FolderSecurity::check_private_file(stage).map(|()| true)
+            }
             Self::Preserve(original, expected) => {
                 if !expected.matches_file(stage)? {
                     return Err(io::ErrorKind::PermissionDenied.into());
@@ -205,7 +209,7 @@ impl<'a> StageAccess<'a> {
         }
     }
 
-    fn create(&self, path: &Path) -> io::Result<File> {
+    fn create(&self, path: &Path, flush: bool) -> io::Result<File> {
         let access = DELETE | FILE_GENERIC_READ | FILE_GENERIC_WRITE;
         if matches!(self, Self::Inherit) {
             return OpenOptions::new()
@@ -216,9 +220,14 @@ impl<'a> StageAccess<'a> {
                 .custom_flags(FILE_FLAG_WRITE_THROUGH)
                 .open(path);
         }
-        // Start private even when restoring a less restrictive ACL. Deny data
-        // access through other handles until the rename or cleanup is complete.
-        let descriptor = UserOnlyDescriptor::new()?;
+        // Clients can open a published service record before this handle closes.
+        // Their read handles share our write and delete access. Keep both exclusive
+        // here and protect the stage from creation with the user's own descriptor.
+        let (descriptor, sharing) = if matches!(self, Self::RunFile) {
+            (UserOnlyDescriptor::for_run_file()?, FILE_SHARE_READ)
+        } else {
+            (UserOnlyDescriptor::new()?, 0)
+        };
         let attributes = SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("the size fits"),
             lpSecurityDescriptor: descriptor.as_raw(),
@@ -231,10 +240,10 @@ impl<'a> StageAccess<'a> {
             CreateFileW(
                 wide.as_ptr(),
                 access | WRITE_DAC,
-                0,
+                sharing,
                 &raw const attributes,
                 CREATE_NEW,
-                FILE_FLAG_WRITE_THROUGH,
+                if flush { FILE_FLAG_WRITE_THROUGH } else { 0 },
                 std::ptr::null_mut(),
             )
         };
@@ -266,7 +275,7 @@ pub(crate) fn write_regular_file(
     verify_parent(selected, parent, opened)?;
     // Keep DELETE access exclusively until the temporary file takes its final name or
     // is disposed of. Neither operation reopens the temporary by name.
-    let mut file = access.create(&parent.join(staging_name()?))?;
+    let mut file = access.create(&parent.join(staging_name()?), permissions.should_flush())?;
     let mut original_permissions = None;
     let written = (|| -> io::Result<bool> {
         original_permissions = Some(file.metadata()?.permissions());
@@ -283,7 +292,9 @@ pub(crate) fn write_regular_file(
             permissions.set_readonly(true);
             file.set_permissions(permissions)?;
         }
-        crate::flush_open_file(&file)?;
+        if permissions.should_flush() {
+            crate::flush_open_file(&file)?;
+        }
         let ready = crate::file_facts_of(&file)?;
         let readonly = file.metadata()?.permissions().readonly();
         let change = check()?;

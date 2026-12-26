@@ -15,13 +15,17 @@ pub(crate) use crate::posix::file_system::write_regular_file;
 use crate::windows::file_system::remove_selected_file;
 #[cfg(target_os = "windows")]
 pub(crate) use crate::windows::file_system::write_regular_file;
-use crate::{AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileOpen, ReplacementMode};
+use crate::{
+    AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileOpen, ReplacementMode, RunFile,
+};
 
 const STAGE_PREFIX: &str = ".write-";
 
 /// Keep the original handle for platforms where mode bits cannot represent access.
 #[derive(Clone, Copy)]
 pub(crate) enum WritePermissions<'a> {
+    /// A private service record, including its durability requirement.
+    RunFile(RunFile),
     /// Ordinary publication uses the requested mode.
     Regular(ReplacementMode),
     /// Keep the selected file's access list, even when restoring a saved mode.
@@ -29,9 +33,15 @@ pub(crate) enum WritePermissions<'a> {
 }
 
 impl WritePermissions<'_> {
+    /// Only a live stop's progress can be lost on a system crash.
+    pub(crate) fn should_flush(self) -> bool {
+        !matches!(self, Self::RunFile(RunFile::Stopping))
+    }
+
     /// Select the mode once for staging and the final comparison. Fail on a lost handle.
     pub(crate) fn mode(self) -> io::Result<ReplacementMode> {
         match self {
+            Self::RunFile(_) => Ok(ReplacementMode::Create(crate::RUN_FOLDER_FILE_MODE)),
             Self::Regular(mode) => Ok(mode),
             Self::Conditional(_, Some(bits)) => Ok(ReplacementMode::Exact(bits)),
             Self::Conditional(ConditionalWrite::Create(bits), None) => {

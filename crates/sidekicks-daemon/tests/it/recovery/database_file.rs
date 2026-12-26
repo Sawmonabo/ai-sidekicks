@@ -680,12 +680,14 @@ async fn a_start_on_a_file_its_repair_heals_serves_the_fresh_file_beside_the_cop
     let run_folder = home.run_folder();
     create_missing_private_folders(&run_folder.folder_path).expect("the run folder is made");
     let earlier_status = ServiceStatusFile::CannotStart(DaemonCannotStart::TokenFileMissing {});
-    sidekicks_std::file::atomic_write::write_without_flush(
-        &run_folder.status_path,
-        &serde_json::to_vec(&earlier_status).expect("the status serializes"),
-        sidekicks_platforms::RUN_FOLDER_FILE_MODE,
-    )
-    .expect("an earlier start's status is written");
+    drop(
+        sidekicks_platforms::RunFile::Status
+            .replace(
+                &run_folder,
+                &serde_json::to_vec(&earlier_status).expect("the status serializes"),
+            )
+            .expect("an earlier start's status is written"),
+    );
 
     let (mut service, standard_error) = start_ready_service(&home).await;
     // A stop writes its own record and would hide a missed startup cleanup.

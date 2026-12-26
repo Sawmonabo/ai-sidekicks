@@ -55,12 +55,11 @@ async fn a_refused_token_is_read_again_and_retried_once_only_when_the_file_chang
     let mut first = accept(&listener).await;
     let id = read_initialize(&mut first, "first-token").await;
     // The daemon restarted and wrote a new token after the client read the old one.
-    sidekicks_std::file::atomic_write::write_without_flush(
-        &run_folder.token_path,
-        b"second-token",
-        sidekicks_platforms::RUN_FOLDER_FILE_MODE,
-    )
-    .expect("the token is rewritten");
+    drop(
+        sidekicks_platforms::RunFile::Token
+            .replace(&run_folder, b"second-token")
+            .expect("the token is rewritten"),
+    );
     first.refuse(&id, RefusalCode::AuthTokenInvalid).await;
     let mut second = accept(&listener).await;
     second.answer_initialize_with_token("second-token").await;

@@ -12,10 +12,9 @@ use sidekicks_ipc::caller_process::descent::CallerCheck;
 use sidekicks_ipc::protocol_negotiation::{CallerAdmission, CallerAdmissionCheck};
 use sidekicks_platforms::{
     DaemonRunFolder, LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream,
-    PinnedProcess, ProcessRecord, RUN_FOLDER_FILE_MODE, read_socket_path_entry,
+    PinnedProcess, ProcessRecord, PublishedAddress, RunFile, read_socket_path_entry,
 };
 use sidekicks_provider::bearer_token::BearerToken;
-use sidekicks_std::file::atomic_write::{write_and_flush, write_file_atomically};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -24,13 +23,14 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{Bridge, Caller, wsl};
-use crate::daemon::run_folder::clear_left_socket;
+use crate::daemon::run_folder::{clear_left_socket, write_run_file_blocking};
 use crate::ipc::local_gateway::GuestGateway;
 
 /// The HTTP listener owns its published address.
 pub(super) struct Socket {
+    // Retire the published entry before releasing its listener on every drop.
+    _address_file: PublishedAddress,
     listener: Mutex<LocalSocketListener>,
-    address_file: PathBuf,
     _short_folder: Option<TempDir>,
 }
 
@@ -85,8 +85,9 @@ pub(crate) async fn serve(
 // HTTP cannot bind, so the distribution can start or uninstall the Windows service.
 async fn publish_program(folder: DaemonRunFolder) -> io::Result<()> {
     tokio::task::spawn_blocking(move || {
-        if let Some((file, program)) = folder.bridge_program()? {
-            write_and_flush(&file, program.as_bytes(), RUN_FOLDER_FILE_MODE)
+        if let Some(program) = DaemonRunFolder::bridge_program()? {
+            write_run_file_blocking(&folder, RunFile::BridgeProgram, program.as_bytes())
+                .map(drop)
                 .map_err(io::Error::other)?;
         }
         Ok(())
@@ -102,22 +103,28 @@ impl Socket {
         clear_left_socket(&address, entry)
             .await
             .map_err(io::Error::other)?;
-        let listener = DaemonRunFolder::bind_bridge(&address)?;
-        let address_file = folder.folder_path.join("bridge.address");
-        let text = address.into_os_string().into_string().map_err(|path| {
-            io::Error::other(format!(
-                "the terminal socket address is not text: {}",
-                PathBuf::from(path).display()
-            ))
-        })?;
-        write_file_atomically(&address_file, text, RUN_FOLDER_FILE_MODE)
-            .await
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            listener: Mutex::new(listener),
-            address_file,
-            _short_folder: short_folder,
+        // Even if the caller goes away during publication, the result owns
+        // the listener and removes its own address on drop.
+        let folder = folder.clone();
+        tokio::task::spawn_blocking(move || {
+            let listener = DaemonRunFolder::bind_bridge(&address)?;
+            let text = address.into_os_string().into_string().map_err(|path| {
+                io::Error::other(format!(
+                    "the terminal socket address is not text: {}",
+                    PathBuf::from(path).display()
+                ))
+            })?;
+            let address_file =
+                write_run_file_blocking(&folder, RunFile::BridgeAddress, text.as_bytes())
+                    .map_err(io::Error::other)?
+                    .expect("publishing a bridge address retains its file");
+            Ok(Self {
+                _address_file: address_file,
+                listener: Mutex::new(listener),
+                _short_folder: short_folder,
+            })
         })
+        .await?
     }
 
     /// Race only the accepts. Once a socket is taken, its caller check must finish.
@@ -230,19 +237,6 @@ pub(super) async fn accept_with_capacity<T>(
                 }
             }
             accepted = &mut accept, if calls.len() < MAX_CALLS_IN_FLIGHT => return accepted,
-        }
-    }
-}
-
-impl Drop for Socket {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.address_file)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the terminal address could not be removed"
-            );
         }
     }
 }

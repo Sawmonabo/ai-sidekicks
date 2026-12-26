@@ -5,12 +5,10 @@ use std::io;
 
 use crate::DaemonRunFolder;
 
-#[cfg(any(windows, target_os = "linux"))]
-const PROGRAM_FILE: &str = "bridge.program";
-
 impl DaemonRunFolder {
-    /// The private file and program path Windows publishes for in-distribution clients.
-    pub fn bridge_program(&self) -> io::Result<Option<(std::path::PathBuf, String)>> {
+    /// The Windows program path published for in-distribution clients. Fail if the
+    /// running program cannot be resolved or the CLI path is not text.
+    pub fn bridge_program() -> io::Result<Option<String>> {
         #[cfg(windows)]
         {
             let program =
@@ -19,7 +17,7 @@ impl DaemonRunFolder {
                 .into_os_string()
                 .into_string()
                 .map_err(|_path| io::Error::other("the Windows CLI path is not text"))?;
-            Ok(Some((self.folder_path.join(PROGRAM_FILE), program)))
+            Ok(Some(program))
         }
         #[cfg(not(windows))]
         Ok(None)
@@ -181,7 +179,7 @@ async fn host_program() -> io::Result<std::path::PathBuf> {
         .join(RUN_FOLDER_NAME)
         .join("run");
     let program = tokio::task::spawn_blocking(move || {
-        match crate::open_regular_file(&run, PROGRAM_FILE.as_ref())? {
+        match crate::open_regular_file(&run, crate::RunFile::BridgeProgram.name().as_ref())? {
             crate::RegularFileOpen::Opened(file) => io::read_to_string(file),
             crate::RegularFileOpen::Gone => Err(io::ErrorKind::NotFound.into()),
             crate::RegularFileOpen::Link | crate::RegularFileOpen::SpecialFile => Err(

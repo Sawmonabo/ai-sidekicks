@@ -9,15 +9,15 @@
 
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::regular_write::{WritePermissions, write_regular_file};
 use crate::{
-    EntryIdentity, HeldFolder, RegularFileChange, ReplacementMode, create_held_file,
-    create_new_file, flush_open_file, remove_unless_held, rename_replacing,
+    DaemonRunFolder, EntryIdentity, HeldFolder, RegularFileChange, ReplacementMode,
+    create_held_file, create_new_file, flush_open_file, remove_unless_held, rename_replacing,
 };
 
 /// The suffix of the temporary file a write makes before its rename, which a watch for renamed
@@ -66,6 +66,168 @@ pub enum LeftoverSweep {
     /// No sweep runs there, so the temporary file takes no lock, which would guard nothing and
     /// which some file systems refuse.
     Unswept,
+}
+
+/// A private run-folder publication. A stop in progress uses the status name
+/// without waiting for disk flushes at each step.
+#[derive(Clone, Copy)]
+pub enum RunFile {
+    /// The token of the bound gateway.
+    Token,
+    /// A failure that clients can read after the service exits.
+    Status,
+    /// Progress that matters only while the service lives.
+    Stopping,
+    /// The bound socket of the terminal bridge.
+    BridgeAddress,
+    /// The Windows CLI used to reach the service from a distribution.
+    BridgeProgram,
+}
+
+/// A published record awaiting the directory flush. Keep the bridge address
+/// open across the rename until the listener can take ownership of it.
+pub struct RunFilePublication {
+    parent: HeldFolder,
+    address: Option<File>,
+}
+
+/// The address entry owned by one terminal listener. Drop removes only that
+/// unchanged entry, with its file held open to prevent identity reuse.
+pub struct PublishedAddress {
+    run: DaemonRunFolder,
+    parent: HeldFolder,
+    file: File,
+    facts: crate::FileFacts,
+}
+
+impl RunFile {
+    /// The direct child name shared by publication and discovery.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Token => DaemonRunFolder::TOKEN_FILE_NAME,
+            Self::Status | Self::Stopping => DaemonRunFolder::STATUS_FILE_NAME,
+            Self::BridgeAddress => "bridge.address",
+            Self::BridgeProgram => "bridge.program",
+        }
+    }
+
+    /// The destination in this instance's run folder.
+    pub fn path(self, run: &DaemonRunFolder) -> PathBuf {
+        run.folder_path.join(self.name())
+    }
+
+    /// Stage with private access before writing, then replace the name atomically.
+    /// Return a publication when a directory flush is due. Refuse an unsafe
+    /// or displaced destination, a competing writer or a filesystem failure.
+    pub fn replace(
+        self,
+        run: &DaemonRunFolder,
+        contents: &[u8],
+    ) -> Result<Option<RunFilePublication>, AtomicWriteError> {
+        let parent = run
+            .hold_private_if_present()
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let target = self.path(run);
+        let name = Path::new(self.name());
+        let selected = parent.open_isolated_file(&run.folder_path, name)?;
+        let original = if let Some((file, facts)) = &selected {
+            run.verify_file(&parent, &target, file)?;
+            let hold = Publishing::take(file)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+            if hold.facts != *facts {
+                return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+            }
+            Some(hold)
+        } else {
+            None
+        };
+        let permissions = WritePermissions::RunFile(self);
+        let mut address = None;
+        let written = write_regular_file(
+            &run.folder_path,
+            name,
+            permissions,
+            Some(&parent),
+            |file| {
+                if matches!(self, Self::BridgeAddress) {
+                    address = Some(file.try_clone()?);
+                }
+                file.write_all(contents)
+            },
+            || {
+                run.verify_parent(&parent)?;
+                Ok(if original.is_some() {
+                    RegularFileChange::Replace
+                } else {
+                    RegularFileChange::Create
+                })
+            },
+            |_| {
+                if let Some(hold) = &original {
+                    run.verify_file(&parent, &target, hold.file)?;
+                    if !hold.permits(&target)? {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        if !written {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        Ok(permissions
+            .should_flush()
+            .then_some(RunFilePublication { parent, address }))
+    }
+}
+
+impl RunFilePublication {
+    /// Confirm the listener's address if present, then flush the selected folder.
+    /// Fail on displacement or I/O error, removing only a confirmed address.
+    pub fn finish(self, run: &DaemonRunFolder) -> io::Result<Option<PublishedAddress>> {
+        let Some(stage) = self.address else {
+            self.parent.flush(&run.folder_path)?;
+            return Ok(None);
+        };
+        let address = RunFile::BridgeAddress;
+        let (file, facts) = self
+            .parent
+            .open_isolated_file(&run.folder_path, Path::new(address.name()))?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if facts.identity != crate::open_file_identity(&stage)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Windows can settle a file's write time when the last writer closes.
+        drop(stage);
+        run.verify_file(&self.parent, &address.path(run), &file)?;
+        let facts = crate::file_facts_of(&file)?;
+        let owned = PublishedAddress {
+            run: run.clone(),
+            parent: self.parent,
+            file,
+            facts,
+        };
+        owned.parent.flush(&run.folder_path)?;
+        Ok(Some(owned))
+    }
+}
+
+impl Drop for PublishedAddress {
+    fn drop(&mut self) {
+        if let Err(error) = self.run.remove_selected_file(
+            &self.parent,
+            &RunFile::BridgeAddress.path(&self.run),
+            &self.file,
+            self.facts,
+        ) && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the terminal address could not be removed"
+            );
+        }
+    }
 }
 
 /// Replaces `target` with `contents`, a new file made with `mode` less the umask (unused on

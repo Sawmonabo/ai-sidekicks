@@ -14,15 +14,12 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::service::is_connection_name_taken;
-use sidekicks_platforms::{
-    DaemonInstance, DaemonRunFolder, RUN_FOLDER_FILE_MODE, check_private_run_folder,
-    create_private_run_folder,
-};
-use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush, write_without_flush};
+use sidekicks_platforms::{DaemonInstance, DaemonRunFolder, RunFile, create_private_run_folder};
+use sidekicks_std::file::atomic_write::AtomicWriteError;
 
 use crate::daemon::process::database::DatabaseFileOpenError;
 use crate::daemon::process::start::error::DaemonStartError;
-use crate::daemon::run_folder::RunFolderError;
+use crate::daemon::run_folder::{RunFolderError, write_run_file, write_run_file_blocking};
 
 /// The record in the status file of each stop of a running service: each step it waits on as it
 /// starts, then, as the stop returns, why the person's Stop failed or no file. Only a begun stop
@@ -36,37 +33,18 @@ pub(crate) struct StopRecord {
     stop_started: Option<WireInstant>,
 }
 
-/// Writes `status`, a failed start or a failed stop, to the run folder's status file, replacing it
-/// whole and flushed to disk, readable by the person alone; on Linux the file is sticky, so a
-/// session manager that cleans the runtime folder keeps it. Runs on the blocking pool, whole before
-/// this answers. Fails with the write's or the folder flush's error, or when the write's task ends
-/// first.
-pub(crate) async fn write_service_status(
+// Flush a failure for clients that arrive later. A stop step matters only
+// while this process lives, so a power loss may leave that record torn.
+async fn write_service_status(
     run_folder: &DaemonRunFolder,
     status: &ServiceStatusFile,
 ) -> Result<(), AtomicWriteError> {
     let contents = serde_json::to_vec(status).expect("the status file serializes as JSON");
-    let path = run_folder.status_path.clone();
-    tokio::task::spawn_blocking(move || write_and_flush(&path, &contents, RUN_FOLDER_FILE_MODE))
-        .await
-        .unwrap_or_else(|failure| {
-            Err(AtomicWriteError::Interrupted {
-                path: run_folder.status_path.clone(),
-                failure,
-            })
-        })
-}
-
-/// Writes the stop under way to the run folder's status file, replacing it whole with no flush,
-/// since its readers take it only while this process lives. Blocking; fails with the write's error.
-pub(crate) fn write_stopping(
-    run_folder: &DaemonRunFolder,
-    stopping: &DaemonStopping,
-) -> Result<(), AtomicWriteError> {
-    // A crash can leave the bytes torn, which a reader takes as no fact.
-    let contents = serde_json::to_vec(&ServiceStatusFile::Stopping(stopping.clone()))
-        .expect("the status file serializes as JSON");
-    write_without_flush(&run_folder.status_path, &contents, RUN_FOLDER_FILE_MODE)
+    let file = match status {
+        ServiceStatusFile::Stopping(_) => RunFile::Stopping,
+        ServiceStatusFile::CannotStart(_) | ServiceStatusFile::CannotStop(_) => RunFile::Status,
+    };
+    write_run_file(run_folder, file, contents).await
 }
 
 impl StopRecord {
@@ -92,24 +70,14 @@ impl StopRecord {
         let Some(stop_started) = self.stop_started.clone() else {
             return;
         };
-        let run_folder = self.run_folder.clone();
-        let stopping = DaemonStopping {
+        let stopping = ServiceStatusFile::Stopping(DaemonStopping {
             step,
             stop_started,
             process: self.process.clone(),
-        };
-        let path = &self.run_folder.status_path;
-        let written = tokio::task::spawn_blocking(move || write_stopping(&run_folder, &stopping))
-            .await
-            .unwrap_or_else(|failure| {
-                Err(AtomicWriteError::Interrupted {
-                    path: path.clone(),
-                    failure,
-                })
-            });
-        if let Err(failure) = written {
+        });
+        if let Err(failure) = write_service_status(&self.run_folder, &stopping).await {
             tracing::warn!(
-                path = %path.display(),
+                path = %self.run_folder.status_path.display(),
                 ?step,
                 error = &failure as &(dyn Error + 'static),
                 "the stop's step could not be recorded in the service status file"
@@ -162,10 +130,10 @@ pub(crate) async fn remove_service_status(run_folder: &DaemonRunFolder) -> io::R
 pub(super) fn record_name_taken(instance: &DaemonInstance) -> io::Result<()> {
     let run_folder = instance.run_folder()?;
     create_private_run_folder(&run_folder.folder_path)?;
-    check_private_run_folder(&run_folder.folder_path).map_err(io::Error::other)?;
     let status = ServiceStatusFile::CannotStart(DaemonCannotStart::ConnectionNameTaken {});
     let contents = serde_json::to_vec(&status).map_err(io::Error::other)?;
-    write_and_flush(&run_folder.status_path, &contents, RUN_FOLDER_FILE_MODE)
+    write_run_file_blocking(&run_folder, RunFile::Status, &contents)
+        .map(drop)
         .map_err(io::Error::other)
 }
 
