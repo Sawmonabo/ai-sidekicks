@@ -10,7 +10,10 @@ import {
   type WindowTriggeredReadHold,
 } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
-import { createProviderAccountRead } from "../../provider-accounts/reading.js";
+import {
+  useProviderAccountRead,
+  type ProviderAccountReadHold,
+} from "../../provider-accounts/hooks/useProviderAccountRead.js";
 import { createDriverCatalogRead } from "../catalog.js";
 
 /** Read the models again when a login changes, without restarting on a quota update or rename. */
@@ -19,18 +22,13 @@ export function useDriverCatalog(
   clock: Clock,
   scope: CatalogScope = {},
 ): {
-  readonly accounts: WindowTriggeredReadHold<ProviderAccountListResponse>;
+  readonly accounts: ProviderAccountReadHold;
   readonly registry: ProviderAccountListResponse | undefined;
   readonly identities: readonly CatalogAccount[] | undefined;
   readonly listing: WindowTriggeredReadHold<DriverCatalogReading>;
 } {
   const { enabled = true, sessionId, binding, switchSequence } = scope;
-  const accounts = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    bridge,
-    enabled ? "accounts" : undefined,
-    () => (enabled ? createProviderAccountRead(bridge, clock) : undefined),
-  );
+  const accounts = useProviderAccountRead(bridge, clock, enabled);
   const registry = accounts.state.kind === "loaded" ? accounts.state.value : undefined;
   const identities = registry === undefined ? undefined : accountIdentity(registry, binding);
   const key = JSON.stringify([

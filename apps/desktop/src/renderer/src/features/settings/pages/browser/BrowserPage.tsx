@@ -24,7 +24,6 @@ import { BROWSER_CONTROLS } from "./controls.js";
 interface BrowserSwitchRow {
   readonly member: MachineSettingsSwitchMember;
   readonly control: SettingsControl;
-  readonly descriptionLine: string;
 }
 
 /** The page's switches, in the order it draws them. */
@@ -32,17 +31,14 @@ const BROWSER_SWITCH_ROWS: readonly BrowserSwitchRow[] = [
   {
     member: "rememberSiteData",
     control: BROWSER_CONTROLS.rememberSiteData,
-    descriptionLine: "Keeps logins after restart · shared with sidekicks and workflows",
   },
   {
     member: "browserToolsForAgents",
     control: BROWSER_CONTROLS.browserToolsForAgents,
-    descriptionLine: "Calls still follow the session's permission level",
   },
   {
     member: "sandboxBackgroundBrowser",
     control: BROWSER_CONTROLS.sandboxBackgroundBrowser,
-    descriptionLine: "Applies when the background browser next starts",
   },
 ];
 
@@ -69,7 +65,7 @@ export function BrowserPage(props: BrowserPageProps): React.JSX.Element {
               preferences={preferences}
               member={row.member}
               control={row.control}
-              descriptionLines={[row.descriptionLine]}
+              descriptionLines={[row.control.hint]}
               isPastLoadingDelay={isPastLoadingDelay}
             />
           </div>

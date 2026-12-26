@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { accountControls } from "../../targets.js";
 import { useState, type ReactNode } from "react";
 import {
   PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE,
@@ -27,11 +29,17 @@ export function RemoveAccount({
   readonly onCancel: () => void;
   readonly onConfirm: () => void;
 }): ReactNode {
+  const control = accountControls(account.accountId).remove;
   const [confirming, setConfirming] = useState(false);
   if (!confirming)
     return (
-      <button className="meridian-clickable-word" type="button" onClick={() => setConfirming(true)}>
-        Remove
+      <button
+        {...settingsControlAnchor(control)}
+        className="meridian-clickable-word"
+        type="button"
+        onClick={() => setConfirming(true)}
+      >
+        {control.label}
       </button>
     );
   return (

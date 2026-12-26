@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import type { SettingsControl } from "#renderer/features/settings/types.js";
 import { useRef, useState } from "react";
 import { ATTENTION_DELIVERY_SECRET_MAX_LEN } from "@ai-sidekicks/contracts/attention";
 import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
@@ -6,8 +8,7 @@ import { refusalWords } from "../outcome.js";
 
 /** A masked, write-only input. Only the service's public description is drawn after saving. */
 export function DeliverySecret(props: {
-  readonly label: string;
-  readonly hint: string;
+  readonly control: SettingsControl;
   readonly saved: string | null;
   readonly disabled: boolean;
   readonly save: (secret: string) => Promise<ExtendedRefusal | undefined>;
@@ -27,7 +28,11 @@ export function DeliverySecret(props: {
     if (!refused) setReplacing(false);
   }
   return (
-    <div className="meridian-delivery-field">
+    <div
+      className="meridian-delivery-field"
+      {...settingsControlAnchor(props.control)}
+      tabIndex={-1}
+    >
       {props.saved === null || replacing ? (
         <form
           className="meridian-delivery-fields"
@@ -37,7 +42,7 @@ export function DeliverySecret(props: {
           }}
         >
           <label className="meridian-delivery-field">
-            {props.label}
+            {props.control.label}
             <input
               ref={input}
               type="password"
@@ -74,7 +79,7 @@ export function DeliverySecret(props: {
       ) : (
         <div className="meridian-delivery-fields">
           <span className="meridian-delivery-field">
-            {props.label}
+            {props.control.label}
             <span>{props.saved}</span>
           </span>
           <button
@@ -106,7 +111,7 @@ export function DeliverySecret(props: {
           {refusalWords(refusal)}
         </p>
       )}
-      <p className="meridian-settings-page__aside">{props.hint}</p>
+      <p className="meridian-settings-page__aside">{props.control.hint}</p>
     </div>
   );
 }

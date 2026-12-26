@@ -11,7 +11,7 @@ import { MachineSettingRow } from "#renderer/features/settings/components/Machin
 import { PreferenceChoiceRow } from "#renderer/features/settings/components/PreferenceChoiceRow.js";
 import { PreferenceRow } from "#renderer/features/settings/components/PreferenceRow.js";
 import { useSettingsFileLoadingDelay } from "#renderer/features/settings/hooks/useSettingsFileLoadingDelay.js";
-import { VOICE_CONTROLS } from "../controls.js";
+import { voiceControl } from "../targets.js";
 
 const names = new Intl.DisplayNames("en", { type: "language" });
 const languages = VOICE_DICTATION_LANGUAGES.map((code) => names.of(code) ?? code).sort(
@@ -48,10 +48,11 @@ function SpeakingVoice({ section, accountId }: VoiceSettings): React.JSX.Element
     [accountId, bridge, section.provider],
   );
   const { reply } = useDaemonRead(read);
+  const control = voiceControl(section, "call");
   const name = reply?.status === "served" ? reply.value.selectedName : null;
   return (
     <PreferenceRow
-      control={VOICE_CONTROLS.call}
+      control={control}
       controlElementId={id}
       descriptionLines={[]}
       changedFromDefault={undefined}
@@ -63,7 +64,7 @@ function SpeakingVoice({ section, accountId }: VoiceSettings): React.JSX.Element
               <br />
             </>
           )}
-          <span className="meridian-settings-page__aside">Follows {section.name}</span>
+          <span className="meridian-settings-page__aside">{control.hint}</span>
         </output>
       )}
     />
@@ -77,10 +78,8 @@ function DictationLanguage({ section }: { readonly section: ProviderSection }): 
   const voice = preferences.settings.voice;
   const value = voice.dictationLanguage ?? "";
   const defaultOption = { value: "", label: `Follow ${section.name}` };
-  const descriptionLines = [
-    `Also the language ${section.name} replies in. Applies to sessions started later.`,
-  ];
-  const control = VOICE_CONTROLS.dictation;
+  const control = voiceControl(section, "dictation");
+  const descriptionLines = [control.hint];
   return (
     <MachineSettingRow
       preferences={preferences}

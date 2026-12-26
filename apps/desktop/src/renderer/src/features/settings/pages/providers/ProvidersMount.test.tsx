@@ -12,6 +12,7 @@ import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import { RETRY_WAITS_MS } from "#renderer/lib/reads/refresh/retries.js";
 import {
   createFixtureBridge,
   type FixtureBridge,
@@ -54,11 +55,11 @@ async function mountProvidersPage(): Promise<{
   return { container, fixture };
 }
 
-/** The fixture, with its first `provider.account.list` call rejected as a closed connection. */
-function fixtureRefusingFirstRegistryRead(): FixtureBridge {
+/** The connection stays closed for the opening registry read and its automatic retries. */
+function fixtureRefusingRegistryReads(): FixtureBridge {
   const fixture = createFixtureBridge({ scenario: CONCURRENT_STREAMING_SCENARIO });
   const { daemon } = fixture.bridge;
-  let hasRefused = false;
+  let refusals = 0;
   return {
     ...fixture,
     bridge: {
@@ -66,8 +67,8 @@ function fixtureRefusingFirstRegistryRead(): FixtureBridge {
       daemon: {
         ...daemon,
         call: (method, params) => {
-          if (method === "provider.account.list" && !hasRefused) {
-            hasRefused = true;
+          if (method === "provider.account.list" && refusals < RETRY_WAITS_MS.length) {
+            refusals += 1;
             return Promise.reject(new Error("the connection closed"));
           }
           return daemon.call(method, params);
@@ -79,7 +80,7 @@ function fixtureRefusingFirstRegistryRead(): FixtureBridge {
 
 describe("ProvidersMount", () => {
   it("draws no reading line for a read inside the short delay, and its own words after a refusal", async () => {
-    const fixture = fixtureRefusingFirstRegistryRead();
+    const fixture = fixtureRefusingRegistryReads();
     const container = renderProvidersPage(fixture);
     // The read is in flight, but its line waits out the short delay; the refusal lands inside it.
     expect(container.textContent).not.toContain("Loading…");
@@ -90,6 +91,13 @@ describe("ProvidersMount", () => {
     expect(container.textContent).not.toContain("call-rejected");
     expect(container.textContent).not.toContain("not answering");
 
+    for (const wait of RETRY_WAITS_MS.slice(1)) {
+      expect(within(container).queryByRole("button", { name: "Try again" })).toBeNull();
+      await settle(() => {
+        fixture.scenarioEngine.advance(wait);
+      });
+      await settleScheduledRead(fixture.scenarioEngine.clock);
+    }
     fireEvent.click(screenButton(container, "Try again"));
     await settleScheduledRead(fixture.scenarioEngine.clock);
     expect(container.textContent).toContain("sam@example.com · Max");

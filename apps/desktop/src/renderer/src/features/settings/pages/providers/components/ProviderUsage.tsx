@@ -1,3 +1,4 @@
+import { showsUsageControls } from "../targets.js";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ReactNode } from "react";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
@@ -30,6 +31,7 @@ export function ProviderUsage(props: {
   readonly section: ProviderSection;
   readonly accounts: readonly ListedProviderAccount[];
   readonly registry: ReadAccountList;
+  readonly arrival?: { readonly accountId: string; readonly id: string } | undefined;
   readonly selected: ListedProviderAccount | undefined;
   readonly onSelect: (account: ListedProviderAccount) => void;
   readonly renderAccountControls: (
@@ -69,6 +71,7 @@ function AccountList({
   accounts,
   section,
   registry,
+  arrival,
   selected,
   renderAccountControls,
   onSelect,
@@ -79,7 +82,7 @@ function AccountList({
     return {
       account,
       quotas,
-      canReadLimits: account.observedAuthMode !== "apiKey" || quotas.length > 0,
+      canReadLimits: showsUsageControls(account, quotas.length > 0),
     };
   });
   const deadlines = rows.flatMap(({ quotas }) =>
@@ -121,6 +124,7 @@ function AccountList({
           <li key={account.accountId} className="meridian-accounts__item">
             <AccountRow
               account={account}
+              controlId={arrival?.accountId === account.accountId ? arrival.id : account.accountId}
               selected={selected?.accountId === account.accountId}
               nowMilliseconds={clock.now()}
               onSelect={onSelect}

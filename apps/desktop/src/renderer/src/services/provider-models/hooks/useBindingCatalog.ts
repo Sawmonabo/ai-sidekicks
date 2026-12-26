@@ -1,24 +1,21 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { DriverCatalogReading } from "#renderer/lib/provider-binding/driver-catalog.js";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
-import {
-  listedAccount,
-  type ListedProviderAccount,
-} from "#renderer/lib/provider-accounts/listing.js";
+import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
+import type { ProviderAccountReadHold } from "../../provider-accounts/hooks/useProviderAccountRead.js";
+import { listedAccounts } from "#renderer/store/provider-accounts/fold.js";
 import { usePlatformBridge } from "../../platform/hooks/usePlatformBridge.js";
 import { useClock } from "../../platform/hooks/useClock.js";
 import { useDriverCatalog } from "./useDriverCatalog.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { providerSectionOf } from "#renderer/store/providers/name.js";
 
 /** One account and model reading shared by the bindings and the resolved Try it reply. */
 export interface BindingCatalog {
   readonly sections: readonly ProviderSection[];
   readonly catalog: DriverCatalogReading | undefined;
   readonly accounts: readonly ListedProviderAccount[] | undefined;
-  readonly accountError: string | undefined;
+  readonly accountError: ProviderAccountReadHold["failure"];
   readonly modelError: string | undefined;
-  readonly retryAccounts: () => void;
   readonly retryModels: () => void;
 }
 
@@ -30,19 +27,13 @@ export function useBindingCatalog(enabled = true): BindingCatalog {
   const { accounts, registry, listing } = useDriverCatalog(bridge, clock, { enabled });
   return {
     sections,
-    accounts: registry?.accounts.flatMap(
-      (account) => listedAccount(account, providerSectionOf(sections, account.provider)) ?? [],
-    ),
+    accounts: registry && listedAccounts(registry.accounts, sections),
     catalog: listing.state.kind === "loaded" ? listing.state.value : undefined,
     modelError:
       listing.state.kind === "failed"
         ? refusedActWords("load models", listing.state.refusal)
         : undefined,
-    accountError:
-      accounts.state.kind === "failed"
-        ? refusedActWords("load accounts", accounts.state.refusal)
-        : undefined,
-    retryAccounts: () => accounts.read?.refresh("user-request"),
+    accountError: accounts.failure,
     retryModels: () => listing.read?.refresh("user-request"),
   };
 }

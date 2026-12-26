@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { projectSetupControl } from "./controls.js";
 import { useState, type ReactNode } from "react";
 
 import type { ProjectListEntry, ProjectSetup } from "@ai-sidekicks/contracts/project";
@@ -12,6 +14,7 @@ export function WorktreeSetup(props: {
   readonly bridge: PlatformBridge;
   readonly project: ProjectListEntry;
 }): ReactNode {
+  const control = projectSetupControl(props.project);
   const { setup, projectId } = props.project;
   const { submit, pending, refusal, clear } = useRowEdit();
   const [draft, setDraft] = useState<ProjectSetup>();
@@ -32,10 +35,10 @@ export function WorktreeSetup(props: {
     (current.timeLimitSeconds === undefined ||
       (current.timeLimitSeconds > 0 && Number.isInteger(current.timeLimitSeconds)));
   return (
-    <section className="meridian-settings-projects__fields">
+    <section className="meridian-settings-projects__fields" {...settingsControlAnchor(control)}>
       <div>
-        <h4 className="meridian-settings-page__section-head">After creating a worktree</h4>
-        <p className="meridian-settings-page__row-description">These never ask for approval.</p>
+        <h4 className="meridian-settings-page__section-head">{control.label}</h4>
+        <p className="meridian-settings-page__row-description">{control.hint}</p>
       </div>
       <Steps
         title="Files to copy"

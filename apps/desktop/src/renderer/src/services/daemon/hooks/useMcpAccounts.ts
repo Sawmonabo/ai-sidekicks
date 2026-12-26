@@ -1,19 +1,14 @@
 import type { McpServerInventoryEntry } from "@ai-sidekicks/contracts/mcp/server";
-import type { ProviderAccountListResponse } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { Clock } from "#renderer/lib/clock.js";
-import {
-  listedAccount,
-  type ListedProviderAccount,
-} from "#renderer/lib/provider-accounts/listing.js";
+import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { listedAccounts } from "#renderer/store/provider-accounts/fold.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { providerSectionOf } from "#renderer/store/providers/name.js";
-import {
-  useWindowTriggeredRead,
-  type WindowTriggeredReadHold,
-} from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
-import { createProviderAccountRead } from "../../provider-accounts/reading.js";
+import {
+  useProviderAccountRead,
+  type ProviderAccountReadHold,
+} from "../../provider-accounts/hooks/useProviderAccountRead.js";
 
 /** Read account labels only when a connector or policy needs to name its owner. */
 export function useMcpAccounts(
@@ -23,7 +18,7 @@ export function useMcpAccounts(
 ): {
   readonly providerSections: readonly ProviderSection[];
   readonly accounts: readonly ListedProviderAccount[];
-  readonly accountRead: WindowTriggeredReadHold<ProviderAccountListResponse>;
+  readonly accountRead: ProviderAccountReadHold;
 } {
   const providerSections = useProviderSections();
   const needsNames = servers.some(
@@ -35,18 +30,10 @@ export function useMcpAccounts(
       ) ||
       entry.disabledIn?.some((origin) => "managedLayer" in origin && origin.providerAccountId),
   );
-  const accountRead = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    bridge,
-    needsNames ? "accounts" : undefined,
-    () => (needsNames ? createProviderAccountRead(bridge, clock) : undefined),
-  );
+  const accountRead = useProviderAccountRead(bridge, clock, needsNames);
   const accounts =
     accountRead.state.kind === "loaded"
-      ? accountRead.state.value.accounts.flatMap(
-          (account) =>
-            listedAccount(account, providerSectionOf(providerSections, account.provider)) ?? [],
-        )
+      ? listedAccounts(accountRead.state.value.accounts, providerSections)
       : [];
   return { providerSections, accounts, accountRead };
 }

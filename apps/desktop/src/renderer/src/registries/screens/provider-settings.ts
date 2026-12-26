@@ -1,40 +1,44 @@
-import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
-import { settingsRoute } from "#renderer/routing/readers.js";
+import { renewalControlId, settingsRoute } from "#renderer/routing/readers.js";
+import type { AppRoute } from "#renderer/routing/routes.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 
-interface PendingRequest<Target> {
-  readonly target: Target;
-  readonly release: () => void;
-}
+// A missing session can return the window to the very same route object. Retire an
+// unconsumed request on departure even if the account read has not yet answered.
+class ProviderSignInRequests {
+  readonly #requests = new WeakMap<
+    AppRoute,
+    { accountId: ProviderAccountId; release?: () => void }
+  >();
 
-/** A link to the page carries no pending selection or sign-in. */
-class ProviderSettingsRequests<Target> {
-  readonly #requests = new WeakMap<Window, PendingRequest<Target>>();
-
-  open(owner: Window, frame: WindowStore, target: Target): void {
-    this.take(owner);
-    const destination = settingsRoute("providers", undefined);
-    const release = frame.readable.subscribe((state, previous) => {
-      if (state.route !== previous.route && state.route !== destination) this.take(owner);
+  open(frame: WindowStore, accountId: ProviderAccountId): void {
+    const destination = settingsRoute("providers", renewalControlId(accountId));
+    this.#requests.set(destination, { accountId });
+    frame.navigate(destination, {
+      afterCommit: (owner) => {
+        const request = this.#requests.get(destination);
+        if (!request) return;
+        if (owner.getState().route !== destination) {
+          this.#requests.delete(destination);
+          return;
+        }
+        request.release = owner.readable.subscribe(({ route }) => {
+          if (route !== destination) this.take(destination);
+        });
+      },
+      afterCancel: () => {
+        this.#requests.delete(destination);
+      },
     });
-    this.#requests.set(owner, { target, release });
-    frame.navigate(destination);
   }
 
-  take(owner: Window): Target | undefined {
-    const pending = this.#requests.get(owner);
-    if (!pending) return undefined;
-    pending.release();
-    this.#requests.delete(owner);
-    return pending.target;
+  take(route: AppRoute): ProviderAccountId | undefined {
+    const request = this.#requests.get(route);
+    request?.release?.();
+    this.#requests.delete(route);
+    return request?.accountId;
   }
 }
 
-/** One explicit account renewal press awaiting its window's Providers page. */
-export const signInRequests: ProviderSettingsRequests<ProviderAccountId> =
-  new ProviderSettingsRequests();
-
-/** One command row a session's missing-provider action asks the Providers page to reveal. */
-export const commandRequests: ProviderSettingsRequests<ProviderPlaceRequest> =
-  new ProviderSettingsRequests();
+/** One explicit account renewal per press, consumed by the destination window. */
+export const signInRequests = new ProviderSignInRequests();

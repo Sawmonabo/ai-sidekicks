@@ -8,9 +8,13 @@ import type { SettingsControl } from "../types.js";
  */
 export const SETTINGS_CONTROL_ATTRIBUTE = "data-settings-control";
 
-/** The attribute to spread on the element a page draws for `control`, so a landing finds it. */
-export function settingsControlAnchor(
-  control: SettingsControl,
-): Readonly<Record<typeof SETTINGS_CONTROL_ATTRIBUTE, string>> {
-  return { [SETTINGS_CONTROL_ATTRIBUTE]: control.id };
+/** A group can take focus itself when its first action is unrelated to the destination. */
+export const SETTINGS_FOCUS_SELF_ATTRIBUTE = "data-settings-focus-self";
+
+/** The attribute to spread on the element a page draws for a search or link destination. */
+export function settingsControlAnchor(control: SettingsControl, focus?: "self") {
+  return {
+    [SETTINGS_CONTROL_ATTRIBUTE]: control.id,
+    ...(focus === "self" ? { [SETTINGS_FOCUS_SELF_ATTRIBUTE]: "", tabIndex: -1 } : {}),
+  };
 }

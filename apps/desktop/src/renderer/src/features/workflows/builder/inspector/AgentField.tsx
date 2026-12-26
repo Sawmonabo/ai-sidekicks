@@ -5,6 +5,7 @@ import type { WorkflowLeafParamSpec } from "@ai-sidekicks/contracts/workflow/kin
 import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { AxisCombobox } from "#renderer/components/AxisField/AxisCombobox.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
@@ -286,12 +287,7 @@ export function AgentField(props: {
             )}
         </>
       )}
-      {reading.accountError !== undefined && (
-        <p role="alert">
-          {reading.accountError}
-          <TryAgainButton onPress={reading.retryAccounts} />
-        </p>
-      )}
+      {reading.accountError && <InlineRefusal {...reading.accountError} />}
       {reading.modelError !== undefined && (
         <p role="alert">
           {reading.modelError}

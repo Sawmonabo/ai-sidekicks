@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { accountControls } from "../../targets.js";
 import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ReactNode } from "react";
 
@@ -12,20 +14,23 @@ export function AccountDefaultControl(props: {
   readonly onSetAsDefault: () => void;
 }): ReactNode {
   const { account, move, onSetAsDefault } = props;
-  if (account.isDefault) {
-    return null;
-  }
+  const control = accountControls(account.accountId).makeDefault;
   const isThisAccount = move.kind !== "idle" && move.accountId === account.accountId;
+  // A press on the row can still fail when the visible mark is already here.
+  if (account.isDefault && !(isThisAccount && move.kind === "refused")) return null;
   return (
     <div className="meridian-settings-page__state">
-      <button
-        type="button"
-        className="meridian-clickable-word"
-        disabled={isThisAccount && move.kind === "moving"}
-        onClick={onSetAsDefault}
-      >
-        Set as default
-      </button>
+      {!account.isDefault && (
+        <button
+          {...settingsControlAnchor(control)}
+          type="button"
+          className="meridian-clickable-word"
+          disabled={isThisAccount && move.kind === "moving"}
+          onClick={onSetAsDefault}
+        >
+          {control.label}
+        </button>
+      )}
       {isThisAccount && move.kind === "refused" ? (
         // No live role: the refusal announces itself through the app's announcer.
         <div className="meridian-settings-page__state meridian-settings-page__state--failed">

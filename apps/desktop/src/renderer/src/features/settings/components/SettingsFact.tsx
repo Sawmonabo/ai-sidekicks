@@ -17,6 +17,7 @@ export function SettingsFact(
   return (
     <div
       className="meridian-settings-page__fact"
+      tabIndex={isControl ? -1 : undefined}
       {...(isControl ? settingsControlAnchor(props.control) : {})}
     >
       <dt>{isControl ? props.control.label : props.term}</dt>

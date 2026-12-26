@@ -2,13 +2,12 @@ import { useState } from "react";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
-import { listedAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { listedAccounts } from "#renderer/store/provider-accounts/fold.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { ACCOUNT_LIST_READ_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 import { readSlashCommandName } from "../../slash-command-syntax.js";
 
@@ -25,14 +24,14 @@ export function AccountCommand(
   const wanted = readSlashCommandName(text) === "account" ? provider : undefined;
   const clock = useClock();
   const [failure, setFailure] = useState<Refusal>();
-  const { state } = useWindowTriggeredRead(bridge.transportReconnect, bridge, wanted, () =>
-    wanted === undefined ? undefined : createProviderAccountRead(bridge, clock),
-  );
+  const {
+    read,
+    state,
+    failure: readFailure,
+  } = useProviderAccountRead(bridge, clock, wanted !== undefined);
   const accounts =
     state.kind === "loaded" && section !== undefined
-      ? state.value.accounts.flatMap((account) =>
-          account.provider === provider ? (listedAccount(account, section) ?? []) : [],
-        )
+      ? listedAccounts(state.value.accounts, [section])
       : [];
   useBindComposerControls({
     account: {
@@ -40,7 +39,7 @@ export function AccountCommand(
         state.kind === "not-loaded"
           ? "Reading accounts…"
           : state.kind === "failed"
-            ? "Couldn’t read accounts"
+            ? ACCOUNT_LIST_READ_WORDS.refused
             : "No accounts",
       press: (argument) => {
         if (argument !== "") return false;
@@ -52,15 +51,13 @@ export function AccountCommand(
           name: label,
           choose: () => {
             setFailure(undefined);
-            void callDaemon(bridge, "provider.account.current.update", { accountId }).then(
-              (reply) => {
-                if (reply.status === "refused") setFailure(reply.refusal);
-              },
-            );
+            void read?.setCurrent(accountId).then((reply) => {
+              setFailure(reply.status === "refused" ? reply.refusal : undefined);
+            });
           },
         })),
     },
   });
-  const problem = state.kind === "failed" ? state.refusal : failure;
+  const problem = readFailure ?? failure;
   return problem === undefined ? null : <InlineRefusal {...problem} />;
 }

@@ -8,8 +8,8 @@ import type { ProjectDestination } from "#renderer/services/daemon/folder.js";
 /** Where a folder choice can lead, in the window that asked for it. */
 export interface SessionDestinations {
   readonly paneOpenRequests: PaneOpenRequests;
-  readonly openProviderCommand: (owner: Window, request: ProviderPlaceRequest) => void;
-  readonly openProviderSignIn: (owner: Window, accountId: ProviderAccountId) => void;
+  readonly openProviderCommand: (request: ProviderPlaceRequest) => void;
+  readonly openProviderSignIn: (accountId: ProviderAccountId) => void;
   readonly openSession: (sessionId: string) => void;
   readonly openClone: (project: ProjectDestination, focus: boolean) => void;
   readonly openDraft: (project: ProjectDestination | undefined, text?: string) => void;

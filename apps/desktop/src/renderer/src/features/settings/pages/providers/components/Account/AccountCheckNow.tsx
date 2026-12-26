@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { accountControls } from "../../targets.js";
 import type {
   ProviderAccountProbeOutcome,
   ProviderAccountProbeResponse,
@@ -31,11 +33,13 @@ export function AccountCheckNow(props: {
   readonly onChecked: () => void;
 }): ReactNode {
   const { accountId, probe, onChecked } = props;
+  const control = accountControls(accountId).check;
   const locale = useClockLocale();
   const [check, setCheck] = useState<AccountCheck>({ kind: "idle" });
   return (
     <div className="meridian-settings-page__state">
       <button
+        {...settingsControlAnchor(control)}
         type="button"
         className="meridian-clickable-word"
         disabled={check.kind === "checking"}
@@ -55,7 +59,7 @@ export function AccountCheckNow(props: {
           );
         }}
       >
-        {check.kind === "checking" ? "Checking…" : "Check now"}
+        {check.kind === "checking" ? "Checking…" : control.label}
       </button>
       {check.kind === "checked" ? (
         <AnnouncedLine

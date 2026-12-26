@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { accountControls, usageControls } from "../../targets.js";
 import type {
   ProviderAccountUpdateRequest,
   ProviderWakeHelperState,
@@ -13,7 +15,6 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
-import { hasPastedCredential } from "../../account-readout.js";
 
 const BILLING_MODES = Object.keys(BILLING_MODE_WORDS) as BillingMode[];
 
@@ -30,7 +31,9 @@ export function AccountUsageControls({
   readonly onUpdated: (wakeHelper: ProviderWakeHelperState | undefined) => void;
 }): ReactNode {
   const bridge = usePlatformBridge();
+  const controls = accountControls(account.accountId);
   const provider = useProviderName(account.provider);
+  const usage = usageControls(account, provider);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal>();
   const [installFailure, setInstallFailure] = useState<string>();
@@ -58,8 +61,8 @@ export function AccountUsageControls({
 
   return (
     <div className="meridian-accounts__controls" role="group" aria-label={account.label}>
-      <label className="meridian-accounts__billing">
-        Billing{" "}
+      <label className="meridian-accounts__billing" {...settingsControlAnchor(controls.billing)}>
+        {controls.billing.label}{" "}
         <select
           className="meridian-form__input"
           value={account.billingMode}
@@ -78,38 +81,25 @@ export function AccountUsageControls({
       {canReadLimits && (
         <>
           <PreferenceToggleRow
-            control={{ id: `probe-${account.accountId}`, label: "Keep this account fresh" }}
+            control={usage.probe}
             checked={account.probeEnabled}
             checkedByDefault
             isPending={busy}
             onCheckedChange={(probeEnabled) => void change({ probeEnabled })}
-            descriptionLines={[
-              !account.probeEnabled
-                ? "Automatic checks are off. You can still use Check now."
-                : account.observedAuthMode === "oauthToken"
-                  ? "Checks limits every five minutes with a short message on the smallest model. Each check counts toward this account’s spend."
-                  : `Checks limits every five minutes without spending a turn, signing in or accessing credentials.${hasPastedCredential(account) ? "" : ` ${provider} can renew your login during a check.`}`,
-            ]}
+            descriptionLines={[usage.probe.hint]}
           />
           <div className="meridian-accounts__nested">
             <PreferenceToggleRow
-              control={{
-                id: `start-window-${account.accountId}`,
-                label: "Start each usage window as soon as it opens",
-              }}
+              control={usage.start}
               checked={canStart}
               checkedByDefault={account.probeEnabled}
               isPending={busy || !account.probeEnabled}
               onCheckedChange={(windowStartEnabled) => void change({ windowStartEnabled })}
-              descriptionLines={[
-                account.probeEnabled
-                  ? "Sends one short message on the smallest model at each reset. This costs about one small turn per window."
-                  : "Turn on Keep this account fresh to start windows automatically.",
-              ]}
+              descriptionLines={[usage.start.hint]}
             />
             <div className="meridian-accounts__nested">
               <PreferenceToggleRow
-                control={{ id: `wake-${account.accountId}`, label: "Wake this computer for it" }}
+                control={usage.wake}
                 checked={canWake}
                 checkedByDefault={false}
                 isPending={busy || !canStart}
@@ -117,9 +107,7 @@ export function AccountUsageControls({
                   void change({ wakeForWindowStartEnabled })
                 }
                 descriptionLines={[
-                  canStart
-                    ? "Wakes this computer for a reset so the new window starts on time."
-                    : "Turn on automatic window starts to wake this computer.",
+                  usage.wake.hint,
                   ...(bridge.app.platform === "win32"
                     ? []
                     : [

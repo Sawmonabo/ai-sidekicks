@@ -21,7 +21,10 @@ export function Body({ bridge }: SettingsPageContext): React.JSX.Element {
   const isPending = preferences.isPending("notifications");
   return (
     <div className="meridian-settings-page">
-      <section className="meridian-settings-page__block" aria-label="On this computer">
+      <section
+        className="meridian-settings-page__block"
+        aria-label={NOTIFICATION_CONTROLS.appIconCount.heading}
+      >
         <MachineSettingRow
           preferences={preferences}
           member="notifications"

@@ -11,9 +11,8 @@ import type {
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
-import { providerSectionOf } from "../providers/name.js";
 import { providerSectionsFixture } from "../providers/sections.test-support.js";
-import { ProviderAccountFold } from "./fold.js";
+import { listedAccountRegistry, ProviderAccountFold } from "./fold.js";
 
 const ACCOUNT_ID = "acct-team" as ProviderAccountId;
 const CLAUDE = "claude" as ProviderId;
@@ -49,9 +48,11 @@ function account(overrides: Partial<ProviderAccount> = {}): ProviderAccount {
   } as ProviderAccount;
 }
 
-/** Record `listed` in `fold` under its provider's fixture section. */
-function putAccount(fold: ProviderAccountFold, listed: ProviderAccount): void {
-  fold.putAccount(listed, providerSectionOf(providerSectionsFixture(), listed.provider));
+function listed(fold: ProviderAccountFold): ReturnType<typeof listedAccountRegistry> {
+  return listedAccountRegistry(
+    { accounts: fold.accounts(), usageWindows: fold.usageWindows() },
+    providerSectionsFixture(),
+  );
 }
 
 function usageWindow(
@@ -73,7 +74,7 @@ function usageWindow(
 
 /** One key's reading, or a thrown failure naming what the fold holds instead. */
 function usedPercentFor(fold: ProviderAccountFold, limitId: string, windowMins = 10_080): number {
-  const readings = fold.readings();
+  const readings = listed(fold).usageWindows;
   const found = readings.find(
     (reading) => reading.limitId === limitId && reading.windowMins === windowMins,
   );
@@ -89,7 +90,7 @@ function usedPercentFor(fold: ProviderAccountFold, limitId: string, windowMins =
 describe("ProviderAccountFold — the readings a view renders", () => {
   it("keeps the high-water figure when the wire sends a lower one for the same window", () => {
     const fold = new ProviderAccountFold();
-    putAccount(fold, account());
+    fold.putAccount(account());
     fold.mergeUsageWindow(usageWindow({ usedPercent: 90, observedAt: EARLIER }));
 
     expect(fold.mergeUsageWindow(usageWindow({ usedPercent: 20, observedAt: LATER }))).toBe(
@@ -100,7 +101,7 @@ describe("ProviderAccountFold — the readings a view renders", () => {
 
   it("takes the lower figure once the window has reset", () => {
     const fold = new ProviderAccountFold();
-    putAccount(fold, account());
+    fold.putAccount(account());
     fold.mergeUsageWindow(usageWindow({ usedPercent: 90, observedAt: EARLIER }));
 
     expect(
@@ -114,7 +115,7 @@ describe("ProviderAccountFold — the readings a view renders", () => {
   it("keeps two limits of one length apart under their limit ids", () => {
     // Two limits sharing a window length, so the length alone cannot be the key.
     const fold = new ProviderAccountFold();
-    putAccount(fold, account());
+    fold.putAccount(account());
     fold.mergeUsageWindow(usageWindow({ usedPercent: 90 }));
     fold.mergeUsageWindow(
       usageWindow({ limitId: "weekly-opus", label: "Weekly, Opus", usedPercent: 30 }),
@@ -127,7 +128,7 @@ describe("ProviderAccountFold — the readings a view renders", () => {
   it("keeps both windows a provider files under one limit id", () => {
     // One limit with a five-hour and a weekly window, so the limit id alone cannot be the key.
     const fold = new ProviderAccountFold();
-    putAccount(fold, account({ provider: "codex" as ProviderId }));
+    fold.putAccount(account({ provider: "codex" as ProviderId }));
     fold.mergeUsageWindow(usageWindow({ limitId: "codex", windowMins: 300, usedPercent: 67 }));
     fold.mergeUsageWindow(usageWindow({ limitId: "codex", windowMins: 10_080, usedPercent: 12 }));
 
@@ -143,17 +144,17 @@ describe("ProviderAccountFold — the accounts a view lists", () => {
     const signingIn = account();
     delete signingIn.observedAccountEmail;
     delete signingIn.observedAccountPlan;
-    putAccount(fold, signingIn);
+    fold.putAccount(signingIn);
     fold.mergeUsageWindow(usageWindow());
-    expect(fold.accounts()).toEqual([]);
-    expect(fold.accountLabels().size).toBe(0);
-    expect(fold.readings()).toEqual([]);
+    expect(fold.accounts()).toEqual([signingIn]);
+    expect(listed(fold).accounts).toEqual([]);
+    expect(listed(fold).usageWindows).toEqual([]);
 
-    putAccount(fold, account());
-    expect(fold.accounts().map((listed) => listed.label)).toEqual(["sam@example.com · Team"]);
+    fold.putAccount(account());
+    expect(listed(fold).accounts.map((row) => row.label)).toEqual(["sam@example.com · Team"]);
 
     // Put again without its name, the account leaves the list instead of keeping its old row.
-    putAccount(fold, signingIn);
-    expect(fold.accounts()).toEqual([]);
+    fold.putAccount(signingIn);
+    expect(listed(fold).accounts).toEqual([]);
   });
 });

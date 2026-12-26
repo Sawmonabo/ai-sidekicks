@@ -1,3 +1,5 @@
+import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { useState } from "react";
 import {
   MICROSOFT_MAIL_HOSTS,
@@ -55,6 +57,18 @@ export function EmailDigest(props: {
     ? delivery.microsoftMailDomains.includes(domain)
     : needsServer &&
       MICROSOFT_MAIL_HOSTS.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+  const {
+    mailServer: serverControl,
+    port,
+    userName,
+    password,
+    microsoft: signIn,
+  } = NOTIFICATION_CONTROLS;
+  const recipient = useSettingsPrerequisite(NOTIFICATION_CONTROLS.sendTo, [
+    ...(needsServer ? [] : [serverControl]),
+    ...(needsServer && !microsoft ? [] : [port, userName]),
+    microsoft ? password : signIn,
+  ]);
   const hasServer = known || (needsServer && mailServer.length > 0);
   const configured =
     hasServer && (microsoft ? delivery.signIn === "signedIn" : delivery.passwordSaved);
@@ -78,9 +92,12 @@ export function EmailDigest(props: {
   const turnOff = (): void => {
     if (settings.enabled) save({ enabled: false });
   };
-  const field = (name: MailField, label: string): React.JSX.Element => (
-    <label className="meridian-delivery-field">
-      {label}
+  const field = (name: MailField): React.JSX.Element => (
+    <label
+      className="meridian-delivery-field"
+      {...settingsControlAnchor(name === "sendTo" ? recipient : NOTIFICATION_CONTROLS[name])}
+    >
+      {NOTIFICATION_CONTROLS[name].label}
       <input
         className="meridian-form__input"
         type={name === "sendTo" ? "email" : name === "port" ? "number" : "text"}
@@ -125,12 +142,12 @@ export function EmailDigest(props: {
         isPending={locked || (!configured && !settings.enabled)}
         onCheckedChange={(enabled) => save({ enabled })}
       />
-      {field("sendTo", "Send to")}
+      {field("sendTo")}
       {needsServer && (
         <div className="meridian-delivery-fields">
-          {field("mailServer", "Mail server")}
-          {!microsoft && field("port", "Port")}
-          {!microsoft && field("userName", "User name")}
+          {field("mailServer")}
+          {!microsoft && field("port")}
+          {!microsoft && field("userName")}
         </div>
       )}
       {microsoft ? (
@@ -145,8 +162,7 @@ export function EmailDigest(props: {
       ) : (
         <DeliverySecret
           key={mailbox}
-          label="Password"
-          hint="The password this address uses for outgoing mail. Gmail, iCloud and Yahoo need an app password."
+          control={NOTIFICATION_CONTROLS.password}
           disabled={locked || !hasServer}
           saved={delivery.passwordSaved ? "Saved" : null}
           save={async (password) => {

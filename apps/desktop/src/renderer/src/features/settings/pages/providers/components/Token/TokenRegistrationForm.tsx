@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { tokenControl } from "../../targets.js";
 import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -38,6 +40,7 @@ export function TokenRegistrationForm(props: {
 }): ReactNode {
   const { register, provider, accounts, secretsPlace } = props;
   const providerName = useProviderName(provider);
+  const control = tokenControl(provider, providerName);
   const nameFieldId = useId();
   const nameRefusalId = useId();
   const displayLabelInput = useRef<HTMLInputElement>(null);
@@ -48,13 +51,14 @@ export function TokenRegistrationForm(props: {
   if (!isOpen) {
     return (
       <button
+        {...settingsControlAnchor(control)}
         type="button"
         className="meridian-settings-page__action meridian-action-button"
         onClick={() => {
           setIsOpen(true);
         }}
       >
-        Paste a token instead
+        {control.label}
       </button>
     );
   }
@@ -86,7 +90,11 @@ export function TokenRegistrationForm(props: {
     outcome.kind === "refused" ? nameRefusalLine(outcome.refusal, providerName) : undefined;
 
   return (
-    <form className="meridian-accounts__register" onSubmit={onSubmit}>
+    <form
+      {...settingsControlAnchor(control)}
+      className="meridian-accounts__register"
+      onSubmit={onSubmit}
+    >
       <label htmlFor={nameFieldId} className="meridian-form__label">
         Name
       </label>

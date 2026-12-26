@@ -22,7 +22,7 @@ export function LimitField(props: {
   readonly placeholder?: string;
   readonly save: (value: number | null) => Promise<boolean>;
 }): ReactNode {
-  const { kind, control, value, disabled, hint, isRequired, save } = props;
+  const { kind, control, value, disabled, hint = control.hint, isRequired, save } = props;
   const id = useId();
   const placeholder = props.placeholder ?? (isRequired ? "Size" : "Unlimited");
   const [draft, setDraft] = useState<string>();

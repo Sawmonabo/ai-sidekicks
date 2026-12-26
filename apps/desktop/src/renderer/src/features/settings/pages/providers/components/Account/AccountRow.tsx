@@ -31,6 +31,7 @@ const LOGIN_WARNING_DAYS = 3;
 /** Pressing an account selects it and moves the default. Its controls stay independent. */
 export function AccountRow(props: {
   readonly account: ListedProviderAccount;
+  readonly controlId: string;
   readonly selected: boolean;
   readonly nowMilliseconds: number;
   readonly onSelect: (account: ListedProviderAccount) => void;
@@ -47,7 +48,7 @@ export function AccountRow(props: {
     <button
       type="button"
       className="meridian-accounts__row"
-      {...settingsControlAnchor({ id: account.accountId, label: account.label })}
+      {...settingsControlAnchor({ id: props.controlId, label: account.label })}
       aria-current={selected ? "true" : undefined}
       onClick={() => {
         onSelect(account);

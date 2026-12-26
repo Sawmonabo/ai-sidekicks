@@ -13,7 +13,8 @@ import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
 import { LoaderBackedBody, type LazyBodyLoader } from "#renderer/components/LazyBody/loader.js";
 import { AppearancePage } from "./appearance/AppearancePage.js";
 import { APPEARANCE_CONTROLS } from "./appearance/controls.js";
-import { NOTIFICATION_CONTROLS } from "./notifications/controls.js";
+import { MCP_CONTROLS } from "./mcp-servers/controls.js";
+import { NOTIFICATION_CONTROLS, WEB_MOMENTS } from "./notifications/controls.js";
 import { BROWSER_CONTROLS } from "./browser/controls.js";
 import { DEVICES_CONTROLS } from "./devices/controls.js";
 import { generalControlListOn } from "./general/controls.js";
@@ -26,10 +27,9 @@ import {
   GIT_APPROVAL_CONTROLS,
   RESET_APPROVALS,
   SHARED_SHELL_CONTROL,
-  VOICE_CONTROLS,
   YOLO_APPROVAL_CONTROLS,
 } from "./providers/controls.js";
-import { RUNTIME_CONTROLS } from "./runtime/controls.js";
+import { CACHE_CHOICES, RUNTIME_CONTROLS } from "./runtime/controls.js";
 import { RuntimePage } from "./runtime/RuntimePage.js";
 import type { SettingsControl, SettingsPageContext, SettingsPageRender } from "../types.js";
 import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
@@ -164,10 +164,24 @@ export class SettingsPageRegistry {
   }
 
   /** Every registered page, in page-list order. Search's input. */
-  public entries(): readonly SettingsPageDescriptor[] {
+  public entries(
+    additional?: Partial<Record<SettingsPageId, readonly SettingsControl[]>>,
+  ): readonly SettingsPageDescriptor[] {
     return this.registeredPageIds()
       .map((pageId) => this.#descriptorsByPageId.get(pageId))
-      .filter((descriptor): descriptor is SettingsPageDescriptor => descriptor !== undefined);
+      .filter((descriptor): descriptor is SettingsPageDescriptor => descriptor !== undefined)
+      .map((page) => {
+        const controls = additional?.[page.pageId];
+        return controls?.length
+          ? {
+              ...page,
+              controls:
+                page.pageId === "providers"
+                  ? [...controls, ...page.controls]
+                  : [...page.controls, ...controls],
+            }
+          : page;
+      });
   }
 }
 
@@ -212,7 +226,6 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
         ...YOLO_APPROVAL_CONTROLS,
         ...GIT_APPROVAL_CONTROLS,
         RESET_APPROVALS,
-        ...Object.values(VOICE_CONTROLS),
       ],
       keywords: [
         "provider",
@@ -247,6 +260,7 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
     },
     {
       pageId: "mcp-servers",
+      controls: Object.values(MCP_CONTROLS),
       keywords: [
         "tools",
         "servers",
@@ -322,7 +336,9 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
         "do not disturb",
       ],
       note: "When the app tells you something is waiting.",
-      controls: Object.values(NOTIFICATION_CONTROLS),
+      controls: Object.values(NOTIFICATION_CONTROLS).flatMap((control) =>
+        control === NOTIFICATION_CONTROLS.address ? [control, ...WEB_MOMENTS] : [control],
+      ),
       body: () => import("./notifications/Body.js"),
     },
     {
@@ -331,7 +347,9 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
       note:
         "The background service that runs sidekicks, the folders it can reach, what it keeps, " +
         "and the port it listens on.",
-      controls: Object.values(RUNTIME_CONTROLS),
+      controls: Object.values(RUNTIME_CONTROLS).flatMap((control) =>
+        control === RUNTIME_CONTROLS.cacheCheck ? [control, ...CACHE_CHOICES] : [control],
+      ),
       render: (context) => createElement(RuntimePage, { context }),
     },
     {

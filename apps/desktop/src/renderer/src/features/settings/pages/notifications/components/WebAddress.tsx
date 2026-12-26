@@ -1,3 +1,5 @@
+import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { useState } from "react";
 import {
   MACHINE_SETTINGS_DEFAULTS,
@@ -9,7 +11,7 @@ import { PreferenceToggleRow } from "#renderer/features/settings/components/Pref
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { copyShortText } from "#renderer/services/platform/clipboard/late-copy.js";
-import { MOMENT_KINDS, NOTIFICATION_CONTROLS } from "../controls.js";
+import { WEB_MOMENTS, NOTIFICATION_CONTROLS } from "../controls.js";
 import { refusalWords } from "../outcome.js";
 import { DeliverySecret } from "./DeliverySecret.js";
 import { DeliveryTest } from "./DeliveryTest.js";
@@ -25,6 +27,10 @@ export function WebAddress(props: {
 }): React.JSX.Element {
   const { bridge, settings, delivery, choose, refresh, disabled } = props;
   const control = NOTIFICATION_CONTROLS.webAddress;
+  const address = useSettingsPrerequisite(
+    NOTIFICATION_CONTROLS.address,
+    delivery.saved ? [] : [NOTIFICATION_CONTROLS.signingSecret],
+  );
   const [secret, setSecret] = useState<string>();
   const [confirming, setConfirming] = useState(false);
   const [rotating, setRotating] = useState(false);
@@ -66,8 +72,7 @@ export function WebAddress(props: {
         onCheckedChange={(enabled) => choose({ ...settings, enabled })}
       />
       <DeliverySecret
-        label="Address"
-        hint="For ntfy, add ?template=yes&message={{.text}} to the address."
+        control={address}
         disabled={disabled || rotating}
         saved={delivery.host === null ? null : `${delivery.host}/…`}
         save={async (address) => {
@@ -86,22 +91,23 @@ export function WebAddress(props: {
       />
       <div role="group" aria-label="Send" className="meridian-delivery-fields">
         <span>Send</span>
-        {MOMENT_KINDS.map((kind) => (
-          <Switch
-            key={kind}
-            label={NOTIFICATION_CONTROLS[kind].label}
-            checked={settings.kinds[kind]}
-            disabled={disabled}
-            onCheckedChange={(checked) =>
-              choose({ ...settings, kinds: { ...settings.kinds, [kind]: checked } })
-            }
-          />
+        {WEB_MOMENTS.map((moment) => (
+          <span key={moment.kind} {...settingsControlAnchor(moment)}>
+            <Switch
+              label={moment.label}
+              checked={settings.kinds[moment.kind]}
+              disabled={disabled}
+              onCheckedChange={(checked) =>
+                choose({ ...settings, kinds: { ...settings.kinds, [moment.kind]: checked } })
+              }
+            />
+          </span>
         ))}
       </div>
       {delivery.saved && (
         <>
           <div className="meridian-delivery-fields">
-            <span>Signing secret</span>
+            <span>{NOTIFICATION_CONTROLS.signingSecret.heading}</span>
             {secret !== undefined && (
               <>
                 <code className="meridian-delivery-secret">{secret}</code>
@@ -123,13 +129,14 @@ export function WebAddress(props: {
             <button
               className="meridian-settings-page__action meridian-action-button"
               type="button"
+              {...settingsControlAnchor(NOTIFICATION_CONTROLS.signingSecret)}
               disabled={disabled || rotating}
               onClick={() => {
                 if (confirming) void rotate();
                 else setConfirming(true);
               }}
             >
-              Make a new secret
+              {NOTIFICATION_CONTROLS.signingSecret.label}
             </button>
             {confirming && (
               <button

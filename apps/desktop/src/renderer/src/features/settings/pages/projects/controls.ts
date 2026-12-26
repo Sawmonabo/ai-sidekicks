@@ -1,3 +1,4 @@
+import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SettingsControl } from "../../types.js";
 
 /** The findable rows above the projects attached to this computer. */
@@ -25,3 +26,13 @@ export const PROJECT_CONTROLS: Readonly<
   },
   projects: { id: "projects", label: "Projects on this computer" },
 };
+
+/** The setup card and its project share the address used by the worktree flow. */
+export function projectSetupControl(project: ProjectListEntry): SettingsControl {
+  return {
+    id: project.projectId,
+    label: "After creating a worktree",
+    heading: project.name,
+    hint: "These never ask for approval.",
+  };
+}

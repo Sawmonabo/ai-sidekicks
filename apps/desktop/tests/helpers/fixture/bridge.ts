@@ -161,6 +161,7 @@ export function withDaemonSubscribe(
     request: unknown,
     handler: (payload: unknown) => void,
     onEnded?: (end: DaemonSubscriptionEnd) => void,
+    onOpened?: Parameters<PlatformBridge["daemon"]["subscribe"]>[4],
   ) => Unsubscribe;
   return {
     ...bridge,
@@ -171,13 +172,15 @@ export function withDaemonSubscribe(
         request: unknown,
         handler: (payload: unknown, attachments: readonly Uint8Array[]) => void,
         onEnded?: (end: DaemonSubscriptionEnd) => void,
+        onOpened?: Parameters<PlatformBridge["daemon"]["subscribe"]>[4],
       ): Unsubscribe => {
         // A scenario delivers no bytes, so a frame a case hands over carries no attachments.
         const deliverWithoutBytes = (payload: unknown): void => {
           handler(payload, []);
         };
         return open(
-          (deliver = deliverWithoutBytes) => wrappedSubscribe(event, request, deliver, onEnded),
+          (deliver = deliverWithoutBytes) =>
+            wrappedSubscribe(event, request, deliver, onEnded, onOpened),
           deliverWithoutBytes,
           request,
           onEnded,

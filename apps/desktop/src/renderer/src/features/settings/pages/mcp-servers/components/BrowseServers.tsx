@@ -5,6 +5,7 @@ import {
   type McpRegistryServer,
 } from "@ai-sidekicks/contracts/mcp/server";
 import type { Clock } from "#renderer/lib/clock.js";
+import { MCP_CONTROLS } from "../controls.js";
 import { RegistryResults } from "./RegistryResults.js";
 import { useTypingPause } from "../hooks/useTypingPause.js";
 import type { SearchMcpRegistry } from "../mutation.js";
@@ -28,8 +29,8 @@ export function BrowseServers(props: {
   const [typed, setTyped] = useState("");
   const query = useTypingPause(clock, typed.trim(), REGISTRY_SEARCH_PAUSE_MS);
   return (
-    <section className="meridian-mcp__browse" aria-label="Browse servers">
-      <h4 className="meridian-settings-page__section-head">Browse servers</h4>
+    <section className="meridian-mcp__browse" aria-label={MCP_CONTROLS.browse.label}>
+      <h4 className="meridian-settings-page__section-head">{MCP_CONTROLS.browse.label}</h4>
       <label className="meridian-form__label" htmlFor={fieldId}>
         Search
       </label>
@@ -46,7 +47,7 @@ export function BrowseServers(props: {
         }}
       />
       <p id={lineId} className="meridian-settings-page__aside">
-        Public MCP Registry · anyone can publish
+        {MCP_CONTROLS.browse.hint}
       </p>
       {query === typed.trim() && Array.from(query).length >= MCP_REGISTRY_MIN_QUERY_LENGTH && (
         <RegistryResults

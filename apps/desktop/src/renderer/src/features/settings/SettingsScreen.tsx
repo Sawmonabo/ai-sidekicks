@@ -27,7 +27,8 @@ import { useCommitEditedFieldOnLeave } from "./hooks/useCommitEditedFieldOnLeave
 import { useFocusShownPane } from "./hooks/useFocusShownPane.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useLastSettingsPageId } from "./hooks/useLastSettingsPageId.js";
-import { PendingSearchHit } from "./pending-search-hit.js";
+import { SettingsRouteContext } from "./hooks/useSettingsControlLanding.js";
+import type { AppRoute } from "#renderer/routing/routes.js";
 import { useSettingsPageIdleWarm } from "./hooks/useSettingsPageIdleWarm.js";
 import { useSettingsPaneArrangement } from "./hooks/useSettingsPaneArrangement.js";
 import { useSettingsSearch } from "./hooks/useSettingsSearch.js";
@@ -55,10 +56,8 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   const requestedPage = route.kind === "settings" ? route.page : undefined;
   // The route accessor is the one reader of the selection union.
   const selection = settingsSelection(route);
-  // A counter, not a boolean: each search hit lands again, including a second hit on the
-  // control already open, and a boolean already true would change nothing.
-  const [hitOrdinal, setHitOrdinal] = useState(0);
-  const [pendingSearchHit] = useState(() => new PendingSearchHit());
+  // A second press on the same result is a new arrival, even at an unchanged address.
+  const [searchRoute, setSearchRoute] = useState<AppRoute>();
   // State rather than refs, so what measures and watches these boxes starts once they mount.
   const [screen, setScreen] = useState<HTMLElement | null>(null);
   const [listPane, setListPane] = useState<HTMLDivElement | null>(null);
@@ -87,18 +86,23 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   );
   const openSearchHit = useCallback(
     (hit: SettingsSearchHit): void => {
-      pendingSearchHit.hold(hit.pageId);
-      frameStore.navigate(settingsRoute(hit.pageId, hit.controlId));
-      setHitOrdinal((held) => held + 1);
+      const destination = settingsRoute(hit.pageId, hit.controlId);
+      setSearchRoute(destination);
+      frameStore.navigate(destination);
     },
-    [frameStore, pendingSearchHit],
+    [frameStore],
   );
   const showPageList = useCallback((): void => {
     frameStore.navigate({ kind: "settings", page: undefined });
   }, [frameStore]);
 
   const pageScrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
-  const search = useSettingsSearch(pages, openSearchHit);
+  const search = useSettingsSearch(
+    pages,
+    context.bridge,
+    context.hasServiceAnswered,
+    openSearchHit,
+  );
   const arrangement = useSettingsPaneArrangement({
     screen,
     pagePane,
@@ -153,6 +157,13 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
       className="meridian-settings"
       data-arrangement={arrangement}
       aria-label="Settings"
+      onKeyDownCapture={(event) => {
+        // A search press can move focus to an action before the person releases Enter.
+        if (event.repeat && event.key === "Enter" && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
     >
       <header className="meridian-settings__header">
         <h1>Settings</h1>
@@ -208,16 +219,17 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
         >
           {isShowingPage ? (
             <div className="meridian-settings__page-scroll" ref={pageScrollbar} key={currentPageId}>
-              <SettingsPane
-                pageId={currentPageId}
-                attempted={visiblePage}
-                context={pageContext}
-                pages={pages}
-                hitOrdinal={hitOrdinal}
-                pendingSearchHit={pendingSearchHit}
-                isPageBodyDrawn={context.hasServiceAnswered}
-                onShowPageList={isOneAtATime ? showPageList : undefined}
-              />
+              <SettingsRouteContext.Provider value={route}>
+                <SettingsPane
+                  pageId={currentPageId}
+                  attempted={visiblePage}
+                  context={pageContext}
+                  pages={pages}
+                  isSearchHit={route === searchRoute}
+                  isPageBodyDrawn={context.hasServiceAnswered}
+                  onShowPageList={isOneAtATime ? showPageList : undefined}
+                />
+              </SettingsRouteContext.Provider>
             </div>
           ) : null}
         </SettingsToolInventory>

@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { MCP_CONTROLS } from "./controls.js";
 import "./McpServersPage.css";
 
 import { Fragment, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -26,7 +28,7 @@ import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
-import { MCP_PROBE_FAILURE, MCP_PROBE_NOTICE } from "#renderer/lib/mcp/server-status-words.js";
+import { MCP_PROBE_FAILURE } from "#renderer/lib/mcp/server-status-words.js";
 import {
   LOADING_NOTICE_DELAY_MS,
   LoadingNotice,
@@ -389,12 +391,20 @@ export function McpServersPage(props: {
   }
   const selected = servers.find((entry) => mcpBindingKeyOf(entry) === selectedKey);
   const editKey = structuralKey([selectedKey ?? "", "edit"]);
+  const inventoryTarget = {
+    ...settingsControlAnchor(MCP_CONTROLS.inventory, "self"),
+    "aria-label": MCP_CONTROLS.inventory.label,
+  };
   // Keep the add form mounted across every inventory state.
   return (
     <>
       <ServerAdding
         statusCheck={
-          <div className="meridian-mcp__check">
+          <div
+            className="meridian-mcp__check"
+            {...settingsControlAnchor(MCP_CONTROLS.check)}
+            tabIndex={state.kind === "failed" ? -1 : undefined}
+          >
             <button
               type="button"
               className="meridian-settings-page__action meridian-action-button"
@@ -402,10 +412,10 @@ export function McpServersPage(props: {
               disabled={state.kind !== "loaded" || probeState === "checking"}
               onClick={probe}
             >
-              Check all servers
+              {MCP_CONTROLS.check.label}
             </button>
             <span id={checkScopeId} className="meridian-settings-page__aside">
-              {MCP_PROBE_NOTICE}
+              {MCP_CONTROLS.check.hint}
             </span>
           </div>
         }
@@ -497,21 +507,23 @@ export function McpServersPage(props: {
           </>
         )
       ) : state.kind === "failed" ? (
-        <InlineRefusal
-          code={state.refusal.code}
-          detail="Couldn't load MCP servers"
-          isQuiet
-          onTryAgain={state.retryStanding === "spent" ? readAgain : undefined}
-        />
+        <div role="group" {...inventoryTarget}>
+          <InlineRefusal
+            code={state.refusal.code}
+            detail="Couldn't load MCP servers"
+            isQuiet
+            onTryAgain={state.retryStanding === "spent" ? readAgain : undefined}
+          />
+        </div>
       ) : servers.length === 0 ? (
-        <>
+        <div role="group" {...inventoryTarget}>
           <MutationOutcomeLine
             outcome={removalOutcome}
             sessionDirectory={sessionDirectory}
             clock={clock}
           />
           {failedRows.length === 0 ? null : (
-            <ul className="meridian-mcp__entries" aria-label="Tool servers">
+            <ul className="meridian-mcp__entries" aria-label={MCP_CONTROLS.inventory.label}>
               {failedRows}
             </ul>
           )}
@@ -523,11 +535,11 @@ export function McpServersPage(props: {
               title={noServersLineFor(section)}
             />
           ))}
-        </>
+        </div>
       ) : (
         <div className="meridian-mcp">
-          <div className="meridian-mcp__list" ref={listRef}>
-            <ul className="meridian-mcp__entries" aria-label="Tool servers">
+          <div className="meridian-mcp__list" ref={listRef} role="group" {...inventoryTarget}>
+            <ul className="meridian-mcp__entries" aria-label={MCP_CONTROLS.inventory.label}>
               {Array.from(groups, ([group, entries]) => {
                 const first = entries[0];
                 if (!first) return null;

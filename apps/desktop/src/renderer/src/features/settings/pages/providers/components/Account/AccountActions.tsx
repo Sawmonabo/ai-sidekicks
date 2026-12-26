@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { accountControls, memoryControl, showsSignOut } from "../../targets.js";
 import {
   PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE,
   PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE,
@@ -36,8 +38,8 @@ export function AccountActions({
   const memory = useRowEdit();
   const [imported, setImported] = useState<ProviderAccountMemoryImportOutcome>();
   const outcome = account.memoryImport ?? imported;
-  const isSignedOut =
-    account.healthState === "reauthRequired" || account.healthState === "homeMissing";
+  const controls = accountControls(accountId);
+  const memories = memoryControl(accountId, providerName);
   const pasted = hasPastedCredential(account);
   const alreadyImported = memory.refusal?.code === PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE;
   const busy = signOut.pending || memory.pending;
@@ -71,6 +73,7 @@ export function AccountActions({
     <div className="meridian-accounts__controls" role="group" aria-label={account.label}>
       {account.displayLabel !== undefined && (
         <Rename
+          control={controls.rename}
           name={account.displayLabel}
           label="Name"
           rename={async (displayLabel) => {
@@ -95,9 +98,10 @@ export function AccountActions({
           className="meridian-clickable-word"
           type="button"
           disabled={busy || alreadyImported}
+          {...settingsControlAnchor(memories)}
           onClick={importMemories}
         >
-          {memory.pending ? "Importing…" : `Import memories from ${providerName} in the terminal`}
+          {memory.pending ? "Importing…" : memories.label}
         </button>
       ) : (
         <MemoryReceipt outcome={outcome} />
@@ -110,7 +114,7 @@ export function AccountActions({
           attempt={memory.refusal}
         />
       )}
-      {(pasted || !isSignedOut || signOut.pending) && (
+      {(showsSignOut(account) || signOut.pending) && (
         <>
           <p className="meridian-settings-page__aside">
             {pasted
@@ -121,9 +125,10 @@ export function AccountActions({
             className="meridian-clickable-word"
             type="button"
             disabled={busy}
+            {...settingsControlAnchor(controls.signOut)}
             onClick={endLogin}
           >
-            {signOut.pending ? "Signing out…" : "Sign out"}
+            {signOut.pending ? "Signing out…" : controls.signOut.label}
           </button>
         </>
       )}

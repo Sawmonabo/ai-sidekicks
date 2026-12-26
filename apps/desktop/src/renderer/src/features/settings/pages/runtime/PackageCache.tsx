@@ -1,6 +1,6 @@
+import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
 import { Button } from "@base-ui/react/button";
 import { useState, type ReactNode } from "react";
-import type { PackageCacheClearTarget } from "@ai-sidekicks/contracts/daemon/config";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -10,15 +10,10 @@ import { settingsControlAnchor } from "#renderer/features/settings/control/ancho
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { formatByteQuantity, formatClockTime } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { RUNTIME_CONTROLS } from "./controls.js";
+import { CACHE_CHOICES, RUNTIME_CONTROLS } from "./controls.js";
 import { usePackageCache, type RuntimeConfig } from "./hooks/useRuntimeResource.js";
 import { LimitField } from "#renderer/features/settings/components/LimitField.js";
 
-const CACHE_CHOICES = [
-  { cache: "bun", label: "Clear Bun cache", question: "Clear the Bun package cache?" },
-  { cache: "uv", label: "Clear uv cache", question: "Clear the uv package cache?" },
-  { cache: "all", label: "Clear all caches", question: "Clear both package caches?" },
-] as const satisfies readonly { cache: PackageCacheClearTarget; label: string; question: string }[];
 const UNLIMITED = { value: "unlimited", label: "Unlimited" };
 
 /** Shows on-demand usage and clears only the confirmed cache under the service's install lock. */
@@ -28,6 +23,17 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
   const [confirm, setConfirm] = useState<(typeof CACHE_CHOICES)[number]>();
   const [custom, setCustom] = useState(false);
   const limit = config.value?.packageCacheLimitBytes ?? null;
+  const hasSize = custom || limit !== null;
+  const limitControl = useSettingsPrerequisite(
+    RUNTIME_CONTROLS.cacheLimit,
+    hasSize ? [] : [RUNTIME_CONTROLS.cacheSize],
+  );
+  const cache = useSettingsPrerequisite(RUNTIME_CONTROLS.packageCache, [
+    ...(confirm || pending ? [RUNTIME_CONTROLS.cacheCheck, ...CACHE_CHOICES] : []),
+    ...(!config.value && config.refusal
+      ? [RUNTIME_CONTROLS.cacheLimit, RUNTIME_CONTROLS.cacheSize]
+      : []),
+  ]);
   const disabled = isReading || pending !== undefined;
   const readAt =
     value &&
@@ -35,21 +41,18 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
       compareInstants(parseInstant(left), parseInstant(right), "newest-first"),
     )[0];
   return (
-    <section
-      className="meridian-settings-page__block"
-      {...settingsControlAnchor(RUNTIME_CONTROLS.packageCache)}
-    >
-      <h3 className="meridian-settings-page__section-head">
+    <section className="meridian-settings-page__block">
+      <h3
+        className="meridian-settings-page__section-head"
+        {...settingsControlAnchor(cache, "self")}
+      >
         {RUNTIME_CONTROLS.packageCache.label}
       </h3>
-      <p className="meridian-settings-page__aside">
-        Packages workflow steps download, kept so each is fetched once. Clearing them never breaks a
-        step already installed.
-      </p>
+      <p className="meridian-settings-page__aside">{cache.hint}</p>
       {config.value && (
         <>
           <PreferenceChoiceRow
-            control={RUNTIME_CONTROLS.cacheLimit}
+            control={limitControl}
             options={[UNLIMITED, { value: "custom", label: "Custom…" }]}
             defaultOption={UNLIMITED}
             value={custom || limit !== null ? "custom" : "unlimited"}
@@ -60,13 +63,12 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
                 void config.save({ packageCacheLimitBytes: null });
             }}
           />
-          {(custom || limit !== null) && (
+          {hasSize && (
             <LimitField
               kind="size"
-              control={{ id: "cache-size", label: "Size per cache" }}
+              control={RUNTIME_CONTROLS.cacheSize}
               isRequired
               value={limit}
-              hint="Enter bytes or a size such as 2 GiB."
               disabled={config.pending !== undefined}
               save={(packageCacheLimitBytes) => config.save({ packageCacheLimitBytes })}
             />
@@ -74,7 +76,7 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
         </>
       )}
       <dl className="meridian-settings-page__facts">
-        <SettingsFact term="Current usage">
+        <SettingsFact control={RUNTIME_CONTROLS.cacheUsage}>
           {value && readAt ? (
             <>
               Bun {formatByteQuantity(value.bun.bytes, locale).text} · uv{" "}
@@ -114,14 +116,21 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
         </>
       ) : (
         <div className="meridian-settings-page__actions">
-          <Button className="meridian-action-button" disabled={disabled} onClick={refresh}>
-            Check again
+          <Button
+            {...settingsControlAnchor(RUNTIME_CONTROLS.cacheCheck)}
+            className="meridian-action-button"
+            disabled={disabled}
+            onClick={refresh}
+          >
+            {RUNTIME_CONTROLS.cacheCheck.label}
           </Button>
           {CACHE_CHOICES.map((choice) => (
             <Button
+              {...settingsControlAnchor(choice)}
               key={choice.cache}
               className="meridian-action-button"
               disabled={disabled || !value}
+              focusableWhenDisabled={!isReading && !value}
               onClick={() => setConfirm(choice)}
             >
               {choice.label}

@@ -1,3 +1,5 @@
+import type { SettingsControl } from "../types.js";
+import { settingsControlAnchor } from "../control/anchor.js";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -6,6 +8,7 @@ import { useRowEdit } from "../hooks/useRowEdit.js";
 
 /** Rename in place, keeping the draft open on refusal until the person edits or cancels. */
 export function Rename(props: {
+  readonly control?: SettingsControl;
   readonly name: string;
   readonly label: string;
   readonly canSubmit?: (draft: string) => boolean;
@@ -13,6 +16,7 @@ export function Rename(props: {
   readonly refusalDetail?: (refusal: ExtendedRefusal) => string;
   readonly onRenamed?: () => void;
 }): ReactNode {
+  const anchor = props.control ? settingsControlAnchor(props.control) : {};
   const [name, setName] = useState<string>();
   const { submit, pending, refusal, clear } = useRowEdit();
   const field = useRef<HTMLInputElement>(null);
@@ -27,13 +31,19 @@ export function Rename(props: {
   };
   if (name === undefined) {
     return (
-      <button type="button" className="meridian-clickable-word" onClick={() => setName(props.name)}>
-        Rename
+      <button
+        {...anchor}
+        type="button"
+        className="meridian-clickable-word"
+        onClick={() => setName(props.name)}
+      >
+        {props.control?.label ?? "Rename"}
       </button>
     );
   }
   return (
     <form
+      {...anchor}
       className="meridian-settings-page__actions"
       onKeyDown={(event) => {
         if (event.key === "Escape") {

@@ -5,6 +5,7 @@ import {
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { AxisCombobox } from "#renderer/components/AxisField/AxisCombobox.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import {
   modelForBinding,
@@ -34,9 +35,7 @@ export function ProviderBindings(props: {
   return (
     <section className="meridian-agent-stack">
       <h2>Provider bindings</h2>
-      {reading.accountError !== undefined && (
-        <CatalogFailure words={reading.accountError} retry={reading.retryAccounts} />
-      )}
+      {reading.accountError && <InlineRefusal {...reading.accountError} />}
       {reading.modelError !== undefined ? (
         <CatalogFailure words={reading.modelError} retry={reading.retryModels} />
       ) : (

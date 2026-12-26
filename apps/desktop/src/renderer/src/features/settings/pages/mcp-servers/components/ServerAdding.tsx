@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { MCP_CONTROLS } from "../controls.js";
 import { useState, type ReactNode } from "react";
 
 import type {
@@ -75,27 +77,29 @@ export function ServerAdding(props: {
   const isFormShown = opened.kind === "form" && formOutcome?.kind !== "serverSent";
   const standingOutcome = standingOpening === undefined ? undefined : outcomeFor(standingOpening);
   return (
-    <section className="meridian-mcp__adding" aria-label="Add a server">
+    <section className="meridian-mcp__adding" aria-label={MCP_CONTROLS.add.label}>
       <div className="meridian-mcp__adding-head">
         {props.statusCheck}
         <span className="meridian-mcp__add-actions">
           <button
+            {...settingsControlAnchor(MCP_CONTROLS.add)}
             type="button"
             className="meridian-settings-page__action meridian-settings-page__action--primary meridian-action-button"
             onClick={() => {
               openForm(EMPTY_SERVER_DRAFT);
             }}
           >
-            Add a server
+            {MCP_CONTROLS.add.label}
           </button>
           <button
+            {...settingsControlAnchor(MCP_CONTROLS.browse)}
             type="button"
             className="meridian-settings-page__action meridian-action-button"
             onClick={() => {
               show({ kind: "browsing" });
             }}
           >
-            Browse servers
+            {MCP_CONTROLS.browse.label}
           </button>
         </span>
       </div>

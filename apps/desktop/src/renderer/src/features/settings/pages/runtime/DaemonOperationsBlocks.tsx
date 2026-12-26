@@ -1,3 +1,6 @@
+import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { RUNTIME_CONTROLS } from "./controls.js";
 // The Runtime page's blocks that call the daemon: its own reported status line, and the stop
 // and restart controls.
 //
@@ -85,12 +88,12 @@ const CONTROL_COPY: Readonly<
   Record<DaemonControl, { readonly verb: string; readonly question: string; readonly line: string }>
 > = {
   stop: {
-    verb: "Stop",
+    verb: RUNTIME_CONTROLS.stop.label,
     question: "Stop the background service?",
     line: RUNNING_WORK_STOPS,
   },
   restart: {
-    verb: "Restart",
+    verb: RUNTIME_CONTROLS.restart.label,
     question: "Restart the background service?",
     line: RUNNING_WORK_STOPS,
   },
@@ -109,6 +112,10 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
   const clock = useClock();
   const clockLocale = useClockLocale();
   const [confirming, setConfirming] = useState<DaemonControl | undefined>(undefined);
+  const operationsHeading = useSettingsPrerequisite(
+    RUNTIME_CONTROLS.stop,
+    confirming ? [RUNTIME_CONTROLS.restart] : [],
+  );
   const [settlement, setSettlement] = useState<DaemonControlSettlement | undefined>(undefined);
   const [controlRefusal, setControlRefusal] = useState<Refusal | undefined>(undefined);
   const onSettled = useCallback((next: DaemonControlSettlement) => {
@@ -150,13 +157,19 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
       ) : null}
 
       <section className="meridian-settings-page__block">
-        <h3 className="meridian-settings-page__section-head">Restart or stop it</h3>
-        <p className="meridian-settings-page__aside">Both stop whatever is in flight.</p>
+        <h3
+          className="meridian-settings-page__section-head"
+          {...(confirming ? settingsControlAnchor(operationsHeading, "self") : {})}
+        >
+          {operationsHeading.heading}
+        </h3>
+        <p className="meridian-settings-page__aside">{operationsHeading.hint}</p>
         {confirming === undefined ? (
           <div className="meridian-settings-page__actions">
             <button
               type="button"
               className="meridian-settings-page__action meridian-action-button"
+              {...settingsControlAnchor(RUNTIME_CONTROLS.stop)}
               onClick={() => {
                 askToConfirm("stop");
               }}
@@ -166,6 +179,7 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
             <button
               type="button"
               className="meridian-settings-page__action meridian-action-button"
+              {...settingsControlAnchor(RUNTIME_CONTROLS.restart)}
               onClick={() => {
                 askToConfirm("restart");
               }}

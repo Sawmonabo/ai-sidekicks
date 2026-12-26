@@ -1,4 +1,5 @@
-import { commandRequests, signInRequests } from "#renderer/registries/screens/provider-settings.js";
+import { commandControlId, settingsRoute } from "#renderer/routing/readers.js";
+import { signInRequests } from "#renderer/registries/screens/provider-settings.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { HeldValueKey, type HeldValues } from "#renderer/store/session/held-values.js";
@@ -30,8 +31,9 @@ export function sessionDestinationActs(
     }
   }
   return {
-    openProviderCommand: (owner, request) => commandRequests.open(owner, frameStore, request),
-    openProviderSignIn: (owner, accountId) => signInRequests.open(owner, frameStore, accountId),
+    openProviderCommand: ({ provider, place }) =>
+      frameStore.navigate(settingsRoute("providers", commandControlId(provider, place))),
+    openProviderSignIn: (accountId) => signInRequests.open(frameStore, accountId),
     paneOpenRequests: frameStore.paneOpenRequests,
     openSession: (sessionId) => {
       frameStore.navigate({ kind: "session", sessionId });

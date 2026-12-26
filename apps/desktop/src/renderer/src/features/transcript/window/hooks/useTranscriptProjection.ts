@@ -11,13 +11,12 @@ import { readLeadAgentId, leadProviderAt } from "#renderer/services/daemon/sessi
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
+import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import {
   createChildRunLinks,
   readChildRunLinks,
 } from "#renderer/services/daemon/child-run-links.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
 import { useSettingsFilePlaces } from "../../system-messages/hooks/useSettingsFilePlaces.js";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
@@ -130,12 +129,7 @@ export function useTranscriptProjection(
   const bridge = usePlatformBridge();
   const locale = useClockLocale();
   const needsAccounts = useMemo(() => transcript.some(namesSwitchedAccount), [transcript]);
-  const registry = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    bridge,
-    needsAccounts ? sessionStore.sessionId : undefined,
-    () => (needsAccounts ? createProviderAccountRead(bridge, clock) : undefined),
-  );
+  const registry = useProviderAccountRead(bridge, clock, needsAccounts);
   const accounts = registry.state.kind === "loaded" ? registry.state.value.accounts : undefined;
   const links = useSessionChildRunLinks(parentStore, () =>
     createChildRunLinks(bridge, parentStore, clock, readChildRunLinks),

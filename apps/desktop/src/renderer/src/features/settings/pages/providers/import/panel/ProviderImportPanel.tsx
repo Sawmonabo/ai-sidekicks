@@ -8,6 +8,8 @@
 
 import "./ProviderImportPanel.css";
 
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { importControl } from "../../targets.js";
 import { AttachConfirm } from "#renderer/components/AttachConfirm/AttachConfirm.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -27,7 +29,8 @@ export function ProviderImportPanel(props: ProviderImportPanelProps): React.JSX.
   const { model } = props;
   const providerLabel = useProviderName(model.provider);
   const { confirmation } = model;
-  const actionLabel = `Import sessions from ${providerLabel}`;
+  const control = importControl(model.provider, providerLabel);
+  const actionLabel = `${control.label} from ${providerLabel}`;
   return (
     <section
       className="meridian-provider-import"
@@ -35,18 +38,17 @@ export function ProviderImportPanel(props: ProviderImportPanelProps): React.JSX.
       data-provider={model.provider}
     >
       <div className="meridian-provider-import__head">
-        <p className="meridian-provider-import__lede">
-          Copy sessions. Import again to add new ones.
-        </p>
+        <p className="meridian-provider-import__lede">{control.hint}</p>
         {confirmation === undefined ? (
           <button
             type="button"
             className="meridian-settings-page__action meridian-action-button"
+            {...settingsControlAnchor(control)}
             aria-label={actionLabel}
             disabled={model.isStarting || model.isReading}
             onClick={model.start}
           >
-            Import sessions
+            {control.label}
           </button>
         ) : (
           <AttachConfirm

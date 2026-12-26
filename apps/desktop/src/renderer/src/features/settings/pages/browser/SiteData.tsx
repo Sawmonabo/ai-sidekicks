@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { BROWSER_CONTROLS } from "./controls.js";
 import { useCallback, useEffect, useState } from "react";
 import type { BrowserChromiumReadResponse } from "@ai-sidekicks/contracts/browser";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -37,9 +39,15 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
   }, [owner, retry]);
   const sites = reply?.status === "served" ? reply.value.sites : [];
   return (
-    <section className="meridian-settings-page__block" aria-label="Sites with saved data">
+    <section className="meridian-settings-page__block" aria-label={BROWSER_CONTROLS.sites.label}>
       <div className="meridian-settings-site">
-        <h3 className="meridian-settings-page__section-head">Sites with saved data</h3>
+        <h3
+          className="meridian-settings-page__section-head"
+          tabIndex={-1}
+          {...settingsControlAnchor(BROWSER_CONTROLS.sites)}
+        >
+          {BROWSER_CONTROLS.sites.label}
+        </h3>
         {sites.length > 0 && !confirm && (
           <button
             type="button"

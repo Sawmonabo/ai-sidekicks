@@ -5,7 +5,7 @@ import { useProviderSections } from "#renderer/store/providers/hooks/useProvider
 import { providerSectionOf } from "#renderer/store/providers/name.js";
 import { TOKEN_KEPT_WORDS, type SecretsPlace } from "../../secrets-place.js";
 
-const TOKEN_PROMPT = "Paste the token you minted at the provider";
+import { TOKEN_PROMPT } from "../../targets.js";
 
 /** The same write-only field and driver-supplied cost notice for a new or replacement token. */
 export function TokenField(props: {

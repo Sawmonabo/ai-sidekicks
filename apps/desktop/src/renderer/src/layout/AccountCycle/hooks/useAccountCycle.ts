@@ -1,10 +1,9 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import { releasesChord } from "#shared/chord.js";
-import {
-  listedAccount,
-  type ListedProviderAccount,
-} from "#renderer/lib/provider-accounts/listing.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { listedAccounts } from "#renderer/store/provider-accounts/fold.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
+import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
 import { readLeadProviderId } from "#renderer/services/daemon/session/event/agents.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { selectStandingEvents } from "#renderer/store/session/selectors.js";
@@ -19,9 +18,9 @@ export function useAccountCycle(
   const { frameStore, bridge, sessionStoreRegistry, route } = context;
   const providers = useContext(ProviderSectionsContext)?.state;
   const gesture = useRef<Gesture | undefined>(undefined);
-  const settled = useRef(Promise.resolve());
+  const clock = useBridgeClock();
   const [mark, setMark] = useState<AccountMark>();
-  useEffect(() => () => gesture.current?.cancel(), [owner, frameStore, route]);
+  useEffect(() => () => gesture.current?.cancel(), [owner, frameStore, route, bridge]);
 
   function press(event: KeyboardEvent): boolean {
     if (gesture.current) {
@@ -62,40 +61,41 @@ export function useAccountCycle(
       signal.addEventListener("abort", detach);
     });
 
-    // A second quick tap starts from the default committed by the first.
-    settled.current = settled.current.then(async () => {
-      if (signal.aborted) return;
-      const reply = await callDaemon(bridge, "provider.account.list", {}, { signal });
-      if (signal.aborted) return;
-      frameStore.reportAct("load accounts", reply.status === "refused" ? reply.refusal : undefined);
-      if (reply.status === "refused") {
-        current.cancel();
-        return;
-      }
-      current.accounts = reply.value.accounts.flatMap((account) =>
-        account.provider === provider ? (listedAccount(account, section) ?? []) : [],
-      );
-      if (!current.accounts.length) {
-        current.cancel();
-        frameStore.showToast({ title: "No accounts", ink: "settled", leaving: { kind: "fade" } });
-        return;
-      }
-      if (gesture.current === current) setMark(choice(current));
-      await released;
-      if (signal.aborted) return;
-      const selection = choice(current);
-      const account = selection?.accounts[selection.index];
-      if (!account) return;
-      const result = await callDaemon(bridge, "provider.account.current.update", {
-        accountId: account.accountId,
+    const registry = createProviderAccountRead(bridge, clock);
+    void registry
+      .chooseCurrent(signal, async (reply) => {
+        frameStore.reportAct(
+          "load accounts",
+          reply.status === "refused" ? reply.refusal : undefined,
+        );
+        if (reply.status === "refused") {
+          current.cancel();
+          return;
+        }
+        current.accounts = listedAccounts(reply.value.accounts, [section]);
+        if (!current.accounts.some((account) => account.isDefault)) {
+          current.cancel();
+          frameStore.showToast({
+            title: current.accounts.length ? "Couldn’t switch accounts" : "No accounts",
+            ink: "settled",
+            leaving: { kind: "fade" },
+          });
+          return;
+        }
+        if (gesture.current === current) setMark(choice(current));
+        await released;
+        const selection = choice(current);
+        return selection?.accounts[selection.index]?.accountId;
+      })
+      .then((result) => {
+        if (!result) return;
+        frameStore.reportAct(
+          "switch accounts",
+          result.status === "refused" ? result.refusal : undefined,
+          undefined,
+          section.provider,
+        );
       });
-      frameStore.reportAct(
-        "switch accounts",
-        result.status === "refused" ? result.refusal : undefined,
-        undefined,
-        section.provider,
-      );
-    });
     return true;
   }
 

@@ -3,21 +3,20 @@
 // carries them, and several attempts can finish before React next renders.
 
 import type {
+  ProviderAccountListResponse,
   ProviderAccountNotification,
   ProviderAccountUsageWindow,
 } from "@ai-sidekicks/contracts/provider/account/record";
-import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
-import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
-import { Emitter } from "#renderer/lib/emitter.js";
-import { RealClock } from "#renderer/lib/clock.js";
+import type { Emitter } from "#renderer/lib/emitter.js";
+import type { Clock } from "#renderer/lib/clock.js";
 import {
   diagnosticStampAt,
   windowDiagnosticCapture,
 } from "#renderer/lib/diagnostic-capture/capture.js";
 import { PROVIDER_QUOTA_REFUSAL_ORIGIN } from "./refusals.js";
 import { ProviderAccountNotificationHold } from "#renderer/store/provider-accounts/notification-hold.js";
-import type { ProviderAccountFold } from "#renderer/store/provider-accounts/fold.js";
+import { ProviderAccountFold } from "#renderer/store/provider-accounts/fold.js";
 
 /**
  * One brokered sign-in the provider reported finished, as the tail carried it. Derived from the
@@ -34,10 +33,20 @@ export type ProviderSignInCodeRequest = Extract<
   { kind: "signInCodeRequested" }
 >;
 
+/** Each attempt tracker hears every event, even when a list read is in flight. */
+export type ProviderSignInEvents = Emitter<
+  ProviderSignInCodeRequest | ProviderSignInCompletion | { kind: "reopened" }
+>;
+
+/** An account change needs fresh readiness. Quota figures can stand alone. */
+export type AccountChange = "accounts" | "usage";
+
 /** What the reading hands over so a frame can reach a view without this module publishing. */
 export interface ProviderAccountDeliverySink {
-  /** Something moved. Publish. */
-  readonly onChanged: () => void;
+  readonly clock: Clock;
+  readonly signIns: ProviderSignInEvents;
+  /** Quotas stand alone. Account changes also need a fresh readiness reading. */
+  readonly onChanged: (change: AccountChange) => void;
   /**
    * The hold overflowed and what it held has been applied live. The reply in flight describes an
    * older registry than the fold, so the reading takes a fresh read that supersedes it. Separate
@@ -48,29 +57,54 @@ export interface ProviderAccountDeliverySink {
 
 /**
  * One provider-account tail: the frames it carries and the order they reach the fold in. The hold
- * and the once-only high-water diagnostic move only on a delivery, so a
- * reading cannot apply a held frame twice. The fold is a constructor parameter because the reading
- * also loads the registry snapshot into it and draws its accounts and readings from it;
- * `sectionOf` answers an account's provider section, whose name and plan words its label takes.
+ * and the high-water diagnostic belong to the same open as the fold.
  */
 export class ProviderAccountDeliveries {
-  readonly #fold: ProviderAccountFold;
-  readonly #sectionOf: (provider: ProviderId) => ProviderSection;
+  readonly #fold = new ProviderAccountFold();
   readonly #sink: ProviderAccountDeliverySink;
   readonly #hold = new ProviderAccountNotificationHold();
   #hasReportedHighWaterDrop = false;
-  public readonly signIns: Emitter<
-    ProviderSignInCodeRequest | ProviderSignInCompletion | { kind: "reopened" }
-  > = new Emitter("provider sign-in");
+  public readonly signIns: ProviderSignInEvents;
 
-  public constructor(
-    fold: ProviderAccountFold,
-    sectionOf: (provider: ProviderId) => ProviderSection,
-    sink: ProviderAccountDeliverySink,
-  ) {
-    this.#fold = fold;
-    this.#sectionOf = sectionOf;
+  public constructor(sink: ProviderAccountDeliverySink) {
+    this.signIns = sink.signIns;
     this.#sink = sink;
+  }
+
+  /** Reconcile the complete list before applying notifications that crossed it. */
+  public load(snapshot: ProviderAccountListResponse): void {
+    this.#fold.replaceAccounts(snapshot.accounts);
+    this.#fold.retainUsageWindows(snapshot.usageWindows);
+    for (const usageWindow of snapshot.usageWindows) this.#mergeUsageWindow(usageWindow);
+  }
+
+  /** Only a complete list can pair an account change with the corresponding readiness. */
+  public registry(
+    readiness: ProviderAccountListResponse["readiness"],
+  ): ProviderAccountListResponse {
+    return { accounts: this.#fold.accounts(), usageWindows: this.#fold.usageWindows(), readiness };
+  }
+
+  /** A quota notification keeps the accounts and readiness of the last complete list together. */
+  public withUsage(previous: ProviderAccountListResponse): ProviderAccountListResponse {
+    return { ...previous, usageWindows: this.#fold.usageWindows() };
+  }
+
+  /** Renames and check timestamps do not invalidate a catalog while its list refreshes. */
+  public identitiesMatch(previous: ProviderAccountListResponse): boolean {
+    const accounts = this.#fold.accounts();
+    return (
+      accounts.length === previous.accounts.length &&
+      accounts.every((account, index) => {
+        const held = previous.accounts[index];
+        return (
+          held?.accountId === account.accountId &&
+          held.isDefault === account.isDefault &&
+          held.credentialGeneration === account.credentialGeneration &&
+          held.healthState === account.healthState
+        );
+      })
+    );
   }
 
   /** Begin holding, for a registry read that is about to go out. */
@@ -78,14 +112,14 @@ export class ProviderAccountDeliveries {
     this.#hold.begin();
   }
 
-  /**
-   * Applies everything held across the read, in arrival order, and stops holding. It does not
-   * publish; every caller does.
-   */
-  public releaseHold(): void {
+  /** Apply frames in order, identifying any account change even among quota updates. */
+  public releaseHold(): AccountChange | undefined {
+    let change: AccountChange | undefined;
     for (const notification of this.#hold.release()) {
-      this.#applyNotification(notification);
+      const next = this.#applyNotification(notification);
+      if (next === "accounts" || !change) change = next;
     }
+    return change;
   }
 
   /**
@@ -101,22 +135,21 @@ export class ProviderAccountDeliveries {
       this.#holdAcrossSeedRead(notification);
       return;
     }
-    if (this.#applyNotification(notification)) {
-      this.#sink.onChanged();
-    }
+    const change = this.#applyNotification(notification);
+    if (change) this.#sink.onChanged(change);
   }
 
   /** Merges one reading, and says so once if the monotonicity guard had to hold it. */
-  public mergeUsageWindow(usageWindow: ProviderAccountUsageWindow): void {
+  #mergeUsageWindow(usageWindow: ProviderAccountUsageWindow): boolean {
     const disposition = this.#fold.mergeUsageWindow(usageWindow);
     if (disposition !== "dropped-below-high-water" || this.#hasReportedHighWaterDrop) {
-      return;
+      return disposition === "stored";
     }
     this.#hasReportedHighWaterDrop = true;
     // Consumption does not fall inside one window, so the higher reading stands; the drop is a
     // wire fact for diagnostics, recorded once.
     windowDiagnosticCapture.record({
-      at: diagnosticStampAt(new RealClock()),
+      at: diagnosticStampAt(this.#sink.clock),
       severity: "warning",
       source: PROVIDER_QUOTA_REFUSAL_ORIGIN,
       kind: "dropped-below-high-water",
@@ -124,6 +157,7 @@ export class ProviderAccountDeliveries {
         `account ${usageWindow.accountId} limit "${usageWindow.limitId}" reported ` +
         `${String(usageWindow.usedPercent)}% used inside a window already observed higher`,
     });
+    return false;
   }
 
   /** Holds one notification across the opening read, or takes the overflow's way out. */
@@ -135,7 +169,6 @@ export class ProviderAccountDeliveries {
     // supersedes the one in flight. Nothing is dropped.
     this.releaseHold();
     this.#applyNotification(notification);
-    this.#sink.onChanged();
     this.#sink.onSupersededRead();
   }
 
@@ -144,21 +177,20 @@ export class ProviderAccountDeliveries {
    * update, not a delta: a changed account is written whole, and a removed one takes its readings
    * with it because a quota row for a departed account cannot be labeled.
    */
-  #applyNotification(notification: ProviderAccountNotification): boolean {
+  #applyNotification(notification: ProviderAccountNotification): AccountChange | undefined {
     switch (notification.kind) {
       case "accountChanged":
-        this.#fold.putAccount(notification.account, this.#sectionOf(notification.account.provider));
-        return true;
+        this.#fold.putAccount(notification.account);
+        return "accounts";
       case "accountRemoved":
         this.#fold.forgetAccount(notification.accountId);
-        return true;
+        return "accounts";
       case "usageWindowUpdated":
-        this.mergeUsageWindow(notification.window);
-        return true;
+        return this.#mergeUsageWindow(notification.window) ? "usage" : undefined;
       case "signInCodeRequested":
       case "signInCompleted":
         this.signIns.emit(notification);
-        return false;
+        return undefined;
     }
   }
 }

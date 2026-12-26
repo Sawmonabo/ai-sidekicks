@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { sectionControls } from "../targets.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useCallback, useState, type ReactNode } from "react";
 import type {
@@ -23,6 +25,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 export function ProviderRules({ section }: { readonly section: ProviderSection }): ReactNode {
   const bridge = usePlatformBridge();
   const { name, provider } = section;
+  const controls = sectionControls(section);
   const { reply: rules, retry } = useDaemonRead(
     useCallback(
       (signal: AbortSignal) =>
@@ -55,7 +58,9 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
 
   return (
     <>
-      <h4>Standing rules</h4>
+      <h4 tabIndex={-1} {...settingsControlAnchor(controls.standing)}>
+        {controls.standing.label}
+      </h4>
       {rules?.status === "served" && (
         <>
           {rules.value.rules.length === 0 && rules.value.ignored.length === 0 && (
@@ -122,11 +127,10 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
         </>
       )}
       <Notices section={section} reply={rules} retry={retry} />
-      <h4>Protected paths</h4>
-      <p className="meridian-settings-page__aside">
-        This read-only list includes protected credential files and paths blocked by your global and
-        project settings. {name} decides which rules apply when they overlap.
-      </p>
+      <h4 tabIndex={-1} {...settingsControlAnchor(controls.protected)}>
+        {controls.protected.label}
+      </h4>
+      <p className="meridian-settings-page__aside">{controls.protected.hint}</p>
       {paths?.status === "served" && (
         <>
           <p className="meridian-settings-page__aside">{paths.value.enforcement}</p>

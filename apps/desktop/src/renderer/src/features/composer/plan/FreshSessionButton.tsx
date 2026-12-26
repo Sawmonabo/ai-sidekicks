@@ -18,9 +18,7 @@ import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js"
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
-import { failedRead } from "#renderer/store/providers/lead.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useComposerLead } from "../chips/hooks/useComposerLead.js";
 
@@ -41,18 +39,15 @@ export function FreshSessionButton(props: FreshSessionButtonProps): React.JSX.El
   const { lead, controls } = useComposerLead();
   const providerName = lead?.binding?.providerName;
   const level = controls.resolved?.permissionLevel;
-  const accounts = useWindowTriggeredRead(bridge.transportReconnect, bridge, "plan", () =>
-    createProviderAccountRead(bridge, clock),
-  );
+  const accounts = useProviderAccountRead(bridge, clock);
   const [other, setOther] = useState<OtherLevels>();
-  const failure = failedRead(accounts, "Couldn't load accounts");
   if (accounts.state.kind !== "loaded" || providerName === undefined || level === undefined) {
     return (
       <>
         <button type="button" className={BUTTON} disabled>
           {LABEL}
         </button>
-        {failure && <InlineRefusal {...failure} />}
+        {accounts.failure && <InlineRefusal {...accounts.failure} />}
       </>
     );
   }

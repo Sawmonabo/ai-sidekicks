@@ -1,6 +1,6 @@
 import "./ProjectsPage.css";
 
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
@@ -10,7 +10,6 @@ import { MachineSettingRow } from "../../components/MachineSettingRow.js";
 import { ProjectListStatus } from "../../components/ProjectListStatus.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
 import { useEditorList } from "../../hooks/useEditorList.js";
-import { useSettingsControlLanding } from "../../hooks/useSettingsControlLanding.js";
 import { useSettingsFileLoadingDelay } from "../../hooks/useSettingsFileLoadingDelay.js";
 import { useSettingsProjects } from "../../hooks/useSettingsProjects.js";
 import type { SettingsPageContext } from "../../types.js";
@@ -21,7 +20,7 @@ import { EnvironmentRows } from "./EnvironmentRows.js";
 import { ProjectRow } from "./ProjectRow.js";
 
 /** Projects, loaded when opened. A setup card can land directly in its project's fold. */
-function ProjectsPage({ bridge, selection }: SettingsPageContext): ReactNode {
+function ProjectsPage({ bridge }: SettingsPageContext): ReactNode {
   const clock = useClock();
   const preferences = useMachineSettings(bridge);
   const { settings } = preferences;
@@ -32,13 +31,6 @@ function ProjectsPage({ bridge, selection }: SettingsPageContext): ReactNode {
       : [];
   const active = entries.filter((project) => project.state === "active");
   const archived = entries.filter((project) => project.state === "archived");
-  const [body, setBody] = useState<HTMLDivElement | null>(null);
-  useSettingsControlLanding({
-    pageBody: body,
-    pageId: "projects",
-    controlId: active.find((project) => project.projectId === selection)?.projectId,
-    hitOrdinal: 0,
-  });
   const { state: editors, readAgain } = useEditorList(bridge, clock);
   const projectOpen = useReadScope(bridge, "project-open");
   const editorId =
@@ -66,7 +58,7 @@ function ProjectsPage({ bridge, selection }: SettingsPageContext): ReactNode {
   };
   const { clone, environment, branch, projects: list } = PROJECT_CONTROLS;
   return (
-    <div className="meridian-settings-page" ref={setBody}>
+    <div className="meridian-settings-page">
       <MachineSettingRow
         {...machine}
         member="cloneFolder"
@@ -118,8 +110,14 @@ function ProjectsPage({ bridge, selection }: SettingsPageContext): ReactNode {
           )}
         />
       </section>
-      <section className="meridian-settings-page__block" {...settingsControlAnchor(list)}>
-        <h3 className="meridian-settings-page__section-head">{list.label}</h3>
+      <section className="meridian-settings-page__block">
+        <h3
+          className="meridian-settings-page__section-head"
+          tabIndex={-1}
+          {...settingsControlAnchor(list)}
+        >
+          {list.label}
+        </h3>
         <ProjectListStatus projects={projects} clock={clock} />
         {editors.kind === "failed" && settings.editorId !== null ? (
           <InlineRefusal

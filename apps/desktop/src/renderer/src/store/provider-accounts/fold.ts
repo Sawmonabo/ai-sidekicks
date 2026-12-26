@@ -17,6 +17,7 @@
 
 import type {
   ProviderAccount,
+  ProviderAccountListResponse,
   ProviderAccountUsageWindow,
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
@@ -28,37 +29,6 @@ import {
   listedAccount,
   type ListedProviderAccount,
 } from "#renderer/lib/provider-accounts/listing.js";
-
-/** One provider account's quota in one limit window, as a view renders it. */
-export interface ProviderQuotaReading {
-  readonly accountId: string;
-  readonly limitId: string;
-  /**
-   * The window's length in minutes, which tells apart two windows of one limit; `undefined`
-   * where the provider sent none and the window's label names it.
-   */
-  readonly windowMins: number | undefined;
-  /** What the account is named by. */
-  readonly accountLabel: string;
-  /**
-   * The window's own label where the provider publishes one, and its `limitId` verbatim where
-   * it does not, since inventing a name would put a word on screen no provider used.
-   */
-  readonly limitLabel: string;
-  /** Utilization as sent, not clamped: a soft limit can be over-consumed. */
-  readonly usedPercent: number;
-  /** RFC 3339 where the provider supplied one. A countdown renders only if it did. */
-  readonly resetsAt: string | undefined;
-  /** RFC 3339 observation instant — the merge key. */
-  readonly observedAt: string;
-  /**
-   * True when this reading was observed under an older credential generation than its account
-   * is on now. The provider-side allowance keeps running while the home is empty, so the
-   * reading stays the best figure available and is presented as one taken before the current
-   * credential.
-   */
-  readonly isStale: boolean;
-}
 
 /**
  * What merging one reading into the fold did. The two held arms are distinct: a reading held
@@ -75,92 +45,33 @@ export const USAGE_WINDOW_MERGE_DISPOSITIONS = [
 export type UsageWindowMergeDisposition = (typeof USAGE_WINDOW_MERGE_DISPOSITIONS)[number];
 
 /**
- * Which of two readings for one key is current.
- *
- * Credential generation precedes the high-water mark and observation time. Arrival order
- * breaks ties within a single source.
- */
-export function decideUsageWindowMerge(
-  candidate: ProviderAccountUsageWindow,
-  held: ProviderAccountUsageWindow,
-  isCandidateLaterArrival: boolean,
-): UsageWindowMergeDisposition {
-  if (candidate.observedCredentialGeneration !== held.observedCredentialGeneration) {
-    return candidate.observedCredentialGeneration > held.observedCredentialGeneration
-      ? "stored"
-      : "held";
-  }
-  if (isSameWindow(candidate, held) && candidate.usedPercent < held.usedPercent) {
-    return "dropped-below-high-water";
-  }
-  const ranked = compareInstants(
-    parseInstant(candidate.observedAt),
-    parseInstant(held.observedAt),
-    "newest-first",
-  );
-  if (ranked === 0) {
-    if (candidate.source !== held.source) return candidate.source === "probe" ? "stored" : "held";
-    return isCandidateLaterArrival ? "stored" : "held";
-  }
-  return ranked < 0 ? "stored" : "held";
-}
-
-/**
- * Two windows of one limit in length order, a window the provider sent with no length first, so a
- * list of them keeps its places from render to render.
- */
-export function compareWindowLengths(left: number | undefined, right: number | undefined): number {
-  return (left ?? 0) - (right ?? 0);
-}
-
-/**
- * Whether two readings describe the same limit window.
- *
- * Only readings under one key are compared, so the account and the length already match. An
- * absent reset cannot prove the readings belong to one window. A credential change can also
- * replace the underlying account, so its first reading starts a new high-water mark.
- */
-function isSameWindow(
-  candidate: ProviderAccountUsageWindow,
-  held: ProviderAccountUsageWindow,
-): boolean {
-  return (
-    candidate.limitId === held.limitId &&
-    candidate.resetsAt !== undefined &&
-    candidate.resetsAt === held.resetsAt
-  );
-}
-
-/** One quota row with the arrival ordinal that breaks an exact `observedAt` tie. */
-interface HeldQuotaWindow {
-  readonly usageWindow: ProviderAccountUsageWindow;
-  readonly arrivalOrdinal: number;
-}
-
-const NO_READINGS: readonly ProviderQuotaReading[] = Object.freeze([]);
-
-/**
  * The accounts and quota rows one bridge has seen, and the readings they compose into. The
  * merge rule and the arrival ordinal that breaks its ties are one piece of state, so the fold
  * hands out ordinals itself.
  */
 export class ProviderAccountFold {
-  readonly #accountsById = new Map<string, ListedProviderAccount>();
+  readonly #accountsById = new Map<string, ProviderAccount>();
   readonly #windowsByKey = new Map<string, HeldQuotaWindow>();
   #nextArrivalOrdinal = 0;
 
-  /**
-   * Record an account whole, labeled in the words of `section`, its provider's section. The
-   * registry sends state, not deltas. An account its provider has not named, still signing in or
-   * put again without its name, is not held, since it has no row.
-   */
-  public putAccount(account: ProviderAccount, section: ProviderSection): void {
-    const listed = listedAccount(account, section);
-    if (listed === undefined) {
-      this.#accountsById.delete(account.accountId);
-    } else {
-      this.#accountsById.set(account.accountId, listed);
+  /** Keep even an unnamed payer. Only a view drawing labels omits it. */
+  public putAccount(account: ProviderAccount): void {
+    const held = this.#accountsById.get(account.accountId);
+    if (held && held.credentialGeneration > account.credentialGeneration) return;
+    this.#accountsById.set(account.accountId, account);
+  }
+
+  /** The list's order decides which account inherits the default after removal. */
+  public replaceAccounts(accounts: readonly ProviderAccount[]): void {
+    const current = new Map(accounts.map((account) => [account.accountId, account]));
+    for (const { accountId, credentialGeneration } of this.#accountsById.values()) {
+      const account = current.get(accountId);
+      // A restore can also return an account to an earlier generation.
+      if (!account || account.credentialGeneration < credentialGeneration)
+        this.forgetAccount(accountId);
     }
+    this.#accountsById.clear();
+    for (const account of accounts) this.putAccount(account);
   }
 
   /**
@@ -205,57 +116,81 @@ export class ProviderAccountFold {
     return disposition;
   }
 
-  /** One reading per key, ordered by account, then limit label, then window length. */
-  public readings(): readonly ProviderQuotaReading[] {
-    const readings: ProviderQuotaReading[] = [];
-    for (const held of this.#windowsByKey.values()) {
-      const account = this.#accountsById.get(held.usageWindow.accountId);
-      if (account === undefined) {
-        // A reading whose account the registry does not carry is dropped rather than rendered
-        // under an opaque id nobody chose.
-        continue;
-      }
-      readings.push(readingFor(held.usageWindow, account));
-    }
-    return readings.length === 0 ? NO_READINGS : readings.sort(compareByLabels);
-  }
-
-  /**
-   * Every account the registry carries, whole, in the order it was first seen.
-   *
-   * Beside {@link accountLabels} because a view that lists the registry needs the rows
-   * (`billingMode`, health, generation, timestamps), not only the label. Arrival order, not a
-   * sort: an account put again keeps its position and a new one appends, so a row does not move
-   * under a person's cursor.
-   */
-  public accounts(): readonly ListedProviderAccount[] {
+  /** A new account appends. An update leaves an existing row in place. */
+  public accounts(): ProviderAccount[] {
     return [...this.#accountsById.values()];
   }
 
-  /**
-   * Every quota reading currently held, one per `(accountId, limitId, window)`: the
-   * superseded set, not everything ever seen. A view that renders a window's own members reads
-   * the wire row rather than a projection of it.
-   */
-  public usageWindows(): readonly ProviderAccountUsageWindow[] {
+  /** One current reading for each quota key. */
+  public usageWindows(): ProviderAccountUsageWindow[] {
     return [...this.#windowsByKey.values()].map((held) => held.usageWindow);
   }
+}
 
-  /**
-   * Every account the registry carries, by the id the daemon minted for it.
-   *
-   * Off the same held accounts as the readings, so a view naming a paying account joins
-   * `accountId` to its label here instead of taking its own `provider.account.list`, which
-   * would be a second reading of one registry. Separate from {@link readings} because an
-   * account with no observed window still has a label to render.
-   */
-  public accountLabels(): ReadonlyMap<string, string> {
-    const labels = new Map<string, string>();
-    for (const account of this.#accountsById.values()) {
-      labels.set(account.accountId, account.label);
-    }
-    return labels;
+/** Accounts with an identity in the requested sections, in the registry's order. */
+export function listedAccounts(
+  accounts: readonly ProviderAccount[],
+  sections: readonly ProviderSection[],
+): readonly ListedProviderAccount[] {
+  return accounts.flatMap((account) => {
+    const section = sections.find((entry) => entry.provider === account.provider);
+    return section ? (listedAccount(account, section) ?? []) : [];
+  });
+}
+
+/** A quota row can only be drawn when the registry can name its account. */
+export function listedAccountRegistry(
+  registry: Pick<ProviderAccountListResponse, "accounts" | "usageWindows">,
+  sections: readonly ProviderSection[],
+): {
+  readonly accounts: readonly ListedProviderAccount[];
+  readonly usageWindows: readonly ProviderAccountUsageWindow[];
+} {
+  const accounts = listedAccounts(registry.accounts, sections);
+  const named = new Set(accounts.map((account) => account.accountId));
+  return {
+    accounts,
+    usageWindows: registry.usageWindows.filter((row) => named.has(row.accountId)),
+  };
+}
+
+/**
+ * Which of two readings for one key is current.
+ *
+ * Credential generation precedes the high-water mark and observation time. Arrival order
+ * breaks ties within a single source.
+ */
+export function decideUsageWindowMerge(
+  candidate: ProviderAccountUsageWindow,
+  held: ProviderAccountUsageWindow,
+  isCandidateLaterArrival: boolean,
+): UsageWindowMergeDisposition {
+  if (candidate.observedCredentialGeneration !== held.observedCredentialGeneration) {
+    return candidate.observedCredentialGeneration > held.observedCredentialGeneration
+      ? "stored"
+      : "held";
   }
+  if (isSameWindow(candidate, held) && candidate.usedPercent < held.usedPercent) {
+    return "dropped-below-high-water";
+  }
+  const ranked = compareInstants(
+    parseInstant(candidate.observedAt),
+    parseInstant(held.observedAt),
+    "newest-first",
+  );
+  if (ranked === 0) {
+    if (candidate.source !== held.source) return candidate.source === "probe" ? "stored" : "held";
+    return isCandidateLaterArrival ? "stored" : "held";
+  }
+  return ranked < 0 ? "stored" : "held";
+}
+
+/**
+ * Two windows of one limit in length order, a window the provider sent with no length first, so a
+ * list of them keeps its places from render to render.
+ */
+export function compareWindowLengths(left: number | undefined, right: number | undefined): number {
+  return (left ?? 0) - (right ?? 0);
 }
 
 /**
@@ -273,33 +208,26 @@ export function quotaKey(usageWindow: ProviderAccountUsageWindow): string {
   ]);
 }
 
-/** One window and its account, as a view renders the pair. */
-function readingFor(
-  usageWindow: ProviderAccountUsageWindow,
-  account: ListedProviderAccount,
-): ProviderQuotaReading {
-  return {
-    accountId: usageWindow.accountId,
-    limitId: usageWindow.limitId,
-    windowMins: usageWindow.windowMins,
-    accountLabel: account.label,
-    limitLabel: usageWindow.label ?? usageWindow.limitId,
-    usedPercent: usageWindow.usedPercent,
-    resetsAt: usageWindow.resetsAt,
-    observedAt: usageWindow.observedAt,
-    isStale: usageWindow.observedCredentialGeneration < account.credentialGeneration,
-  };
+/**
+ * Whether two readings describe the same limit window.
+ *
+ * Only readings under one key are compared, so the account and the length already match. An
+ * absent reset cannot prove the readings belong to one window. A credential change can also
+ * replace the underlying account, so its first reading starts a new high-water mark.
+ */
+function isSameWindow(
+  candidate: ProviderAccountUsageWindow,
+  held: ProviderAccountUsageWindow,
+): boolean {
+  return (
+    candidate.limitId === held.limitId &&
+    candidate.resetsAt !== undefined &&
+    candidate.resetsAt === held.resetsAt
+  );
 }
 
-/**
- * Ordered by label so two renders of one reading place a chip in the same position. Not by
- * urgency: a chip that moves when its number moves is hard to re-find when it matters.
- */
-function compareByLabels(left: ProviderQuotaReading, right: ProviderQuotaReading): number {
-  const byAccount = left.accountLabel.localeCompare(right.accountLabel);
-  if (byAccount !== 0) {
-    return byAccount;
-  }
-  const byLimit = left.limitLabel.localeCompare(right.limitLabel);
-  return byLimit === 0 ? compareWindowLengths(left.windowMins, right.windowMins) : byLimit;
+/** One quota row with the arrival ordinal that breaks an exact `observedAt` tie. */
+interface HeldQuotaWindow {
+  readonly usageWindow: ProviderAccountUsageWindow;
+  readonly arrivalOrdinal: number;
 }

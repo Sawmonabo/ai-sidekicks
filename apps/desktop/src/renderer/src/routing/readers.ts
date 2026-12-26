@@ -1,5 +1,6 @@
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
+import type { Place } from "@ai-sidekicks/contracts/place";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
@@ -211,6 +212,16 @@ export function routesAreEqual(left: AppRoute, right: AppRoute): boolean {
     case "not-found":
       return right.kind === "not-found" && left.attempted === right.attempted;
   }
+}
+
+/** A command address keeps the installation's location without exposing its executable path. */
+export function commandControlId(provider: ProviderId, place: Place | undefined): string {
+  return typeof place === "object" ? `${provider}:${place.distro}` : provider;
+}
+
+/** A renewal address reveals the account's login controls without authorizing a sign-in. */
+export function renewalControlId(accountId: ProviderAccountId): string {
+  return `renew-${accountId}`;
 }
 
 /** The provider's default account, or its registration controls when there is no account. */

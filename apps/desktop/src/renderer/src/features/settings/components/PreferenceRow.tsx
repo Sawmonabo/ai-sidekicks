@@ -38,7 +38,11 @@ export function PreferenceRow(props: PreferenceRowProps): React.JSX.Element {
     (_line, index) => `${rowId}-description-${String(index)}`,
   );
   return (
-    <div className="meridian-settings-row" {...settingsControlAnchor(props.control)}>
+    <div
+      className="meridian-settings-row"
+      tabIndex={props.controlElementId === undefined ? undefined : -1}
+      {...settingsControlAnchor(props.control)}
+    >
       <div className="meridian-settings-row__text">
         <span className="meridian-settings-row__name">
           {props.controlElementId === undefined ? (

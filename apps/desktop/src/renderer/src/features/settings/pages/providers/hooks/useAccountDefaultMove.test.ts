@@ -27,8 +27,7 @@ it("draws the newest press's reply, not an older one that settles after it", asy
     }
     return { account: { ...account!, isDefault: true }, movingSessions: [] };
   });
-  const onMoved = vi.fn();
-  const { result } = renderHook(() => useAccountDefaultMove(setCurrent, onMoved));
+  const { result } = renderHook(() => useAccountDefaultMove(setCurrent));
 
   act(() => {
     result.current.setAsDefault(FIRST);
@@ -46,5 +45,6 @@ it("draws the newest press's reply, not an older one that settles after it", asy
   });
 
   expect(result.current.move).toStrictEqual({ kind: "idle" });
-  expect(onMoved).toHaveBeenCalledOnce();
+  expect(setCurrent).toHaveBeenNthCalledWith(1, { accountId: FIRST });
+  expect(setCurrent).toHaveBeenNthCalledWith(2, { accountId: SECOND });
 });

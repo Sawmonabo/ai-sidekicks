@@ -1,14 +1,52 @@
+import type { PackageCacheClearTarget } from "@ai-sidekicks/contracts/daemon/config";
 import type { SettingsControl } from "../../types.js";
+
+const CACHE_HEADING = "Package cache";
+const OPERATIONS_HEADING = "Restart or stop it";
+const OPERATIONS_HINT = "Both stop whatever is in flight.";
+
+/** Each cache has its own confirmation and an address for the initial button only. */
+export const CACHE_CHOICES = [
+  {
+    cache: "bun",
+    id: "clear-bun-cache",
+    heading: CACHE_HEADING,
+    label: "Clear Bun cache",
+    question: "Clear the Bun package cache?",
+  },
+  {
+    cache: "uv",
+    id: "clear-uv-cache",
+    heading: CACHE_HEADING,
+    label: "Clear uv cache",
+    question: "Clear the uv package cache?",
+  },
+  {
+    cache: "all",
+    id: "clear-all-cache",
+    heading: CACHE_HEADING,
+    label: "Clear all caches",
+    question: "Clear both package caches?",
+  },
+] as const satisfies readonly (SettingsControl & {
+  cache: PackageCacheClearTarget;
+  question: string;
+})[];
 
 /** Searchable Runtime controls in page order. */
 export const RUNTIME_CONTROLS: Readonly<
   Record<
     | "state"
+    | "stop"
+    | "restart"
+    | "cacheUsage"
+    | "cacheCheck"
     | "foldersThisMachineCanReach"
     | "keepDiagnosticLogsFor"
     | "keepSessionsFor"
     | "packageCache"
     | "cacheLimit"
+    | "cacheSize"
     | "deleteOldData"
     | "backups"
     | "backupFolder"
@@ -29,19 +67,41 @@ export const RUNTIME_CONTROLS: Readonly<
   >
 > = {
   state: { id: "state", label: "State" },
+  stop: { id: "stop", label: "Stop", heading: OPERATIONS_HEADING, hint: OPERATIONS_HINT },
+  restart: { id: "restart", label: "Restart", heading: OPERATIONS_HEADING, hint: OPERATIONS_HINT },
   foldersThisMachineCanReach: {
     id: "folders-this-machine-can-reach",
     label: "Folders this computer can reach",
   },
-  keepDiagnosticLogsFor: { id: "keep-diagnostic-logs-for", label: "Keep diagnostic logs for" },
-  keepSessionsFor: { id: "keep-sessions-for", label: "Keep sessions for" },
-  packageCache: { id: "package-cache", label: "Package cache" },
-  cacheLimit: { id: "cache-limit", label: "Cache limit" },
-  deleteOldData: { id: "delete-old-data", label: "Delete old data" },
-  backups: { id: "backups", label: "Back up automatically" },
-  backupFolder: { id: "backup-folder", label: "Back up to" },
-  backupNow: { id: "backup-now", label: "Back up now" },
-  restore: { id: "restore", label: "Restore…" },
+  keepDiagnosticLogsFor: {
+    heading: "What it keeps",
+    id: "keep-diagnostic-logs-for",
+    label: "Keep diagnostic logs for",
+  },
+  keepSessionsFor: {
+    heading: "What it keeps",
+    id: "keep-sessions-for",
+    label: "Keep sessions for",
+  },
+  packageCache: {
+    id: "package-cache",
+    label: CACHE_HEADING,
+    hint: "Packages workflow steps download, kept so each is fetched once. Clearing them never breaks a step already installed.",
+  },
+  cacheLimit: { id: "cache-limit", label: "Cache limit", heading: CACHE_HEADING },
+  cacheSize: {
+    id: "cache-size",
+    label: "Size per cache",
+    heading: CACHE_HEADING,
+    hint: "Enter bytes or a size such as 2 GiB.",
+  },
+  cacheUsage: { id: "cache-usage", label: "Current usage", heading: CACHE_HEADING },
+  cacheCheck: { id: "cache-check", label: "Check again", heading: CACHE_HEADING },
+  deleteOldData: { heading: "What it keeps", id: "delete-old-data", label: "Delete old data" },
+  backups: { heading: "Backups", id: "backups", label: "Back up automatically" },
+  backupFolder: { heading: "Backups", id: "backup-folder", label: "Back up to" },
+  backupNow: { heading: "Backups", id: "backup-now", label: "Back up now" },
+  restore: { heading: "Backups", id: "restore", label: "Restore…" },
   exportAllData: { id: "export-all-data", label: "Export all data" },
   eraseAllData: { id: "erase-all-data", label: "Erase all data" },
   workflowPort: { id: "workflow-port", label: "Port workflows listen on" },

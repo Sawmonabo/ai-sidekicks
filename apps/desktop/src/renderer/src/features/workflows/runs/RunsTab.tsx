@@ -21,7 +21,7 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { WorkflowsScreenHold } from "../hooks/useWorkflowsScreen.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
@@ -60,7 +60,7 @@ export interface RunsTabProps {
   readonly readAttentionAgain: () => void;
   readonly definitions: readonly WorkflowDefinitionSummary[];
   /** Why the saved workflows or the accounts the table names could not be read. */
-  readonly namingRefusal: Refusal | undefined;
+  readonly namingRefusal: WorkflowsScreenHold["namingRefusal"];
   readonly filters: RunFiltersHold;
   readonly payerOf: (providerAccountId: string) => PayerReading;
   readonly bridge: PlatformBridge;
@@ -118,9 +118,10 @@ export function RunsTab(props: RunsTabProps): React.JSX.Element {
           <DeleteOlderRuns bridge={props.bridge} />
         </span>
       </div>
-      {props.namingRefusal === undefined ? null : (
-        <WorkflowRefusal action="load names" refusal={props.namingRefusal} />
+      {props.namingRefusal.definitions && (
+        <WorkflowRefusal action="load names" refusal={props.namingRefusal.definitions} />
       )}
+      {props.namingRefusal.accounts && <InlineRefusal {...props.namingRefusal.accounts} />}
       {filters.lastRefusal === undefined ? null : (
         <InlineRefusal
           code={filters.lastRefusal.code}

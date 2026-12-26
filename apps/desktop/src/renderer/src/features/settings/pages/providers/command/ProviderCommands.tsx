@@ -27,13 +27,14 @@ import { VoiceChoice } from "../components/VoiceChoice.js";
 import { ProviderRules } from "../components/ProviderRules.js";
 import { ProviderImport } from "../import/ProviderImport.js";
 import { CommandRow } from "./CommandRow.js";
+import { installationState, installationWords, placeName, placeReading } from "./place.js";
 import {
-  commandControlId,
-  installationState,
-  installationWords,
-  placeName,
-  placeReading,
-} from "./place.js";
+  commandControl,
+  declaredControl,
+  declaredPlaces,
+  sectionControls,
+  showsCommands,
+} from "../targets.js";
 import "./ProviderCommands.css";
 
 /** The provider and its commands, one per place in the service's order. */
@@ -52,6 +53,7 @@ export function ProviderCommands({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal>();
   const { name, provider, places } = section;
+  const controls = sectionControls(section);
   const current = accounts.find((account) => account.isDefault);
   // A quota update or a change of compaction bound leaves the rule files untouched.
   const ruleSources = JSON.stringify([
@@ -70,10 +72,6 @@ export function ProviderCommands({
   ]);
   const first = places[0];
   const state = installationState(section);
-  const unavailableReason =
-    state === "notInstalled"
-      ? `Install the ${name} command to turn this on.`
-      : installationWords(state);
   async function save(request: ProviderUpdateRequest): Promise<void> {
     setFailure(undefined);
     setSaving(true);
@@ -110,8 +108,8 @@ export function ProviderCommands({
           />
           <div className="meridian-provider-command__availability">
             <PreferenceToggleRow
-              control={{ id: provider + "-available", label: "Available for new sessions" }}
-              descriptionLines={state === "installed" ? [] : [unavailableReason]}
+              control={controls.available}
+              descriptionLines={controls.available.hint ? [controls.available.hint] : []}
               checked={section.availableForNewSessions}
               checkedByDefault
               isPending={state !== "installed" || saving}
@@ -121,12 +119,10 @@ export function ProviderCommands({
             />
           </div>
         </div>
-        {(first.place !== undefined || state !== "noBuildForSystem") && (
+        {showsCommands(section) && (
           <>
             <p className="meridian-provider-command__hint">
-              {first.place === undefined
-                ? "The command is checked again when the path changes."
-                : "Sessions use the command installed where the project folder lives."}
+              {commandControl(section, first.place).hint}
             </p>
             {first.place !== undefined && (
               <div
@@ -149,10 +145,8 @@ export function ProviderCommands({
                     key={label}
                     role="group"
                     aria-label={label || `${name} command`}
-                    {...settingsControlAnchor({
-                      id: commandControlId(provider, reading.place),
-                      label: name,
-                    })}
+                    tabIndex={-1}
+                    {...settingsControlAnchor(commandControl(section, reading.place))}
                   >
                     {reading.installation?.state === "distributionNeedsWsl2" ? (
                       <span className="meridian-settings-page__aside">
@@ -169,14 +163,15 @@ export function ProviderCommands({
         )}
       </div>
       <div className="meridian-provider-command__preferences">
-        <ProviderDisclosure
-          control={{ id: `${provider}-settings`, label: "Session settings" }}
-          onOpenChange={setSettingsOpen}
-        >
+        <ProviderDisclosure control={controls.settings} onOpenChange={setSettingsOpen}>
           <ProviderLimits section={section} />
           {section.rows.map((row) => (
             <div
               key={row.id}
+              tabIndex={row.kind === "status" ? -1 : undefined}
+              {...(declaredPlaces(row) === undefined
+                ? settingsControlAnchor(declaredControl(section, row))
+                : {})}
               className="meridian-provider-command__setting"
               data-inline={row.kind !== "status" && first.place === undefined ? "" : undefined}
             >
@@ -212,9 +207,7 @@ export function ProviderCommands({
             detail={distributionRefusal(failure) ?? refusedActWords("save", failure)}
           />
         )}
-        <ProviderDisclosure
-          control={{ id: `${provider}-rules`, label: "Standing rules and protected paths" }}
-        >
+        <ProviderDisclosure control={controls.rules}>
           <ProviderRules key={ruleSources} section={section} />
         </ProviderDisclosure>
         <ProviderImport provider={provider} />
@@ -242,7 +235,7 @@ function DeclaredSetting(props: SettingsActions & { readonly row: ProviderRow })
         <div key={placeName(place)} className="meridian-settings-page__actions">
           <PlaceSwitch
             {...props}
-            rowLabel={row.label}
+            row={row}
             place={place}
             checked={isDone}
             disabled={progress.state === "running"}
@@ -347,7 +340,7 @@ function DeclaredSetting(props: SettingsActions & { readonly row: ProviderRow })
         <PlaceSwitch
           key={placeName(place)}
           {...props}
-          rowLabel={row.label}
+          row={row}
           place={place}
           checked={enabled}
           disabled={false}
@@ -363,13 +356,13 @@ function PlaceSwitch({
   section,
   saving,
   place,
-  rowLabel,
+  row,
   checked,
   disabled,
   onChange,
 }: SettingsActions & {
   readonly place: Place | undefined;
-  readonly rowLabel: string;
+  readonly row: ProviderRow;
   readonly checked: boolean;
   readonly disabled: boolean;
   readonly onChange: (enabled: boolean) => void;
@@ -384,9 +377,13 @@ function PlaceSwitch({
     : installationWords(reading?.isChecking ? "checking" : installation?.state);
   const reasonId = useId();
   return (
-    <div className="meridian-provider-command__switch">
+    <div
+      className="meridian-provider-command__switch"
+      tabIndex={-1}
+      {...settingsControlAnchor(declaredControl(section, row, place))}
+    >
       <label htmlFor={switchId}>
-        <span className="meridian-visually-hidden">{rowLabel} </span>
+        <span className="meridian-visually-hidden">{row.label} </span>
         {label}
       </label>
       {why !== undefined && (

@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { sectionControls } from "../targets.js";
 import { useState, type ReactNode } from "react";
 import {
   PROVIDER_COMPACT_PERCENT_STEP,
@@ -15,6 +17,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 
 /** Provider defaults for new sessions. An empty number follows the provider's own limit. */
 export function ProviderLimits({ section }: { readonly section: ProviderSection }): ReactNode {
+  const controls = sectionControls(section);
   const bridge = usePlatformBridge();
   const { provider, name, helpersAtOnce, helperDepth, autoCompactPercent } = section;
   const [preview, setPreview] = useState<number>();
@@ -49,9 +52,8 @@ export function ProviderLimits({ section }: { readonly section: ProviderSection 
   return (
     <>
       <LimitField
-        control={{ id: provider + "-parallel", label: "Max parallel sidekicks" }}
+        control={controls.parallel}
         kind="parallel"
-        hint="Set to 0 to disable sidekicks."
         placeholder={placeholder}
         value={helpersAtOnce}
         disabled={saving}
@@ -61,9 +63,8 @@ export function ProviderLimits({ section }: { readonly section: ProviderSection 
       {helperDepth !== undefined && (
         <>
           <LimitField
-            control={{ id: provider + "-depth", label: "Max sidekick depth" }}
+            control={controls.depth}
             kind="depth"
-            hint="Set to 1 to prevent sidekicks from starting their own sidekicks."
             placeholder={placeholder}
             value={helperDepth}
             disabled={saving}
@@ -73,18 +74,25 @@ export function ProviderLimits({ section }: { readonly section: ProviderSection 
         </>
       )}
       {autoCompactPercent === null ? (
-        <div className="meridian-provider-command__setting">
-          <h4>Compact automatically</h4>
-          <span className="meridian-settings-page__aside">Available after the first reply.</span>
+        <div
+          className="meridian-provider-command__setting"
+          {...settingsControlAnchor(controls.compact)}
+          tabIndex={-1}
+        >
+          <h4>{controls.compact.label}</h4>
+          <span className="meridian-settings-page__aside">{controls.compact.hint}</span>
         </div>
       ) : (
-        <div className="meridian-provider-command__setting">
+        <div
+          className="meridian-provider-command__setting"
+          {...settingsControlAnchor(controls.compact)}
+          tabIndex={-1}
+        >
           <h4>
-            Compact automatically at {formatExactPercent(preview ?? autoCompactPercent.value)} full
+            {controls.compact.label} at {formatExactPercent(preview ?? autoCompactPercent.value)}{" "}
+            full
           </h4>
-          <p className="meridian-settings-page__aside">
-            To change this for one session, use its context ring.
-          </p>
+          <p className="meridian-settings-page__aside">{controls.compact.hint}</p>
           <CompactionSlider
             minimum={Math.ceil(autoCompactPercent.lowest / step) * step}
             maximum={Math.floor(autoCompactPercent.highest / step) * step}

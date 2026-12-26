@@ -183,18 +183,18 @@ export function useWindowedRovingIndex(options: WindowedRovingIndexOptions): Win
   const pendingFocus = useRef<PendingRowFocus | undefined>(undefined);
   const revealRequestedForIndex = useRef<number | undefined>(undefined);
 
-  // A move stands only inside the sequence it was made in, and only until the caller anchors the
-  // list on another row: a press or a link choosing a row outranks where the keys left the
-  // cursor. Derived here rather than cleared in state, so no render can read a stale move.
-  const movedToIndex =
+  // Retire the move as soon as its sequence or anchor changes. A selection that followed
+  // the cursor now owns the stop, and returning to the old anchor must not revive the move.
+  // The independent focus claim below still reaches the requested row when it mounts.
+  if (
     movedTo !== undefined &&
-    movedTo.rowSetIdentity === rowSetIdentity &&
-    (movedTo.anchorIndex === anchorIndex || movedTo.index === anchorIndex)
-      ? movedTo.index
-      : undefined;
+    (movedTo.rowSetIdentity !== rowSetIdentity || movedTo.anchorIndex !== anchorIndex)
+  ) {
+    setMovedTo(undefined);
+  }
   // `rovingIndex` is where the keyboard is; `activeIndex`, the tab stop, differs from it only
   // while the window does not hold that row.
-  const rovingIndex = clampedRowIndex(movedToIndex ?? anchorIndex, rowCount);
+  const rovingIndex = clampedRowIndex(movedTo?.index ?? anchorIndex, rowCount);
   const activeIndex = clampedRowIndex(mountedFallbackIndex ?? rovingIndex, rowCount);
 
   useEffect(() => {

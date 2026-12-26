@@ -10,6 +10,7 @@ import {
   type DriverCatalogReading,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import type { WindowTriggeredReadHold } from "../reads/hooks/useWindowTriggeredRead.js";
+import type { PushDrivenRead, PushDrivenReadState } from "../reads/push-driven.js";
 import { providerSectionOf } from "./name.js";
 
 /** Resolve the displayed model, its speeds and its bound from one catalog and one lead reading. */
@@ -40,7 +41,7 @@ export function readLeadControls(input: LeadReading): LeadControlsReading {
 
 /** A quiet failure while the app retries and an action once the retries have run out. */
 export function failedRead<TValue>(
-  hold: WindowTriggeredReadHold<TValue>,
+  hold: RetryableRead<TValue>,
   detail: string,
 ): InlineRefusalProps | undefined {
   return hold.state.kind === "failed"
@@ -67,7 +68,12 @@ interface LeadControlsReading {
   readonly retryCatalog: (() => void) | undefined;
 }
 
-function retryAfterTries<TValue>(hold: WindowTriggeredReadHold<TValue>): (() => void) | undefined {
+interface RetryableRead<TValue> {
+  readonly state: PushDrivenReadState<TValue>;
+  readonly read: Pick<PushDrivenRead<TValue>, "refresh"> | undefined;
+}
+
+function retryAfterTries<TValue>(hold: RetryableRead<TValue>): (() => void) | undefined {
   return hold.state.kind !== "not-loaded" && hold.state.retryStanding === "spent"
     ? () => hold.read?.refresh("user-request")
     : undefined;

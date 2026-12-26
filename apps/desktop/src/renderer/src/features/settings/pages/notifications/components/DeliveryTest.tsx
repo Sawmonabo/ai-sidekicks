@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { NOTIFICATION_CONTROLS } from "../controls.js";
 import { useState } from "react";
 import type {
   AttentionDeliveryChannel,
@@ -18,6 +20,8 @@ export function DeliveryTest(props: {
   readonly refresh: () => void;
 }): React.JSX.Element {
   const { bridge, channel, lastOutcome, disabled, microsoft = false, refresh } = props;
+  const control =
+    channel === "webAddress" ? NOTIFICATION_CONTROLS.testMessage : NOTIFICATION_CONTROLS.testEmail;
   const locale = useClockLocale();
   const [status, setStatus] = useState<string>();
   const [pending, setPending] = useState(false);
@@ -39,14 +43,14 @@ export function DeliveryTest(props: {
   }
   return (
     <>
-      <div className="meridian-delivery-fields">
+      <div className="meridian-delivery-fields" tabIndex={-1} {...settingsControlAnchor(control)}>
         <button
           className="meridian-settings-page__action meridian-action-button"
           type="button"
           disabled={disabled || pending}
           onClick={() => void send()}
         >
-          {channel === "webAddress" ? "Send a test message" : "Send a test email"}
+          {control.label}
         </button>
         <span role="status">{pending ? "Sending…" : status}</span>
       </div>

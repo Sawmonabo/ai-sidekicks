@@ -18,7 +18,10 @@ import {
   type SessionPointerOutcome,
 } from "../open-session.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
+import {
+  useProviderAccountRead,
+  type ProviderAccountReadHold,
+} from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
@@ -76,7 +79,10 @@ export interface WorkflowsScreenHold {
    * Why the saved workflows or the accounts could not be read, where one could not: the filter
    * then offers no workflow and a cost names no account.
    */
-  readonly namingRefusal: Refusal | undefined;
+  readonly namingRefusal: {
+    readonly definitions: Refusal | undefined;
+    readonly accounts: ProviderAccountReadHold["failure"];
+  };
   readonly filters: RunFiltersHold;
   /** What the account registry says about the account a cost was paid from. */
   readonly payerOf: (providerAccountId: string) => PayerReading;
@@ -171,11 +177,10 @@ export function useWorkflowsScreen(
     undefined,
     () => createDefinitionListRead(sources),
   );
-  const { state: accountsState } = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    sources,
-    runsTabKey,
-    () => (isOnRunsTab ? createProviderAccountRead(bridge, clock) : undefined),
+  const { state: accountsState, failure: accountFailure } = useProviderAccountRead(
+    bridge,
+    clock,
+    isOnRunsTab,
   );
 
   const openRunId = workflowsRunId(route);
@@ -318,12 +323,10 @@ export function useWorkflowsScreen(
       definitionsRead.refresh("user-request");
     },
     definitions,
-    namingRefusal:
-      definitionsState.kind === "failed"
-        ? definitionsState.refusal
-        : accountsState.kind === "failed"
-          ? accountsState.refusal
-          : undefined,
+    namingRefusal: {
+      definitions: definitionsState.kind === "failed" ? definitionsState.refusal : undefined,
+      accounts: accountFailure,
+    },
     filters,
     payerOf,
     definitionNameFor,

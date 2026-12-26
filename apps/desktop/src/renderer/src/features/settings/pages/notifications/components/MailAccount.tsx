@@ -1,3 +1,5 @@
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { NOTIFICATION_CONTROLS } from "../controls.js";
 import type { AttentionMailSignIn } from "@ai-sidekicks/contracts/attention";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -15,6 +17,8 @@ export function MailAccount(props: {
   const account = useMailAccount(props.sendTo, props.refresh, props.onSignOut);
   const isPending = account.afterCursor !== undefined;
   const isSignedIn = props.signIn === "signedIn";
+  const signInAvailable = !isPending && !isSignedIn && !props.disabled && !account.isBusy;
+  const control = NOTIFICATION_CONTROLS.microsoft;
   const failure =
     account.failure ??
     account.streamFailure ??
@@ -26,7 +30,12 @@ export function MailAccount(props: {
       : undefined;
   const words = failure ?? status;
   return (
-    <div className="meridian-settings-page__actions">
+    <div
+      className="meridian-settings-page__actions"
+      {...(signInAvailable ? {} : settingsControlAnchor(control, "self"))}
+      role="group"
+      aria-label={control.label}
+    >
       {words === undefined || (isPending && account.isBusy) ? null : (
         <AnnouncedLine
           element="span"
@@ -43,6 +52,7 @@ export function MailAccount(props: {
         <SignInAddress address={account.browserAddress} />
       )}
       <button
+        {...(signInAvailable ? settingsControlAnchor(control) : {})}
         type="button"
         className="meridian-settings-page__action meridian-action-button"
         disabled={props.disabled || account.isBusy}
@@ -60,7 +70,7 @@ export function MailAccount(props: {
             ? "Sign out"
             : props.signIn === "refused"
               ? "Sign in again"
-              : "Sign in with Microsoft"}
+              : control.label}
       </button>
     </div>
   );

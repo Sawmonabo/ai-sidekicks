@@ -17,33 +17,47 @@ import { getWindow } from "@floating-ui/utils/dom";
 
 import { type Clock } from "#renderer/lib/clock.js";
 import { onNextAct } from "#renderer/lib/next-act-events.js";
-import { SCREEN_READER_MODE_ATTRIBUTE } from "#renderer/lib/reduced-motion.js";
+import { prefersReducedMotion } from "#renderer/lib/reduced-motion.js";
 import { scrollingAncestorOf } from "#renderer/lib/clipping-ancestors.js";
 import { ScrollController } from "#renderer/lib/scroll/chokepoint.js";
-import { SETTINGS_CONTROL_ATTRIBUTE } from "./anchor.js";
+import { SETTINGS_CONTROL_ATTRIBUTE, SETTINGS_FOCUS_SELF_ATTRIBUTE } from "./anchor.js";
 
 /** One arrival on one control: found now, or watched for until it is drawn or abandoned. */
 export class SettingsControlLanding {
   readonly #pageBody: HTMLElement;
-  readonly #controlId: string;
+  readonly #controlId: string | undefined;
+  #heading: HTMLElement | null | undefined;
   readonly #clock: Clock;
   #releaseInput: (() => void) | undefined;
   #mutationObserver: MutationObserver | undefined;
+  #lit: HTMLElement | undefined;
 
-  public constructor(pageBody: HTMLElement, controlId: string, clock: Clock) {
+  public constructor(
+    pageBody: HTMLElement,
+    controlId: string | undefined,
+    clock: Clock,
+    heading: HTMLElement | null | undefined,
+  ) {
     this.#pageBody = pageBody;
     this.#controlId = controlId;
+    this.#heading = heading;
     this.#clock = clock;
   }
 
+  public watchInput(): void {
+    this.#releaseInput = onNextAct(this.#pageBody.ownerDocument, () => this.stop());
+  }
+
   public start(): void {
+    if (!this.#releaseInput) return;
     if (this.#landIfDrawn()) {
+      this.#stopWatching();
       return;
     }
     const ownerWindow = getWindow(this.#pageBody);
     this.#mutationObserver = new ownerWindow.MutationObserver(() => {
       if (this.#landIfDrawn()) {
-        this.stop();
+        this.#stopWatching();
       }
     });
     // A fold opening only removes its panel's `hidden`, so attribute changes count as drawing.
@@ -51,12 +65,32 @@ export class SettingsControlLanding {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["hidden"],
+      attributeFilter: [
+        SETTINGS_CONTROL_ATTRIBUTE,
+        "hidden",
+        "inert",
+        "disabled",
+        "aria-disabled",
+        "tabindex",
+      ],
     });
-    this.#releaseInput = onNextAct(ownerWindow.document, () => this.stop());
+    // The frame above the page is inert during startup and while a dialog owns focus.
+    // Its release may be the only mutation after the control has arrived.
+    for (let parent = this.#pageBody.parentElement; parent; parent = parent.parentElement) {
+      this.#mutationObserver.observe(parent, {
+        attributes: true,
+        attributeFilter: ["inert", "hidden"],
+      });
+    }
   }
 
   public stop(): void {
+    this.#stopWatching();
+    if (this.#lit) extinguish(this.#lit);
+    this.#lit = undefined;
+  }
+
+  #stopWatching(): void {
     this.#mutationObserver?.disconnect();
     this.#mutationObserver = undefined;
     this.#releaseInput?.();
@@ -65,16 +99,30 @@ export class SettingsControlLanding {
 
   /** Land when the page draws the control outside any closed fold; answers whether it did. */
   #landIfDrawn(): boolean {
+    if (this.#pageBody.closest("[inert], [hidden]")) return false;
+    // Only a search hit requests its heading. A covered page waits for the same release
+    // as its control, and a later mutation must never reclaim the heading.
+    if (this.#heading) {
+      this.#heading.focus();
+      this.#heading = undefined;
+    }
+    if (!this.#controlId) return true;
     const control = [
       ...this.#pageBody.querySelectorAll<HTMLElement>(`[${SETTINGS_CONTROL_ATTRIBUTE}]`),
     ].find((element) => element.getAttribute(SETTINGS_CONTROL_ATTRIBUTE) === this.#controlId);
     if (control === undefined || askClosedFoldsToOpen(control, this.#pageBody)) {
       return false;
     }
+    const target = focusTargetOf(control);
+    if (!target || target.closest("[hidden], [inert]")) return false;
+    target.focus({ preventScroll: true });
+    // The row may be a loading label, or the field may still be disabled or hidden.
+    if (target.ownerDocument.activeElement !== target || !this.#pageBody.contains(target))
+      return false;
     glideToMiddle(control, this.#clock);
-    focusTargetOf(control)?.focus({ preventScroll: true });
-    if (!control.ownerDocument.documentElement.hasAttribute(SCREEN_READER_MODE_ATTRIBUTE)) {
+    if (!prefersReducedMotion(getWindow(control))) {
       light(control);
+      this.#lit = control;
     }
     return true;
   }
@@ -99,7 +147,7 @@ function askClosedFoldsToOpen(control: HTMLElement, pageBody: HTMLElement): bool
   ) {
     if (ancestor.getAttribute("hidden") === CLOSED_FOLD_HIDDEN_VALUE) {
       isAnyClosed = true;
-      ancestor.dispatchEvent(new Event("beforematch", { bubbles: true }));
+      ancestor.dispatchEvent(new (getWindow(control).Event)("beforematch", { bubbles: true }));
     }
   }
   return isAnyClosed;
@@ -136,12 +184,21 @@ function glideToMiddle(control: HTMLElement, clock: Clock): void {
 function focusTargetOf(control: HTMLElement): HTMLElement | undefined {
   const focusableSelector =
     ':is(button, input:not([type="hidden"]), select, textarea, a[href], summary, [tabindex]:not([tabindex="-1"])):not(:disabled)';
-  if (control.matches(focusableSelector)) {
+  if (control.matches(":disabled")) return undefined;
+  if (control.hasAttribute(SETTINGS_FOCUS_SELF_ATTRIBUTE) || control.matches(focusableSelector)) {
     return control;
   }
+  // A disabled switch can have a hidden checkbox. Expose its row and explanation instead.
+  const toggle = control.querySelector<HTMLElement>('[role="switch"]');
+  if (toggle)
+    return toggle.matches(':disabled, [aria-disabled="true"], [data-disabled]') ? control : toggle;
   // A radio group can have hidden inputs ahead of the selected option.
   return (
     control.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]') ??
+    control.querySelector<HTMLElement>('[role="radio"]') ??
+    control.querySelector<HTMLElement>(
+      'input:not(:disabled,[type="hidden"],[tabindex="-1"]),textarea:not(:disabled),select:not(:disabled)',
+    ) ??
     control.querySelector<HTMLElement>(focusableSelector) ??
     (control.hasAttribute("tabindex") ? control : undefined)
   );
@@ -163,9 +220,11 @@ function light(control: HTMLElement): void {
 function clearLight(animationEvent: Event): void {
   const control = animationEvent.currentTarget;
   // A descendant's own animation ends here too, by bubbling; only the light's end clears it.
-  if (!(control instanceof Element) || animationEvent.target !== control) {
-    return;
-  }
+  if (animationEvent.target !== control || !control) return;
+  extinguish(control as HTMLElement);
+}
+
+function extinguish(control: HTMLElement): void {
   control.removeAttribute(LANDED_ATTRIBUTE);
   control.removeEventListener("animationend", clearLight);
   control.removeEventListener("animationcancel", clearLight);

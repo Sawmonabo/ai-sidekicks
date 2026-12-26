@@ -1,6 +1,5 @@
 import { OpenSettingsFile } from "#renderer/components/OpenSettingsFile/OpenSettingsFile.js";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
-import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { useContext, useId, useState } from "react";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
@@ -283,12 +282,11 @@ function SignInAgain({
 }: {
   readonly accountId: NonNullable<SystemMessageReading["signInAccount"]>;
 }): React.JSX.Element {
-  const owner = useOwnerWindow();
   const destinations = useSessionDestinations();
   return (
     <TryAgainButton
       word="Sign in again"
-      onPress={() => destinations.openProviderSignIn(owner, accountId)}
+      onPress={() => destinations.openProviderSignIn(accountId)}
     />
   );
 }
@@ -298,14 +296,13 @@ function OpenProviderCommand({
 }: {
   readonly request: ProviderPlaceRequest;
 }): React.JSX.Element {
-  const owner = useOwnerWindow();
   const destinations = useSessionDestinations();
   const { place } = request;
   return (
     <button
       className="meridian-clickable-word"
       type="button"
-      onClick={() => destinations.openProviderCommand(owner, request)}
+      onClick={() => destinations.openProviderCommand(request)}
     >
       {place === undefined
         ? "Install"

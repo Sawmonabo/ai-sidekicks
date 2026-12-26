@@ -4,14 +4,18 @@
 // lit one. A new term lights its first hit again, so a highlight never names a row of the list
 // the person typed past.
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useContext, useMemo, useState } from "react";
 
-import {
-  clampedRowIndex,
-  movedRowIndex,
-  type WindowedRowMove,
-} from "#renderer/hooks/useWindowedRovingIndex.js";
+import { movedRowIndex, type WindowedRowMove } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { useFuzzyMatcher } from "#renderer/hooks/useFuzzyMatcher.js";
+import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
+import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
+import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { projectSetupControl } from "../pages/projects/controls.js";
+import { providerControlsFor } from "../pages/providers/targets.js";
 import type { SettingsPageRegistry } from "../pages/registry.js";
 import { findSettings, type SettingsSearchHit } from "../search.js";
 
@@ -30,22 +34,74 @@ export interface SettingsSearch {
 /** Hold the search for one mount of the screen; `openHit` is what Enter on a hit does. */
 export function useSettingsSearch(
   pages: SettingsPageRegistry,
+  bridge: PlatformBridge,
+  hasServiceAnswered: boolean,
   openHit: (hit: SettingsSearchHit) => void,
 ): SettingsSearch {
-  const [query, setQuery] = useState("");
-  const [highlight, setHighlight] = useState<SearchHighlight>({ query: "", index: 0 });
-  const matcher = useFuzzyMatcher(query);
-  // Memoized because the registry is fixed while a window is open; found again once the matcher
-  // starts to score, the one dependency the body does not read.
-  const hits = useMemo(() => findSettings(pages.entries(), query), [pages, query, matcher]);
+  const [query, changeQuery] = useState("");
+  const [highlight, setHighlight] = useState<SettingsSearchHit>();
+  const isSearching = query.trim() !== "";
+  const matcher = useFuzzyMatcher(query, isSearching);
+  const clock = useBridgeClock();
+  const providers = useContext(ProviderSectionsContext)?.state;
+  const enabled = isSearching && hasServiceAnswered;
+  const sections =
+    enabled && providers?.status === "served" && pages.descriptorFor("providers")
+      ? providers.sections
+      : undefined;
+  const { state } = useProviderAccountRead(bridge, clock, sections !== undefined);
+  const accounts = state.kind === "loaded" ? state.value : state.lastRegistry;
+  const projects = useProjectList(
+    projectListFeedFor(bridge),
+    enabled && !!pages.descriptorFor("projects"),
+  );
+  const entries = useMemo(
+    () =>
+      pages.entries({
+        providers: sections ? providerControlsFor(sections, accounts) : [],
+        projects:
+          projects.status === "served"
+            ? projects.projects
+                .filter(
+                  (project) =>
+                    project.repoMountId !== null &&
+                    project.state === "active" &&
+                    !project.isDistributionRemoved,
+                )
+                .map(projectSetupControl)
+            : [],
+      }),
+    [accounts, pages, projects, sections],
+  );
+  // The matcher can become ready after the list opens. Keep a moved highlight on the same
+  // destination through rescoring and through late project or account arrivals.
+  const hits = useMemo(() => findSettings(entries, query), [entries, query, matcher]);
   const highlightedIndex =
     hits.length === 0
       ? undefined
-      : clampedRowIndex(highlight.query === query ? highlight.index : 0, hits.length);
-
+      : highlight === undefined
+        ? 0
+        : Math.max(
+            0,
+            hits.findIndex(
+              (hit) => hit.pageId === highlight.pageId && hit.controlId === highlight.controlId,
+            ),
+          );
+  const setQuery = useCallback((next: string) => {
+    changeQuery(next);
+    setHighlight(undefined);
+  }, []);
   const onFieldKeyDown = useCallback(
     (keyEvent: React.KeyboardEvent): void => {
-      if (highlightedIndex === undefined) {
+      if (
+        keyEvent.defaultPrevented ||
+        keyEvent.nativeEvent.isComposing ||
+        keyEvent.altKey ||
+        keyEvent.metaKey ||
+        keyEvent.ctrlKey ||
+        keyEvent.shiftKey ||
+        highlightedIndex === undefined
+      ) {
         return;
       }
       if (keyEvent.key === "Enter") {
@@ -61,17 +117,14 @@ export function useSettingsSearch(
         return;
       }
       keyEvent.preventDefault();
-      setHighlight({
-        query,
-        index: movedRowIndex(move, highlightedIndex, hits.length, false),
-      });
+      setHighlight(hits[movedRowIndex(move, highlightedIndex, hits.length, false)]);
     },
-    [highlightedIndex, hits, openHit, query],
+    [highlightedIndex, hits, openHit],
   );
 
   return {
     query,
-    isSearching: query.trim() !== "",
+    isSearching,
     hits,
     highlightedIndex,
     setQuery,
@@ -87,9 +140,3 @@ const HIGHLIGHT_MOVE_BY_KEY: Readonly<Record<string, WindowedRowMove>> = {
   ArrowDown: "next",
   ArrowUp: "previous",
 };
-
-/** Which hit is lit, and the term it was lit under. */
-interface SearchHighlight {
-  readonly query: string;
-  readonly index: number;
-}

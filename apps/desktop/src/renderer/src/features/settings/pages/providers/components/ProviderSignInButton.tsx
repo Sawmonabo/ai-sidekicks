@@ -1,3 +1,6 @@
+import { SIGN_IN_LABEL } from "../targets.js";
+import type { SettingsControl } from "#renderer/features/settings/types.js";
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { ACCOUNT_SIGN_IN_UNFINISHED } from "@ai-sidekicks/contracts/account/sign-in";
 import type { ReactNode } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -7,23 +10,32 @@ import { SIGN_IN_START_LIMIT } from "../sign-in/tracker.js";
 
 /** The same control starts a new account or renews one the provider signed in before. */
 export function ProviderSignInButton(props: {
-  readonly label: string;
+  readonly control: SettingsControl | undefined;
   readonly isSigningIn: boolean;
   readonly canRestart: boolean;
   readonly isReplaced: boolean;
   readonly refusal: Refusal | undefined;
   readonly onPress: () => void;
 }): ReactNode {
-  const { refusal } = props;
+  const { refusal, control } = props;
+  const pending = props.isSigningIn && !props.canRestart;
   return (
-    <div className="meridian-settings-page__state">
+    <div
+      className="meridian-settings-page__state"
+      {...(pending && control ? settingsControlAnchor(control, "self") : {})}
+    >
       <button
         type="button"
         className="meridian-settings-page__action meridian-settings-page__action--primary meridian-action-button"
-        disabled={props.isSigningIn && !props.canRestart}
+        disabled={pending}
+        {...(!pending && control ? settingsControlAnchor(control) : {})}
         onClick={props.onPress}
       >
-        {props.canRestart ? "Sign in again" : props.isSigningIn ? "Signing in…" : props.label}
+        {props.canRestart
+          ? "Sign in again"
+          : props.isSigningIn
+            ? "Signing in…"
+            : (control?.label ?? SIGN_IN_LABEL)}
       </button>
       {props.isReplaced ? (
         <InlineRefusal code="sign-in-unfinished" detail={ACCOUNT_SIGN_IN_UNFINISHED} />

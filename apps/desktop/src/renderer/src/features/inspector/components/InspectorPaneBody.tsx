@@ -13,13 +13,12 @@ import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
+import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { findSessionLead, sessionAgentLists } from "#renderer/store/agents/list.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -76,9 +75,7 @@ function SessionDetails({
   const feed = agentListFeedFor(bridge);
   const agents = useSessionAgentList(feed, sessionId);
   const binding = findSessionLead(agents)?.binding;
-  const registry = useWindowTriggeredRead(bridge.transportReconnect, bridge, sessionId, () =>
-    createProviderAccountRead(bridge, clock),
-  );
+  const registry = useProviderAccountRead(bridge, clock);
   const accounts = registry.state.kind === "loaded" ? registry.state.value : undefined;
   const provider = binding?.providerName;
   const providerName = provider === undefined ? undefined : providerNameOf(providers, provider);
@@ -130,13 +127,7 @@ function SessionDetails({
           onTryAgain={() => sessionAgentLists.reopen(feed, sessionId)}
         />
       ) : null}
-      {registry.state.kind === "failed" ? (
-        <InlineRefusal
-          code={registry.state.refusal.code}
-          detail={refusedActWords("load accounts", registry.state.refusal)}
-          onTryAgain={() => registry.read.refresh("user-request")}
-        />
-      ) : null}
+      {registry.failure && <InlineRefusal {...registry.failure} />}
       <RelatedSection sessionId={sessionId} />
       <ProviderInspection
         session={session}

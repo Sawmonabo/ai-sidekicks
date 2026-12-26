@@ -24,7 +24,6 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { ProjectRemoval } from "../../components/ProjectRemoval.js";
 import { Rename } from "../../components/Rename.js";
-import { settingsControlAnchor } from "../../control/anchor.js";
 import { useRowEdit } from "../../hooks/useRowEdit.js";
 import { branchRefusalDetail, PatternField } from "./BranchNames.js";
 import { EnvironmentRows } from "./EnvironmentRows.js";
@@ -99,10 +98,7 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
         {summary}
       </Collapsible.Trigger>
       <Collapsible.Panel hiddenUntilFound>
-        <div
-          className="meridian-settings-page__block meridian-settings-projects__details"
-          {...settingsControlAnchor({ id: projectId, label: name })}
-        >
+        <div className="meridian-settings-page__block meridian-settings-projects__details">
           <WorktreeSetup bridge={bridge} project={project} />
           {settings === undefined ? null : <Overrides {...props} settings={settings} />}
           <div className="meridian-settings-projects__line">

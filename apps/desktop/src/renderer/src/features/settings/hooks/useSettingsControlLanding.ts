@@ -1,38 +1,58 @@
-// Landing on the control an address names, each time the person arrives on it; the landing
-// itself is `../control/landing.ts`.
-
-import { useLayoutEffect } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type RefObject,
+} from "react";
 
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
+import { settingsSelection } from "#renderer/routing/readers.js";
+import type { AppRoute } from "#renderer/routing/routes.js";
+import type { SettingsControl } from "../types.js";
 import { SettingsControlLanding } from "../control/landing.js";
 
-/** What a landing is aimed at. */
-export interface SettingsControlLandingOptions {
-  /** The element the open page's body is drawn in; `null` before it mounts. */
-  readonly pageBody: HTMLElement | null;
-  readonly pageId: SettingsPageId | undefined;
-  /** The declared control the address names, or `undefined` where it names none. */
-  readonly controlId: string | undefined;
-  /** Moves on every search hit, so a second hit on the control already open lands again. */
-  readonly hitOrdinal: number;
-}
+/** A repeated hit creates a new route even at the same address. */
+export const SettingsRouteContext = createContext<AppRoute | undefined>(undefined);
 
-/**
- * Land on the named control each time the person arrives on it: before the page paints when the
- * control is already drawn, so no frame shows the page's top first.
- */
-export function useSettingsControlLanding(options: SettingsControlLandingOptions): void {
-  const { pageBody, pageId, controlId, hitOrdinal } = options;
+/** Watch from arrival, before lazy bodies or resource reads can outlive a person's next act. */
+export function useSettingsControlLanding(
+  bodyRef: RefObject<HTMLElement | null>,
+  headingRef: RefObject<HTMLElement | null> | undefined,
+): void {
   const clock = useClock();
+  const route = useContext(SettingsRouteContext);
+  const pending = useRef<SettingsControlLanding | undefined>(undefined);
   useLayoutEffect(() => {
-    if (pageBody === null || pageId === undefined || controlId === undefined) {
-      return undefined;
-    }
-    const landing = new SettingsControlLanding(pageBody, controlId, clock);
-    landing.start();
+    const selection = route && settingsSelection(route);
+    const pageBody = bodyRef.current;
+    const heading = headingRef?.current;
+    if (!pageBody || (!selection && !heading)) return;
+    // Only the page's own declared anchors can match. Other selections still reach the page.
+    const landing = new SettingsControlLanding(pageBody, selection, clock, heading);
+    pending.current = landing;
+    landing.watchInput();
     return () => {
+      pending.current = undefined;
       landing.stop();
     };
-  }, [pageBody, pageId, controlId, hitOrdinal, clock]);
+  }, [bodyRef, headingRef, route, clock]);
+  useEffect(() => {
+    // A warmed page mounts with its panels already hidden. Base UI attaches their
+    // beforematch listeners in child passive effects, after the layout pass.
+    pending.current?.start();
+  }, [bodyRef, headingRef, route, clock]);
+}
+
+/** If a field isn't offered until its prerequisite is set, land on that prerequisite. */
+export function useSettingsPrerequisite(
+  control: SettingsControl,
+  unavailable: readonly SettingsControl[],
+): SettingsControl {
+  const route = useContext(SettingsRouteContext);
+  const selection = route && settingsSelection(route);
+  return unavailable.some((candidate) => candidate.id === selection) && selection !== undefined
+    ? { ...control, id: selection }
+    : control;
 }

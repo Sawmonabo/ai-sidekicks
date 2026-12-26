@@ -18,14 +18,13 @@ export type AccountDefaultMove =
 
 /**
  * The one `Set as default` act the page holds, shared by the button and the row press, which do
- * exactly the same thing. A move that lands asks for a fresh registry read, which moves the mark;
- * a refused one is kept, with the refusal's own members, for the account it named. Only the
- * newest press's reply is drawn: an older one landing after it asks for the read and draws nothing.
+ * exactly the same thing. The shared switch refreshes the registry. Only the newest press can
+ * leave a refusal on its account.
  */
-export function useAccountDefaultMove(
-  setCurrent: ProviderAccountSetCurrentCall,
-  onMoved: () => void,
-): { readonly move: AccountDefaultMove; readonly setAsDefault: (id: ProviderAccountId) => void } {
+export function useAccountDefaultMove(setCurrent: ProviderAccountSetCurrentCall): {
+  readonly move: AccountDefaultMove;
+  readonly setAsDefault: (id: ProviderAccountId) => void;
+} {
   const [move, setMove] = useState<AccountDefaultMove>({ kind: "idle" });
   const presses = useGenerationLatch();
   const setAsDefault = (accountId: ProviderAccountId): void => {
@@ -37,7 +36,6 @@ export function useAccountDefaultMove(
           press.settle(() => {
             setMove({ kind: "idle" });
           });
-          onMoved();
         },
         (error: unknown) => {
           press.settle(() => {
