@@ -669,7 +669,7 @@ impl Document {
             return self.read_local(git).await;
         };
         let work = Request(Work::Document(Box::new(self)));
-        let stream = wsl::open(git.spawner(), distribution, &work).await?;
+        let mut stream = wsl::open(git.spawner(), distribution, &work).await?;
         let bytes = stream.read_bytes_reply().await?;
         let body = MessageBody::decode(bytes).map_err(io::Error::other)?;
         attachment::parse_received(&body.json, body.attachments)
@@ -678,7 +678,7 @@ impl Document {
 
     /// Send the same bounded attachment framing as the outer read.
     /// A local read or transport error closes this operation.
-    pub(crate) async fn serve(self, git: &GitRunner, stream: WslStream) -> io::Result<()> {
+    pub(crate) async fn serve(self, git: &GitRunner, mut stream: WslStream) -> io::Result<()> {
         let reply = self.read_local(git).await.map_err(io::Error::other)?;
         let (json, attachments) = attachment::write(&reply)?;
         let bytes = MessageBody {

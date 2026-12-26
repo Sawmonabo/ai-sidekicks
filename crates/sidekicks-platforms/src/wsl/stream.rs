@@ -83,8 +83,9 @@ impl WslStream {
         self.receiver.read_reply().await
     }
 
-    /// Sends one bounded binary reply. Returns an error for an oversized or stalled transfer.
-    pub async fn reply_bytes(mut self, bytes: &[u8]) -> io::Result<()> {
+    /// Send one bounded binary reply. Discard the stream on error or cancellation
+    /// because a stalled transfer may have sent only part of the reply.
+    pub async fn reply_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         check_size(bytes.len())?;
         tokio::time::timeout(super::CALL_DEADLINE, async {
             self.reply(&bytes.len()).await?;
@@ -94,8 +95,9 @@ impl WslStream {
         .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
     }
 
-    /// Reads one bounded binary reply. A timeout, failed frame or short read ends this stream.
-    pub async fn read_bytes_reply(mut self) -> io::Result<Bytes> {
+    /// Read one bounded binary reply. Discard the stream on error or cancellation,
+    /// including a timeout, failed frame or short read.
+    pub async fn read_bytes_reply(&mut self) -> io::Result<Bytes> {
         tokio::time::timeout(super::CALL_DEADLINE, async {
             let length = check_size(self.read_reply().await?)?;
             let mut bytes = vec![0; length];
