@@ -487,7 +487,7 @@ impl Fixture {
         intervention_id: InterventionId,
     ) -> QueueItemId {
         self.queue
-            .hold_for_interrupt(run_id, intervention_id, NEXT_TURN)
+            .hold_for_interrupt(run_id, intervention_id, NEXT_TURN, None)
             .await
             .expect("the queue holds the run");
         let waiting = self.queue_message(run_id).await;

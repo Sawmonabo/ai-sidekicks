@@ -26,6 +26,14 @@ impl AppendCancellation {
         }
     }
 
+    /// Keep the same token and require a second live fact at the same enqueue boundary.
+    /// Like the original check, this runs synchronously under the append locks.
+    pub fn requiring(self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self::while_current(self.token, move || {
+            self.current.as_ref().is_none_or(|current| current()) && check()
+        })
+    }
+
     /// Refuse a new write if canceled or if its live check no longer holds.
     pub fn is_canceled(&self) -> bool {
         self.token.is_cancelled() || self.current.as_ref().is_some_and(|current| !current())

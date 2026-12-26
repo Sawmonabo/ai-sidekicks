@@ -7,7 +7,9 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
+use sidekicks_provider::driver::callback_tool::{
+    CallbackToolInvocation, CallbackToolStanding, CallbackWrite,
+};
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::changes::SessionChanges;
 use sidekicks_session::create::fork::SessionForks;
@@ -15,6 +17,8 @@ use sidekicks_session::groups::service::SessionGroupService;
 use sidekicks_session::links::service::SessionLinkService;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::tags::SessionTagService;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent_tools::AgentToolError;
 use crate::agent_tools::executor::SessionToolExecutor;
@@ -133,6 +137,46 @@ impl SessionToolExecutor {
             .await
             .map_err(AgentToolError::failed)
     }
+}
+
+// Only this action survives a lost waiter. The store still refuses its first write
+// on caller loss, including a terminal call with no hosted standing. Once admitted,
+// the task owns the reservation through completion or cleanup, never the next step.
+async fn settle_action<T, F>(
+    call: &CallbackToolInvocation,
+    submit: impl FnOnce(AppendCancellation) -> F + Send + 'static,
+) -> ToolResult<T>
+where
+    T: Send + 'static,
+    F: Future<Output = ToolResult<T>> + Send + 'static,
+{
+    acting_level(call)?;
+    let abandoned = CancellationToken::new();
+    let _caller = abandoned.clone().drop_guard();
+    let standing = call.standing.clone().map(|standing| {
+        let abandoned = abandoned.clone();
+        standing.requiring(move || !abandoned.is_cancelled())
+    });
+    let session = call.session_id;
+    tokio::spawn(async move {
+        let result = CallbackWrite::Action
+            .submit(standing.as_ref(), |cancel| {
+                submit(cancel.unwrap_or_else(|| abandoned.clone().into()))
+            })
+            .await;
+        if abandoned.is_cancelled()
+            && let Err(error @ (AgentToolError::Failed(_) | AgentToolError::Refused(_))) = &result
+        {
+            tracing::error!(
+                session_id = %session,
+                error = error as &(dyn std::error::Error + 'static),
+                "a session tool action failed after its caller disconnected"
+            );
+        }
+        result
+    })
+    .await
+    .map_err(AgentToolError::failed)?
 }
 
 fn tool_error(error: impl Into<HandlerError>) -> AgentToolError {

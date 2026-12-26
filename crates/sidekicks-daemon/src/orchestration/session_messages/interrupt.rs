@@ -18,12 +18,16 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_session::interventions::mint_client_key;
-use sidekicks_session::interventions::service::{InterventionError, InterventionService};
+use sidekicks_session::interventions::service::{
+    InterruptAdmission, InterventionError, InterventionService,
+};
 use sidekicks_session::messaging::exchanges::{ExchangePeer, exchanges_of};
 use sidekicks_session::messaging::paused_queue::{HeldMessage, delivered_statement, held_for};
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::read::{RunStateReader, safe_run_version};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventLinkage,
 };
@@ -31,6 +35,7 @@ use sidekicks_store::events::session::appender::{
 use super::SessionMessageService;
 use super::paused::{MessageAppend, restored_context};
 use super::send::SessionSendError;
+use super::states::{StopOrigin, StopOrigins};
 
 // Capture before the interrupt. By the time a peer answers, this run can have another turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,23 +132,32 @@ impl SessionMessageService {
     pub(crate) async fn stop(
         &self,
         target: SessionId,
-        caller: SessionId,
+        origins: StopOrigins,
         name: String,
+        cancel: AppendCancellation,
     ) -> Result<SessionStopResult, SessionSendError> {
         let Some(live) = self.interrupt_target(target).await? else {
             return Ok(SessionStopResult::Idle { name });
         };
-        if self.states.started_by(target, caller) != Some(live.run_id) {
-            return Ok(if self.states.started_by_session(target, live.run_id) {
-                SessionStopResult::StartedBySession { name }
-            } else {
-                SessionStopResult::StartedByPerson { name }
-            });
+        match self.states.stop_origin(&origins, target, live.run_id) {
+            StopOrigin::Original => {}
+            StopOrigin::Changed => return Err(SessionSendError::Denied),
+            StopOrigin::OtherSession => return Ok(SessionStopResult::StartedBySession { name }),
+            StopOrigin::Person => return Ok(SessionStopResult::StartedByPerson { name }),
         }
+        let owner = self.own.clone();
+        let cancel = cancel.requiring(move || {
+            owner.upgrade().is_some_and(|service| {
+                service.states.stop_origin(&origins, target, live.run_id) == StopOrigin::Original
+            })
+        });
         let stopped = self
             .interrupt_run(
                 live.request(InterruptSource::Tool),
-                live.scope(None),
+                InterruptAdmission::Tool {
+                    scope: live.scope(None),
+                    cancel,
+                },
                 InterventionActor::Daemon(DaemonInterventionActor::Value),
             )
             .await?;
@@ -178,7 +192,9 @@ impl SessionMessageService {
         };
         // A retry answers from the original row, even if a new peer has appeared meanwhile.
         // Only the first live caller can complete the peer action from its own snapshot.
-        let scope = target.as_ref().map(|selected| selected.run.scope(None));
+        let scope = target
+            .as_ref()
+            .map(|selected| InterruptAdmission::Selected(selected.run.scope(None)));
         let receipt = interventions
             .apply_intervention(request, actor.clone(), scope)
             .await?;
@@ -341,7 +357,11 @@ impl SessionMessageService {
         };
         if self.interrupt_target(session).await? != target
             || !self
-                .interrupt_run(run.request(source), run.scope(peer), actor)
+                .interrupt_run(
+                    run.request(source),
+                    InterruptAdmission::Selected(run.scope(peer)),
+                    actor,
+                )
                 .await?
         {
             return Ok(None);
@@ -353,7 +373,7 @@ impl SessionMessageService {
     async fn interrupt_run(
         &self,
         request: AgentRunInterveneRequest,
-        scope: InterruptScope,
+        scope: InterruptAdmission,
         actor: InterventionActor,
     ) -> Result<bool, SessionSendError> {
         let interventions = self
@@ -365,6 +385,9 @@ impl SessionMessageService {
             .await
             .map(|receipt| receipt.answer)
         {
+            Err(InterventionError::Append(SessionEventAppendError::Append(
+                EventAppendError::Canceled,
+            ))) => return Err(SessionSendError::Denied),
             Err(InterventionError::Refused(error))
                 if error.code == RefusalCode::AgentRunNotFound =>
             {

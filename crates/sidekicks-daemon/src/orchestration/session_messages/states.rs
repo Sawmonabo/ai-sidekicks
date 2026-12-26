@@ -51,6 +51,37 @@ struct OpenSend {
     previous: Option<oneshot::Receiver<()>>,
 }
 
+impl OpenSend {
+    fn starts(&self) -> Option<(SessionId, RunId)> {
+        (self.message && self.context.composer_mentions.is_none())
+            .then_some((self.context.target_session_id, self.run_id?))
+    }
+
+    fn sent_by(&self, caller: SessionId, terminal: bool) -> bool {
+        self.context.sender_session_id == caller && self.context.is_terminal_caller == terminal
+    }
+}
+
+/// The caller's open starting messages before the first wait for a stop.
+pub(crate) struct StopOrigins {
+    caller: SessionId,
+    terminal: bool,
+    messages: HashMap<String, (SessionId, RunId)>,
+}
+
+/// Who opened the selected turn, relative to the caller's original messages.
+#[derive(PartialEq, Eq)]
+pub(super) enum StopOrigin {
+    /// An original message is still open on this run.
+    Original,
+    /// This caller started a different turn during the lookup.
+    Changed,
+    /// Only messages from another session opened the turn.
+    OtherSession,
+    /// No session message opened the turn.
+    Person,
+}
+
 /// One move and its ordering fence, so a slow record of delivery cannot overwrite a reply.
 pub(super) struct SendMove {
     pub(super) message_id: String,
@@ -152,26 +183,44 @@ impl SendStates {
             .map(|entry| entry.context.clone())
     }
 
-    /// Whether a session rather than the person started this exact turn.
-    pub(crate) fn started_by_session(&self, target: SessionId, run_id: RunId) -> bool {
-        self.lock().values().any(|entry| {
-            entry.message
-                && entry.context.composer_mentions.is_none()
-                && entry.run_id == Some(run_id)
-                && entry.context.target_session_id == target
-        })
+    /// Retain the original message ids. A late send must not become a new stop target.
+    pub(crate) fn stop_origins(&self, caller: SessionId, terminal: bool) -> StopOrigins {
+        let messages = self
+            .lock()
+            .iter()
+            .filter(|(_, entry)| entry.sent_by(caller, terminal))
+            .filter_map(|(id, entry)| entry.starts().map(|start| (id.clone(), start)))
+            .collect();
+        StopOrigins {
+            caller,
+            terminal,
+            messages,
+        }
     }
 
-    /// Only the originating caller may stop the run its message started.
-    pub(crate) fn started_by(&self, target: SessionId, caller: SessionId) -> Option<RunId> {
-        self.lock().values().find_map(|entry| {
-            (entry.message
-                && entry.context.composer_mentions.is_none()
-                && entry.context.sender_session_id == caller
-                && entry.context.target_session_id == target)
-                .then_some(entry.run_id)
-                .flatten()
-        })
+    /// Several messages can open one turn together. Only the original sender's
+    /// still-open members of that turn can authorize the stop.
+    pub(super) fn stop_origin(
+        &self,
+        origins: &StopOrigins,
+        target: SessionId,
+        run: RunId,
+    ) -> StopOrigin {
+        let mut origin = StopOrigin::Person;
+        for (message, entry) in self.lock().iter() {
+            if entry.starts() != Some((target, run)) {
+                continue;
+            }
+            if entry.sent_by(origins.caller, origins.terminal) {
+                if origins.messages.get(message) == Some(&(target, run)) {
+                    return StopOrigin::Original;
+                }
+                origin = StopOrigin::Changed;
+            } else if origin == StopOrigin::Person {
+                origin = StopOrigin::OtherSession;
+            }
+        }
+        origin
     }
 
     /// Hold only the chain delivered into this run. Returns true for a run's first chain.

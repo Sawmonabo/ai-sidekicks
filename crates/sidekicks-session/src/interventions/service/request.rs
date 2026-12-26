@@ -1,4 +1,4 @@
-//! What the service reads off a person's request.
+//! Read the intervention request and record one that precedes its own acceptance.
 
 use serde::Serialize;
 use sidekicks_contracts::provider::driver::methods::{
@@ -15,7 +15,50 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
 
+use super::reached_state::{ReachedState, draft};
+use super::saved::idempotency_conflict;
+use super::{InterventionError, InterventionService, InterventionTarget};
 use crate::interventions::interrupt_queue::InterruptChoice;
+use crate::interventions::store::{RequestedIntervention, insert_requested_intervention_statement};
+
+impl InterventionService {
+    /// Record a request before acceptance. The run lock serializes key reads and writes.
+    /// If the table still refuses the insert, answer a conflict from the saved row.
+    pub(super) async fn record(
+        &self,
+        target: &InterventionTarget,
+        requested: &RequestedIntervention,
+    ) -> Result<(), InterventionError> {
+        let run_id = target.target_run_id;
+        let key = &requested.client_idempotency_key;
+        let inserted = self
+            .engine
+            .append(
+                draft(target, &ReachedState::Requested)?,
+                vec![insert_requested_intervention_statement(requested)],
+                Vec::new(),
+                None,
+            )
+            .await;
+        match inserted {
+            Ok(_) => Ok(()),
+            Err(error) => match error.refused_statement_index() {
+                Some(0) => {
+                    let saved = self
+                        .read_saved_intervention(run_id, key)
+                        .await?
+                        // An intervention row is never deleted.
+                        .ok_or_else(|| InterventionError::Unsaved {
+                            run_id,
+                            key: key.as_str().to_owned(),
+                        })?;
+                    Err(idempotency_conflict(run_id, saved.intervention_id))
+                }
+                _ => Err(error.into()),
+            },
+        }
+    }
+}
 
 /// The type of intervention `request` asks for.
 pub(super) fn intervention_type_of(request: &AgentRunInterveneRequest) -> InterventionType {

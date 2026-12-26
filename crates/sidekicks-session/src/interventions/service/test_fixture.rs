@@ -17,6 +17,7 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use crate::interventions::interrupt_queue::{
     InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue, InterruptQueueError, SendNow,
@@ -186,9 +187,13 @@ impl InterruptQueue for EngineQueue {
         _run_id: RunId,
         _intervention_id: InterventionId,
         _choice: InterruptChoice,
-    ) -> BoxFuture<'_, Result<(), InterruptQueueError>> {
+        cancel: Option<AppendCancellation>,
+    ) -> BoxFuture<'_, Result<bool, InterruptQueueError>> {
+        if cancel.as_ref().is_some_and(AppendCancellation::is_canceled) {
+            return async { Ok(false) }.boxed();
+        }
         self.holds_taken.fetch_add(1, Ordering::SeqCst);
-        async { Ok(()) }.boxed()
+        async { Ok(true) }.boxed()
     }
 
     fn end_run_for_interrupt(

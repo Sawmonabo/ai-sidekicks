@@ -202,8 +202,12 @@ impl InterventionService {
         // lock before carrying out the request, just as the live path does.
         read_with_one_retry(
             || {
-                self.queue
-                    .hold_for_interrupt(target.target_run_id, target.intervention_id, choice)
+                self.queue.hold_for_interrupt(
+                    target.target_run_id,
+                    target.intervention_id,
+                    choice,
+                    None,
+                )
             },
             |_| true,
         )
@@ -225,7 +229,7 @@ impl InterventionService {
         }
         let applied = match state {
             UnresolvedInterventionState::Requested => {
-                self.accept_and_apply(target, &request, scope).await
+                self.accept_and_apply(target, &request, scope, None).await
             }
             UnresolvedInterventionState::Accepted => {
                 let dispatched = match self.reserve_send_now(target, &request).await {

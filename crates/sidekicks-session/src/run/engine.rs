@@ -186,7 +186,8 @@ struct LiveAppend {
 pub struct RunEngine {
     pool: Arc<DatabaseReadPool>,
     read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
-    appender: Arc<SessionEventAppender>,
+    /// The session log shared with guarded intervention acceptance.
+    pub(crate) appender: Arc<SessionEventAppender>,
     changes: RunWriter,
     gates: RunSetupGates,
     execution_postures: Arc<ExecutionPostureService>,

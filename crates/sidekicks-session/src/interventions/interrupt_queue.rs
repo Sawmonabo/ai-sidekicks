@@ -15,6 +15,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use crate::run::state_change::RunWriteCompanions;
 
@@ -175,13 +176,15 @@ pub trait InterruptQueue: Send + Sync {
     /// of an end of it seen meanwhile, until that interrupt's
     /// [`InterruptQueue::release_interrupt`]. Only a confirmed draft return follows moved
     /// messages at release. Send now stays with its named run.
+    /// Returns false when the caller withdrew before the hold could be taken.
     /// Fails as the queue's read or write fails.
     fn hold_for_interrupt(
         &self,
         run_id: RunId,
         intervention_id: InterventionId,
         choice: InterruptChoice,
-    ) -> BoxFuture<'_, Result<(), InterruptQueueError>>;
+        cancel: Option<AppendCancellation>,
+    ) -> BoxFuture<'_, Result<bool, InterruptQueueError>>;
 
     /// Ends the run as `end` says in one write, with the verdict and what the interrupt makes of
     /// the waiting messages: a person's choice applied, the daemon's own at a limit or for an undo

@@ -1,5 +1,7 @@
 //! A send, including a new session's first prompt, and a stop scoped to its caller.
 
+use std::sync::Arc;
+
 use sidekicks_agent::tools::session::send::{SessionSendArguments, SessionSendResult};
 use sidekicks_agent::tools::session::stop::{SessionStopArguments, not_stopped_self};
 use sidekicks_agent::tools::session::wait::not_waiting_self;
@@ -23,7 +25,7 @@ use crate::agent_tools::AgentToolError;
 use crate::orchestration::session_messages::send::{
     SessionMessageSend, SessionSendAnswer, SessionSendError,
 };
-use crate::orchestration::session_messages::states::SendContext;
+use crate::orchestration::session_messages::states::{SendContext, StopOrigins};
 
 /// The same delivery and waiting behavior applies to the first and every later message.
 pub(super) struct Prompt {
@@ -223,19 +225,24 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         listing: &SessionDirectoryListing,
         request: SessionStopArguments,
+        origins: StopOrigins,
     ) -> ToolResult {
         let other = listing.resolve(
             call,
             &request.session,
             CallerReference::Refused(not_stopped_self),
         )?;
-        Ok(self
-            .actions
-            .messages
-            .stop(other.session_id()?, call.session_id, other.label())
-            .await
-            .map_err(send_error)?
-            .to_string())
+        let messages = Arc::clone(&self.actions.messages);
+        let target = other.session_id()?;
+        let name = other.label();
+        super::settle_action(call, move |cancel| async move {
+            Ok(messages
+                .stop(target, origins, name, cancel)
+                .await
+                .map_err(send_error)?
+                .to_string())
+        })
+        .await
     }
 }
 

@@ -29,6 +29,7 @@ use crate::agent_tools::session::read::read_session;
 use crate::agent_tools::session::search::{SessionSearchSources, search_sessions};
 use crate::agent_tools::session::{SessionActions, acting_level};
 use crate::orchestration::session_directory::SessionDirectory;
+use crate::orchestration::session_messages::states::StopOrigins;
 
 /// Each session tool a handler answers, in the tools' order.
 static ANSWERED_SESSION_TOOLS: LazyLock<Vec<AgentTool>> = LazyLock::new(|| {
@@ -161,12 +162,26 @@ impl CallbackToolExecutor for SessionToolExecutor {
             if let Some(answer) = super::workflow::handler_of(tool_name) {
                 return self.workflows.execute(&self.pool, invocation, answer).await;
             }
+            // The row and directory reads can both outlast the turn to stop.
+            let stop_origins = (tool_name == session::stop::DESCRIPTION.name).then(|| {
+                self.actions
+                    .messages
+                    .states
+                    .stop_origins(invocation.session_id, invocation.terminal.is_some())
+            });
             let mut row = self.start_row(&invocation).await?;
             let mut invocation = invocation;
             let arguments = std::mem::take(&mut invocation.arguments);
             let mut links = Vec::new();
             let result = self
-                .session_call(&invocation, access, arguments, &mut links, row.as_mut())
+                .session_call(
+                    &invocation,
+                    access,
+                    arguments,
+                    &mut links,
+                    row.as_mut(),
+                    stop_origins,
+                )
                 .await;
             // The tool may already have created a session or delivered a message.
             // A failed transcript write must not replace that outcome.
@@ -221,6 +236,7 @@ impl SessionToolExecutor {
         arguments: Map<String, Value>,
         links: &mut Vec<CallbackToolSessionLink>,
         row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
+        stop_origins: Option<StopOrigins>,
     ) -> Result<String, AgentToolError> {
         let caller = &call.session_id;
         let name = call.tool_name.as_str();
@@ -315,6 +331,11 @@ impl SessionToolExecutor {
         if name != session::wait::DESCRIPTION.name {
             acting_level(call)?;
         }
+        if let Some(origins) = stop_origins {
+            return self
+                .stop(call, &listing, arguments_of(arguments)?, origins)
+                .await;
+        }
         match name {
             name if name == session::update::DESCRIPTION.name => {
                 self.update(call, &listing, arguments_of(arguments)?).await
@@ -336,9 +357,6 @@ impl SessionToolExecutor {
             }
             name if name == session::wait::DESCRIPTION.name => {
                 self.wait(call, &listing, arguments_of(arguments)?).await
-            }
-            name if name == session::stop::DESCRIPTION.name => {
-                self.stop(call, &listing, arguments_of(arguments)?).await
             }
             _ => Err(AgentToolError::Refused(format!("Unknown tool: {name}"))),
         }

@@ -42,13 +42,16 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::session::appender::{SessionEventAppendError, SessionEventLinkage};
 
 use self::errors::{DispatchError, failure_text_of};
 use self::reached_state::{ReachedState, draft};
 use self::request::{
     interrupt_choice_of, interrupt_keys, intervention_type_of, request_guards, stored_payload_of,
 };
-use self::saved::{idempotency_conflict, with_failed_read};
+use self::saved::with_failed_read;
 use self::send_now::release_choice;
 use crate::interventions::interrupt_queue::{
     InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue, SendNowOrder,
@@ -82,9 +85,6 @@ pub use self::errors::InterventionError;
 /// the run pause's capacity, the queue item toward the run queue's, and pending interrupts
 /// toward the run engine's.
 pub const INTERVENTION_SERVICE_STATEMENT_CAPACITY: usize = 4;
-
-// The insert of a request is the first statement of its write.
-const INSERT_STATEMENT_INDEX: usize = 0;
 
 // The positions of the accepting write's two guards and its row's move among its statements.
 const ACCEPT_VERSION_GUARD_INDEX: usize = 0;
@@ -217,6 +217,20 @@ enum HoldRelease {
     BySettle,
 }
 
+/// The turn selected for an ordinary interrupt. A tool also needs its original
+/// caller and starting message until the write that accepts the stop.
+pub enum InterruptAdmission {
+    /// A lead or a peer selected by session controls.
+    Selected(InterruptScope),
+    /// A message sender's explicit stop. Only the scope is durable.
+    Tool {
+        /// The target turn seen before waiting.
+        scope: InterruptScope,
+        /// The live tool and message authority.
+        cancel: AppendCancellation,
+    },
+}
+
 /// A saved answer can never authorize a new stop on the other end of an exchange.
 #[derive(Debug)]
 pub struct InterventionReceipt {
@@ -291,8 +305,13 @@ impl InterventionService {
         &self,
         request: AgentRunInterveneRequest,
         actor: InterventionActor,
-        scope: Option<InterruptScope>,
+        admission: Option<InterruptAdmission>,
     ) -> Result<InterventionReceipt, InterventionError> {
+        let (scope, cancel) = match admission {
+            None => (None, None),
+            Some(InterruptAdmission::Selected(scope)) => (Some(scope), None),
+            Some(InterruptAdmission::Tool { scope, cancel }) => (Some(scope), Some(cancel)),
+        };
         let (run_id, lock) = match &request {
             AgentRunInterveneRequest::Interrupt(interrupt) => {
                 (interrupt_keys(interrupt).0, &self.interrupt_lock)
@@ -315,7 +334,7 @@ impl InterventionService {
         // A reused key answers what it saved before any queue hold is taken: a saved row's replay
         // redoes none of the queue's work, and a `Send now`'s replay goes to the queue only while
         // its message waits. Read under the locks, it never sees a request in flight.
-        let (_, key) = request_guards(&request);
+        let (expected_run_version, key) = request_guards(&request);
         if let Some(answer) = self.answer_sent_now(&request, run_id, &run, key).await? {
             return Ok(InterventionReceipt::answer_only(answer));
         }
@@ -325,7 +344,6 @@ impl InterventionService {
                 .await
                 .map(InterventionReceipt::answer_only);
         }
-        let payload = stored_payload_of(&request, scope.as_ref());
         let target = InterventionTarget {
             session_id: run.session_id,
             intervention_id: mint_intervention_id(),
@@ -333,11 +351,20 @@ impl InterventionService {
             intervention_type: intervention_type_of(&request),
             actor,
         };
+        let requested = RequestedIntervention {
+            intervention_id: target.intervention_id,
+            target_run_id: run_id,
+            intervention_type: target.intervention_type,
+            payload: stored_payload_of(&request, scope.as_ref()),
+            expected_run_version,
+            client_idempotency_key: key.clone(),
+            device_id: device_of(&target.actor),
+        };
         let AgentRunInterveneRequest::Interrupt(interrupt) = &request else {
-            self.record(&target, &request, payload).await?;
+            self.record(&target, &requested).await?;
             drop(sent_now_hold);
             return self
-                .accept_and_apply(&target, &request, None)
+                .accept_and_apply(&target, &request, None, None)
                 .await
                 .answer
                 .map(InterventionReceipt::answer_only);
@@ -347,13 +374,25 @@ impl InterventionService {
         }
         // The queue's hold comes before the row, so a hold that fails leaves no row to apply.
         let choice = interrupt_choice_of(interrupt);
-        self.queue
-            .hold_for_interrupt(run_id, target.intervention_id, choice)
+        if !self
+            .queue
+            .hold_for_interrupt(run_id, target.intervention_id, choice, cancel.clone())
             .await
-            .map_err(InterventionError::Queue)?;
-        let applied = self
-            .record_and_apply(&target, &request, payload, scope)
-            .await;
+            .map_err(InterventionError::Queue)?
+        {
+            return Err(SessionEventAppendError::Append(EventAppendError::Canceled).into());
+        }
+        // A tool's request alone cannot authorize a restart. Record it in the acceptance
+        // write, after waiting out a queue hand, so withdrawal leaves no replayable row.
+        let applied = if let Some(cancel) = cancel {
+            self.accept_and_apply(&target, &request, scope, Some((requested, cancel)))
+                .await
+        } else {
+            match self.record(&target, &requested).await {
+                Ok(()) => self.accept_and_apply(&target, &request, scope, None).await,
+                Err(error) => Applied::failed(error),
+            }
+        };
         let answer = self
             .release_unless_settled(&target, choice, applied)
             .await?;
@@ -401,76 +440,24 @@ impl InterventionService {
         }
     }
 
-    // Records the request with its stored `payload`, then accepts, dispatches and settles it.
-    async fn record_and_apply(
-        &self,
-        target: &InterventionTarget,
-        request: &AgentRunInterveneRequest,
-        payload: String,
-        scope: Option<InterruptScope>,
-    ) -> Applied {
-        match self.record(target, request, payload).await {
-            Ok(()) => self.accept_and_apply(target, request, scope).await,
-            Err(error) => Applied::failed(error),
-        }
-    }
-
-    // Records the request with its stored `payload`. Every request of the run reads its key and
-    // records under the run's interrupt lock, so a key the insert refuses is the table's own
-    // backstop, answered as a conflict from the saved row.
-    async fn record(
-        &self,
-        target: &InterventionTarget,
-        request: &AgentRunInterveneRequest,
-        payload: String,
-    ) -> Result<(), InterventionError> {
-        let run_id = target.target_run_id;
-        let (expected_run_version, key) = request_guards(request);
-        let requested = RequestedIntervention {
-            intervention_id: target.intervention_id,
-            target_run_id: run_id,
-            intervention_type: target.intervention_type,
-            payload,
-            expected_run_version,
-            client_idempotency_key: key.clone(),
-            device_id: device_of(&target.actor),
-        };
-        let inserted = self
-            .engine
-            .append(
-                draft(target, &ReachedState::Requested)?,
-                vec![insert_requested_intervention_statement(&requested)],
-                Vec::new(),
-                None,
-            )
-            .await;
-        match inserted {
-            Ok(_) => Ok(()),
-            Err(error) => match error.refused_statement_index() {
-                Some(INSERT_STATEMENT_INDEX) => {
-                    let saved = self
-                        .read_saved_intervention(run_id, key)
-                        .await?
-                        // An intervention row is never deleted.
-                        .ok_or_else(|| InterventionError::Unsaved {
-                            run_id,
-                            key: key.as_str().to_owned(),
-                        })?;
-                    Err(idempotency_conflict(run_id, saved.intervention_id))
-                }
-                _ => Err(error.into()),
-            },
-        }
-    }
-
     // Accepts the recorded request against the run, dispatches it once and records its outcome.
     async fn accept_and_apply(
         &self,
         target: &InterventionTarget,
         request: &AgentRunInterveneRequest,
         scope: Option<InterruptScope>,
+        pending: Option<(RequestedIntervention, AppendCancellation)>,
     ) -> Applied {
-        match self.accept_and_dispatch(target, request, scope).await {
+        let unrecorded = pending.is_some();
+        match self
+            .accept_and_dispatch(target, request, scope, pending)
+            .await
+        {
+            // A stale tool stop wrote nothing, so there is no requested row to expire.
+            Ok(Dispatched::Unaccepted(_)) if unrecorded => Applied {
+                answer: self.answer(target, &ReachedState::Expired).await,
+                hold_release: HoldRelease::ByRequest,
+            },
             Ok(dispatched) => self.settle_dispatched(target, request, dispatched).await,
             Err(error) => Applied::failed(error),
         }
@@ -577,6 +564,7 @@ impl InterventionService {
         target: &InterventionTarget,
         request: &AgentRunInterveneRequest,
         scope: Option<InterruptScope>,
+        pending: Option<(RequestedIntervention, AppendCancellation)>,
     ) -> Result<Dispatched, InterventionError> {
         let (expected_run_version, _key) = request_guards(request);
         let rejected = |code: RefusalCode| {
@@ -603,31 +591,43 @@ impl InterventionService {
             InterventionType::Interrupt => states_that_may_enter(RunStateChangeState::Interrupted),
             InterventionType::FasterModelRetry => vec![RunState::Running],
         };
+        let mut linkage = SessionEventLinkage {
+            transactional_prelude: vec![
+                run_at_scope_statement(
+                    &target.target_run_id,
+                    i64::from(expected_run_version),
+                    scope.as_ref(),
+                ),
+                run_in_states_statement(&target.target_run_id, &accepting_states),
+            ],
+            ..SessionEventLinkage::default()
+        };
+        let unrecorded = pending.is_some();
+        if let Some((requested, cancel)) = pending {
+            linkage.cancel_before_queue = Some(cancel);
+            linkage
+                .preceding_events
+                .push(draft(target, &ReachedState::Requested)?);
+            linkage
+                .transactional_prelude
+                .push(insert_requested_intervention_statement(&requested));
+        }
+        linkage
+            .transactional_prelude
+            .push(move_intervention_statement(
+                &target.intervention_id,
+                &InterventionTransition::Accept,
+            ));
         let accepted = self
             .engine
-            .append(
-                draft(target, &ReachedState::Accepted)?,
-                vec![
-                    run_at_scope_statement(
-                        &target.target_run_id,
-                        i64::from(expected_run_version),
-                        scope.as_ref(),
-                    ),
-                    run_in_states_statement(&target.target_run_id, &accepting_states),
-                    move_intervention_statement(
-                        &target.intervention_id,
-                        &InterventionTransition::Accept,
-                    ),
-                ],
-                Vec::new(),
-                None,
-            )
+            .appender
+            .append(draft(target, &ReachedState::Accepted)?, linkage)
             .await;
         if let Err(error) = accepted {
             return match error.refused_statement_index() {
                 Some(ACCEPT_VERSION_GUARD_INDEX) => Ok(Dispatched::Unaccepted(Resolution::Expired)),
                 Some(ACCEPT_STATE_GUARD_INDEX) => rejected(RefusalCode::AgentRunInvalidTransition),
-                Some(ACCEPT_MOVE_INDEX) => Ok(Dispatched::SettledSince),
+                Some(ACCEPT_MOVE_INDEX) if !unrecorded => Ok(Dispatched::SettledSince),
                 _ => Err(error.into()),
             };
         }

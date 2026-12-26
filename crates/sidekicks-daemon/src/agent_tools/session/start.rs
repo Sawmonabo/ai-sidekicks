@@ -30,7 +30,7 @@ use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_provider::driver::callback_tool::{
-    CallbackToolInvocation, CallbackToolSessionLink, CallbackToolStanding, CallbackWrite,
+    CallbackToolInvocation, CallbackToolSessionLink, CallbackToolStanding,
 };
 use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
 use sidekicks_session::create::fork::SessionForkSettings;
@@ -40,7 +40,6 @@ use sidekicks_session::working_folder::SessionWorkingFolderError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::log_service::EventAppendError;
-use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{SessionEventAppendError, SessionEventEmitError};
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workspace::execution_root::ExecutionRootError;
@@ -55,7 +54,6 @@ use sidekicks_workspace::project::records::{
     read_project_root_on, read_roots_on, session_project_sql,
 };
 use sidekicks_workspace::service::WorkspaceServiceError;
-use tokio_util::sync::CancellationToken;
 
 use super::read::READ_PAGE_MAX_BYTES;
 use super::send::Prompt;
@@ -600,7 +598,7 @@ impl SessionToolExecutor {
         if current != chosen {
             let folders = Arc::clone(&self.actions.folders);
             let request = update.clone();
-            let result = settle_placement(call, move |cancel| async move {
+            let result = super::settle_action(call, move |cancel| async move {
                 folders
                     .set(&request, Some(cancel))
                     .await
@@ -622,7 +620,7 @@ impl SessionToolExecutor {
         base_ref: Option<GitRefName>,
     ) -> ToolResult<(PathBuf, Option<String>)> {
         let creator = Arc::clone(&self.actions.forks.creator);
-        settle_placement(call, move |cancel| async move {
+        super::settle_action(call, move |cancel| async move {
             creator
                 .create(CreateWorktreeInput {
                     cancel_before_queue: Some(cancel),
@@ -649,46 +647,6 @@ impl SessionToolExecutor {
         })
         .await
     }
-}
-
-// Only this placement survives a lost waiter. The store still refuses its first write
-// on caller loss, including a terminal call with no hosted standing. Once admitted,
-// the task owns the reservation through completion or cleanup, never the next step.
-async fn settle_placement<T, F>(
-    call: &CallbackToolInvocation,
-    submit: impl FnOnce(AppendCancellation) -> F + Send + 'static,
-) -> ToolResult<T>
-where
-    T: Send + 'static,
-    F: Future<Output = ToolResult<T>> + Send + 'static,
-{
-    super::acting_level(call)?;
-    let abandoned = CancellationToken::new();
-    let _caller = abandoned.clone().drop_guard();
-    let standing = call.standing.clone().map(|standing| {
-        let abandoned = abandoned.clone();
-        standing.requiring(move || !abandoned.is_cancelled())
-    });
-    let session = call.session_id;
-    tokio::spawn(async move {
-        let result = CallbackWrite::Action
-            .submit(standing.as_ref(), |cancel| {
-                submit(cancel.unwrap_or_else(|| abandoned.clone().into()))
-            })
-            .await;
-        if abandoned.is_cancelled()
-            && let Err(error @ (AgentToolError::Failed(_) | AgentToolError::Refused(_))) = &result
-        {
-            tracing::error!(
-                session_id = %session,
-                error = error as &(dyn std::error::Error + 'static),
-                "session placement failed after its caller disconnected"
-            );
-        }
-        result
-    })
-    .await
-    .map_err(AgentToolError::failed)?
 }
 
 fn canceled(error: &SessionEventEmitError) -> bool {

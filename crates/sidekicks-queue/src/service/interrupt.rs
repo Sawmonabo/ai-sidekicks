@@ -27,6 +27,7 @@ use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::RunQueue;
 use crate::delivery::{InterruptHoldRelease, QueueWithdrawal, reordered_of};
@@ -100,20 +101,24 @@ impl InterruptQueue for RunQueue {
         run_id: RunId,
         intervention_id: InterventionId,
         choice: InterruptChoice,
-    ) -> BoxFuture<'_, Result<(), InterruptQueueError>> {
+        cancel: Option<AppendCancellation>,
+    ) -> BoxFuture<'_, Result<bool, InterruptQueueError>> {
         async move {
             let session_id = self.session_of_run(run_id).await?;
             let hold = self.session_lock.hold_checked(session_id).await?;
+            if cancel.as_ref().is_some_and(AppendCancellation::is_canceled) {
+                return Ok(false);
+            }
             if choice.deliver_first.is_some()
                 && self.delivery.has_other_choice(run_id, intervention_id)
             {
                 // The validation under this same lock will refuse an absent hold.
-                return Ok(());
+                return Ok(true);
             }
             self.delivery
                 .hold_for_interrupt(&hold, run_id, intervention_id, choice)
                 .await;
-            Ok(())
+            Ok(true)
         }
         .boxed()
     }
