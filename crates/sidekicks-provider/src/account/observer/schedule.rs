@@ -3,18 +3,27 @@
 //! by a read taken outside it, so its next run comes a whole interval after that read.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::{JobCondition, ScheduleError, ScheduledJobHandle, Scheduler};
+use sidekicks_std::scheduler::{
+    JobCadence, JobCondition, ScheduleError, ScheduledJobHandle, ScheduledJobOutcome, Scheduler,
+};
+
+use super::{ObserverShared, ProviderAccountObserver};
+use crate::account::errors::ProviderAccountRegistryError;
 
 /// How often an account is read.
 pub(super) const OBSERVATION_INTERVAL: Duration = Duration::from_mins(5);
 
 const OBSERVATION_JOB: &str = "provider account observation";
+
+// Give a temporarily unavailable read connection time to recover. This job only checks the
+// registered row, never the provider. A second failure waits for a later edit or daemon start.
+const RECOVERY_DELAY: Duration = Duration::from_secs(1);
 
 /// What a due job calls with its account; it starts the read and returns at once, so a read never
 /// holds the scheduler's task.
@@ -24,7 +33,15 @@ pub(super) type ObservationDue = Arc<dyn Fn(ProviderAccountId) + Send + Sync>;
 pub(super) struct ObservationSchedule {
     scheduler: Arc<Scheduler>,
     on_due: ObservationDue,
-    jobs: Mutex<HashMap<ProviderAccountId, ScheduledJobHandle>>,
+    // None after stop. A job already running must not be able to rearm the observer.
+    jobs: Mutex<Option<HashMap<ProviderAccountId, ObservationJob>>>,
+}
+
+struct ObservationJob {
+    handle: ScheduledJobHandle,
+    // Only this slot keeps the pending recovery alive. Replacing it invalidates even a
+    // callback that was already running when its job was canceled.
+    recovery: Option<Arc<()>>,
 }
 
 impl ObservationSchedule {
@@ -33,7 +50,7 @@ impl ObservationSchedule {
         Self {
             scheduler,
             on_due,
-            jobs: Mutex::default(),
+            jobs: Mutex::new(Some(HashMap::new())),
         }
     }
 
@@ -51,10 +68,49 @@ impl ObservationSchedule {
         first_delay: Duration,
     ) -> Result<(), ScheduleError> {
         let mut jobs = lock(&self.jobs);
-        let job = self.schedule(&account_id, first_delay)?;
+        let jobs = jobs.as_mut().ok_or(ScheduleError::Stopped {
+            job: OBSERVATION_JOB,
+        })?;
+        let job = ObservationJob {
+            handle: self.schedule(&account_id, first_delay)?,
+            recovery: None,
+        };
         if let Some(replaced) = jobs.insert(account_id, job) {
-            replaced.cancel();
+            replaced.handle.cancel();
         }
+        Ok(())
+    }
+
+    /// Reserve the account's ordinary slot for one fresh read if it lacks an observation job.
+    /// A watch, opt-out, removal or stop cancels it just like the ordinary job.
+    pub(super) fn recover(
+        &self,
+        observer: Weak<ObserverShared>,
+        account_id: &ProviderAccountId,
+    ) -> Result<(), ScheduleError> {
+        let mut jobs = lock(&self.jobs);
+        let jobs = jobs.as_mut().ok_or(ScheduleError::Stopped {
+            job: OBSERVATION_JOB,
+        })?;
+        if jobs.contains_key(account_id) {
+            return Ok(());
+        }
+        let recovery = Arc::new(());
+        let attempt = Arc::downgrade(&recovery);
+        let id = account_id.clone();
+        let handle = self.scheduler.schedule_job(
+            OBSERVATION_JOB,
+            JobCondition::Always,
+            JobCadence::Delay(RECOVERY_DELAY),
+            move |_| recover_watch(observer.clone(), id.clone(), attempt.clone()).boxed(),
+        )?;
+        jobs.insert(
+            account_id.clone(),
+            ObservationJob {
+                handle,
+                recovery: Some(recovery),
+            },
+        );
         Ok(())
     }
 
@@ -81,24 +137,69 @@ impl ObservationSchedule {
     /// scheduler has stopped.
     pub(super) fn restart(&self, account_id: &ProviderAccountId) -> Result<(), ScheduleError> {
         // A concurrent opt-out must not be undone between the lookup and replacement.
-        if let Some(job) = lock(&self.jobs).get_mut(account_id) {
+        if let Some(ObservationJob {
+            handle,
+            recovery: None,
+        }) = lock(&self.jobs)
+            .as_mut()
+            .and_then(|jobs| jobs.get_mut(account_id))
+        {
             let next = self.schedule(account_id, OBSERVATION_INTERVAL)?;
-            std::mem::replace(job, next).cancel();
+            std::mem::replace(handle, next).cancel();
         }
         Ok(())
     }
 
     /// Removes `account_id`'s job.
     pub(super) fn forget(&self, account_id: &ProviderAccountId) {
-        if let Some(job) = lock(&self.jobs).remove(account_id) {
-            job.cancel();
+        if let Some(job) = lock(&self.jobs)
+            .as_mut()
+            .and_then(|jobs| jobs.remove(account_id))
+        {
+            job.handle.cancel();
         }
     }
 
-    /// Removes every job.
+    /// Stops the schedule and removes every job.
     pub(super) fn forget_all(&self) {
-        for (_, job) in lock(&self.jobs).drain() {
-            job.cancel();
+        if let Some(jobs) = lock(&self.jobs).take() {
+            for job in jobs.into_values() {
+                job.handle.cancel();
+            }
         }
     }
+}
+
+// Take the publication hold before claiming a due recovery, so no later setting or removal
+// can be overtaken between checking the current row and applying its schedule.
+async fn recover_watch(
+    observer: Weak<ObserverShared>,
+    account_id: ProviderAccountId,
+    attempt: Weak<()>,
+) -> ScheduledJobOutcome {
+    let Some(shared) = observer.upgrade() else {
+        return Ok(());
+    };
+    let observer = ProviderAccountObserver { shared };
+    let _publication = observer.shared.registry.publication().await;
+    if attempt.strong_count() == 0 {
+        return Ok(());
+    }
+    let account = observer.shared.registry.read(account_id.clone()).await;
+    {
+        let mut jobs = lock(&observer.shared.schedule.jobs);
+        let Some(jobs) = jobs.as_mut() else {
+            return Ok(());
+        };
+        if attempt.strong_count() == 0 {
+            return Ok(());
+        }
+        jobs.remove(&account_id);
+    }
+    match account {
+        Ok(account) => observer.watch(&account)?,
+        Err(ProviderAccountRegistryError::NotFound) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }

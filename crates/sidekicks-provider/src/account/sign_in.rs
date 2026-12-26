@@ -105,6 +105,10 @@ pub trait SignedInAccountWatcher: Send + Sync {
     /// Starts observing `account`, which a sign-in just finished on; a failure is the watcher's
     /// to log.
     fn watch_signed_in(&self, account: &RegisteredAccount);
+
+    /// Recheck the schedule when an admitted account's first read failed. A removed account
+    /// or a newer setting must not be undone.
+    fn recover_watch(&self, account_id: &ProviderAccountId);
 }
 
 /// The accounts with a sign-in, switch, session start, token replacement, reset or removal

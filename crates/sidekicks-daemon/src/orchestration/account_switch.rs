@@ -304,7 +304,7 @@ impl AccountSwitch {
                     // may since have withdrawn it, or a sign-in may have renewed it.
                     if is_registration {
                         let publication = switch.deps.accounts.publication().await;
-                        match publication.read(account_id).await {
+                        match publication.read(account_id.clone()).await {
                             Ok(current) => {
                                 switch
                                     .deps
@@ -314,6 +314,7 @@ impl AccountSwitch {
                             }
                             Err(ProviderAccountRegistryError::NotFound) => {}
                             Err(error) => {
+                                switch.deps.observer.recover_watch(&account_id);
                                 tracing::warn!(
                                     error = &error as &(dyn Error + 'static),
                                     "a registered account could not be read after a refused switch"

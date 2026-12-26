@@ -267,6 +267,10 @@ impl SignedInAccountWatcher for RecordingWatcher {
     fn watch_signed_in(&self, account: &RegisteredAccount) {
         lock(&self.0).push(account.account_id.clone());
     }
+
+    fn recover_watch(&self, _account_id: &ProviderAccountId) {
+        panic!("the signed-in row should read without recovery");
+    }
 }
 
 async fn next_notification(

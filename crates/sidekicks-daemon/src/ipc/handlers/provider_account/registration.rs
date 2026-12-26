@@ -41,6 +41,7 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_platforms::WakeHelperStatus;
+use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::registry::{
     AccountAdmission, AccountSettingsChange, MintedAccount, RegisteredAccount,
 };
@@ -217,7 +218,14 @@ async fn register_account(
     };
     if make_default != Some(true) {
         let publication = sources.accounts.publication().await;
-        let account = publication.read(account_id).await?;
+        let account = publication
+            .read(account_id.clone())
+            .await
+            .inspect_err(|error| {
+                if !matches!(error, ProviderAccountRegistryError::NotFound) {
+                    sources.observer.recover_watch(&account_id);
+                }
+            })?;
         sources.publisher.publish_change(
             ProviderAccountRegister::DESCRIPTOR.method,
             &device,
@@ -354,17 +362,24 @@ async fn resupply_token(
             // Another window may have read the pending state. Publish the actual row
             // after a rollback, an unresolved write or a commit with a failed handoff.
             let publication = sources.accounts.publication().await;
-            match publication.read(account.account_id).await {
+            match publication.read(account.account_id.clone()).await {
                 Ok(current) => {
                     sources.publisher.publish_change(method, device, &current);
                     if current.credential_generation != account.credential_generation {
                         sources.observer.watch_signed_in(&current);
                     }
                 }
-                Err(failure) => tracing::warn!(
-                    error = &failure as &(dyn Error + 'static),
-                    "the provider account could not be read after a failed credential replacement"
-                ),
+                Err(failure) => {
+                    if matches!(error, TokenCustodyError::Handing(_))
+                        && !matches!(failure, ProviderAccountRegistryError::NotFound)
+                    {
+                        sources.observer.recover_watch(&account.account_id);
+                    }
+                    tracing::warn!(
+                        error = &failure as &(dyn Error + 'static),
+                        "the account could not be read after a failed credential replacement"
+                    );
+                }
             }
             Err(error.into())
         }
@@ -374,17 +389,25 @@ async fn resupply_token(
 
 // Writes `request`'s settings, the wake switch on only once the helper is installed, and has the
 // observer look at the account's windows again where a window switch changed; answers the helper's
-// state where the request carries the wake switch on a machine with a helper.
+// state after enabling the switch or turning it off on a machine with a helper.
 async fn update_account(
     sources: &ProviderAccountMethodSources,
     request: ProviderAccountUpdateRequest,
     device: &DeviceId,
 ) -> Result<(RegisteredAccount, Option<ProviderWakeHelperState>), HandlerError> {
-    let account = sources.accounts.read(request.account_id).await?;
     let helper = sources
         .wake_helper
         .as_deref()
         .filter(|_| request.wake_for_window_start_enabled.is_some());
+    // A last uninstall must finish before a later enable can trust the installation.
+    // Only wake settings queue behind a prompt. Account publication is held separately.
+    let _wake_change = match helper {
+        Some(helper) => Some(helper.hold_settings().await),
+        None => None,
+    };
+    let account = sources.accounts.read(request.account_id).await?;
+    let turns_wake_off = account.wake_for_window_start_enabled
+        && request.wake_for_window_start_enabled == Some(false);
     let mut wake_for_window_start_enabled = request.wake_for_window_start_enabled;
     let mut wake_helper = None;
     if let Some(helper) = helper
@@ -396,8 +419,9 @@ async fn update_account(
         }
         wake_helper = Some(installed);
     }
-    let is_window_change =
-        request.window_start_enabled.is_some() || wake_for_window_start_enabled.is_some();
+    let is_window_change = request.window_start_enabled.is_some()
+        || turns_wake_off
+        || request.wake_for_window_start_enabled == Some(true);
     let publication = sources.accounts.publication().await;
     let account = change_settings(
         sources,
@@ -427,7 +451,7 @@ async fn update_account(
     };
     drop(publication);
     if let Some(helper) = helper
-        && request.wake_for_window_start_enabled == Some(false)
+        && turns_wake_off
     {
         wake_helper = Some(remove_unused_wake_helper(sources, helper).await?);
     }
@@ -438,7 +462,12 @@ async fn update_account(
 // The helper installed where it is not already, behind one administrator prompt; a failed install
 // answers its reason.
 async fn install_wake_helper(helper: &dyn MachineWakeHelper) -> ProviderWakeHelperState {
-    if matches!(helper.status().await, Ok(WakeHelperStatus::Installed)) {
+    // An installed helper disabled in system settings is still installed. The machine's
+    // status reports that choice separately.
+    if matches!(
+        helper.status().await,
+        Ok(WakeHelperStatus::Installed | WakeHelperStatus::TurnedOff)
+    ) {
         return ProviderWakeHelperState::Installed {};
     }
     match helper.install().await {
@@ -447,12 +476,18 @@ async fn install_wake_helper(helper: &dyn MachineWakeHelper) -> ProviderWakeHelp
     }
 }
 
-// Removes the helper once no account's wake switch is on, answering `notInstalled` with why; while
-// another account's switch is on, or when the removal fails, which is logged, it stays installed.
+// Remove a present helper only after the last switch turns off. An already absent helper
+// needs no prompt. A failed removal is logged and leaves the helper installed.
 async fn remove_unused_wake_helper(
     sources: &ProviderAccountMethodSources,
     helper: &dyn MachineWakeHelper,
 ) -> Result<ProviderWakeHelperState, HandlerError> {
+    if matches!(helper.status().await, Ok(WakeHelperStatus::Missing)) {
+        return Ok(ProviderWakeHelperState::NotInstalled {
+            reason: FreeFormText::new("The wake helper is missing".to_owned())
+                .expect("the missing helper's reason is text"),
+        });
+    }
     let accounts = sources.accounts.list(None).await?;
     if accounts
         .iter()

@@ -594,10 +594,17 @@ impl Reservation {
                 Ok(_) => reservation.needs_resync = true,
                 Err(error) => {
                     reservation.needs_resync = true;
+                    if observation.is_account_named
+                        && !matches!(error, ProviderAccountRegistryError::NotFound)
+                    {
+                        reservation
+                            .services
+                            .watcher
+                            .recover_watch(&reservation.account_id);
+                    }
                     tracing::warn!(
                         error = &error as &(dyn Error + 'static),
-                        "a signed-in account was not read, so it is not published or observed \
-                             until the next start"
+                        "the account could not be read for publication after sign-in"
                     );
                 }
             }

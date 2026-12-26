@@ -460,6 +460,16 @@ impl SignedInAccountWatcher for ProviderAccountObserver {
             );
         }
     }
+
+    fn recover_watch(&self, account_id: &ProviderAccountId) {
+        if let Err(error) = self
+            .shared
+            .schedule
+            .recover(Arc::downgrade(&self.shared), account_id)
+        {
+            log_read_failure(&error.into());
+        }
+    }
 }
 
 // A signed-out token account can only be restored by pasting a new credential.
