@@ -71,8 +71,8 @@ export function SessionViews({
       isHandleRequired: true,
       beyond: {
         ...drag.beyond,
-        onDrop: (key) => {
-          drag.beyond.onDrop(key);
+        onDrop: (key, release) => {
+          drag.beyond.onDrop(key, release);
           reorder.settle();
         },
       },

@@ -108,6 +108,10 @@ export interface MainOperatingSystem
   /** Whether the app keeps running once the last window a person sees closes. */
   readonly keepsRunningWithNoWindow: boolean;
   readonly usesNativeViewDrag?: boolean;
+  /** Frontmost visible native id, null if none are visible. An indeterminate lookup throws. */
+  readonly frontmostWindow: (
+    candidates: ReadonlySet<number>,
+  ) => number | null | Promise<number | null>;
   /** The application menu's and the About panel's parts that differ by system. */
   readonly applicationMenu: ApplicationMenuParts;
   /** Whether the app keeps an icon in the menu bar for its whole life. */

@@ -736,10 +736,12 @@ export interface PreloadApi {
     bringForward(windowId: string): Promise<void>;
     /** Opens the installed application menu below the caption if the window is still open. */
     showApplicationMenu(windowId: string): Promise<void>;
-    /** Hit test visible session windows in front-to-back order and place a floating view. */
+    /** Main resolves unordered candidates in native stacking order and places a floating view. */
     trackViewDrag(request: {
       readonly candidates: readonly string[];
       readonly moving?: string;
+      /** Pointerup in screen DIPs. The cursor may have moved again before main handles it. */
+      readonly release?: { readonly x: number; readonly y: number };
       readonly gripX: number;
       readonly gripY: number;
     }): Promise<{ readonly windowId: string; readonly x: number } | null>;

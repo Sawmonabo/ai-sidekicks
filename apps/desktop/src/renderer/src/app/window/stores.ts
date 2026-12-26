@@ -27,6 +27,7 @@ import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js
 import {
   WindowStore,
   type DetachedPaneAction,
+  type WindowStoreState,
   type RestoredReview,
 } from "#renderer/store/window/store.js";
 import { SavedPanes } from "./saved-panes.js";
@@ -162,9 +163,20 @@ export class WindowStores {
   }
 
   /** Remember the live view for a cross-window drop without putting a session id on the clipboard. */
-  public startDrag(source: WindowStore, view: SessionView): void {
+  public startDrag(source: WindowStore, view: SessionView, cancel?: () => void): void {
     this.finishDrag();
-    this.#drag = { source, view };
+    this.#drag = { source, view, initial: source.getState(), cancel };
+  }
+
+  /** Eligible destinations, independent of the focus history used for commands. */
+  public viewDragCandidates(): readonly string[] {
+    const drag = this.#drag;
+    if (!drag) return [];
+    const ids: string[] = [];
+    for (const [id, { store }] of this.#heldByWindowId) {
+      if (store !== drag.source && id !== drag.floating && isConsoleWindowId(id)) ids.push(id);
+    }
+    return ids;
   }
 
   /** Display the view in its own window as the pointer crosses onto the desktop. */
@@ -173,13 +185,14 @@ export class WindowStores {
     if (!drag || drag.floating) return drag?.floating;
     const windowId = tornOffWindowId(crypto.randomUUID());
     drag.floating = windowId;
-    if (!this.#open(windowId, drag.view.route, drag.source)) {
-      delete drag.floating;
+    const opened = this.#open(windowId, drag.view.route, drag.source);
+    const store = this.#heldByWindowId.get(windowId)?.store;
+    if (!opened || opened.window.closed || !store || this.#drag !== drag) {
+      if (this.#drag === drag) this.finishDrag();
       return undefined;
     }
-    this.#heldByWindowId
-      .get(windowId)
-      ?.store.restoreViews({ views: [drag.view], focused: 0 }, drag.view.route);
+    store.restoreViews({ views: [drag.view], focused: 0 }, drag.view.route);
+    drag.provisional = store.getState();
     return windowId;
   }
 
@@ -188,41 +201,61 @@ export class WindowStores {
     const drag = this.#drag;
     if (!drag?.floating) return;
     const id = drag.floating;
+    const before = drag.provisional;
     delete drag.floating;
-    this.#windows.close(id);
+    delete drag.provisional;
+    this.#discardFloating(id, before, drag.view);
   }
 
   /** Commit to a gap or to the desktop, or put the view back on a canceled gesture. */
   public finishDrag(target?: { windowId: string; index: number } | "desktop"): void {
     const drag = this.#drag;
     if (!drag) return;
-    if (target === "desktop") {
-      const id = this.floatView();
+    const { source, view } = drag;
+    const sourceIsCurrent = (): boolean =>
+      this.#stillShowing(source, drag.initial) &&
+      isViewRoute(drag.initial.route) &&
+      drag.initial.layout.views[drag.initial.layout.focused] === view;
+    if (!target || !sourceIsCurrent()) {
+      this.dockView();
       this.#drag = undefined;
-      if (id) this.moveView(drag.source, drag.view, id, 0);
+      drag.cancel?.();
       return;
     }
-    this.dockView();
-    this.#drag = undefined;
-    if (target) this.moveView(drag.source, drag.view, target.windowId, target.index);
-  }
 
-  /** Move a dragged session to a window at the drop position. */
-  public moveView(source: WindowStore, view: SessionView, targetId: string, index: number): void {
-    const target = this.#heldByWindowId.get(targetId)?.store;
-    if (!target) return;
-    target.leaveGuard.leave(view.route, () => {
-      if (
-        !source.getState().layout.views.includes(view) ||
-        target !== this.#heldByWindowId.get(targetId)?.store
-      )
-        return;
-      target.insertView(view, index);
-      if (source !== target) {
-        this.closeView(source, view.id);
-        this.#windows.open(targetId);
-      }
-    });
+    if (target !== "desktop") this.dockView();
+    const id = target === "desktop" ? this.floatView() : target.windowId;
+    if (!id) return;
+    const destination = this.#heldByWindowId.get(id)?.store;
+    if (
+      !destination ||
+      (target === "desktop" &&
+        (!drag.provisional || !this.#stillShowing(destination, drag.provisional)))
+    ) {
+      this.finishDrag();
+      return;
+    }
+    this.#drag = undefined;
+    const before = destination.getState();
+    const discard = (): void => {
+      if (id === drag.floating) this.#discardFloating(id, before, view);
+    };
+    // A leave confirmation can outlive either window, its route or the indicated gap.
+    destination.leaveGuard.leave(
+      view.route,
+      () => {
+        if (!sourceIsCurrent() || !this.#stillShowing(destination, before)) {
+          discard();
+          return;
+        }
+        if (target !== "desktop") destination.insertView(view, target.index);
+        if (source !== destination) {
+          this.closeView(source, view.id);
+          this.#windows.open(id);
+        }
+      },
+      discard,
+    );
   }
 
   /** File menu and keyboard close the focused view in the foreground native window. */
@@ -236,6 +269,8 @@ export class WindowStores {
     const current = this.#usedLastFirst.find((each) => each.store === store);
     if (!current) return;
     const { layout, route, detachedPane } = store.getState();
+    if (id !== undefined && (!isViewRoute(route) || !layout.views.some((view) => view.id === id)))
+      return;
     if (detachedPane) {
       this.returnPane(current);
       return;
@@ -405,6 +440,31 @@ export class WindowStores {
     };
   }
 
+  #discardFloating(id: string, before: WindowStoreState | undefined, view: SessionView): void {
+    const store = this.#heldByWindowId.get(id)?.store;
+    if (!before || (store && this.#stillShowing(store, before))) {
+      this.#windows.close(id);
+    } else if (store?.getState().layout.views.includes(view)) {
+      // The window now owns another screen. Only the provisional copy belongs to us.
+      store.removeView(view.id);
+    }
+  }
+
+  #stillShowing(store: WindowStore, before: WindowStoreState): boolean {
+    const current = store.getState();
+    return (
+      this.#usedLastFirst.some(
+        (entry) => entry.store === store && !entry.openWindow.window.closed,
+      ) &&
+      current.route === before.route &&
+      current.routeWriteCount === before.routeWriteCount &&
+      current.layout === before.layout &&
+      current.sessionsTrackList === before.sessionsTrackList &&
+      current.newSessionPicker === before.newSessionPicker &&
+      !current.detachedPane
+    );
+  }
+
   /** Build a store for each window not yet held, let go of every closed one's, then publish. */
   #holdOnly(openWindows: readonly OpenWindow[]): void {
     const openWindowIds = new Set(openWindows.map(({ windowId }) => windowId));
@@ -424,6 +484,13 @@ export class WindowStores {
       openWindow,
       store: this.#storeFor(openWindow),
     }));
+    const drag = this.#drag;
+    if (
+      drag &&
+      ((drag.floating && !openWindowIds.has(drag.floating)) ||
+        !this.#usedLastFirst.some(({ store }) => store === drag.source))
+    )
+      this.finishDrag();
     this.#publish();
   }
 
@@ -533,9 +600,12 @@ export class WindowStores {
 }
 
 interface DraggedView {
+  readonly initial: WindowStoreState;
+  readonly cancel: (() => void) | undefined;
   readonly source: WindowStore;
   readonly view: SessionView;
   floating?: string;
+  provisional?: WindowStoreState;
 }
 
 /** One window's store and what stops hearing its route. */

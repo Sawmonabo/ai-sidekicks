@@ -11,6 +11,7 @@ import { WindowsInstalledEditors } from "../bridge/native/editors/windows.js";
 import type { MainOperatingSystem } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 import { pcMainOperatingSystem } from "./pc.js";
+import { frontmostWindow } from "./window-order/windows.js";
 
 // The Start menu shortcut needs a stable toast activator for Action Center. The toast itself
 // uses a protocol activation so Windows can reopen the app directly on a session or run.
@@ -23,6 +24,7 @@ const TOAST_ACTIVATOR_CLSID = "b66de55d-49b3-464c-8a69-d4169edf3b62";
 export const WINDOWS_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   ...pcMainOperatingSystem((run) => new WindowsInstalledEditors(run)),
   platform: "win32",
+  frontmostWindow,
   daemon: DAEMON_OPERATING_SYSTEMS.win32,
   configureWindowRendering: (window, contents) => {
     // A pin made from a development window needs the checkout argument to reopen this app.

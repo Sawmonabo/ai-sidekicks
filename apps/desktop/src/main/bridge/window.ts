@@ -1,10 +1,10 @@
 // Only the console document can act on a window, naming it by the id its frame name carries.
 // Main's window registry owns those windows and the pushes that follow the first delivery.
 
-import { Menu, screen, type IpcMainInvokeEvent } from "electron";
+import { Menu, screen, type BaseWindow, type IpcMainInvokeEvent } from "electron";
 import * as z from "zod/mini";
 
-import { isConsoleWindowId } from "#shared/window/frame-name.js";
+import { isConsoleWindowId, isTornOffWindow } from "#shared/window/frame-name.js";
 import type { PaintedAppearance } from "#shared/appearance.js";
 import { BRIDGE_CHANNELS, WindowActionSignal } from "#shared/bridge-channels.js";
 import type { NavigationRequest } from "#shared/preload-api.js";
@@ -79,6 +79,7 @@ const windowIdSchema = z.string();
 const dragRequestSchema = z.strictObject({
   candidates: z.array(windowIdSchema),
   moving: z.optional(windowIdSchema),
+  release: z.optional(z.strictObject({ x: z.int32(), y: z.int32() })),
   gripX: z.int(),
   gripY: z.int(),
 });
@@ -94,7 +95,10 @@ const minimumSizeRequestSchema = z.strictObject({
  */
 export function windowAnswers(
   context: WindowHandlerContext,
-  operatingSystem: Pick<MainOperatingSystem, "unobtrusiveWindows">,
+  operatingSystem: Pick<
+    MainOperatingSystem,
+    "unobtrusiveWindows" | "usesNativeViewDrag" | "frontmostWindow"
+  >,
 ): Readonly<Record<WindowChannel, ChannelAnswer>> {
   const floors = new WindowFloors(screen);
   const requireConsoleDocument = (event: IpcMainInvokeEvent): void => {
@@ -135,28 +139,54 @@ export function windowAnswers(
       }
       floors.hold(baseWindow, size);
     },
-    [BRIDGE_CHANNELS.trackViewDrag]: (event, request) => {
-      requireConsoleDocument(event);
-      const { candidates, moving, gripX, gripY } = dragRequestSchema.parse(request);
-      const { x, y } = screen.getCursorScreenPoint();
-      for (const windowId of candidates) {
-        if (!isConsoleWindowId(windowId) || windowId === moving) continue;
-        const candidate = context.openWindows.windowWithId(windowId);
-        if (!candidate?.isVisible() || candidate.isMinimized()) continue;
-        const area = candidate.getContentBounds();
-        if (x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height) {
-          return { windowId, x: x - area.x };
-        }
+    [BRIDGE_CHANNELS.trackViewDrag]: async (event, request) => {
+      if (!isCurrentConsoleFrame(event)) throw new Error("The drag source closed.");
+      if (operatingSystem.usesNativeViewDrag) throw new Error("The compositor handles view drags.");
+      const { candidates, moving, release, gripX, gripY } = dragRequestSchema.parse(request);
+      if (moving !== undefined && (!isConsoleWindowId(moving) || !isTornOffWindow(moving))) {
+        throw new Error("Only a torn-off session window can follow a view drag.");
       }
-      if (moving && isConsoleWindowId(moving)) {
-        const window = context.openWindows.windowWithId(moving);
+      const ids = new Set(candidates);
+      if (moving) ids.delete(moving);
+      try {
+        const { x, y } = release ?? screen.getCursorScreenPoint();
+        const window = moving ? context.openWindows.windowWithId(moving) : undefined;
+        const hits = dragWindowsAt(context.openWindows, ids, x, y);
+        // Even a single rectangle might be on another desktop. Native visibility
+        // also avoids Electron's inconsistent treatment of occluded Mac windows.
+        const id = hits.size ? await operatingSystem.frontmostWindow(new Set(hits.keys())) : null;
+        if (
+          moving &&
+          (!window || window.isDestroyed() || context.openWindows.windowWithId(moving) !== window)
+        ) {
+          throw new Error("The moving window closed.");
+        }
+        if (hits.size) {
+          const current = dragWindowsAt(context.openWindows, ids, x, y);
+          if (
+            !isCurrentConsoleFrame(event) ||
+            hits.size !== current.size ||
+            [...hits].some(([key, hit]) => current.get(key)?.window !== hit.window)
+          ) {
+            throw new Error("The drag targets changed.");
+          }
+          if (id !== null) {
+            const target = current.get(id);
+            if (!target) throw new Error("The drag target closed.");
+            return { windowId: target.windowId, x: target.x };
+          }
+        }
         if (window) {
           const frame = window.getBounds();
           const area = window.getContentBounds();
           window.setPosition(x - gripX - (area.x - frame.x), y - gripY - (area.y - frame.y));
         }
+        return null;
+      } catch {
+        // A native loader error can include installation paths. Send only a fixed
+        // refusal across IPC. Unknown order must never become a desktop drop.
+        throw new Error("Couldn't place the dragged session window.");
       }
-      return null;
     },
     [BRIDGE_CHANNELS.bringWindowForward]: (event, request) => {
       requireConsoleDocument(event);
@@ -195,4 +225,27 @@ export function windowAnswers(
       context.openWindows.endSafeStart();
     },
   };
+}
+
+// Electron's window:<native id>:<other id> gives the HWND, CGWindowID or XID.
+// These ids come only from live windows in main and never cross the bridge.
+function dragWindowsAt(
+  windows: WindowHandlerContext["openWindows"],
+  ids: ReadonlySet<string>,
+  x: number,
+  y: number,
+): Map<number, { window: BaseWindow; windowId: string; x: number }> {
+  const hits = new Map<number, { window: BaseWindow; windowId: string; x: number }>();
+  for (const windowId of ids) {
+    if (!isConsoleWindowId(windowId)) continue;
+    const window = windows.windowWithId(windowId);
+    if (!window || window.isDestroyed() || window.isMinimized()) continue;
+    const area = window.getContentBounds();
+    if (x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height) continue;
+    const id = Number(window.getMediaSourceId().split(":")[1]);
+    if (!Number.isSafeInteger(id) || id <= 0 || hits.has(id))
+      throw new Error("Unknown native window.");
+    hits.set(id, { window, windowId, x: x - area.x });
+  }
+  return hits;
 }

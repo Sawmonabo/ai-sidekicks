@@ -21,6 +21,7 @@ export type PcMainOperatingSystem = Omit<
   | "flushesFolderAfterRename"
   | "clipboardHost"
   | "hasPrimarySelection"
+  | "frontmostWindow"
   | "unobtrusiveWindows"
 >;
 

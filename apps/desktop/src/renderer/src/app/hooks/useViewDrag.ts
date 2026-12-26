@@ -19,11 +19,8 @@ export function useViewDrag(
   const native = bridge.app.usesNativeViewDrag === true;
   const marker = useRef<Element | undefined>(undefined);
   const grip = useRef({ gripX: 0, gripY: 0 });
-  const generation = useRef(0);
-  const pending = useRef<Promise<Gap | "desktop" | undefined> | undefined>(undefined);
-  const landing = useRef<Gap | "desktop" | undefined>(undefined);
-  const active = useRef(false);
-  const moved = useRef(false);
+  const pointer = useRef<PointerDrag | undefined>(undefined);
+  const pending = useRef(false);
 
   const clearMark = useCallback((): void => {
     marker.current?.removeAttribute("data-drop-before");
@@ -34,7 +31,7 @@ export function useViewDrag(
     (windowId: string, x: number): Gap | undefined => {
       clearMark();
       const target = windows.list().find(({ openWindow }) => openWindow.windowId === windowId);
-      if (!target) return undefined;
+      if (!target || target.openWindow.window.closed) return undefined;
       const document = target.openWindow.window.document;
       const views = [...document.querySelectorAll<HTMLElement>("[data-session-view]")];
       const position = views.findIndex((node) => {
@@ -91,48 +88,91 @@ export function useViewDrag(
 
   useEffect(
     () => () => {
-      generation.current += 1;
+      pointer.current = undefined;
       clearMark();
       if (windows.drag?.source === frameStore) windows.finishDrag();
     },
     [windows, frameStore, clearMark],
   );
 
-  const track = async (version: number): Promise<Gap | "desktop" | undefined> => {
-    const drag = windows.drag;
-    if (!drag) return undefined;
-    const candidates = windows
-      .list()
-      .flatMap(({ store, openWindow }) =>
-        store !== frameStore &&
-        isConsoleWindowId(openWindow.windowId) &&
-        openWindow.windowId !== drag.floating
-          ? [openWindow.windowId]
-          : [],
-      );
-    const hit = await bridge.window.trackViewDrag({
-      candidates,
-      ...grip.current,
-      ...(drag.floating ? { moving: drag.floating } : {}),
-    });
-    if (generation.current !== version || windows.drag !== drag) return undefined;
-    if (hit) {
-      windows.dockView();
-      return mark(hit.windowId, hit.x);
-    }
-    clearMark();
-    if (!drag.floating) {
-      const moving = windows.floatView();
-      if (moving) await bridge.window.trackViewDrag({ candidates: [], moving, ...grip.current });
-    }
-    return "desktop";
-  };
-
-  const fail = (failure: unknown): undefined => {
+  const fail = (failure: unknown): void => {
     recordRejectedRequest("app/useViewDrag", "move-window-failed", failure);
     clearMark();
     windows.finishDrag();
-    return undefined;
+  };
+
+  // Returning inside ends a cross-window gesture but its lookup can still be in
+  // flight. Keep the slot with the owner and pick up only the latest move or
+  // release after that lookup settles, even if the pointer crossed out again.
+  const follow = async (): Promise<void> => {
+    pending.current = true;
+    try {
+      while (pointer.current?.moved) {
+        const gesture = pointer.current;
+        gesture.moved = false;
+        const drag = windows.drag;
+        if (!drag || drag.source !== frameStore) return;
+        try {
+          const release = gesture.release;
+          const placement = { ...gesture.grip, ...(release && { release }) };
+          const hit = await bridge.window.trackViewDrag({
+            candidates: windows.viewDragCandidates(),
+            ...placement,
+            ...(drag.floating ? { moving: drag.floating } : {}),
+          });
+          if (pointer.current !== gesture || windows.drag !== drag) continue;
+          if (!release && gesture.release) continue;
+          let target: Gap | "desktop" | undefined;
+          if (hit) {
+            windows.dockView();
+            target = mark(hit.windowId, hit.x);
+          } else {
+            clearMark();
+            if (!drag.floating) {
+              const moving = windows.floatView();
+              if (!moving) return;
+              await bridge.window.trackViewDrag({ candidates: [], moving, ...placement });
+            }
+            target = "desktop";
+          }
+          if (release && pointer.current === gesture && windows.drag === drag) {
+            clearMark();
+            windows.finishDrag(target);
+            pointer.current = undefined;
+          }
+        } catch (error) {
+          if (pointer.current === gesture && windows.drag === drag) fail(error);
+        }
+      }
+    } finally {
+      pending.current = false;
+    }
+  };
+
+  const sample = (key: string, cancel?: () => void, release?: PointerDrag["release"]): void => {
+    if (!pointer.current) {
+      const view = frameStore.getState().layout.views.find((each) => each.id === key);
+      if (!view) {
+        cancel?.();
+        return;
+      }
+      const gesture: PointerDrag = {
+        grip: grip.current,
+        moved: false,
+        release: undefined,
+      };
+      windows.startDrag(frameStore, view, () => {
+        if (pointer.current !== gesture) return;
+        pointer.current = undefined;
+        clearMark();
+        cancel?.();
+      });
+      pointer.current = gesture;
+    }
+    const gesture = pointer.current;
+    gesture.moved = true;
+    gesture.release = release;
+    if (!pending.current) void follow();
   };
 
   return {
@@ -144,6 +184,7 @@ export function useViewDrag(
     },
     events: {
       onPointerDownCapture: (event) => {
+        if (pointer.current?.release && windows.drag?.source === frameStore) windows.finishDrag();
         const view = (event.target as Element).closest("[data-session-view]");
         if (!view) return;
         const bounds = view.getBoundingClientRect();
@@ -187,67 +228,29 @@ export function useViewDrag(
         : {}),
     },
     beyond: {
-      contains: (x, y) => {
-        if (x >= 0 && y >= 0 && x < owner.innerWidth && y < owner.innerHeight) return false;
-        if (!active.current) {
-          const lifted = owner.document.querySelector<HTMLElement>(
-            "[data-session-view][data-reorder-lifted]",
-          );
-          const view = frameStore
-            .getState()
-            .layout.views.find((each) => each.id === lifted?.dataset["sessionView"]);
-          if (!view) return false;
-          windows.startDrag(frameStore, view);
-          active.current = true;
-        }
-        // Keep one hit test in flight. The next one samples the newest system cursor.
-        moved.current = true;
-        if (!pending.current) {
-          const version = ++generation.current;
-          const follow = async (): Promise<Gap | "desktop" | undefined> => {
-            let target: Gap | "desktop" | undefined;
-            while (moved.current && version === generation.current) {
-              moved.current = false;
-              target = await track(version);
-            }
-            return target;
-          };
-          pending.current = follow()
-            .catch(fail)
-            .finally(() => {
-              if (version === generation.current) pending.current = undefined;
-            });
-          void pending.current.then((target) => {
-            if (version === generation.current) landing.current = target;
-          });
-        }
-        return true;
-      },
+      contains: (x, y) => x < 0 || y < 0 || x >= owner.innerWidth || y >= owner.innerHeight,
+      onMove: (key, cancel) => sample(key, cancel),
       onHover: (over) => {
-        if (over) return;
-        // The reorder delivers its final hover exit immediately before the drop.
+        const gesture = pointer.current;
+        if (over || !gesture) return;
+        // A final hover exit is immediately followed by onDrop. Returning to
+        // the source instead ends only the cross-window part of the reorder.
         queueMicrotask(() => {
-          if (!active.current) return;
-          generation.current += 1;
-          pending.current = undefined;
-          landing.current = undefined;
-          active.current = false;
+          if (pointer.current !== gesture || gesture.release) return;
+          pointer.current = undefined;
           clearMark();
           if (windows.drag?.source === frameStore) windows.finishDrag();
         });
       },
-      onDrop: () => {
-        active.current = false;
-        const drag = windows.drag;
-        void (pending.current ?? Promise.resolve(landing.current))
-          .then((target) => {
-            clearMark();
-            if (windows.drag === drag) windows.finishDrag(target);
-          })
-          .catch(fail);
-      },
+      onDrop: (key, release) => sample(key, undefined, release),
     },
   };
+}
+
+interface PointerDrag {
+  readonly grip: { readonly gripX: number; readonly gripY: number };
+  moved: boolean;
+  release: { readonly x: number; readonly y: number } | undefined;
 }
 
 interface ViewDrag {

@@ -56,8 +56,11 @@ export function useReorderDrag<Key extends string>(
           onHover: (isOver) => {
             latestSettings.current?.beyond?.onHover(isOver);
           },
-          onDrop: (key) => {
-            latestSettings.current?.beyond?.onDrop(key);
+          onMove: (key, cancel) => {
+            latestSettings.current?.beyond?.onMove?.(key, cancel);
+          },
+          onDrop: (key, release) => {
+            latestSettings.current?.beyond?.onDrop(key, release);
           },
         },
       }),

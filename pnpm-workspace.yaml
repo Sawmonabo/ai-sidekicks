@@ -23,6 +23,9 @@ allowBuilds:
   #   own. Required on every dev and CI platform that builds or runs the desktop shell; without the
   #   binary `electron-vite` and `electron .` cannot launch.
   electron: true
+  # Koffi loads the platform's prebuilt Node-API addon from its optional package.
+  # Do not run its fallback compiler at install time.
+  koffi: false
   # - electron-winstaller: denied. `electron-builder` pulls it in for the Squirrel.Windows target,
   #   which this app does not build (Windows ships an NSIS installer); its install script only copies
   #   the host's 7-Zip `.exe` and `.dll` into place for that target.

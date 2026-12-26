@@ -59,7 +59,9 @@ export interface ReorderDropBeyond<Key extends string> {
   readonly contains: (pointerX: number, pointerY: number) => boolean;
   /** The pointer went over that place or left it, for a mark to show where the drop lands. */
   readonly onHover: (isOver: boolean) => void;
-  readonly onDrop: (key: Key) => void;
+  /** A move outside. A failed asynchronous placement can cancel this gesture alone. */
+  readonly onMove?: (key: Key, cancel: () => void) => void;
+  readonly onDrop: (key: Key, release: { readonly x: number; readonly y: number }) => void;
 }
 
 /**
@@ -107,7 +109,11 @@ export class ReorderDrag<Key extends string> {
     if (gesture?.pointerId !== event.pointerId) {
       return;
     }
-    // Listeners go first, so the capture loss that follows a release is not read as a cancel.
+    // The release can cross a window edge or a slot without an intervening move.
+    if (gesture.phase === "lifted") {
+      this.#follow(gesture, event.clientX, event.clientY, true);
+    }
+    // Remove listeners before releasing capture so its loss isn't read as a cancel.
     this.#endGesture(gesture);
     if (gesture.phase === "pressed") {
       return;
@@ -121,7 +127,7 @@ export class ReorderDrag<Key extends string> {
         slots: gesture.slots,
         scroller: gesture.scroller,
       };
-      beyond.onDrop(gesture.key);
+      beyond.onDrop(gesture.key, { x: Math.round(event.screenX), y: Math.round(event.screenY) });
       return;
     }
     if (gesture.to === gesture.from) {
@@ -383,7 +389,12 @@ export class ReorderDrag<Key extends string> {
     return lifted;
   }
 
-  #follow(gesture: LiftedGesture<Key>, pointerX: number, pointerY: number): void {
+  #follow(
+    gesture: LiftedGesture<Key>,
+    pointerX: number,
+    pointerY: number,
+    releasing = false,
+  ): void {
     gesture.pointerX = pointerX;
     gesture.pointerY = pointerY;
     const travel =
@@ -391,13 +402,18 @@ export class ReorderDrag<Key extends string> {
     // The layout moves back by what the list scrolled, so the item adds it to stay on the pointer.
     const offset = travel + this.#scrolledBy(gesture.scroller);
     // Armed before the write below, so reading the list's box never forces a fresh style pass.
-    this.#armEdgeScroll(gesture);
+    if (!releasing) this.#armEdgeScroll(gesture);
     gesture.element.style.transform = this.#translate(offset);
     announceScriptedMotion(gesture.element);
     const isBeyond = this.#options.beyond?.contains(pointerX, pointerY) ?? false;
     if (isBeyond !== gesture.isBeyond) {
       gesture.isBeyond = isBeyond;
       this.#options.beyond?.onHover(isBeyond);
+    }
+    if (isBeyond && !releasing) {
+      this.#options.beyond?.onMove?.(gesture.key, () => {
+        if (this.#gesture === gesture) this.cancel();
+      });
     }
     const home = slotAt(gesture.slots, gesture.from);
     // Over the place beyond the list, the neighbors close back up behind the item.

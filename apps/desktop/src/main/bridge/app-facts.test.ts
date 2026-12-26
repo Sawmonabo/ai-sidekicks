@@ -16,6 +16,9 @@ const machine = vi.hoisted(() => ({
 
 vi.mock("electron", () => ({
   app: {
+    commandLine: {
+      getSwitchValue: (name: string) => (name === "ozone-platform" ? "x11" : ""),
+    },
     getVersion: () => "0.0.0",
     getLocale: () => "en-US",
     getSystemLocale: () => machine.systemLocale,

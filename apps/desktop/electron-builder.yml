@@ -24,6 +24,7 @@ files:
 # needs.
 asarUnpack:
   - "**/node_modules/@ai-sidekicks/client-sdk/*.node"
+  - "**/node_modules/@koromix/koffi-*/**/*.node"
 # The `sidekicks://` links. electron-builder declares the scheme in the macOS bundle's
 # `CFBundleURLTypes` and in the Linux targets' `.desktop` file as `x-scheme-handler/sidekicks`, which
 # only makes the app eligible to open them. The installed app's own `setAsDefaultProtocolClient` at

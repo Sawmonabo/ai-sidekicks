@@ -89,7 +89,12 @@ export interface BridgeHandlerServices {
   readonly windowContext: WindowHandlerContext;
   readonly operatingSystem: Pick<
     MainOperatingSystem,
-    "microphoneSettings" | "installedEditors" | "flushesFolderAfterRename" | "unobtrusiveWindows"
+    | "microphoneSettings"
+    | "installedEditors"
+    | "flushesFolderAfterRename"
+    | "unobtrusiveWindows"
+    | "usesNativeViewDrag"
+    | "frontmostWindow"
   >;
 }
 

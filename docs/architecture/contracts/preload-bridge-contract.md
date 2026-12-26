@@ -190,14 +190,18 @@ interface PlatformBridge {
     bringForward(windowId: string): Promise<void>;
     showApplicationMenu(windowId: string): Promise<void>;
     paste(windowId: string): Promise<void>;
-    // Main samples the pointer and checks session windows in front-to-back order, skipping
-    // hidden, minimized and moving windows. A hit gives the window id and the horizontal
+    // Main samples the pointer during moves. At release it uses the pointerup screen point
+    // in device-independent pixels for both hit testing and placement. The candidates are
+    // unordered. Main skips hidden, minimized and moving windows using native visibility
+    // and resolves overlaps in native stacking order. Unknown order rejects
+    // the request and cancels the drag. A hit gives the window id and the horizontal
     // offset from its content's left edge. On a miss, main moves the floating window, if
     // supplied, to keep the grip under the pointer and returns null. The renderer docks the
     // view. On Wayland the renderer uses native drag and drop instead of this call.
     trackViewDrag(request: {
       readonly candidates: readonly string[];
       readonly moving?: string;
+      readonly release?: { readonly x: number; readonly y: number };
       readonly gripX: number;
       readonly gripY: number;
     }): Promise<{ readonly windowId: string; readonly x: number } | null>;

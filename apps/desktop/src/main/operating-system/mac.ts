@@ -6,6 +6,7 @@ import { macClipboardHost } from "../bridge/native/clipboard/mac.js";
 import { MacInstalledEditors } from "../bridge/native/editors/mac.js";
 import { type MainOperatingSystem, WAKE_HELPER } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
+import { frontmostWindow } from "./window-order/mac.js";
 
 /**
  * macOS: the console fills the window under the traffic lights, an app keeps running with no
@@ -14,6 +15,7 @@ import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
  */
 export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   platform: "darwin",
+  frontmostWindow,
   daemon: DAEMON_OPERATING_SYSTEMS.darwin,
   // The daemon admits the packaged app by its code signature.
   isTokenPresented: (isPackaged) => !isPackaged,

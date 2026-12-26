@@ -5,6 +5,7 @@ import { stat } from "node:fs/promises";
 import { release } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { app } from "electron";
 
 import type { ColorScheme } from "#shared/color-scheme.js";
 import { linuxClipboardHost } from "../bridge/native/clipboard/linux.js";
@@ -13,6 +14,7 @@ import { isMissingPath } from "../services/missing-path.js";
 import { type MainOperatingSystem, WAKE_HELPER } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 import { pcMainOperatingSystem } from "./pc.js";
+import { frontmostWindow } from "./window-order/linux.js";
 
 /** Linux: what it shares with Windows, and a rename that needs its folder flushed to reach disk. */
 export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
@@ -21,6 +23,7 @@ export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   wakeHelper: WAKE_HELPER,
   daemon: DAEMON_OPERATING_SYSTEMS.linux,
   readHostColorScheme,
+  frontmostWindow,
   get usesNativeViewDrag() {
     return usesWayland();
   },
@@ -33,8 +36,8 @@ export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
 };
 
 function usesWayland(): boolean {
-  const forced = process.argv.find((entry) => entry.startsWith("--ozone-platform="));
-  if (forced) return forced === "--ozone-platform=wayland";
+  const platform = app.commandLine.getSwitchValue("ozone-platform");
+  if (platform && platform !== "auto") return platform === "wayland";
   return process.env["XDG_SESSION_TYPE"] === "wayland" || Boolean(process.env["WAYLAND_DISPLAY"]);
 }
 
