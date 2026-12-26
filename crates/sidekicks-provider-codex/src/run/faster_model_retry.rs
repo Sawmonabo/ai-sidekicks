@@ -459,6 +459,7 @@ mod tests {
             record.turn_input_by_turn_id.insert(
                 "turn-1".to_owned(),
                 CodexTurnInput {
+                    opening_mode: None,
                     messages: vec![CodexTurnMessage {
                         text: "Fix the build.".to_owned(),
                         skills: Vec::new(),

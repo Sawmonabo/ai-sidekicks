@@ -156,7 +156,11 @@ impl CodexRunControl {
             run_id,
             request.expected_turn_id,
             request.client_idempotency_key,
-            CodexSteerContent::Message,
+            if request.requires_build {
+                CodexSteerContent::Build
+            } else {
+                CodexSteerContent::Message
+            },
             input,
         )
         .await

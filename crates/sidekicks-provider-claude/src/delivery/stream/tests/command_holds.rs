@@ -189,6 +189,7 @@ async fn a_steer_for_the_run_a_compaction_runs_first_for_follows_the_written_com
                             skills: Vec::new(),
                         },
                         expected_turn_id: None,
+                        requires_build: false,
                         rank: SteerRank::AfterTurn,
                     },
                 })

@@ -298,8 +298,8 @@ impl RunQueue {
                 intervention_id: sent.intervention_id,
             });
         }
-        // A review or a plan message is never handed into a turn: it goes first and marked, opening
-        // the next run.
+        // Only a person's message takes the priority hand directly. A build instruction still
+        // needs the driver's normal check, and a review still waits behind the turn.
         let takes_now = accepts_steer(run.state) && !self.delivery.is_held_for_interrupt(run_id);
         let withdrawals = match self.delivery.take_back(&hold, &waiting, None).await {
             Ok(withdrawals) => withdrawals,

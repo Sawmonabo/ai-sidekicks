@@ -42,7 +42,9 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::error_causes::{
     provider_failure_refusal, session_process_unavailable,
 };
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::message_handing::{
+    HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
+};
 use sidekicks_provider::driver::registry::test_provider;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, ResumeRunOutcome,
@@ -226,6 +228,7 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         .expect_message_handing()
         .returning(move || MessageHanding {
             hands_at: HandMoment::AtOnce,
+            hands_plan_at: PlanHandMoment::AtTurnEnd,
             can_withdraw: true,
             kept_by_process: handing.is_kept_by_process.load(Ordering::SeqCst),
             reads_priority_message: true,

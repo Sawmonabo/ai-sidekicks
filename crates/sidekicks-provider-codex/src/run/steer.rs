@@ -18,9 +18,12 @@ use futures::future::{BoxFuture, Shared};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::message_handing::{
+    HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
+};
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
 use tokio::sync::oneshot;
 
@@ -39,6 +42,7 @@ use crate::transport::connection::CodexAppServerConnection;
 /// Codex takes steers between steps. The queue holds the next turn and handles priority.
 pub(crate) const CODEX_MESSAGE_HANDING: MessageHanding = MessageHanding {
     hands_at: HandMoment::AtToolBoundary,
+    hands_plan_at: PlanHandMoment::DuringBuild,
     can_withdraw: false,
     kept_by_process: false,
     reads_priority_message: false,
@@ -137,7 +141,8 @@ pub(crate) fn register_codex_steer(
 /// Registers the steer `message_id` carrying `content` on the live turn `turn`, on the session's
 /// task, before anything is written: as sent and not yet echoed on that turn, and as the
 /// conversation's newest steer, which the next one waits for. Fails with `SteerTurnEnded` when an
-/// interrupt is stopping the turn or the hook route moved, and as the connection fails.
+/// interrupt is stopping the turn, the hook route moved or a build instruction has no
+/// confirmed Build turn, and as the connection fails.
 pub(crate) fn register_codex_steer_on_turn(
     record: &mut CodexSessionRecord,
     turn: CodexSteeredTurn,
@@ -151,6 +156,18 @@ pub(crate) fn register_codex_steer_on_turn(
         targeted_turn_id,
     } = turn;
     if record.needs_hook_fork || record.interrupting_turn_ids.contains(&turn_id) {
+        return Err(SteerTurnEndedError { run_id }.into());
+    }
+    // Thread settings cannot change a running turn's collaboration mode. A review or an
+    // adopted turn with no confirmed start has no matching Build input either.
+    if content == CodexSteerContent::Build
+        && (targeted_turn_id != turn_id
+            || record.session_mode != SessionMode::Build
+            || record
+                .turn_input_by_turn_id
+                .get(&turn_id)
+                .is_none_or(|input| input.opening_mode != Some(SessionMode::Build)))
+    {
         return Err(SteerTurnEndedError { run_id }.into());
     }
     let connection = record.service.connection()?;
@@ -304,6 +321,7 @@ pub(crate) fn take_echoed_codex_steer(
         .take_echoed(echoed)?;
     match content {
         CodexSteerContent::Message
+        | CodexSteerContent::Build
         | CodexSteerContent::HeldAnswer
         | CodexSteerContent::DeclineFollowUp => {
             record.held_continuation_turn_ids.remove(turn_id);
@@ -364,7 +382,7 @@ pub(crate) fn take_blocked_codex_steers(
             return true;
         };
         match steer.content {
-            CodexSteerContent::Message => {
+            CodexSteerContent::Message | CodexSteerContent::Build => {
                 refused.push((steer.message_id, read_provider_words(words)));
             }
             CodexSteerContent::HeldAnswer => {}

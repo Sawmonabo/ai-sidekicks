@@ -1,15 +1,11 @@
-//! Writes a send to a session's lead: a person's new message, which goes into the lead run that is
-//! live, continues the current one resting interrupted, or starts the next one; a review of the
-//! session's changes, the person's compaction held behind a running turn, or a message the daemon
-//! sends for a plan's verdict, which goes the same way but is never handed into a running or
-//! continued turn: a review or a plan message opens a run of its own once the messages before it
-//! went, a review behind the running turn where the delivery hands it there for after that turn,
-//! and a compaction runs once no turn runs and never continues a run resting from a limit;
-//! an edit of a waiting message, which takes its place; and a retry of an item not delivered, which
-//! goes again as a new message with the same words and files, as the same review, compaction or
-//! plan message, while the failed one reads superseded. Each is one write, taken under the queue's
-//! session lock its caller holds. A send into a paused or pausing run answers the run to resume,
-//! which the caller resumes once it has let the lock go.
+//! Writes an item to a session's lead under the queue's session lock. A person's message goes
+//! into a live run, continues one resting interrupted or starts the next one. Delivery decides
+//! whether the driver can take a build instruction into a turn or a review behind it. A fresh
+//! session opens with its seed. Compaction waits for the turn to end.
+//!
+//! An edit replaces a waiting message in place. A retry supersedes an undelivered item and
+//! sends its original contents again in one write. A message sent into a paused or pausing run
+//! answers the run to resume once the caller lets go of the lock.
 
 use std::sync::Arc;
 
@@ -83,10 +79,7 @@ pub(crate) struct QueueSendMessage {
     pub(crate) client_idempotency_key: ClientUuid,
 }
 
-/// What a send writes: a person's message from their device, a review of the session's changes
-/// the daemon queues as the session's next item, the person's compaction held behind a running
-/// turn, or a message the daemon sends for a plan's verdict; a review and a plan message each open
-/// a run of their own, and a compaction runs once no turn runs.
+/// What a send writes to the lead queue.
 pub(crate) enum QueueSendItem {
     /// A person's message.
     Message {
@@ -127,7 +120,7 @@ pub(crate) enum QueueSendItem {
         verdict: Option<Box<crate::recorder::PlanVerdictWrite>>,
         /// The plan it carries out and what it is for.
         plan_message: PlanMessage,
-        /// The words it opens its run with.
+        /// The instruction the driver receives.
         text: MessageContent,
         /// The device whose verdict it carries out, or that sends it again.
         device_id: DeviceId,
@@ -203,9 +196,8 @@ impl QueueSends {
     }
 
     /// A new item: a message into the lead run that is live, the current one resting interrupted,
-    /// or as the opening of the next one; a review, a compaction or a plan message waits for the
-    /// same run, behind its turn or the messages its continue opens with, or opens the next one,
-    /// a review going to the delivery, which may hand it behind the live run's turn.
+    /// or as the opening of the next one. Delivery can hand a build instruction into the turn or
+    /// a review behind it. A compaction and a fresh session's seed always wait for their own turn.
     /// A retry names a not-delivered message it sends again, which reads superseded in the same
     /// write. Called under `hold`; refuses a session closed or being purged, a retry whose message
     /// left meanwhile, a key spent meanwhile answers the item it saved, and a lead run that changed
@@ -224,13 +216,6 @@ impl QueueSends {
             Some(SendTarget::First(destination)) => (None, None, Some(destination), None),
             None => (None, None, None, None),
         };
-        let waits_behind_turn = match &item {
-            QueueSendItem::Message { .. } => false,
-            QueueSendItem::Review { .. }
-            | QueueSendItem::Compaction { .. }
-            | QueueSendItem::PlanMessage { .. } => true,
-        };
-        let is_review = matches!(item, QueueSendItem::Review { .. });
         let attachments = self.read_attachments(session_id, &item).await?;
         let mut attempt = 1;
         loop {
@@ -335,17 +320,11 @@ impl QueueSends {
                 Err(SendFailure::Error(error)) => return Err(*error),
             };
             let resumes = match live_run_id {
-                Some(_) if reached.is_some() => None,
-                // A review, a compaction or a plan message waits behind the live run's turn; the
-                // run's end moves it on, a review or a plan message to a run of its own, unless a
-                // review goes behind that turn now, which only the delivery reads.
-                Some(_) if waits_behind_turn => {
-                    if is_review {
-                        self.deps
-                            .delivery
-                            .accept_send(hold, &recorded, run_id)
-                            .await?;
-                    }
+                Some(_)
+                    if reached.is_some()
+                        || matches!(recorded.body, QueueItemBody::Compaction {})
+                        || recorded.body.is_hand_off_seed() =>
+                {
                     None
                 }
                 Some(_) => {
@@ -353,10 +332,15 @@ impl QueueSends {
                         .delivery
                         .accept_send(hold, &recorded, run_id)
                         .await?;
-                    read_run_through::<QueueError>(&self.deps.pool, run_id)
-                        .await?
-                        .filter(|run| matches!(run.state, RunState::Paused | RunState::Pausing))
-                        .map(|run| (run_id, run))
+                    // Only a person's message can resume a paused run.
+                    if recorded.body.as_message().is_some() {
+                        read_run_through::<QueueError>(&self.deps.pool, run_id)
+                            .await?
+                            .filter(|run| matches!(run.state, RunState::Paused | RunState::Pausing))
+                            .map(|run| (run_id, run))
+                    } else {
+                        None
+                    }
                 }
                 None => {
                     if continues {

@@ -27,7 +27,6 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::QueueDelivery;
 use sidekicks_queue::delivery::run_end::stop_message_ends_with_taken;
@@ -56,7 +55,7 @@ use sidekicks_store::events::session::appender::{
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use crate::resumed_runs::waiting_message_ids;
+use crate::resumed_runs::receipts::WaitingMessages;
 
 /// The statements the settle's own reads run: the one-session listings of its live runs, its
 /// pending retries, and its ended runs with an open turn, with a pending ask and with an open
@@ -496,10 +495,10 @@ impl RestartSettle {
                     .map_err(RunEngineError::from)
             })
             .await?;
-        let message_ids = waiting_message_ids(&self.deps.delivery, session_id, waiting);
-        if message_ids.is_empty() {
+        let Some(messages) = WaitingMessages::of(&self.deps.delivery, session_id, run_id, waiting)
+        else {
             return Ok(Vec::new());
-        }
+        };
         let driver =
             match read_run_driver::<TakenAskError>(&self.deps.reads, &self.deps.providers, run_id)
                 .await
@@ -518,26 +517,7 @@ impl RestartSettle {
                 Err(TakenAskError::Read(failure)) => return Err(failure.into()),
                 Err(TakenAskError::Pool(failure)) => return Err(failure.into()),
             };
-        let found = driver
-            .find_taken_messages(FindTakenMessagesParams {
-                session_id,
-                run_id,
-                message_ids,
-            })
-            .await;
-        match found {
-            Ok(TakenMessages { taken }) => Ok(taken),
-            Err(unread) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    run_id = %run_id,
-                    error = &unread as &(dyn Error + 'static),
-                    "the provider's record of a run the Stop ends could not be read; its waiting \
-                     messages end as though the provider took none"
-                );
-                Ok(Vec::new())
-            }
-        }
+        Ok(messages.read(driver.as_ref()).await.taken)
     }
 
     /// Settle the startup snapshot once. Only a session still closed for its rebuild

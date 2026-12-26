@@ -71,6 +71,8 @@ pub(crate) struct CodexTurnMessage {
 /// readings price.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexTurnInput {
+    /// The mode of a fresh queue opening. A continuation or adopted turn cannot prove it.
+    pub(crate) opening_mode: Option<SessionMode>,
     /// The messages.
     pub(crate) messages: Vec<CodexTurnMessage>,
     /// The ids they went under.
@@ -92,12 +94,14 @@ pub(crate) struct CodexUnsettledOutputSpeedRun {
     pub(crate) awaits_settings_notice: bool,
 }
 
-/// Only an ordinary message can settle a queued item. Follow-ups and notes have their own
-/// effects when the provider echoes them.
+/// A queued message or build instruction settles on echo. Follow-ups and notes have their own
+/// effects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexSteerContent {
     /// A message.
     Message,
+    /// A queued instruction to implement a plan, only for an active Build turn.
+    Build,
     /// The answers to a held continuation. Never a queued message.
     HeldAnswer,
     /// The reason or correction a declined approval is followed by.
@@ -628,7 +632,12 @@ impl CodexUnechoedSteers {
     pub(crate) fn message_ids(&self) -> Vec<QueueItemId> {
         self.steers
             .iter()
-            .filter(|steer| steer.content == CodexSteerContent::Message)
+            .filter(|steer| {
+                matches!(
+                    steer.content,
+                    CodexSteerContent::Message | CodexSteerContent::Build
+                )
+            })
             .map(|steer| steer.message_id)
             .collect()
     }

@@ -386,23 +386,30 @@ impl QueueDelivery {
         number: u64,
         error: DriverError,
     ) -> Result<(), DeliveryError> {
-        if self
-            .lock_state()
-            .hand_of(&item.id)
-            .is_none_or(|hand| hand.hand_number != number)
         {
-            return Ok(());
+            let mut state = self.lock_state();
+            if state
+                .hand_of(&item.id)
+                .is_none_or(|hand| hand.hand_number != number)
+            {
+                return Ok(());
+            }
+            // A turn that cannot take the build instruction will not change mode at its next
+            // tool boundary. Keep the same queued item for the next run, like a refused review.
+            if matches!(
+                (&error, &item.body),
+                (
+                    DriverError::SteerTurnEnded(_),
+                    QueueItemBody::PlanMessage { .. }
+                ) | (DriverError::Refused(_), QueueItemBody::Review { .. })
+            ) {
+                state.forget_hand(&item.id);
+                state.next_turn_runs.insert(item.id, run_id);
+                return Ok(());
+            }
         }
         if matches!(error, DriverError::SteerTurnEnded(_)) {
             self.forget_hand(item.id);
-            return Ok(());
-        }
-        if matches!(error, DriverError::Refused(_))
-            && matches!(item.body, QueueItemBody::Review { .. })
-        {
-            let mut state = self.lock_state();
-            state.forget_hand(&item.id);
-            state.next_turn_runs.insert(item.id, run_id);
             return Ok(());
         }
         tracing::warn!(

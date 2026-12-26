@@ -7,6 +7,8 @@
 pub struct MessageHanding {
     /// When the queue hands a waiting message to the running turn.
     pub hands_at: HandMoment,
+    /// Whether the queue can hand a plan's build instruction to a running turn.
+    pub hands_plan_at: PlanHandMoment,
     /// Whether a handed message the provider has not read can be withdrawn ahead of a change.
     pub can_withdraw: bool,
     /// Whether the provider's process keeps a handed message past its run's end, for a turn it
@@ -18,6 +20,15 @@ pub struct MessageHanding {
     /// When the queue hands a message sent while the run waits on the person, which goes as the
     /// run's next turn, and whether it hands a review waiting behind the running turn during it.
     pub hands_next_turn_at: NextTurnHandMoment,
+}
+
+/// When a provider can take the instruction to build an accepted plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanHandMoment {
+    /// The driver checks the active turn's mode before steering the instruction into it.
+    DuringBuild,
+    /// The instruction opens its own turn.
+    AtTurnEnd,
 }
 
 /// When the run queue hands a message for the run's next turn, sent while the run waits on the

@@ -369,7 +369,7 @@ impl QueueDelivery {
             .read_waiting(run_id)
             .await?
             .into_iter()
-            .filter(|item| item.body.as_message().is_some() && queried.contains(&item.id))
+            .filter(|item| queried.contains(&item.id))
             .collect();
         let companions =
             not_delivered_ends(&waiting, &WireInstant::now()).map_err(QueueRecordError::from)?;

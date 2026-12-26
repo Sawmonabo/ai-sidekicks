@@ -289,7 +289,7 @@ impl CodexFrameDelivery {
                             .dependencies
                             .peer_messages
                             .take_echo(record.session_id, id) => {}
-                (_, Some((message_id, CodexSteerContent::Message))) => {
+                (_, Some((message_id, CodexSteerContent::Message | CodexSteerContent::Build))) => {
                     self.land_steer(record, turn_id, message_id).await;
                     dispatch.taken_messages.push(CodexTakenMessage {
                         message_id,

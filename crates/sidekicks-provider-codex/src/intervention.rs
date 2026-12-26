@@ -20,7 +20,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, PickedSkill,
-    WaitingMessage,
+    SteerTurnEndedError, WaitingMessage,
 };
 
 /// One steer, as handed to the runtime.
@@ -28,6 +28,8 @@ use sidekicks_provider::driver::run_control::{
 pub(crate) struct CodexSteerRunRequest {
     /// The run the message goes to.
     pub(crate) run_id: RunId,
+    /// The instruction to implement a plan is only for a running Build turn.
+    pub(crate) requires_build: bool,
     /// The message's words; blank on a message of files alone.
     pub(crate) content: MessageText,
     /// The skills picked for the message, in the order picked.
@@ -80,6 +82,12 @@ impl CodexRunControl {
                     .into());
                 };
                 if let Some(route) = self.dependencies.run_routes.helper_route(target_run_id) {
+                    if payload.requires_build {
+                        return Err(SteerTurnEndedError {
+                            run_id: target_run_id,
+                        }
+                        .into());
+                    }
                     let message = WaitingMessage {
                         id: client_idempotency_key,
                         content,
@@ -93,6 +101,7 @@ impl CodexRunControl {
                     let acknowledgment = self
                         .steer_run(CodexSteerRunRequest {
                             run_id: target_run_id,
+                            requires_build: payload.requires_build,
                             content,
                             skills,
                             attachments,

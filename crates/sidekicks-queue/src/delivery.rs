@@ -8,9 +8,9 @@
 //! question or setting its turn's speed or workspace, which only a turn it opens reads. A review
 //! of the working tree or the branch goes to such a provider for after the running turn, once every
 //! item ahead of it is handed, and the turn the provider starts with it is a run of its own; a
-//! review of the staged set or a plan message is never handed, as it opens a run of its own, nor is
-//! a compaction, which runs between turns, and nothing is handed for after the turn ahead of any of
-//! them.
+//! review of the staged set and a hand-off seed each open a run of their own. A build instruction
+//! can enter a running Build turn if its driver supports that. A compaction runs between turns.
+//! Nothing is handed for after the turn ahead of an item waiting for its own turn.
 //!
 //! A handed message stays `queued` until the provider's record shows it took it, the run's end or
 //! a withdraw settles it. Until then no edit, removal or reorder moves it, except by a withdraw,
@@ -216,6 +216,10 @@ impl QueueDelivery {
         let Some(run) = self.read_run(run_id).await? else {
             return Ok(());
         };
+        // A run that is still opening may not have a binding yet. Its first hand reads the queue.
+        if !accepts_steer(run.state) {
+            return Ok(());
+        }
         let driver = read_run_driver::<DeliveryError>(
             &self.shared.deps.pool,
             &self.shared.deps.providers,
@@ -378,7 +382,13 @@ impl QueueDelivery {
         let process = self.shared.deps.processes.process_identity(&session_id);
         let (lead_waiting, mut state) = self.lead_waiting_under_lock(run_id).await?;
         // A tool boundary is a step of the running turn, so the reviews behind it go with them.
-        let hands = now_and_reviews_behind_turn(lead_waiting, SteerRank::NextStep, handing, &state);
+        let hands = now_and_reviews_behind_turn(
+            lead_waiting,
+            SteerRank::NextStep,
+            handing,
+            HandMoment::AtToolBoundary,
+            &state,
+        );
         let items = state.unhanded_of(hands, false);
         if items.is_empty() {
             return Ok(());
@@ -708,7 +718,7 @@ impl QueueDelivery {
         let hands = match rank {
             SteerRank::AfterTurn => after_turn_hands(lead_waiting, &state),
             SteerRank::Priority | SteerRank::NextStep => {
-                now_and_reviews_behind_turn(lead_waiting, rank, handing, &state)
+                now_and_reviews_behind_turn(lead_waiting, rank, handing, HandMoment::AtOnce, &state)
             }
         };
         Ok((hands, state))

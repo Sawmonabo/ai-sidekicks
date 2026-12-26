@@ -241,8 +241,9 @@ static SELECT_PUBLIC_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Only a person's message can join a running or continued turn. Reviews and plan messages open
-/// their own runs, while compaction waits for the turn to end and opens no run.
+/// A person's message can join a running or continued turn. A build instruction can join a
+/// running Build turn on a capable driver. Reviews and hand-off seeds open their own runs.
+/// Compaction waits for the turn to end and opens no run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -264,7 +265,7 @@ pub enum QueueItemBody {
     PlanMessage {
         /// The plan it carries out and what it is for.
         plan_message: PlanMessage,
-        /// The words it opens its run with.
+        /// The instruction the driver receives.
         text: MessageContent,
         /// Only a retry takes its key from the client sending into this session.
         is_retry: bool,

@@ -66,8 +66,8 @@ impl RunQueue {
     }
 
     // Takes the waiting `item` back from delivery and cancels it once given back, as a person's
-    // removal does. No hand takes a plan message, so its provider never holds one: one not given
-    // back is a starting run's opening, which stays.
+    // removal does. A hand-off's seed only goes as an opening. Once a run has reserved it,
+    // that run decides its admission.
     async fn withdraw_queued(
         &self,
         hold: &KeyHold<'_, SessionId>,

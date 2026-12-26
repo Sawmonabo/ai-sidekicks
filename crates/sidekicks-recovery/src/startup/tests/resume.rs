@@ -18,7 +18,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::message_handing::{
+    HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
+};
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, TakenMessages,
 };
@@ -43,6 +45,7 @@ const REFUSED_DETAIL: &str = "The conversation could not be found";
 /// A provider that takes a message at once.
 const HANDS_AT_ONCE: MessageHanding = MessageHanding {
     hands_at: HandMoment::AtOnce,
+    hands_plan_at: PlanHandMoment::AtTurnEnd,
     can_withdraw: true,
     kept_by_process: false,
     reads_priority_message: false,

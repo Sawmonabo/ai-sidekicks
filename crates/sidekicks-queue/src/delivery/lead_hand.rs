@@ -1,20 +1,20 @@
-//! The lead items a hand sends and the steer each goes as: a person's message at the rank the
-//! provider reads it, and a review of the working tree or the branch only for after the running
-//! turn, in the queue's order.
+//! A hand sends a person's message at the rank the provider reads it, a build instruction into
+//! a compatible turn, or a review behind the running turn, in the queue's order.
 
 use std::borrow::Borrow;
 
+use sidekicks_contracts::run::queue::PlanMessageKind;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
-use sidekicks_provider::driver::message_handing::{MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::message_handing::{
+    HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
+};
 use sidekicks_provider::driver::run_control::{SteerPayload, SteerRank};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, QueueMessageBody};
 
 use crate::delivery::state::DeliveryState;
 
-/// A lead item a hand sends, beside the steer payload that carries it: made only from an item of
-/// the lead's queue that carries a person's message, or the provider's own review of the working
-/// tree or the branch handed for after the turn, so every hand steers one of those.
+/// A lead item beside the steer payload that carries it.
 pub(crate) struct LeadHand {
     /// The item.
     pub(super) item: QueueItemRecord,
@@ -51,6 +51,7 @@ impl LeadHand {
         let payload = SteerPayload {
             item: opening,
             expected_turn_id: None,
+            requires_build: false,
             rank,
         };
         Some(Self { item, payload })
@@ -82,31 +83,48 @@ pub(super) fn after_turn_hands(
         .collect()
 }
 
-// The hands at `rank`, the turn's next step or ahead of it, of the messages among `lead_waiting`,
-// then, where the provider keeps an item out of the running turn for after it, those of the reviews
-// with every item ahead of them handed, now or before, so none runs ahead of an earlier item still
-// waiting, a message kept for the next turn among them.
+// A build instruction or a review only joins the hand once everything ahead of it has a place.
+// A helper can trigger a hand ahead of the lead's tool boundary, so check the actual moment too.
 pub(super) fn now_and_reviews_behind_turn(
     lead_waiting: Vec<QueueItemRecord>,
     rank: SteerRank,
     handing: MessageHanding,
+    moment: HandMoment,
     state: &DeliveryState,
 ) -> Vec<LeadHand> {
-    let mut is_order_kept = match handing.hands_next_turn_at {
-        NextTurnHandMoment::DuringTurn => true,
-        NextTurnHandMoment::AtTurnEnd => false,
-    };
+    let mut is_order_kept = true;
     let mut hands = Vec::new();
     for item in lead_waiting {
+        is_order_kept &= !state.next_turn_runs.contains_key(&item.id);
         if item.body.as_message().is_some() {
-            is_order_kept &= !state.next_turn_runs.contains_key(&item.id);
             hands.extend(LeadHand::of(item, rank, |_| true));
             continue;
         }
-        if state.hand_of(&item.id).is_some() {
+        // Never pass an earlier compaction or a message reserved for the next turn.
+        if !is_order_kept || state.hand_of(&item.id).is_some() {
             continue;
         }
-        let review = is_order_kept
+        if let QueueItemBody::PlanMessage {
+            plan_message, text, ..
+        } = &item.body
+            && plan_message.kind == PlanMessageKind::Build
+            && handing.hands_at == moment
+            && handing.hands_plan_at == PlanHandMoment::DuringBuild
+        {
+            let payload = SteerPayload {
+                item: RunOpeningItem::Message {
+                    content: text.clone().into(),
+                    attachments: Vec::new(),
+                    skills: Vec::new(),
+                },
+                expected_turn_id: None,
+                requires_build: true,
+                rank: SteerRank::NextStep,
+            };
+            hands.push(LeadHand { item, payload });
+            continue;
+        }
+        let review = (handing.hands_next_turn_at == NextTurnHandMoment::DuringTurn)
             .then(|| LeadHand::of(item, SteerRank::AfterTurn, |_| false))
             .flatten();
         match review {

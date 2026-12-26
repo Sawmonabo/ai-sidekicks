@@ -18,7 +18,9 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::MockProviderDriver;
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::message_handing::{
+    HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
+};
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, SteerRank,
     WithdrawQueuedMessageResult,
@@ -69,6 +71,7 @@ const WAIT: Duration = Duration::from_secs(5);
 /// A provider that takes a message at once and can give it back.
 const HANDS_AT_ONCE: MessageHanding = MessageHanding {
     hands_at: HandMoment::AtOnce,
+    hands_plan_at: PlanHandMoment::AtTurnEnd,
     can_withdraw: true,
     kept_by_process: false,
     reads_priority_message: false,
@@ -78,6 +81,7 @@ const HANDS_AT_ONCE: MessageHanding = MessageHanding {
 /// A provider whose messages the daemon holds to its turn's next tool boundary.
 const HANDS_AT_TOOL_BOUNDARY: MessageHanding = MessageHanding {
     hands_at: HandMoment::AtToolBoundary,
+    hands_plan_at: PlanHandMoment::DuringBuild,
     can_withdraw: false,
     kept_by_process: false,
     reads_priority_message: false,

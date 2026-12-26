@@ -58,7 +58,9 @@ use sidekicks_provider::driver::mcp_server::resources::{
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::message_handing::{
+    HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
+};
 use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, WrittenItems};
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
@@ -111,6 +113,7 @@ use crate::pricing;
 /// next turn, ahead of any job that came due meanwhile.
 const CLAUDE_MESSAGE_HANDING: MessageHanding = MessageHanding {
     hands_at: HandMoment::AtOnce,
+    hands_plan_at: PlanHandMoment::AtTurnEnd,
     can_withdraw: true,
     kept_by_process: true,
     reads_priority_message: true,

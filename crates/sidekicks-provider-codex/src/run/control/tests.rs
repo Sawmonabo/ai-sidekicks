@@ -142,6 +142,7 @@ async fn live_run(session: &mut TestCodexSession) -> (Arc<CodexRunControl>, RunI
 fn steer(run_id: RunId, message_id: QueueItemId) -> CodexSteerRunRequest {
     CodexSteerRunRequest {
         run_id,
+        requires_build: false,
         content: MessageText::new("also check the tests".to_owned()).expect("the words"),
         skills: Vec::new(),
         attachments: Vec::new(),

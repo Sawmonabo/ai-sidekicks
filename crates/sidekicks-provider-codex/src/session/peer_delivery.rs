@@ -502,6 +502,7 @@ impl CodexPeerDelivery {
             .run_control
             .steer_run(CodexSteerRunRequest {
                 run_id,
+                requires_build: false,
                 content: compose_codex_message(message, CodexArrivalMoment::MidTurn).into(),
                 skills: Vec::new(),
                 attachments: Vec::new(),

@@ -278,6 +278,10 @@ pub(crate) async fn begin_codex_turn_start(
     }
     // A retry or a resume has no new opening. Require the same run's live
     // grant before changing the thread, then confirm it again at dispatch.
+    let opens_turn = begin.delivery.is_some()
+        && held_target.is_none()
+        && !record.is_turn_in_flight(None)
+        && record.owed_continuation.is_none();
     let Some(delivery) = begin.delivery.or_else(|| {
         RunDelivery::for_existing(&dependencies.execution_postures, session_id, begin.run_id)
     }) else {
@@ -345,7 +349,12 @@ pub(crate) async fn begin_codex_turn_start(
     }
     let run_turn = match begin.turn {
         CodexTurnKind::Message(turn) => match compose_run_turn(record, &connection, turn).await {
-            Ok(run_turn) => Some(run_turn),
+            Ok((params, mut accepted)) => {
+                if opens_turn && params.client_user_message_id.is_some() {
+                    accepted.input.opening_mode = Some(record.session_mode);
+                }
+                Some((params, accepted))
+            }
             Err(error) => return CodexTurnBeginAnswer::Refused(error),
         },
         CodexTurnKind::Review { .. } => None,
@@ -605,6 +614,8 @@ pub(crate) async fn compose_run_turn(
             output_speed_request,
             sent_output_speed,
             input: CodexTurnInput {
+                // An unanswered continuation may later adopt a turn Codex started itself.
+                opening_mode: None,
                 messages: turn.messages,
                 client_message_ids: turn.client_message_ids,
                 output_speed_for_turn: turn.output_speed_for_turn,
@@ -680,7 +691,22 @@ pub(crate) async fn settle_codex_turn_start(
         None => (None, None),
     };
     if route_accepted_turn(&dependencies.run_routes, record, run_id, &turn_id, opening) {
-        if let Some(input) = input {
+        if let Some(mut input) = input {
+            // Codex can fold turn/start into an existing turn. Only the original opening
+            // of this id can attest to its mode, never a later start or an adopted turn.
+            let opening = record
+                .delivery
+                .turn_opening_by_turn_id
+                .get(&turn_id)
+                .and_then(|opening| opening.opening);
+            if record.turn_input_by_turn_id.contains_key(&turn_id)
+                || record.delivery.self_started_turn_ids.contains(&turn_id)
+                || opening.is_none_or(|id| {
+                    input.client_message_ids.first().map(String::as_str) != Some(id.text().as_str())
+                })
+            {
+                input.opening_mode = None;
+            }
             record.turn_input_by_turn_id.insert(turn_id, input);
         }
     } else {

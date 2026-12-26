@@ -39,6 +39,7 @@ fn steer(
                 skills: Vec::new(),
             },
             expected_turn_id: None,
+            requires_build: false,
             rank,
         },
     }
@@ -280,6 +281,7 @@ async fn a_review_behind_a_message_opens_and_runs_only_its_own_turn() {
                     target: SessionReviewTarget::Branch,
                 },
                 expected_turn_id: None,
+                requires_build: false,
                 rank: SteerRank::AfterTurn,
             },
         },

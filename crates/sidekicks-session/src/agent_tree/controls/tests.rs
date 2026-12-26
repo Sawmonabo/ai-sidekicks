@@ -30,7 +30,9 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::unanswered;
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::message_handing::{
+    HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
+};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::test_registry::registry_of_first_provider;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -258,6 +260,7 @@ async fn controls(
         .expect_message_handing()
         .return_const(MessageHanding {
             hands_at: HandMoment::AtOnce,
+            hands_plan_at: PlanHandMoment::AtTurnEnd,
             can_withdraw: true,
             kept_by_process: false,
             reads_priority_message: false,

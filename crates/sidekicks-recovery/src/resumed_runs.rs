@@ -9,13 +9,11 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
+use sidekicks_contracts::run::queue::QueueItemState;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::record_reading::WrittenItems;
-use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::{DeliveryError, QueueDelivery};
@@ -30,7 +28,10 @@ use sidekicks_session::run::restart::ResumedRunMove;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 
+use self::receipts::WaitingMessages;
 use crate::divergence::{RecoveryDecisionError, RecoveryDecisions};
+
+pub(crate) mod receipts;
 
 /// The run, queue and recovery history statements the resumed runs share.
 pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 6;
@@ -204,8 +205,8 @@ impl ResumedRunsFinalize {
             .await
     }
 
-    // A held continuation has its own receipt. Only ordinary messages can be admitted
-    // by this lookup or ended by an unreadable record.
+    // Admit confirmed writes before completing the run. An unreadable record ends only
+    // the affected messages, so none of them goes out again automatically.
     async fn settle_sent(
         &self,
         driver: &dyn ProviderDriver,
@@ -224,42 +225,28 @@ impl ResumedRunsFinalize {
                     .map_err(ResumedRunsFinalizeError::from)
             })
             .await?;
-        let message_ids = waiting_message_ids(delivery, session_id, waiting);
-        if message_ids.is_empty() {
+        let Some(messages) = WaitingMessages::of(delivery, session_id, run_id, waiting) else {
+            return Ok((answered, None));
+        };
+        let receipts = messages.read(driver).await;
+        delivery
+            .admit_taken_after_restart(run_id, &receipts.taken)
+            .await?;
+        if receipts.unreadable.is_empty() {
             return Ok((answered, None));
         }
-        let found = driver
-            .find_taken_messages(FindTakenMessagesParams {
-                session_id,
-                run_id,
-                message_ids: message_ids.clone(),
-            })
-            .await;
-        match found {
-            Ok(TakenMessages { taken }) => {
-                delivery.admit_taken_after_restart(run_id, &taken).await?;
-                Ok((answered, None))
-            }
-            Err(unanswered @ DriverError::Unanswered(_)) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    run_id = %run_id,
-                    error = &unanswered as &(dyn Error + 'static),
-                    "the provider gave no answer for the queried messages of a resumed run"
-                );
-                Ok((answered, None))
-            }
-            Err(unreadable) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    run_id = %run_id,
-                    error = &unreadable as &(dyn Error + 'static),
-                    "the resumed run's provider record was unreadable for the queried messages"
-                );
-                let unread = delivery.read_unread_ends(run_id, &message_ids).await?;
-                Ok((ProviderTurnAnswer::Gone, Some(unread)))
-            }
+        let (items, companions) = delivery
+            .read_unread_ends(run_id, &receipts.unreadable)
+            .await?;
+        if items.iter().any(|item| item.body.as_message().is_some()) {
+            return Ok((ProviderTurnAnswer::Gone, Some((items, companions))));
         }
+        // A failed lookup of a build steer says nothing about the live turn. End only those
+        // items before the turn can finish and hand its leftovers to another run.
+        if !items.is_empty() {
+            delivery.fail_unread_after_restart(&items).await?;
+        }
+        Ok((answered, None))
     }
 }
 
@@ -316,20 +303,6 @@ impl ResumedRunsIngress for ResumedRunsFinalize {
     }
 }
 
-/// The messages whose queue ids can prove delivery at resume or stop, in queue order.
-pub(crate) fn waiting_message_ids(
-    delivery: &QueueDelivery,
-    session_id: SessionId,
-    waiting: Vec<QueueItemRecord>,
-) -> Vec<QueueItemId> {
-    let held = delivery.held_continue_messages(session_id);
-    waiting
-        .into_iter()
-        .filter(|item| item.body.as_message().is_some() && !held.contains(&item.id))
-        .map(|item| item.id)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -348,7 +321,7 @@ mod tests {
     use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
     use sidekicks_provider::driver::error_causes::session_process_unavailable;
     use sidekicks_provider::driver::message_handing::{
-        HandMoment, MessageHanding, NextTurnHandMoment,
+        HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
     };
     use sidekicks_provider::driver::registry::test_provider;
     use sidekicks_provider::driver::run_control::{
@@ -394,6 +367,7 @@ mod tests {
     /// A provider that takes a message at once.
     const HANDS_AT_ONCE: MessageHanding = MessageHanding {
         hands_at: HandMoment::AtOnce,
+        hands_plan_at: PlanHandMoment::AtTurnEnd,
         can_withdraw: true,
         kept_by_process: false,
         reads_priority_message: false,

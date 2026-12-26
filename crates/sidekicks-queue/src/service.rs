@@ -556,7 +556,7 @@ impl RunQueue {
         Ok(created_response_of(written.item))
     }
 
-    /// Queues a plan's own turn and commits its verdict in the same write. The plan id for a
+    /// Queues a plan message and commits its verdict in the same write. The plan id for a
     /// build or the hand-off key for a seed identifies the original item on retry.
     pub async fn send_plan_message(
         &self,

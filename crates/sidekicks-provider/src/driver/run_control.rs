@@ -45,8 +45,8 @@ pub struct PickedSkill {
     pub path: NonEmptyText,
 }
 
-/// Payload of a driver's steer: the queued item, a person's message or, handed only for after the
-/// turn, the provider's own review, with a target turn and where the provider reads it.
+/// A steer carries a queued message or build instruction into a turn, or a provider review
+/// behind the turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SteerPayload {
     /// The item: a message's words, files in staging order and picked skills, where a file the
@@ -55,6 +55,8 @@ pub struct SteerPayload {
     pub item: RunOpeningItem,
     /// The provider turn the steer is meant for.
     pub expected_turn_id: Option<String>,
+    /// A plan's build instruction requires a turn that started in Build.
+    pub requires_build: bool,
     /// Where the provider reads it among what it holds.
     pub rank: SteerRank,
 }
