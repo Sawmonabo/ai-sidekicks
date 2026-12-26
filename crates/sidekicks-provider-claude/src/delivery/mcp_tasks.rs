@@ -48,11 +48,13 @@ pub(crate) struct ClaudeTakenHeldCalls {
     /// The calls still running.
     pub(crate) running: Vec<(String, ClaudeHeldCall)>,
     /// The calls whose task ended while its stop waited.
-    pub(crate) ended: Vec<(String, ClaudeHeldCallEnd)>,
+    pub(crate) ended: Vec<ClaudeHeldCallEnd>,
 }
 
 /// How a held call closes: its opening, which names its run, how it ended, and its body.
 pub(crate) struct ClaudeHeldCallEnd {
+    /// The provider's task id, even when the notification omitted the call id.
+    pub(crate) task_id: String,
     /// The call.
     pub(crate) tool_use_id: String,
     /// Its opening, on the run that started it.
@@ -73,7 +75,8 @@ pub(crate) struct ClaudeHeldCall {
     pub(crate) tool_use_id: String,
     /// Its opening, on the run that started it.
     pub(crate) opened: ClaudeOpenToolCall,
-    newest_run_id: Option<String>,
+    task_run: ClaudeTaskRun,
+    backgrounded: bool,
 }
 
 // A call whose task an undo is stopping, until the stop answers: still running, from the held or
@@ -143,29 +146,39 @@ impl ClaudeToolServerTasks {
         if frame.task_type() != Some(CLAUDE_TOOL_SERVER_TASK_TYPE) {
             return;
         }
-        let (Some(task_id), Some(tool_use_id)) = (frame.task_id(), frame.tool_use_id()) else {
+        let Some(task_id) = frame.task_id() else {
             return;
         };
         let run_id = frame.run_id();
+        if let Some(stopping) = self.stopping.get_mut(task_id) {
+            if let ClaudeStoppingCall::Running { call, .. } = stopping {
+                call.task_run.accept(run_id);
+            }
+            return;
+        }
         if let Some(held) = self.held.get_mut(task_id) {
-            held.take_run(run_id);
+            held.task_run.accept(run_id);
             return;
         }
         let call = if let Some(settled) = self.settled.peek_mut(task_id) {
-            if !settled.take_run(run_id) {
+            if !settled.task_run.accept(run_id) {
                 return;
             }
             self.settled
                 .pop(task_id)
                 .expect("the settled call was just found")
         } else {
+            let Some(tool_use_id) = frame.tool_use_id() else {
+                return;
+            };
             let Some(opened) = open_tool_calls.remove(tool_use_id) else {
                 return;
             };
             ClaudeHeldCall {
                 tool_use_id: tool_use_id.to_owned(),
                 opened,
-                newest_run_id: run_id.map(str::to_owned),
+                task_run: ClaudeTaskRun(run_id.map(str::to_owned)),
+                backgrounded: false,
             }
         };
         self.held.insert(task_id.to_owned(), call);
@@ -185,14 +198,14 @@ impl ClaudeToolServerTasks {
 
     /// A stand-in can arrive on a later turn. Only a reused id needs a unique match
     /// on the opening run and binding.
-    pub(crate) fn held_call(
-        &self,
+    pub(crate) fn take_stand_in(
+        &mut self,
         tool_use_id: &str,
         run: &ClaudeBoundRun,
-    ) -> Option<(&str, &ClaudeOpenToolCall)> {
+    ) -> Option<(&str, &mut ClaudeOpenToolCall)> {
         let mut candidates = self
             .held
-            .iter()
+            .iter_mut()
             .filter(|(_, held)| held.tool_use_id == tool_use_id);
         let first = candidates.next()?;
         let (task_id, held) = if let Some(second) = candidates.next() {
@@ -208,19 +221,30 @@ impl ClaudeToolServerTasks {
         } else {
             first
         };
-        Some((task_id.as_str(), &held.opened))
+        if held.backgrounded {
+            return None;
+        }
+        held.backgrounded = true;
+        Some((task_id.as_str(), &mut held.opened))
     }
 
-    /// A late name belongs to the same run and binding that opened the background call.
+    /// A replay of the original assistant message still belongs to its opening.
+    /// Hook metadata has no such message and requires the exact run and binding.
     pub(super) fn held_call_mut(
         &mut self,
         tool_use_id: &str,
         run: &ClaudeBoundRun,
+        message_id: Option<&str>,
     ) -> Option<&mut ClaudeOpenToolCall> {
-        self.held
-            .values_mut()
-            .find(|held| held.matches(tool_use_id, run))
-            .map(|held| &mut held.opened)
+        let mut calls = self.held.values_mut().filter(|held| {
+            held.tool_use_id == tool_use_id
+                && match (message_id, held.opened.message_id.as_ref()) {
+                    (Some(id), Some(original)) => id == original.as_str(),
+                    _ => held.opened.run() == run,
+                }
+        });
+        let only = calls.next()?;
+        calls.next().is_none().then_some(&mut only.opened)
     }
 
     /// Takes every held call out, each by its task, as the process ends with them still running,
@@ -238,7 +262,7 @@ impl ClaudeToolServerTasks {
                 ClaudeStoppingCall::Ended {
                     end,
                     is_settled: false,
-                } => ended.push((task_id, end)),
+                } => ended.push(end),
                 // A settled call's close is already in the log.
                 ClaudeStoppingCall::Running {
                     is_settled: true, ..
@@ -278,6 +302,7 @@ impl ClaudeToolServerTasks {
             Some(ClaudeStoppingCall::Ended { end, .. }) => ClaudeStopOutcome::Ended(end),
             Some(ClaudeStoppingCall::Running { call, .. }) if is_stopped => {
                 ClaudeStopOutcome::Ended(ClaudeHeldCallEnd {
+                    task_id: task_id.to_owned(),
                     tool_use_id: call.tool_use_id,
                     opened: call.opened,
                     outcome: ClaudeToolCallOutcome::Failed {
@@ -323,7 +348,7 @@ impl ClaudeToolServerTasks {
         let run_id = frame.run_id();
         if let Some(stopping) = self.stopping.get_mut(task_id) {
             let is_ending = match stopping {
-                ClaudeStoppingCall::Running { call, .. } => call.take_run(run_id),
+                ClaudeStoppingCall::Running { call, .. } => call.task_run.accept(run_id),
                 ClaudeStoppingCall::Ended { .. } => false,
             };
             if is_ending
@@ -332,6 +357,7 @@ impl ClaudeToolServerTasks {
             {
                 let (outcome, text) = read_end_outcome(frame);
                 let end = ClaudeHeldCallEnd {
+                    task_id: task_id.to_owned(),
                     tool_use_id: call.tool_use_id,
                     opened: call.opened,
                     outcome,
@@ -346,12 +372,12 @@ impl ClaudeToolServerTasks {
             return None;
         }
         let call = if let Some(held) = self.held.get_mut(task_id) {
-            if !held.take_run(run_id) {
+            if !held.task_run.accept(run_id) {
                 return None;
             }
             self.held.remove(task_id)?
         } else {
-            if !self.settled.peek_mut(task_id)?.take_run(run_id) {
+            if !self.settled.peek_mut(task_id)?.task_run.accept(run_id) {
                 return None;
             }
             self.settled.pop(task_id)?
@@ -359,6 +385,7 @@ impl ClaudeToolServerTasks {
         let (outcome, text) = read_end_outcome(frame);
         if outcome == ClaudeToolCallOutcome::Completed {
             return Some(ClaudeHeldCallEnd {
+                task_id: task_id.to_owned(),
                 tool_use_id: call.tool_use_id,
                 opened: call.opened,
                 outcome,
@@ -410,7 +437,7 @@ impl ClaudeToolServerTasks {
             return None;
         }
         let held = self.held.get_mut(frame.task_id()?)?;
-        if !held.take_run(frame.run_id()) {
+        if !held.task_run.accept(frame.run_id()) {
             return None;
         }
         Some((held.tool_use_id.clone(), frame.summary()?.to_owned()))
@@ -435,10 +462,12 @@ impl ClaudeToolServerTasks {
         let settled = ClaudeHeldCall {
             tool_use_id: call.tool_use_id.clone(),
             opened: call.opened.without_arguments(),
-            newest_run_id: call.newest_run_id,
+            task_run: call.task_run,
+            backgrounded: call.backgrounded,
         };
-        self.settled.push(task_id, settled);
+        self.settled.push(task_id.clone(), settled);
         ClaudeHeldCallEnd {
+            task_id,
             tool_use_id: call.tool_use_id,
             opened: call.opened,
             outcome,
@@ -448,23 +477,21 @@ impl ClaudeToolServerTasks {
     }
 }
 
-impl ClaudeHeldCall {
-    fn matches(&self, tool_use_id: &str, run: &ClaudeBoundRun) -> bool {
-        self.tool_use_id == tool_use_id && self.opened.run() == run
-    }
+/// The newest native task run seen by the lead or a helper.
+#[derive(Default)]
+pub(super) struct ClaudeTaskRun(Option<String>);
 
-    // Takes a frame of the call's task naming `run_id`: false when the frame is late, its run
-    // sorting in plain string order before the newest one seen, which it otherwise becomes. A
-    // frame naming no run is never late.
-    fn take_run(&mut self, run_id: Option<&str>) -> bool {
+impl ClaudeTaskRun {
+    /// Accept an unnumbered frame or one at least as new as the last numbered run.
+    pub(super) fn accept(&mut self, run_id: Option<&str>) -> bool {
         let Some(run_id) = run_id else {
             return true;
         };
-        match self.newest_run_id.as_deref() {
+        match self.0.as_deref() {
             Some(newest) if run_id < newest => false,
             Some(newest) if run_id == newest => true,
             Some(_) | None => {
-                self.newest_run_id = Some(run_id.to_owned());
+                self.0 = Some(run_id.to_owned());
                 true
             }
         }

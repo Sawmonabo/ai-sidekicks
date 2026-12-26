@@ -4,7 +4,7 @@ pub mod history;
 mod outcome;
 pub mod resolve;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sidekicks_approval::service::ApprovalService;
@@ -23,7 +23,9 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, StepEffect};
+use sidekicks_provider::driver::record_reading::{
+    ReadRecordParams, RecordReading, ReorderItemId, StepEffect, WrittenItems,
+};
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -339,7 +341,7 @@ impl RecoveryDecisions {
         driver: &dyn ProviderDriver,
         live: &LiveRun,
         turn: &ProviderTurnAnswer,
-        written_item_ids: &mut BTreeSet<String>,
+        written_items: &mut WrittenItems,
     ) -> Result<bool, RecoveryDecisionError> {
         let run_id = live.run_id;
         let session_id = live.run.session_id;
@@ -386,12 +388,12 @@ impl RecoveryDecisions {
             RunWriteCompanions::default()
         };
         if !same_question {
-            written_item_ids.extend(
-                outcome
-                    .read_only
-                    .iter()
-                    .map(|step| step.provider_id.clone()),
-            );
+            for step in &outcome.read_only {
+                written_items
+                    .entry(ReorderItemId::new(run_id, step.provider_id.clone()))
+                    .or_default()
+                    .extend(step.rows.iter().map(SessionEventDraft::event_type));
+            }
             let start = write.preceding_events.len();
             outcome.append_rows(&params, &provider, &mut write)?;
             let mut end = write.preceding_events.len();

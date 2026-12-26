@@ -56,7 +56,7 @@ impl ClaudeDeliveryStream {
             // The read answers newest first; settled calls go in oldest first, so past the
             // settled memory's cap the newest stay.
             for call in calls.into_iter().rev() {
-                let opened = rebuilt_opening(&call);
+                let mut opened = rebuilt_opening(&call);
                 let tool_use_id = call.tool_call_id.into_string();
                 let task_id = call.task_id.into_string();
                 if call.end_cause.is_some() {
@@ -66,11 +66,12 @@ impl ClaudeDeliveryStream {
                     continue;
                 }
                 let kept_call = kept.as_ref().map_or(ClaudeKeptCall::Recorded, |kept| {
-                    kept.call(&tool_use_id, &task_id)
+                    kept.for_opening(&tool_use_id, &task_id, &mut opened)
                 });
                 if let Some((outcome, text)) = kept_call.into_end(ClaudeHeldCallSettle::ProcessExit)
                 {
                     ends.push(ClaudeHeldCallEnd {
+                        task_id,
                         tool_use_id,
                         opened,
                         outcome,

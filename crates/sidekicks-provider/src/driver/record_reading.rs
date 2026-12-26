@@ -1,10 +1,11 @@
 //! The provider-neutral shapes a record compare reads on its two sides: the daemon's anchors, read
 //! from the session's own log, and the reading a driver answers from the provider's active record.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -30,6 +31,29 @@ pub struct ReadRecordParams {
     /// The session's anchors, oldest first.
     pub anchors: Arc<[ConversationAnchor]>,
 }
+
+/// A provider item within the run that opened it. A helper and its lead can share both a
+/// provider binding and a tool call id.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReorderItemId {
+    /// The run the item belongs to.
+    pub run_id: RunId,
+    /// The provider's id, unchanged for delivery and diagnostics.
+    pub provider_id: String,
+}
+
+impl ReorderItemId {
+    /// Identifies one item of `run_id`.
+    pub fn new(run_id: RunId, provider_id: impl Into<String>) -> Self {
+        Self {
+            run_id,
+            provider_id: provider_id.into(),
+        }
+    }
+}
+
+/// The rows imported for each item on resume, so live delivery can skip only those same rows.
+pub type WrittenItems = BTreeMap<ReorderItemId, BTreeSet<SessionEventType>>;
 
 /// A point both the daemon's log and the provider's record name by the same id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -66,6 +66,7 @@ impl ClaudeDeliveryStream {
                 ClaudeStopOutcome::Ended(end) => settled.ends.push(end),
                 ClaudeStopOutcome::NotBegun if is_stopped => settled.ends.push(ClaudeHeldCallEnd {
                     opened: rebuilt_opening(&call),
+                    task_id: call.task_id.into_string(),
                     tool_use_id: call.tool_call_id.into_string(),
                     outcome: ClaudeToolCallOutcome::Failed {
                         end_cause: Some(ToolCallEndCause::Stopped),

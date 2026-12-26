@@ -8,6 +8,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::events::CutGroupStart;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
@@ -19,7 +20,7 @@ use sidekicks_provider::driver::run_control::RunToolBoundary;
 use sidekicks_provider::driver::streamed_text::StreamedTextCompletion;
 use sidekicks_provider::port::tool_traces::{is_recording_tool_traces, record_tool_traces};
 use sidekicks_provider::record_readers::{read_count, read_non_empty_string};
-use sidekicks_provider::run::delivery::InboundDelivery;
+use sidekicks_provider::run::delivery::{InboundDelivery, LateAppendableRow};
 use sidekicks_provider::run::state_entry::StructuredRunOutput;
 
 use crate::DESCRIPTOR;
@@ -28,7 +29,7 @@ use crate::app_server_protocol::{
     EXITED_REVIEW_MODE_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE, FUNCTION_CALL_OUTPUT_ITEM_TYPE,
     ITEM_AGENT_MESSAGE_DELTA_METHOD, ITEM_COMPLETED_METHOD, ITEM_PLAN_DELTA_METHOD,
     ITEM_REASONING_SUMMARY_PART_ADDED_METHOD, ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
-    ITEM_REASONING_TEXT_DELTA_METHOD, ITEM_STARTED_METHOD, PLAN_ITEM_TYPE,
+    ITEM_REASONING_TEXT_DELTA_METHOD, ITEM_STARTED_METHOD, PLAN_ITEM_TYPE, REASONING_ITEM_TYPE,
     SUB_AGENT_ACTIVITY_ITEM_TYPE, USER_MESSAGE_ITEM_TYPE,
 };
 use crate::delivery::children::ChildRunLookup;
@@ -40,7 +41,7 @@ use crate::delivery::frames::{
 use crate::delivery::memory::{CodexRunningCommand, CodexStreamedProse};
 use crate::delivery::patches::read_codex_patch_files;
 use crate::delivery::rows::{
-    CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND, CodexItemRow, CodexProseRowType,
+    CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND, CodexItemRow, CodexProseRowType, CodexRow,
     CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_type, read_codex_frame_item,
     read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
     read_codex_tool_trace, read_duration_ms,
@@ -70,6 +71,24 @@ impl CodexFrameDelivery {
         let Some((item, item_id, thread_id)) = read_item_frame(members) else {
             return;
         };
+        let run = self.item_run(record, members, ITEM_STARTED_METHOD);
+        if let Some(run) = &run {
+            let kind = match item_type(&item) {
+                Some(AGENT_MESSAGE_ITEM_TYPE | PLAN_ITEM_TYPE | EXITED_REVIEW_MODE_ITEM_TYPE) => {
+                    Some(SessionEventType::AgentMessageSent)
+                }
+                Some(REASONING_ITEM_TYPE) => Some(SessionEventType::AgentThinkingUpdated),
+                _ if is_codex_tool_item(&item) => Some(SessionEventType::AgentToolCallInvoked),
+                _ => None,
+            };
+            if let Some(kind) = kind
+                && record
+                    .delivery
+                    .take_written_row(run.row.run_id, &item_id, kind)
+            {
+                return;
+            }
+        }
         if is_codex_wait_call(&item)
             && let Some(turn_id) = read_non_empty_string(members, "turnId")
         {
@@ -82,14 +101,14 @@ impl CodexFrameDelivery {
             self.open_file_changes(record, &item, &item_id, turn_id)
                 .await;
         }
-        let Some(run) = self.item_run(record, members, ITEM_STARTED_METHOD) else {
+        let Some(run) = run else {
             return;
         };
         let started_at_ms = read_count(members, "startedAtMs").unwrap_or_else(now_ms);
         let memory = &mut record.delivery;
         memory
-            .item_started_at_ms_by_turn_id
-            .entry(run.turn_id.clone())
+            .item_starts
+            .entry((thread_id.clone(), run.turn_id.clone()))
             .or_default()
             .insert(item_id.clone(), started_at_ms);
         match item_type(&item) {
@@ -152,13 +171,13 @@ impl CodexFrameDelivery {
             &self.dependencies.line_shells,
             ITEM_STARTED_METHOD,
         ) {
-            record
-                .delivery
-                .tool_row_run_by_item_id
-                .insert(item_id.clone(), run.row);
-            if row.event.is_invoked_act_unnamed() {
-                record.delivery.unnamed_act_item_ids.insert(item_id);
-            }
+            record.delivery.open_tool(
+                item_id,
+                thread_id,
+                run.turn_id,
+                run.row,
+                row.event.is_invoked_act_unnamed(),
+            );
             self.admit_row(record, Some(row)).await;
         }
     }
@@ -271,8 +290,8 @@ impl CodexFrameDelivery {
                 .map(|run| {
                     let started_at_ms = record
                         .delivery
-                        .item_started_at_ms_by_turn_id
-                        .get_mut(&run.turn_id)
+                        .item_starts
+                        .get_mut(&(thread_id.clone(), run.turn_id))
                         .and_then(|started| started.remove(&item_id));
                     (run.row, started_at_ms)
                 }),
@@ -448,10 +467,11 @@ impl CodexFrameDelivery {
         {
             record.settle_spawn_call(thread_id, item_id);
         }
-        record.delivery.tool_row_event_id_by_item_id.remove(item_id);
-        record.delivery.tool_row_run_by_item_id.remove(item_id);
         record.delivery.changed_paths_by_item_id.remove(item_id);
-        let is_act_unnamed = record.delivery.unnamed_act_item_ids.remove(item_id);
+        let is_act_unnamed = record
+            .delivery
+            .tool_opening(item_id, run.run_id, &run.binding_id)
+            .is_some_and(|call| call.is_act_unnamed);
         if item_type(item) == Some(FUNCTION_CALL_OUTPUT_ITEM_TYPE) {
             report_tool_output_echo(record, item);
         }
@@ -462,7 +482,26 @@ impl CodexFrameDelivery {
             duration_ms,
             is_act_unnamed,
             &self.dependencies.line_shells,
-        );
+        )
+        .filter(|row| {
+            // A command can outlive its turn. Its publisher and original owner have already been
+            // handled above, independently of whether this transcript row was imported.
+            let kind = match &row.event.row {
+                CodexRow::Late(LateAppendableRow::AgentToolCallCompleted(_)) => {
+                    SessionEventType::AgentToolCallCompleted
+                }
+                CodexRow::Late(LateAppendableRow::AgentToolCallFailed(_)) => {
+                    SessionEventType::AgentToolCallFailed
+                }
+                _ => return true,
+            };
+            !record.delivery.take_written_row(run.run_id, item_id, kind)
+        });
+        if row.is_none() {
+            record
+                .delivery
+                .take_tool_opening(item_id, run.run_id, &run.binding_id);
+        }
         self.admit_row(record, row).await;
         let tool_traces = &self.dependencies.tool_traces;
         if is_recording_tool_traces(tool_traces) {

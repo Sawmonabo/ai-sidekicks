@@ -66,7 +66,7 @@ use sidekicks_provider::driver::mcp_server::write::{
     McpServerWriteOutcome, McpServerWriteRefusal,
 };
 use sidekicks_provider::driver::message_handing::MessageHanding;
-use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading};
+use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, WrittenItems};
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
@@ -306,9 +306,9 @@ impl ProviderDriver for CodexDriver {
     fn release_resumed_deliveries(
         &self,
         session_id: SessionId,
-        written_item_ids: std::collections::BTreeSet<String>,
+        written_items: WrittenItems,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.release_resumed_deliveries(session_id, written_item_ids)
+        self.release_resumed_deliveries(session_id, written_items)
             .boxed()
     }
 

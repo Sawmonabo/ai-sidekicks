@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
+use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::lenient_json::{Lenient, read_lenient};
 use sidekicks_provider::lenient_object;
@@ -56,8 +57,11 @@ impl ClaudeKeptCallFile {
     // The ending a saved ending, `saved_ending` as written, records: `completed` with its message,
     // else the call's name and `completed`; `failed` the same way; `cancelled` stopped, with its
     // message or no body; none for any other status.
-    fn into_ending(self, saved_ending: Arc<str>) -> Option<ClaudeKeptCall> {
-        let message = self.status_message.filter(|message| !message.is_empty());
+    fn ending(&mut self, saved_ending: Arc<str>) -> Option<ClaudeKeptCall> {
+        let message = self
+            .status_message
+            .take()
+            .filter(|message| !message.is_empty());
         let named = |ended: &str| {
             let server = self.server_name.as_deref().unwrap_or_default();
             let tool = self.tool_name.as_deref().unwrap_or_default();
@@ -175,12 +179,19 @@ impl ClaudeKeptCall {
     }
 }
 
-/// What Claude Code keeps of one conversation's background calls, by call, and the tasks whose
-/// kept file could not be read as one, as while Claude Code still writes it.
+// A record and an outcome each name their own call. The ids decide the match, even if the
+// optional display names are missing or malformed.
+struct KeptIdentity {
+    tool_use_id: String,
+    names: Option<(McpServerName, McpToolName)>,
+}
+
+/// Claude Code's records and endings by filename task id, each naming its own tool call.
+/// Incomplete files keep their task open while Claude Code still writes it.
 #[derive(Default)]
 pub(crate) struct ClaudeKeptCalls {
-    endings: HashMap<String, ClaudeKeptCall>,
-    recorded: HashSet<String>,
+    endings: HashMap<String, (KeptIdentity, ClaudeKeptCall)>,
+    recorded: HashMap<String, KeptIdentity>,
     unreadable_task_ids: HashSet<String>,
 }
 
@@ -189,13 +200,42 @@ impl ClaudeKeptCalls {
     /// its record; a task with a kept file that could not be read reads as recorded, so its call
     /// stays open until a later read.
     pub(crate) fn call(&self, tool_use_id: &str, task_id: &str) -> ClaudeKeptCall {
-        if let Some(ending) = self.endings.get(tool_use_id) {
-            return ending.clone();
+        self.lookup(tool_use_id, task_id).0
+    }
+
+    /// Reads the same saved evidence for a row, filling only verified, missing heading facts.
+    pub(crate) fn for_opening(
+        &self,
+        tool_use_id: &str,
+        task_id: &str,
+        opened: &mut ClaudeOpenToolCall,
+    ) -> ClaudeKeptCall {
+        let (call, identity) = self.lookup(tool_use_id, task_id);
+        // The task and tool-use ids identify the saved call. Claude Code can spell both names
+        // differently in its qualified id, which carries no evidence of their original spelling.
+        if opened.is_mcp()
+            && let Some((server, tool)) = identity.and_then(|id| id.names.as_ref())
+        {
+            opened.heading.saved_name(server, tool);
         }
-        if self.recorded.contains(tool_use_id) || self.unreadable_task_ids.contains(task_id) {
-            return ClaudeKeptCall::Recorded;
+        call
+    }
+
+    fn lookup(&self, tool_use_id: &str, task_id: &str) -> (ClaudeKeptCall, Option<&KeptIdentity>) {
+        if let Some((identity, ending)) = self.endings.get(task_id)
+            && identity.tool_use_id == tool_use_id
+        {
+            return (ending.clone(), Some(identity));
         }
-        ClaudeKeptCall::Unkept
+        if let Some(identity) = self.recorded.get(task_id)
+            && identity.tool_use_id == tool_use_id
+        {
+            return (ClaudeKeptCall::Recorded, Some(identity));
+        }
+        if self.unreadable_task_ids.contains(task_id) {
+            return (ClaudeKeptCall::Recorded, None);
+        }
+        (ClaudeKeptCall::Unkept, None)
     }
 }
 
@@ -248,7 +288,8 @@ impl ClaudeToolServerTasks {
             ClaudeHeldCall {
                 tool_use_id,
                 opened,
-                newest_run_id: None,
+                task_run: Default::default(),
+                backgrounded: true,
             },
         );
     }
@@ -267,7 +308,8 @@ impl ClaudeToolServerTasks {
             ClaudeHeldCall {
                 tool_use_id,
                 opened,
-                newest_run_id: None,
+                task_run: Default::default(),
+                backgrounded: true,
             },
         );
     }
@@ -334,7 +376,7 @@ pub(crate) async fn read_claude_kept_calls(
         let Some((text, file)) = read_kept_file(&path).await? else {
             continue;
         };
-        let Some((tool_use_id, file)) = file.and_then(|mut file| {
+        let Some((tool_use_id, mut file)) = file.and_then(|mut file| {
             let tool_use_id = file.tool_use_id.take().filter(|id| !id.is_empty())?;
             Some((tool_use_id, file))
         }) else {
@@ -346,10 +388,30 @@ pub(crate) async fn read_claude_kept_calls(
             kept.unreadable_task_ids.insert(task_id.to_owned());
             continue;
         };
-        if !is_saved_ending {
-            kept.recorded.insert(tool_use_id);
-        } else if let Some(ending) = file.into_ending(text) {
-            kept.endings.insert(tool_use_id, ending);
+        let ending = if is_saved_ending {
+            let Some(ending) = file.ending(text) else {
+                continue;
+            };
+            Some(ending)
+        } else {
+            None
+        };
+        let identity = KeptIdentity {
+            tool_use_id,
+            names: file
+                .server_name
+                .zip(file.tool_name)
+                .and_then(|(server, tool)| {
+                    Some((
+                        McpServerName::new(server).ok()?,
+                        McpToolName::new(tool).ok()?,
+                    ))
+                }),
+        };
+        if let Some(ending) = ending {
+            kept.endings.insert(task_id.to_owned(), (identity, ending));
+        } else {
+            kept.recorded.insert(task_id.to_owned(), identity);
         }
     }
     Ok(kept)

@@ -23,7 +23,7 @@ pub(crate) struct ClaudeExitHolds {
     pub(crate) tool_server_calls: Vec<(String, ClaudeHeldCall)>,
     /// The lead's calls whose task ended while an undo's stop of it waited, each with its own
     /// ending.
-    pub(crate) ended_during_stop: Vec<(String, ClaudeHeldCallEnd)>,
+    pub(crate) ended_during_stop: Vec<ClaudeHeldCallEnd>,
     /// The helpers' held calls.
     pub(crate) helper_calls: Vec<(String, ClaudeHelperToolCall)>,
 }
@@ -47,12 +47,8 @@ impl ClaudeDeliveryStream {
         if held.is_empty() {
             return;
         }
-        let ended = held
-            .ended_during_stop
-            .into_iter()
-            .map(|(_, end)| end)
-            .collect();
-        self.close_held_calls(session, ended, "process exit").await;
+        self.close_held_calls(session, held.ended_during_stop, "process exit")
+            .await;
         let Some(kept) = read_kept_at_end(session).await else {
             return;
         };
@@ -60,14 +56,15 @@ impl ClaudeDeliveryStream {
         let ends = held
             .tool_server_calls
             .into_iter()
-            .filter_map(|(task_id, held)| {
-                let kept_call = kept.call(&held.tool_use_id, &task_id);
+            .filter_map(|(task_id, mut held)| {
+                let kept_call = kept.for_opening(&held.tool_use_id, &task_id, &mut held.opened);
                 let notification = kept_call
                     .saved_ending()
                     .filter(|_| is_tracing)
                     .and_then(|ending| read_traced_ending(session, ending));
                 let (outcome, text) = kept_call.into_end(ClaudeHeldCallSettle::ProcessExit)?;
                 Some(ClaudeHeldCallEnd {
+                    task_id,
                     tool_use_id: held.tool_use_id,
                     opened: held.opened,
                     outcome,
@@ -105,7 +102,7 @@ impl ClaudeDeliveryStream {
             .chain(
                 held.ended_during_stop
                     .into_iter()
-                    .map(|(task_id, end)| (task_id, end.tool_use_id, end.opened)),
+                    .map(|end| (end.task_id, end.tool_use_id, end.opened)),
             );
         let mut traces: Vec<ClaudeKeptTrace> = calls
             .filter_map(|(task_id, tool_use_id, mut opened)| {

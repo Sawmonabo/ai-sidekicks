@@ -5,7 +5,9 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use sidekicks_contracts::event::declared_variants::{AdvisorCall, ToolActivityPayload};
+use sidekicks_contracts::event::declared_variants::{
+    AdvisorCall, ToolActivityPayload, ToolCallBackgroundedPayload,
+};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKind, ToolCallId};
@@ -15,11 +17,13 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
+use sidekicks_provider::port::held_tool_calls::HeldToolHeading;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::tool_call_action::{
     argument_part, compose_ask_tool_call_action, compose_tool_call_action, tool_argument_summary,
     tool_word,
 };
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 
 use crate::delivery::ask_action::read_action;
 use crate::tools::CLAUDE_BUILT_IN_TOOLS;
@@ -32,11 +36,9 @@ type ArgumentSummary = BoundedVec<EventText, 1, EVENT_FIELD_MAX_LEN>;
 pub(super) struct ClaudeToolHeading {
     /// The native advisor's identity and its result, if one has arrived.
     pub(super) advisor: Option<AdvisorCall>,
-    word: Option<EventText>,
-    server: Option<EventText>,
+    facts: HeldToolHeading,
     mcp_name: McpName,
-    parts: Option<ArgumentSummary>,
-    late_action: Option<ToolCallAction>,
+    late_parts: bool,
 }
 
 /// A daemon request identifies the tool that actually ran, even if the frame disagrees.
@@ -45,6 +47,7 @@ enum McpName {
     #[default]
     Missing,
     Metadata(McpToolName),
+    Restored,
     Daemon,
 }
 
@@ -134,8 +137,57 @@ impl ClaudeToolHeading {
             .find_map(|(tool, word)| (tool == name).then_some(word))
             .unwrap_or(name);
         Self {
-            word: tool_word(word),
+            facts: HeldToolHeading {
+                word: tool_word(word),
+                ..HeldToolHeading::default()
+            },
             ..Self::default()
+        }
+    }
+
+    /// Recovered display facts carry no authority to select a tool.
+    pub(super) fn restored(facts: &HeldToolHeading) -> Self {
+        Self {
+            facts: facts.clone(),
+            mcp_name: if facts.word.is_some() {
+                McpName::Restored
+            } else {
+                McpName::Missing
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The handoff only needs changes since invocation. The server is reported by a later hook.
+    pub(super) fn backgrounded(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        tool_name: EventText,
+        tool_call_id: ToolCallId,
+        task_id: EventText,
+        survives_restart: bool,
+    ) -> ToolCallBackgroundedPayload {
+        ToolCallBackgroundedPayload {
+            session_id,
+            run_id,
+            tool_name,
+            tool_call_id,
+            task_id,
+            survives_restart,
+            tool_word: self
+                .facts
+                .late_action
+                .as_ref()
+                .and(self.facts.word.as_ref())
+                .cloned(),
+            mcp_server_label: self.facts.server.clone(),
+            tool_argument_summary: self.late_parts.then(|| self.facts.parts.clone()),
+            action: self.facts.late_action.clone(),
+            source_epoch: None,
+            source_position: None,
+            content_length: None,
+            content_encoding: None,
         }
     }
 
@@ -148,7 +200,8 @@ impl ClaudeToolHeading {
     ) -> ToolCallAction {
         if name.as_str().starts_with(TOOL_SERVER_TOOL_PREFIX) {
             self.enrich_mcp(own_name, input);
-            return self.late_action.take().unwrap_or(ToolCallAction {
+            self.late_parts = false;
+            return self.facts.late_action.take().unwrap_or(ToolCallAction {
                 kind: ToolCallActionKind::Tool,
                 subject: None,
                 line: None,
@@ -157,25 +210,49 @@ impl ClaudeToolHeading {
         }
         let action = read_claude_tool_call_action(name, input);
         if action.kind == ToolCallActionKind::Tool {
-            self.parts = read_arguments(input);
+            self.facts.parts = read_arguments(input);
         }
         action
     }
 
     /// Keep the configured server separate from both the raw identifier and the tool's name.
     pub(super) fn name_server(&mut self, name: &str) {
-        if !matches!(self.mcp_name, McpName::Daemon)
-            && self.server.is_none()
+        if !matches!(self.mcp_name, McpName::Daemon | McpName::Restored)
+            && self.facts.server.is_none()
             && let Ok(server) = McpServerName::new(name.to_owned())
         {
-            self.server = argument_part(server.as_str());
+            self.facts.server = argument_part(server.as_str());
+        }
+    }
+
+    /// A verified saved name can fill gaps, including a server missing from a restored heading.
+    pub(super) fn saved_name(&mut self, server: &McpServerName, tool: &McpToolName) {
+        if self
+            .facts
+            .server
+            .as_ref()
+            .is_some_and(|known| known.as_str() != server.as_str())
+        {
+            return;
+        }
+        self.enrich_mcp(Some(tool), None);
+        let agrees = match &self.mcp_name {
+            McpName::Metadata(known) => known == tool,
+            McpName::Restored => self.facts.word == tool_word(tool.as_str()),
+            McpName::Missing | McpName::Daemon => false,
+        };
+        if agrees
+            && self.facts.server.is_none()
+            && !DAEMON_TOOL_SERVER_NAMES.contains(&server.as_str())
+        {
+            self.facts.server = argument_part(server.as_str());
         }
     }
 
     /// A repeated assistant frame may fill missing facts about the same tool.
     pub(super) fn enrich_mcp(&mut self, name: Option<&McpToolName>, input: Option<&RawValue>) {
         match &self.mcp_name {
-            McpName::Daemon => return,
+            McpName::Daemon | McpName::Restored => return,
             McpName::Metadata(known) if name.is_some_and(|name| name != known) => return,
             McpName::Missing => {
                 if let Some(name) = name
@@ -187,8 +264,9 @@ impl ClaudeToolHeading {
             }
             McpName::Metadata(_) => {}
         }
-        if self.parts.is_none() {
-            self.parts = read_arguments(input);
+        if self.facts.parts.is_none() {
+            self.facts.parts = read_arguments(input);
+            self.late_parts = self.facts.parts.is_some();
         }
     }
 
@@ -203,16 +281,19 @@ impl ClaudeToolHeading {
         if !matches!(&self.mcp_name, McpName::Metadata(known) if known == name) {
             self.set_mcp_word(name, word);
         }
-        if input.is_some() || matches!(&self.mcp_name, McpName::Metadata(known) if known != name) {
-            self.parts = read_arguments(input);
+        let corrected = matches!(&self.mcp_name, McpName::Metadata(known) if known != name);
+        if input.is_some() || corrected {
+            let parts = read_arguments(input);
+            self.late_parts |= corrected || self.facts.parts != parts;
+            self.facts.parts = parts;
         }
-        self.server = None;
+        self.facts.server = None;
         self.mcp_name = McpName::Daemon;
     }
 
     fn set_mcp_word(&mut self, name: &McpToolName, word: EventText) {
-        self.word = Some(word);
-        self.late_action = compose_tool_call_action(ToolCallActionKind::Tool, name.as_str());
+        self.facts.word = Some(word);
+        self.facts.late_action = compose_tool_call_action(ToolCallActionKind::Tool, name.as_str());
     }
 
     /// Only a newly named action needs to travel on a result.
@@ -229,15 +310,16 @@ impl ClaudeToolHeading {
             session_id,
             run_id,
             tool_name,
-            tool_word: self.word.clone(),
+            tool_word: self.facts.word.clone(),
             advisor: self.advisor.clone(),
-            mcp_server_label: self.server.clone(),
-            tool_argument_summary: self.parts.clone(),
+            mcp_server_label: self.facts.server.clone(),
+            tool_argument_summary: self.facts.parts.clone(),
             tool_call_id: Some(tool_call_id),
+            task_id: None,
             duration_ms,
             omitted_patches: None,
             patch_output: None,
-            action: action.or_else(|| self.late_action.clone()),
+            action: action.or_else(|| self.facts.late_action.clone()),
             source_epoch: None,
             source_position: None,
             content_length: None,

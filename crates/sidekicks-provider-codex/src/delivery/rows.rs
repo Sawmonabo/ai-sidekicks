@@ -20,6 +20,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::record_reading::ReorderItemId;
 use sidekicks_provider::driver::reorder_buffer::{ReorderBufferedEvent, ReorderPairingRole};
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::port::running_command_publisher::ProviderCommandOutcome;
@@ -159,12 +160,10 @@ struct CodexToolName<'item> {
 }
 
 impl CodexRowDelivery {
-    /// The tool call a `tool.invoked` row opens, whose event a reviewer flag points at.
-    pub(crate) fn invoked_tool_call_id(&self) -> Option<&str> {
+    /// The invocation a reviewer flag or a deferred completion can refer to.
+    pub(crate) fn invocation(&self) -> Option<&ToolActivityPayload> {
         match &self.row {
-            CodexRow::Late(LateAppendableRow::AgentToolCallInvoked(payload)) => {
-                payload.tool_call_id.as_ref().map(ToolCallId::as_str)
-            }
+            CodexRow::Late(LateAppendableRow::AgentToolCallInvoked(payload)) => Some(payload),
             CodexRow::Late(_) | CodexRow::Thinking(_) => None,
         }
     }
@@ -238,7 +237,7 @@ pub(crate) fn read_codex_tool_start_row(
     let payload = tool_activity(item, run, line_shells, ToolRowPhase::Opening)?;
     let tool_call_id = payload.tool_call_id.as_ref()?.as_str();
     Some(ReorderBufferedEvent {
-        tool_call_id: Some(tool_call_id.to_owned()),
+        tool_call_id: Some(ReorderItemId::new(run.run_id, tool_call_id)),
         pairing_role: ReorderPairingRole::Initiation,
         event: CodexRowDelivery {
             binding_id: run.binding_id.clone(),
@@ -313,7 +312,7 @@ pub(crate) fn read_codex_item_completed_row(
         (LateAppendableRow::AgentToolCallCompleted(payload), result)
     };
     Some(ReorderBufferedEvent {
-        tool_call_id: Some(item_id.clone()),
+        tool_call_id: Some(ReorderItemId::new(run.run_id, item_id.clone())),
         pairing_role: ReorderPairingRole::Completion,
         event: CodexRowDelivery {
             binding_id: run.binding_id.clone(),
@@ -482,6 +481,7 @@ fn tool_activity(
         tool_argument_summary,
         tool_name,
         tool_call_id: Some(tool_call_id),
+        task_id: None,
         duration_ms: None,
         omitted_patches: None,
         patch_output: None,

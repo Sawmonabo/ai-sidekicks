@@ -2,14 +2,16 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde_json::value::RawValue;
-use sidekicks_provider::driver::reorder_buffer::{
-    NormalizedEventReorderBuffer, ReorderBufferedEvent, ReorderPairingRole,
-};
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_provider::driver::record_reading::{ReorderItemId, WrittenItems};
 use tokio::time::Instant;
 
 use super::{CodexResumedDeliveryHold, CodexResumedDeliveryHoldFailure};
-use crate::DESCRIPTOR;
-use crate::app_server_protocol::ITEM_STARTED_METHOD;
+use crate::app_server_protocol::{
+    ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, MCP_TOOL_CALL_ITEM_TYPE,
+};
+use crate::delivery::memory::CodexDeliveryMemory;
+use crate::delivery::rows::{read_codex_item_completed_row, test_row_run};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -21,22 +23,14 @@ fn item_started(item_id: &str) -> (String, Box<RawValue>) {
     )
 }
 
-fn reorder_buffer() -> NormalizedEventReorderBuffer<&'static str> {
-    NormalizedEventReorderBuffer::new(DESCRIPTOR.provider_id(), 8, Duration::from_secs(5))
-}
-
-fn written(item_ids: &[&str]) -> BTreeSet<String> {
-    item_ids.iter().map(|&item_id| item_id.to_owned()).collect()
-}
-
 // The compare wrote `listed`, whose start Codex also sent live while held, and `listed-later`,
-// whose live start came after the release: neither start is routed, and a live completion goes out
-// at once, paired. Killed by the
-// drop by id deleted (a start routed) and by the seen mark deleted (the completion held).
+// whose live start came after the release. After routing, both starts are consumed on the
+// resumed run. Without the seen mark the live completion would still be held.
 #[test]
 fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
     let mut hold = CodexResumedDeliveryHold::within(8, 1024 * 1024, DEADLINE);
-    let mut buffer = reorder_buffer();
+    let mut delivery = CodexDeliveryMemory::new();
+    let run = test_row_run();
     let opened_at = Instant::now();
     hold.open(opened_at);
 
@@ -45,23 +39,57 @@ fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
     let (method, params) = item_started("new");
     assert!(hold.hold_or_pass(method, params, opened_at).is_none());
 
+    let written = ["listed", "listed-later"].map(|id| {
+        (
+            ReorderItemId::new(run.run_id, id),
+            BTreeSet::from([SessionEventType::AgentToolCallInvoked]),
+        )
+    });
     let released = hold
-        .release(written(&["listed", "listed-later"]), &mut buffer, opened_at)
+        .release(WrittenItems::from(written), &mut delivery, opened_at)
         .expect("the hold stayed within its bounds");
-    let released_params: Vec<&str> = released.iter().map(|(_, params)| params.get()).collect();
+    let released_params: Vec<&str> = released
+        .iter()
+        .filter_map(|(_, params)| {
+            let frame: serde_json::Value =
+                serde_json::from_str(params.get()).expect("a live start");
+            let id = frame["item"]["id"].as_str().expect("an item id");
+            (!delivery.take_written_row(run.run_id, id, SessionEventType::AgentToolCallInvoked))
+                .then(|| params.get())
+        })
+        .collect();
     assert_eq!(released_params, [item_started("new").1.get()]);
 
-    let completion = ReorderBufferedEvent {
-        tool_call_id: Some("listed".to_owned()),
-        pairing_role: ReorderPairingRole::Completion,
-        event: "listed completed",
-    };
-    assert_eq!(buffer.admit(completion, opened_at), ["listed completed"]);
+    let item = serde_json::json!({
+        "type": MCP_TOOL_CALL_ITEM_TYPE, "id": "listed", "tool": "read", "result": "listed completed"
+    });
+    let completion = read_codex_item_completed_row(
+        item.as_object().expect("an item"),
+        &run,
+        ITEM_COMPLETED_METHOD,
+        None,
+        false,
+        &[],
+    )
+    .expect("a completion");
+    let paired = delivery.reorder_buffer.admit(completion, opened_at);
+    assert_eq!(paired.len(), 1);
+    assert_eq!(paired[0].body.as_deref(), Some("listed completed"));
 
     let (method, params) = item_started("listed-later");
-    assert!(hold.hold_or_pass(method, params, opened_at).is_none());
+    assert!(hold.hold_or_pass(method, params, opened_at).is_some());
+    assert!(delivery.take_written_row(
+        run.run_id,
+        "listed-later",
+        SessionEventType::AgentToolCallInvoked
+    ));
     let (method, params) = item_started("later");
     assert!(hold.hold_or_pass(method, params, opened_at).is_some());
+    assert!(!delivery.take_written_row(
+        run.run_id,
+        "later",
+        SessionEventType::AgentToolCallInvoked
+    ));
 }
 
 // A hold past its count bound, and one released past its deadline, each fail the resume. Killed by
@@ -78,7 +106,11 @@ fn a_hold_past_its_count_bound_or_its_deadline_fails_the_resume() {
     }
     assert_eq!(
         over_count
-            .release(written(&[]), &mut reorder_buffer(), opened_at)
+            .release(
+                WrittenItems::new(),
+                &mut CodexDeliveryMemory::new(),
+                opened_at
+            )
             .err(),
         Some(CodexResumedDeliveryHoldFailure::TooManyFrames)
     );
@@ -93,7 +125,11 @@ fn a_hold_past_its_count_bound_or_its_deadline_fails_the_resume() {
     );
     assert_eq!(
         over_deadline
-            .release(written(&[]), &mut reorder_buffer(), opened_at + DEADLINE)
+            .release(
+                WrittenItems::new(),
+                &mut CodexDeliveryMemory::new(),
+                opened_at + DEADLINE
+            )
             .err(),
         Some(CodexResumedDeliveryHoldFailure::DeadlineExpired)
     );

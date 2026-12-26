@@ -1,22 +1,19 @@
 //! The hold on a resumed conversation's live notifications, from `thread/resume` until the restart
 //! compare writes what its record read listed. After a resume Codex sends the pending asks and then
 //! live notifications at once, with no replay, so an item the listing returned can also arrive
-//! live, and a completion can arrive for a start the daemon never saw. The release drops the live
-//! starts of the items the compare wrote and marks those starts seen in the reorder buffer, so each
-//! item is written once and its live completion pairs. The hold keeps the bounds of the service's
-//! hold for frames naming an unregistered thread; past its count or byte bound, or past its
-//! release deadline, it fails the resume rather than drop a frame.
+//! live. Only an invocation with no recorded end needs its live completion paired. Delivery
+//! drops repeated rows only after the router identifies their run. As with unregistered threads,
+//! a hold past its count or byte bound or release deadline fails the resume.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::time::Duration;
 
-use serde::Deserialize;
 use serde_json::value::RawValue;
-use sidekicks_provider::driver::reorder_buffer::NormalizedEventReorderBuffer;
+use sidekicks_provider::driver::record_reading::WrittenItems;
 use tokio::time::Instant;
 
-use crate::app_server_protocol::ITEM_STARTED_METHOD;
 use crate::delivery::frames::CodexFrameDelivery;
+use crate::delivery::memory::CodexDeliveryMemory;
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::service::threads::CODEX_HELD_FRAME_MAX_BYTES;
 use crate::session::state::{CODEX_THREAD_FRAME_ROUTER_CONFIG, CodexSessionRecord};
@@ -43,7 +40,7 @@ pub(crate) enum CodexResumedDeliveryHoldFailure {
 }
 
 /// A resumed conversation's hold on its live notifications, closed until a resume opens it. Closed,
-/// it passes every notification on but the live start of an item the last release named.
+/// it passes every notification to the router.
 pub(crate) struct CodexResumedDeliveryHold {
     max_held_frames: usize,
     max_held_bytes: usize,
@@ -56,20 +53,6 @@ pub(crate) struct CodexResumedDeliveryHold {
     held_bytes: usize,
     /// The first bound the open hold passed; it holds nothing more once set.
     failure: Option<CodexResumedDeliveryHoldFailure>,
-    /// The items the last release named whose live start has not come yet; each start is dropped
-    /// once, so the set only shrinks until the next resume.
-    written_item_ids: BTreeSet<String>,
-}
-
-// The item an `item/started` names.
-#[derive(Deserialize)]
-struct StartedItemParams {
-    item: StartedItem,
-}
-
-#[derive(Deserialize)]
-struct StartedItem {
-    id: String,
 }
 
 impl CodexResumedDeliveryHold {
@@ -94,22 +77,18 @@ impl CodexResumedDeliveryHold {
             held_frames: VecDeque::new(),
             held_bytes: 0,
             failure: None,
-            written_item_ids: BTreeSet::new(),
         }
     }
 
-    /// Opens the hold at `now`, as `thread/resume` is sent, forgetting what an earlier release
-    /// named.
+    /// Opens the hold at `now`, as `thread/resume` is sent.
     pub(crate) fn open(&mut self, now: Instant) {
         self.deadline = Some(now + self.release_deadline);
         self.held_frames.clear();
         self.held_bytes = 0;
         self.failure = None;
-        self.written_item_ids.clear();
     }
 
-    /// Holds a notification while the hold is open, else hands it back to be routed; a live start
-    /// of an item the last release named is dropped, since the compare wrote it. An open hold past
+    /// Holds a notification while the hold is open, else hands it back to be routed. A hold past
     /// its count or byte bound, or its deadline at `now`, keeps its failure for the release and
     /// holds nothing more.
     pub(crate) fn hold_or_pass(
@@ -119,7 +98,7 @@ impl CodexResumedDeliveryHold {
         now: Instant,
     ) -> Option<CodexResumedNotification> {
         let Some(deadline) = self.deadline else {
-            return (!self.is_written_start(&method, &params)).then_some((method, params));
+            return Some((method, params));
         };
         if self.failure.is_some() {
             return None;
@@ -138,14 +117,12 @@ impl CodexResumedDeliveryHold {
         None
     }
 
-    /// Closes the hold at `now` with the items the compare wrote: their starts are marked seen in
-    /// `reorder_buffer`, so a live completion pairs, and their live starts are dropped, held or
-    /// later. Answers the held notifications left to route, in arrival order. Fails with the bound
-    /// the hold passed, or the deadline when `now` is past it.
-    pub(crate) fn release<Event>(
+    /// Releases notifications in order at `now` after delivery learns which rows were written.
+    /// Fails if the hold passed its bounds or deadline.
+    pub(crate) fn release(
         &mut self,
-        written_item_ids: BTreeSet<String>,
-        reorder_buffer: &mut NormalizedEventReorderBuffer<Event>,
+        written_items: WrittenItems,
+        delivery: &mut CodexDeliveryMemory,
         now: Instant,
     ) -> Result<Vec<CodexResumedNotification>, CodexResumedDeliveryHoldFailure> {
         let deadline = self.deadline.take();
@@ -157,24 +134,8 @@ impl CodexResumedDeliveryHold {
         if deadline.is_some_and(|deadline| now >= deadline) {
             return Err(CodexResumedDeliveryHoldFailure::DeadlineExpired);
         }
-        for item_id in &written_item_ids {
-            reorder_buffer.mark_initiation_seen(item_id);
-        }
-        self.written_item_ids = written_item_ids;
-        Ok(held_frames
-            .into_iter()
-            .filter(|(method, params)| !self.is_written_start(method, params))
-            .collect())
-    }
-
-    // Whether the notification is the start of an item the compare wrote, forgetting the item when
-    // it is, since its start comes once. A start whose item names no id is routed as it came.
-    fn is_written_start(&mut self, method: &str, params: &RawValue) -> bool {
-        if method != ITEM_STARTED_METHOD || self.written_item_ids.is_empty() {
-            return false;
-        }
-        serde_json::from_str::<StartedItemParams>(params.get())
-            .is_ok_and(|started| self.written_item_ids.remove(&started.item.id))
+        delivery.restore_written_items(written_items);
+        Ok(held_frames.into_iter().collect())
     }
 
     // Keeps the first failure and lets go of what the hold kept.
@@ -187,17 +148,17 @@ impl CodexResumedDeliveryHold {
 
 impl CodexSessionRouting {
     /// Releases the session's resumed conversation once the restart compare wrote the items
-    /// `written_item_ids` names, and routes what the hold kept. Fails as the hold failed, which
+    /// `written_items` names, and routes what the hold kept. Fails as the hold failed, which
     /// fails the resume.
     pub(crate) async fn release_resumed_deliveries(
         &mut self,
         delivery: &CodexFrameDelivery,
         record: &mut CodexSessionRecord,
-        written_item_ids: BTreeSet<String>,
+        written_items: WrittenItems,
     ) -> Result<CodexRoutedFrames, CodexResumedDeliveryHoldFailure> {
         let released = self.resumed_delivery_hold.release(
-            written_item_ids,
-            &mut record.delivery.reorder_buffer,
+            written_items,
+            &mut record.delivery,
             Instant::now(),
         )?;
         let mut routed = CodexRoutedFrames::default();

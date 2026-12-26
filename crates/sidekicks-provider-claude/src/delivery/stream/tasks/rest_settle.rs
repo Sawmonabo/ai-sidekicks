@@ -24,11 +24,17 @@ impl ClaudeDeliveryStream {
             .into_iter()
             .filter(|call| call.end_cause.is_none())
             .filter_map(|call| {
+                let mut opened = rebuilt_opening(&call);
                 let (outcome, text) = kept
-                    .call(call.tool_call_id.as_str(), call.task_id.as_str())
+                    .for_opening(
+                        call.tool_call_id.as_str(),
+                        call.task_id.as_str(),
+                        &mut opened,
+                    )
                     .into_end(settle)?;
                 Some(ClaudeHeldCallEnd {
-                    opened: rebuilt_opening(&call),
+                    opened,
+                    task_id: call.task_id.into_string(),
                     tool_use_id: call.tool_call_id.into_string(),
                     outcome,
                     text,

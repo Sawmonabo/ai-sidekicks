@@ -4,14 +4,14 @@
 
 use std::error::Error;
 
-use sidekicks_contracts::event::declared_variants::ToolCallBackgroundedPayload;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::record_reading::ReorderItemId;
 use sidekicks_provider::driver::reorder_buffer::{ReorderBufferedEvent, ReorderPairingRole};
 use sidekicks_provider::run::delivery::LateAppendableRow;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream};
-use crate::delivery::mcp_tasks::restore::{ClaudeKeptCall, ClaudeKeptCalls};
+use crate::delivery::mcp_tasks::restore::ClaudeKeptCall;
 use crate::delivery::run_readings::{ClaudeRow, ClaudeRowDelivery};
 use crate::run::routes::ClaudeBoundRun;
 
@@ -54,12 +54,18 @@ impl ClaudeDeliveryStream {
             let mut rows = Vec::with_capacity(stand_ins.len());
             for (tool_use_id, stand_in) in stand_ins {
                 let Some((task_id, opened)) =
-                    readings.tool_server_tasks.held_call(&tool_use_id, lead)
+                    readings.tool_server_tasks.take_stand_in(&tool_use_id, lead)
                 else {
                     continue;
                 };
-                readings.buffer.forget_initiation(&tool_use_id);
-                let survives_restart = survives(kept.as_ref(), (&tool_use_id, task_id), &stand_in);
+                readings.buffer.forget_initiation(&ReorderItemId::new(
+                    opened.run().run_id,
+                    tool_use_id.clone(),
+                ));
+                let saved = kept
+                    .as_ref()
+                    .map(|kept| kept.for_opening(&tool_use_id, task_id, opened));
+                let survives_restart = survives(saved, &stand_in);
                 let (Ok(tool_call_id), Ok(task_id)) = (
                     ToolCallId::new(tool_use_id.clone()),
                     FreeFormText::new(task_id.to_owned()),
@@ -73,18 +79,14 @@ impl ClaudeDeliveryStream {
                     continue;
                 };
                 let run = opened.run();
-                let payload = ToolCallBackgroundedPayload {
-                    session_id: session.session_id,
-                    run_id: run.run_id,
-                    tool_name: opened.tool_name().clone(),
+                let payload = opened.heading.backgrounded(
+                    session.session_id,
+                    run.run_id,
+                    opened.tool_name().clone(),
                     tool_call_id,
                     task_id,
                     survives_restart,
-                    source_epoch: None,
-                    source_position: None,
-                    content_length: None,
-                    content_encoding: None,
-                };
+                );
                 rows.push(ReorderBufferedEvent {
                     tool_call_id: None,
                     pairing_role: ReorderPairingRole::Unpaired,
@@ -105,15 +107,9 @@ impl ClaudeDeliveryStream {
     }
 }
 
-// Whether the held call `tool_use_id` of the task `task_id` outlives its process: a saved ending
-// or a record says so, else its stand-in's words do, a task that names neither reading as one that
-// ends.
-fn survives(
-    kept: Option<&ClaudeKeptCalls>,
-    (tool_use_id, task_id): (&str, &str),
-    stand_in: &str,
-) -> bool {
-    match kept.map(|kept| kept.call(tool_use_id, task_id)) {
+// A record or ending proves the call survives. Otherwise use the stand-in's own words.
+fn survives(kept: Option<ClaudeKeptCall>, stand_in: &str) -> bool {
+    match kept {
         Some(ClaudeKeptCall::Ended { .. } | ClaudeKeptCall::Recorded) => true,
         Some(ClaudeKeptCall::Unkept) | None => {
             !stand_in.contains(ENDS_WITH_THE_PROCESS) && stand_in.contains(RUNS_ON_THE_SERVER)

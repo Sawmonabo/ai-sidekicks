@@ -5,12 +5,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
+use jiff::Timestamp;
 use sidekicks_contracts::event::declared_variants::{ToolActivityPayload, ToolCallEndCause};
+use sidekicks_contracts::event::envelope::EventOccurredAt;
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -19,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::hand_over::canonical_transcript::shown_tool_result_body;
 use crate::port::held_tool_calls::HeldToolCall;
 use crate::run::delivery::{InboundDelivery, LateAppendableRow};
+use crate::tool_call_action::{tool_duration_ms, tool_word};
 
 /// The daemon tool for reading a handle returned by another tool.
 pub const OUTPUT: &str = "task_output";
@@ -75,6 +80,8 @@ pub struct BackgroundCall {
     pub tool_call_id: ToolCallId,
     /// The server and tool as the model called them.
     pub label: String,
+    /// Display word from the actual tool called, independent of the server and wire id.
+    pub tool_word: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     /// The start of the original foreground call.
     pub started: Instant,
     stop: CancellationToken,
@@ -123,6 +130,7 @@ impl BackgroundCalls {
             terminal,
             tool_call_id: call.tool_call_id,
             label: format!("{}/{}", call.server, call.tool),
+            tool_word: tool_word(&call.tool),
             started: started.unwrap_or_else(Instant::now),
             stop: call.stop,
             stopping: tokio::sync::Mutex::new(()),
@@ -331,12 +339,19 @@ impl BackgroundResult {
             run_id: held.run_id,
             tool_name: held.tool_name.clone(),
             advisor: None,
-            tool_word: crate::tool_call_action::tool_word(held.tool_name.as_str()),
-            mcp_server_label: None,
-            tool_argument_summary: None,
+            tool_word: held.heading.word.clone(),
+            mcp_server_label: held.heading.server.clone(),
+            tool_argument_summary: held.heading.parts.clone(),
             tool_call_id: Some(held.tool_call_id.clone()),
-            duration_ms,
-            action: None,
+            task_id: Some(held.task_id.clone()),
+            duration_ms: duration_ms.or_else(|| {
+                let start = held
+                    .invoked_at
+                    .as_ref()
+                    .and_then(EventOccurredAt::timestamp)?;
+                tool_duration_ms(start, Timestamp::now())
+            }),
+            action: held.heading.late_action.clone(),
             omitted_patches: None,
             patch_output: None,
             source_epoch: None,

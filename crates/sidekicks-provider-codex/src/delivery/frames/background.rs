@@ -21,40 +21,68 @@ impl CodexFrameDelivery {
     /// Pairs a handle by its provider call id, without interpreting the server's output as text.
     pub(super) fn background_row(
         &self,
+        record: &mut CodexSessionRecord,
         row: &mut CodexRowDelivery,
     ) -> Option<(Arc<BackgroundCall>, HeldToolCall)> {
-        let CodexRow::Late(LateAppendableRow::AgentToolCallCompleted(payload)) = &row.row else {
-            return None;
+        let payload = match &row.row {
+            CodexRow::Late(LateAppendableRow::AgentToolCallCompleted(payload)) => payload,
+            CodexRow::Late(LateAppendableRow::AgentToolCallFailed(failed)) => {
+                record.delivery.take_tool_opening(
+                    failed.tool_call_id.as_ref()?.as_str(),
+                    failed.run_id,
+                    &row.binding_id,
+                );
+                return None;
+            }
+            CodexRow::Late(_) | CodexRow::Thinking(_) => return None,
         };
+        let id = payload.tool_call_id.as_ref()?;
+        let opening = record
+            .delivery
+            .take_tool_opening(id.as_str(), payload.run_id, &row.binding_id)
+            .and_then(|opening| opening.activity)
+            .map(|activity| *activity);
         let task = self
             .dependencies
             .run_routes
             .background_tasks
-            .for_call(payload.run_id, payload.tool_call_id.as_ref()?.as_str())?;
-        let held = HeldToolCall {
-            binding_id: row.binding_id.clone(),
+            .for_call(payload.run_id, id.as_str())?;
+        // An item completion can omit its original name or arguments. Only persist
+        // what the provider or authenticated callback first disclosed at handoff.
+        let original = opening.as_ref();
+        let moved = ToolCallBackgroundedPayload {
+            session_id: payload.session_id,
             run_id: payload.run_id,
-            tool_call_id: task.tool_call_id.clone(),
-            tool_name: payload.tool_name.clone(),
+            tool_name: original.unwrap_or(payload).tool_name.clone(),
+            tool_call_id: id.clone(),
             task_id: FreeFormText::new(task.id.clone()).expect("a minted task id"),
             survives_restart: task.survives_restart,
-            invoked_at: None,
-            end_cause: None,
+            tool_word: task
+                .tool_word
+                .as_ref()
+                .or(payload.tool_word.as_ref())
+                .filter(|_| original.is_none_or(|call| call.tool_word.is_none()))
+                .cloned(),
+            mcp_server_label: payload
+                .mcp_server_label
+                .as_ref()
+                .filter(|_| original.is_none_or(|call| call.mcp_server_label.is_none()))
+                .cloned(),
+            tool_argument_summary: payload
+                .tool_argument_summary
+                .as_ref()
+                .filter(|_| original.is_none_or(|call| call.tool_argument_summary.is_none()))
+                .cloned()
+                .map(Some),
+            action: payload.action.clone(),
+            source_epoch: None,
+            source_position: None,
+            content_length: None,
+            content_encoding: None,
         };
-        row.row = CodexRow::Late(LateAppendableRow::AgentToolCallBackgrounded(
-            ToolCallBackgroundedPayload {
-                session_id: payload.session_id,
-                run_id: held.run_id,
-                tool_name: held.tool_name.clone(),
-                tool_call_id: held.tool_call_id.clone(),
-                task_id: held.task_id.clone(),
-                survives_restart: held.survives_restart,
-                source_epoch: None,
-                source_position: None,
-                content_length: None,
-                content_encoding: None,
-            },
-        ));
+        let held =
+            HeldToolCall::from_backgrounded(&moved, row.binding_id.clone(), opening, None, None);
+        row.row = CodexRow::Late(LateAppendableRow::AgentToolCallBackgrounded(moved));
         Some((task, held))
     }
 

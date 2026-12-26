@@ -10,9 +10,9 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::event::declared_variants::{
-    ToolCallBackgroundedPayload, ToolCallEndCause,
+    ToolActivityPayload, ToolCallBackgroundedPayload, ToolCallEndCause,
 };
-use sidekicks_contracts::event::envelope::EventOccurredAt;
+use sidekicks_contracts::event::envelope::{EventOccurredAt, SOURCE_EPOCH_PAYLOAD_KEY};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
@@ -38,16 +38,42 @@ const END_CAUSE_PAYLOAD_KEY: &str = "endCause";
 /// that hold one are read at the start, whose set counts that statement.
 pub const HELD_TOOL_CALLS_STATEMENT_CAPACITY: usize = 1;
 
-// The SQL condition that `close` is a close of the call `held` moved to the background, written
-// after it.
+// An unstamped after-run row may join a stamped opening, but two stamped rows must agree.
+fn same_call_sql(row: &str) -> String {
+    format!(
+        "{row}.session_id = held.session_id
+        AND {row}.run_id = held.run_id
+        AND json_extract({row}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
+          = json_extract(held.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
+        AND (json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
+          OR json_extract(held.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
+          OR json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}')
+            = json_extract(held.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}'))"
+    )
+}
+
+// A task owns its own ending, even after the provider reuses the call id. An unnamed close
+// only pairs when no later invocation or competing task could account for it.
 fn closes_held_call_sql() -> String {
     format!(
-        "close.session_id = held.session_id
-        AND close.type IN ('{completed}', '{failed}')
-        AND close.run_id = held.run_id
+        "close.type IN ('{completed}', '{failed}')
         AND close.sequence > held.sequence
-        AND json_extract(close.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
-          = json_extract(held.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')",
+        AND {same_call}
+        AND (json_extract(close.payload, '$.taskId') = json_extract(held.payload, '$.taskId')
+          OR (json_extract(close.payload, '$.taskId') IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM session_events AS other
+              WHERE other.type IN ('{invoked}', '{backgrounded}')
+                AND other.sequence < close.sequence
+                AND {same_id}
+                AND ((other.type = '{invoked}' AND other.sequence > held.sequence)
+                  OR (other.type = '{backgrounded}'
+                    AND json_extract(other.payload, '$.taskId')
+                      <> json_extract(held.payload, '$.taskId'))))))",
+        same_call = same_call_sql("close"),
+        same_id = same_call_sql("other"),
+        invoked = SessionEventType::AgentToolCallInvoked.as_str(),
+        backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
         completed = SessionEventType::AgentToolCallCompleted.as_str(),
         failed = SessionEventType::AgentToolCallFailed.as_str(),
     )
@@ -91,7 +117,7 @@ pub fn read_task_end(
 // is a `failed` row naming why the call ended with no result, and, when `@opened_after` is set,
 // while its call's opening (else the background row itself, when no opening reads) is past that
 // sequence, newest first: its payload, its call's latest opening's stored time before it, the
-// close's `endCause`, and the binding its close is appended on. The opening is read once, by its
+// close's `endCause`, the binding for its close and the opening payload, read once by its
 // sequence. That binding is the nearest run's up the provider subagent lineage that has one, that
 // run's newest by when each was recorded and then by id, so a helper's call answers its lead's
 // binding, which its process runs on; a run with none anywhere up its lineage reads NULL, which
@@ -107,12 +133,9 @@ static SELECT_HELD_TOOL_CALLS_SQL: LazyLock<String> = LazyLock::new(|| {
       ORDER BY close.sequence DESC
       LIMIT 1) AS close_sequence,
     (SELECT invoked.sequence FROM session_events AS invoked
-      WHERE invoked.session_id = held.session_id
-        AND invoked.type = '{invoked}'
-        AND invoked.run_id = held.run_id
+      WHERE invoked.type = '{invoked}'
         AND invoked.sequence < held.sequence
-        AND json_extract(invoked.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
-          = json_extract(held.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
+        AND {same_opening}
       ORDER BY invoked.sequence DESC
       LIMIT 1) AS opening_sequence
   FROM session_events AS held
@@ -122,14 +145,16 @@ static SELECT_HELD_TOOL_CALLS_SQL: LazyLock<String> = LazyLock::new(|| {
 ),
 {lineage}
 SELECT background.payload,
-  (SELECT opening.occurred_at FROM session_events AS opening
-    WHERE opening.session_id = @session_id AND opening.sequence = background.opening_sequence),
+  opening.occurred_at,
   json_extract(close.payload, '$.{END_CAUSE_PAYLOAD_KEY}'),
   (SELECT binding.id FROM lineage
     JOIN runtime_bindings AS binding ON binding.run_id = lineage.run_id
     WHERE lineage.origin_run_id = background.run_id
-    {NEAREST_LINEAGE_BINDING_ORDER_SQL})
+    {NEAREST_LINEAGE_BINDING_ORDER_SQL}),
+  opening.payload
 FROM background
+LEFT JOIN session_events AS opening
+  ON opening.session_id = @session_id AND opening.sequence = background.opening_sequence
 LEFT JOIN session_events AS close
   ON close.session_id = @session_id AND close.sequence = background.close_sequence
 WHERE (close.sequence IS NULL
@@ -140,6 +165,7 @@ WHERE (close.sequence IS NULL
 ORDER BY background.sequence DESC
 LIMIT {HELD_TOOL_CALLS_READ_MAX}",
         closes_held_call = closes_held_call_sql(),
+        same_opening = same_call_sql("invoked"),
         backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
         invoked = SessionEventType::AgentToolCallInvoked.as_str(),
         lineage =
@@ -170,7 +196,7 @@ static SELECT_SESSIONS_HOLDING_TOOL_CALLS_SQL: LazyLock<String> = LazyLock::new(
 /// binding its close is appended on: the newest of the nearest run up its provider subagent
 /// lineage that has one. With `opened_after`, only the calls whose opening sits past that
 /// sequence, or whose background row does where no opening reads. Fails when SQLite refuses the
-/// read, a stored background payload, opening time, end cause or binding id does not read as its
+/// read, a background or opening payload, time, end cause or binding id does not read as its
 /// type, or no run up the call's lineage has a binding.
 pub fn read_held_tool_calls(
     reader: &Connection,
@@ -210,18 +236,19 @@ fn held_calls(
                     serde_json::from_str::<ToolCallBackgroundedPayload>(&text)
                         .map_err(StoredJsonFault::from)
                 })?;
-                Ok(HeldToolCall {
-                    run_id: held.run_id,
-                    binding_id: text_column(row, 3, |text| {
+                let opening = optional_text_column(row, 4, |text| {
+                    serde_json::from_str::<ToolActivityPayload>(&text)
+                        .map_err(StoredJsonFault::from)
+                })?;
+                Ok(HeldToolCall::from_backgrounded(
+                    &held,
+                    text_column(row, 3, |text| {
                         RuntimeBindingId::new(text).ok_or(StoredBindingIdInvalid)
                     })?,
-                    tool_call_id: held.tool_call_id,
-                    tool_name: held.tool_name,
-                    task_id: held.task_id,
-                    survives_restart: held.survives_restart,
-                    invoked_at: optional_text_column(row, 1, EventOccurredAt::new)?,
-                    end_cause: optional_text_column(row, 2, closed_word::<ToolCallEndCause>)?,
-                })
+                    opening,
+                    optional_text_column(row, 1, EventOccurredAt::new)?,
+                    optional_text_column(row, 2, closed_word::<ToolCallEndCause>)?,
+                ))
             },
         )?
         .collect()

@@ -99,7 +99,7 @@ impl ClaudeRecordRows {
                     .with_content_body(body.unwrap_or_default()),
                 };
                 Ok(RecordedRow {
-                    call: delivery.tool_call_id,
+                    call: delivery.tool_call_id.map(|id| id.provider_id),
                     role: delivery.pairing_role,
                     advisor_outcome,
                     draft,

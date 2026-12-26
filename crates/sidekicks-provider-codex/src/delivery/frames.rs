@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::events::RunStateChangeState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -414,8 +415,20 @@ impl CodexFrameDelivery {
         record: &mut CodexSessionRecord,
         mut row: CodexRowDelivery,
     ) -> Option<FreeFormText<EVENT_FIELD_MAX_LEN>> {
-        let held = self.background_row(&mut row);
-        let tool_call_id = row.invoked_tool_call_id().map(str::to_owned);
+        let held = self.background_row(record, &mut row);
+        let opening = row.invocation().and_then(|activity| {
+            let id = activity.tool_call_id.as_ref()?.as_str().to_owned();
+            let generic = activity
+                .action
+                .as_ref()
+                .is_some_and(|action| action.kind == ToolCallActionKind::Tool);
+            Some((
+                id,
+                activity.run_id,
+                row.binding_id.clone(),
+                generic.then(|| Box::new(activity.clone())),
+            ))
+        });
         let CodexRowDelivery {
             binding_id,
             operation,
@@ -434,15 +447,23 @@ impl CodexFrameDelivery {
         if let Some((task, call)) = held {
             self.follow_task(record, task, call);
         }
-        if let Some(tool_call_id) = tool_call_id
+        if let Some((id, run_id, binding_id, activity)) = opening
             && let Some(event_id) = &event_id
+            && let Some(call) = record.delivery.tool_opening(&id, run_id, &binding_id)
         {
-            record
-                .delivery
-                .tool_row_event_id_by_item_id
-                .insert(tool_call_id, event_id.clone());
+            call.event_id = Some(event_id.clone());
+            call.activity = activity;
         }
         event_id
+    }
+
+    /// Sends a run's pending completions while its route and original tool openings still exist.
+    pub(super) async fn flush_run_rows(&self, record: &mut CodexSessionRecord, run_id: RunId) {
+        let held = record
+            .delivery
+            .reorder_buffer
+            .flush_run(run_id, tokio::time::Instant::now());
+        self.send_rows(record, held).await;
     }
 
     async fn send_rows(&self, record: &mut CodexSessionRecord, rows: Vec<CodexRowDelivery>) {

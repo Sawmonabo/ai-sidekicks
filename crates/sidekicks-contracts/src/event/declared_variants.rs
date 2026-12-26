@@ -372,6 +372,8 @@ pub enum ToolCallEndCause {
     Stopped,
 }
 
+type ToolArgumentSummary = BoundedVec<FreeFormText<EVENT_FIELD_MAX_LEN>, 1, EVENT_FIELD_MAX_LEN>;
+
 /// Declares a tool call row's payload: the struct as written, between the members every tool row
 /// shares, its session, run and tool name first and the epoch stamp last, with the stamp's rule and
 /// its schema twin, then the body members of `with_machine_content_descriptor!`.
@@ -396,6 +398,31 @@ macro_rules! tool_call_payload {
                 /// The tool's name; required, since a row with no name cannot be attributed and
                 /// the append path cannot add it.
                 pub tool_name: FreeFormText<EVENT_FIELD_MAX_LEN>,
+                /// The shared PascalCase tool word, when its name yields one.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+                pub tool_word: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+                /// The provider's separate server label, absent for the app's own tools.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+                pub mcp_server_label: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+                /// What the call does and to what. After invocation, only where a later
+                /// row supplies a subject the opening could not name.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "ToolCallAction")]
+                pub action: Option<ToolCallAction>,
                 $($members)*
                 /// The execution epoch a late row is attributed to; comes with `sourcePosition`.
                 #[serde(
@@ -425,14 +452,14 @@ macro_rules! tool_activity_payload {
         tool_call_payload! {
             $(#[$meta])*
             pub struct $name {
-                /// The shared PascalCase tool word, when its name yields one.
+                /// Ordered argument parts for a call without a more specific action subject.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",
                     deserialize_with = "crate::wire::present"
                 )]
-                #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
-                pub tool_word: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+                #[schemars(with = "ToolArgumentSummary")]
+                pub tool_argument_summary: Option<ToolArgumentSummary>,
                 /// Only for a native advisor consultation.
                 #[serde(
                     default,
@@ -441,34 +468,6 @@ macro_rules! tool_activity_payload {
                 )]
                 #[schemars(with = "AdvisorCall")]
                 pub advisor: Option<AdvisorCall>,
-                /// The provider's separate server label, absent for the app's own tools.
-                #[serde(
-                    default,
-                    skip_serializing_if = "Option::is_none",
-                    deserialize_with = "crate::wire::present"
-                )]
-                #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
-                pub mcp_server_label: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-                /// Ordered argument parts for a call without a more specific action subject.
-                #[serde(
-                    default,
-                    skip_serializing_if = "Option::is_none",
-                    deserialize_with = "crate::wire::present"
-                )]
-                #[schemars(with = "BoundedVec<FreeFormText<EVENT_FIELD_MAX_LEN>, 1, EVENT_FIELD_MAX_LEN>")]
-                pub tool_argument_summary: Option<
-                    BoundedVec<FreeFormText<EVENT_FIELD_MAX_LEN>, 1, EVENT_FIELD_MAX_LEN>,
-                >,
-                /// What the call does and to what, read by its driver from the call's own input; set on
-                /// its start, and on its end only where the end names what the start could not, as a
-                /// search's query its provider names only when the call ends.
-                #[serde(
-                    default,
-                    skip_serializing_if = "Option::is_none",
-                    deserialize_with = "crate::wire::present"
-                )]
-                #[schemars(with = "ToolCallAction")]
-                pub action: Option<ToolCallAction>,
                 /// The provider's id of the call.
                 #[serde(
                     default,
@@ -477,6 +476,14 @@ macro_rules! tool_activity_payload {
                 )]
                 #[schemars(with = "ToolCallId")]
                 pub tool_call_id: Option<ToolCallId>,
+                /// The task whose ending closed a background call. Absent on invocation.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+                pub task_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
                 /// How long the call took, in milliseconds.
                 #[serde(
                     default,
@@ -536,11 +543,21 @@ tool_activity_payload! {
 tool_call_payload! {
     /// The payload of `agent.toolCall.backgrounded`: the provider moved the call to the background
     /// and answered the model with a stand-in naming its task, which is the row's body.
+    /// Heading fields carry only facts first supplied or corrected after invocation.
     pub struct ToolCallBackgroundedPayload {
         /// The provider's id of the call.
         pub tool_call_id: ToolCallId,
         /// The provider's id of the background task the call became.
         pub task_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+        /// The verified replacement arguments. Null clears an earlier summary and
+        /// absence retains it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "serde_with::rust::double_option"
+        )]
+        #[schemars(with = "crate::wire::NullableSchema<ToolArgumentSummary>")]
+        pub tool_argument_summary: Option<Option<ToolArgumentSummary>>,
         /// Whether the task outlives a restart of the background service.
         pub survives_restart: bool,
     }
@@ -560,6 +577,7 @@ impl ToolActivityPayload {
             tool_argument_summary: self.tool_argument_summary,
             action: self.action,
             tool_call_id: self.tool_call_id,
+            task_id: self.task_id,
             duration_ms: self.duration_ms,
             omitted_patches: self.omitted_patches,
             end_cause,

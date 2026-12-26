@@ -19,7 +19,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
-use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading};
+use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, WrittenItems};
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, DriverResumeResult, MoveSessionToForkParams,
@@ -529,11 +529,11 @@ impl CodexDriver {
     pub(crate) async fn release_resumed_deliveries(
         &self,
         session_id: SessionId,
-        written_item_ids: std::collections::BTreeSet<String>,
+        written_items: WrittenItems,
     ) -> Result<(), DriverError> {
         let inbound = self.sessions.slots.require_live(session_id)?;
         call_codex_session(&inbound, |reply| CodexSessionCall::ReleaseResumed {
-            written_item_ids,
+            written_items,
             reply,
         })
         .await?

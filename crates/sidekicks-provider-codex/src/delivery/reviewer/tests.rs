@@ -91,9 +91,13 @@ fn a_codex_reviewer_block_reaches_the_approval_service_as_codex_sent_it(
 fn a_codex_reviewer_block_goes_once_on_the_reviewed_item_s_run() {
     let mut memory = CodexDeliveryMemory::new();
     let item_run = test_row_run();
-    memory
-        .tool_row_run_by_item_id
-        .insert("item-1".to_owned(), item_run.clone());
+    memory.open_tool(
+        "item-1".to_owned(),
+        "thread-1".to_owned(),
+        "turn-1".to_owned(),
+        item_run.clone(),
+        false,
+    );
     let params = review_end(
         "review-1",
         &json!("item-1"),

@@ -1,7 +1,5 @@
-//! The transcript rows a Claude Code message frame carries: an `assistant` frame's thinking, text
-//! and tool calls, and a `user` frame's tool results, each a file-changing call's with its patch.
-//! The frames are untrusted, so each is read into structs that name only the members read, each
-//! member read leniently, and a block that reads as nothing known is left out.
+//! Read assistant text, thinking and calls, and user results with any file patches.
+//! Unknown blocks and unrelated malformed fields leave the other rows intact.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -19,15 +17,16 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::failure_cause::{RunFailureCause, RunRefusedOrigin};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::read_provider_words;
+use sidekicks_provider::driver::record_reading::ReorderItemId;
 use sidekicks_provider::driver::reorder_buffer::ReorderPairingRole;
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::port::tool_traces::{ToolTrace, ToolTraces, record_tool_traces};
 use sidekicks_provider::run::delivery::{DeliveryOperation, LateAppendableRow};
+use sidekicks_provider::tool_call_action::tool_duration_ms;
 use sidekicks_provider::tool_call_arguments::{KeptToolCallArguments, ToolCallArgumentStore};
 use sidekicks_provider::{lenient_object, skip_other_shapes};
 use sidekicks_std::port_registration::PortRegistration;
@@ -196,6 +195,8 @@ enum CallOrigin {
 /// The unpaired call, including its original run even after a background handoff.
 pub(crate) struct ClaudeOpenToolCall {
     origin: CallOrigin,
+    /// The provider message that opened this call, when it supplied a bounded id.
+    pub(super) message_id: Option<EventText>,
     tool_name: EventText,
     pub(super) heading: ClaudeToolHeading,
     run: ClaudeBoundRun,
@@ -220,7 +221,7 @@ pub(crate) enum ClaudeToolCallOutcome {
 /// One row read off a message frame, with how it pairs in the reorder buffer.
 pub(crate) struct ClaudeMessageRow {
     /// The tool call the row belongs to, `None` on a thinking or text row.
-    pub(crate) tool_call_id: Option<String>,
+    pub(crate) tool_call_id: Option<ReorderItemId>,
     /// Where the row stands in its call's pair.
     pub(crate) pairing_role: ReorderPairingRole,
     /// The row and its stored body.
@@ -297,12 +298,10 @@ pub(crate) struct ClaudeKeptTrace {
 impl ClaudeMessageRow {
     /// The provider operation the row belongs to: its tool call, opened by its invocation.
     pub(crate) fn operation(&self) -> Option<DeliveryOperation<'_>> {
-        self.tool_call_id
-            .as_deref()
-            .map(|correlation_key| DeliveryOperation {
-                correlation_key,
-                is_opening: self.pairing_role == ReorderPairingRole::Initiation,
-            })
+        self.tool_call_id.as_ref().map(|id| DeliveryOperation {
+            correlation_key: &id.provider_id,
+            is_opening: self.pairing_role == ReorderPairingRole::Initiation,
+        })
     }
 }
 
@@ -315,6 +314,7 @@ impl ClaudeOpenToolCall {
     ) -> Self {
         Self {
             origin: CallOrigin::Tool,
+            message_id: None,
             heading: ClaudeToolHeading::from_name(tool_name.as_str()),
             tool_name,
             run,
@@ -346,6 +346,7 @@ impl ClaudeOpenToolCall {
     pub(crate) fn without_arguments(&self) -> Self {
         Self {
             origin: self.origin,
+            message_id: self.message_id.clone(),
             tool_name: self.tool_name.clone(),
             heading: self.heading.clone(),
             run: self.run.clone(),
@@ -522,12 +523,10 @@ pub(crate) fn read_claude_assistant_rows(
 ) -> Vec<ClaudeMessageRow> {
     let run_id = run.run_id;
     let mut rows = Vec::new();
-    let provider_message_id = frame
-        .provider_message_id()
-        .and_then(|id| EventText::new(id.to_owned()).ok())
-        .unwrap_or_else(|| {
-            EventText::new(mint_uuid_v7().to_string()).expect("a uuid is a field's text")
-        });
+    let message_id = frame.provider_message_id().and_then(event_text);
+    let provider_message_id = message_id.clone().unwrap_or_else(|| {
+        EventText::new(mint_uuid_v7().to_string()).expect("a uuid is a field's text")
+    });
     let output_payload = |index: u64| RunAgentOutputPayload {
         session_id,
         provider_message_id: provider_message_id.clone(),
@@ -596,12 +595,16 @@ pub(crate) fn read_claude_assistant_rows(
             .and_then(Option::as_ref)
             .map(|tool| &tool.name);
         let is_advisor = origin == CallOrigin::Server && tool_name.as_str() == "advisor";
-        if let Some(opened) = open_tool_calls
-            .get_mut(call_id)
-            .or_else(|| live.as_mut()?.1.held_call_mut(call_id, run))
-        {
-            // A conflicting opening leaves the result unpaired and recovery conservative.
-            if opened.run() != run || opened.tool_name != tool_name || opened.origin != origin {
+        let held = live.as_mut().and_then(|(_, tasks)| {
+            tasks.held_call_mut(call_id, run, message_id.as_ref().map(EventText::as_str))
+        });
+        if let Some(opened) = held.or_else(|| open_tool_calls.get_mut(call_id)) {
+            // The same provider message may be replayed after another run takes the turn.
+            let repeated = message_id.is_some() && opened.message_id == message_id;
+            if (opened.run() != run && !repeated)
+                || opened.tool_name != tool_name
+                || opened.origin != origin
+            {
                 opened.origin = CallOrigin::Ambiguous;
                 continue;
             }
@@ -625,6 +628,7 @@ pub(crate) fn read_claude_assistant_rows(
             });
         let mut opened = ClaudeOpenToolCall::new(tool_name, run.clone(), now);
         opened.origin = origin;
+        opened.message_id.clone_from(&message_id);
         if is_advisor {
             opened.heading.advisor = Some(AdvisorCall {
                 model: advisor_model.clone(),
@@ -647,7 +651,7 @@ pub(crate) fn read_claude_assistant_rows(
             .map(|(store, _)| store.keep(take_raw_value(&mut block.input)));
         open_tool_calls.insert(call_id.clone(), opened);
         rows.push(ClaudeMessageRow {
-            tool_call_id: Some(call_id),
+            tool_call_id: Some(ReorderItemId::new(run_id, call_id)),
             pairing_role: ReorderPairingRole::Initiation,
             row: ClaudeMessageRowKind::Session {
                 row: LateAppendableRow::AgentToolCallInvoked(activity),
@@ -768,7 +772,8 @@ fn close_claude_tool_call(
     } else {
         ClaudeToolCallOutcome::Completed
     };
-    let mut row = close_opened_call(opened, call_id, closed.session_id, outcome, now)?;
+    let run_id = opened.run().run_id;
+    let mut row = close_opened_call(opened, call_id, None, closed.session_id, outcome, now)?;
     if let (
         LateAppendableRow::AgentToolCallCompleted(activity),
         ClaudeMessageBody::Patch { file, .. },
@@ -777,7 +782,7 @@ fn close_claude_tool_call(
         activity.omitted_patches = BoundedVec::new(omitted_patches_of(std::slice::from_ref(file)));
     }
     Some(ClaudeMessageRow {
-        tool_call_id: Some(call_id.to_owned()),
+        tool_call_id: Some(ReorderItemId::new(run_id, call_id)),
         pairing_role: ReorderPairingRole::Completion,
         row: ClaudeMessageRowKind::Session {
             row,
@@ -791,6 +796,7 @@ fn close_claude_tool_call(
 pub(crate) fn close_opened_call(
     opened: ClaudeOpenToolCall,
     call_id: &str,
+    task_id: Option<String>,
     session_id: SessionId,
     outcome: ClaudeToolCallOutcome,
     now: impl Into<Option<Timestamp>>,
@@ -799,10 +805,8 @@ pub(crate) fn close_opened_call(
     let duration_ms = opened
         .started_at
         .zip(now.into())
-        .filter(|(start, end)| end >= start)
-        .and_then(|(start, end)| u64::try_from(end.duration_since(start).as_millis()).ok())
-        .and_then(SafeInt::new);
-    let activity = opened.heading.activity(
+        .and_then(|(start, end)| tool_duration_ms(start, end));
+    let mut activity = opened.heading.activity(
         session_id,
         opened.run().run_id,
         opened.tool_name,
@@ -810,6 +814,7 @@ pub(crate) fn close_opened_call(
         duration_ms,
         None,
     );
+    activity.task_id = task_id.map(EventText::new).transpose().ok()?;
     Some(match outcome {
         ClaudeToolCallOutcome::Completed => LateAppendableRow::AgentToolCallCompleted(activity),
         ClaudeToolCallOutcome::Failed { end_cause } => {

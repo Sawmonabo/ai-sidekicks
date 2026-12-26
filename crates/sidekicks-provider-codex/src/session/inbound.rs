@@ -22,6 +22,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::command::helper_background::HelperBackgroundParams;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::record_reading::WrittenItems;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::driver::session_control::{
     MoveSessionToForkParams, MoveSessionToForkResult,
@@ -234,8 +235,8 @@ pub(crate) enum CodexSessionCall {
     },
     /// Releases notifications once the resumed record's missing steps are stored.
     ReleaseResumed {
-        /// The steps whose starts the record already supplied.
-        written_item_ids: std::collections::BTreeSet<String>,
+        /// The rows the record already supplied on each run.
+        written_items: WrittenItems,
         /// Whether the delivery hold stayed within its bounds.
         reply: oneshot::Sender<
             Result<(), super::resumed_delivery_hold::CodexResumedDeliveryHoldFailure>,

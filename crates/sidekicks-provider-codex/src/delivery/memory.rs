@@ -9,12 +9,15 @@ use std::time::Duration;
 
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::event::declared_variants::ToolActivityPayload;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::record_reading::{ReorderItemId, WrittenItems};
 use sidekicks_provider::driver::reorder_buffer::NormalizedEventReorderBuffer;
 use sidekicks_provider::driver::streamed_text::StreamedText;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
@@ -167,6 +170,26 @@ pub(crate) struct CodexStartingTurn {
     pub(crate) opening: Option<CodexTurnOpening>,
 }
 
+/// A tool item stays with its issuing run through a review or a deferred completion.
+pub(super) struct CodexToolOpening {
+    thread_id: String,
+    turn_id: String,
+    /// The run and binding that opened this call.
+    pub(super) run: CodexRowRun,
+    /// Whether the end may supply the action's missing subject.
+    pub(super) is_act_unnamed: bool,
+    /// The event a reviewer flag points to, once the start is stored.
+    pub(super) event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// Only generic tool calls can return a task handle. The body stays on the event.
+    pub(super) activity: Option<Box<ToolActivityPayload>>,
+}
+
+impl CodexToolOpening {
+    fn matches(&self, run_id: RunId, binding_id: &RuntimeBindingId) -> bool {
+        self.run.run_id == run_id && self.run.binding_id == *binding_id
+    }
+}
+
 /// One session's delivery memory; replaced with the session record on every establishment.
 pub(crate) struct CodexDeliveryMemory {
     /// Each routed turn's epoch, the gate's run version; it leaves with the turn's terminal.
@@ -190,15 +213,8 @@ pub(crate) struct CodexDeliveryMemory {
     /// Runs whose turn a faster-model retry stopped, by that turn's id: its end is the retry's,
     /// never the run's, and the run's binding stays for the turn the retry sends.
     pub(crate) retried_run_id_by_turn_id: HashMap<String, RunId>,
-    /// The event of each tool call's start once written, by item id, which a reviewer flag about
-    /// the call points at; each leaves with its item's end or its turn's terminal.
-    pub(crate) tool_row_event_id_by_item_id: HashMap<String, FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// The run each tool call's rows went on, by item id, which a review of the call blocks; each
-    /// leaves with its item's end or its turn's terminal.
-    pub(crate) tool_row_run_by_item_id: HashMap<String, CodexRowRun>,
-    /// Each tool call whose start's act named no subject yet, by item id, so its end records the
-    /// act it names; each leaves with its item's end or its turn's terminal.
-    pub(crate) unnamed_act_item_ids: HashSet<String>,
+    // A lead and a helper can use the same item id on distinct runs.
+    tool_openings: HashMap<String, Vec<CodexToolOpening>>,
     /// Turns whose reply has started, by turn id; each leaves with its turn's terminal.
     pub(crate) reply_started_turn_ids: HashSet<String>,
     /// A reviewer warning waiting for the next review on its thread, by thread id.
@@ -225,9 +241,8 @@ pub(crate) struct CodexDeliveryMemory {
     pub(crate) helper_waits: CodexHelperWaits,
     /// Each helper-spawning tool call in flight, by its thread; oldest first.
     pub(crate) spawn_calls_by_thread_id: HashMap<String, Vec<CodexSpawnCall>>,
-    /// When each tool item started, in Unix milliseconds, by turn id then item id, for its row's
-    /// duration.
-    pub(crate) item_started_at_ms_by_turn_id: HashMap<String, HashMap<String, u64>>,
+    /// Item starts in Unix milliseconds by conversation, turn and item.
+    pub(super) item_starts: HashMap<(String, String), HashMap<String, u64>>,
     /// Each command whose row is open, by item id; it leaves on the command's own end.
     pub(crate) running_command_by_item_id: HashMap<String, CodexRunningCommand>,
     /// The files each change item in flight touches, by item id, which its approval names; each
@@ -251,6 +266,8 @@ pub(crate) struct CodexDeliveryMemory {
     pub(crate) turn_readings: CodexTurnReadings,
     /// Turns whose safety hold was released, never held again.
     pub(crate) spent_safety_hold_turn_ids: HashSet<String>,
+    /// Rows the restart comparison wrote, consumed once the router identifies their run.
+    written_items: WrittenItems,
     /// The tool rows waiting for their start.
     pub(crate) reorder_buffer: NormalizedEventReorderBuffer<CodexRowDelivery>,
     /// The replies, reasoning and plans being streamed, by item id, sent as stored pieces.
@@ -292,9 +309,7 @@ impl CodexDeliveryMemory {
             config_warning_summaries: HashSet::new(),
             retried_turn_ids: HashSet::new(),
             retried_run_id_by_turn_id: HashMap::new(),
-            tool_row_event_id_by_item_id: HashMap::new(),
-            tool_row_run_by_item_id: HashMap::new(),
-            unnamed_act_item_ids: HashSet::new(),
+            tool_openings: HashMap::new(),
             reply_started_turn_ids: HashSet::new(),
             guardian_warning_by_thread_id: HashMap::new(),
             seen_review_ids: VecDeque::new(),
@@ -306,7 +321,7 @@ impl CodexDeliveryMemory {
             waiting_helper_thread_ids: HashSet::new(),
             helper_waits: CodexHelperWaits::default(),
             spawn_calls_by_thread_id: HashMap::new(),
-            item_started_at_ms_by_turn_id: HashMap::new(),
+            item_starts: HashMap::new(),
             running_command_by_item_id: HashMap::new(),
             changed_paths_by_item_id: HashMap::new(),
             open_file_changes_by_item_id: HashMap::new(),
@@ -316,6 +331,7 @@ impl CodexDeliveryMemory {
             safety_hold_run_by_turn_id: HashMap::new(),
             turn_readings: CodexTurnReadings::default(),
             spent_safety_hold_turn_ids: HashSet::new(),
+            written_items: WrittenItems::new(),
             reorder_buffer: NormalizedEventReorderBuffer::new(
                 DESCRIPTOR.provider_id(),
                 REORDER_MAX_BUFFERED_EVENTS,
@@ -326,6 +342,128 @@ impl CodexDeliveryMemory {
             compaction: None,
             compaction_item: None,
         }
+    }
+
+    /// Only an invocation without an end needs the next live completion to pair.
+    pub(crate) fn restore_written_items(&mut self, written: WrittenItems) {
+        for (id, rows) in &written {
+            if rows.contains(&SessionEventType::AgentToolCallInvoked) {
+                if rows.contains(&SessionEventType::AgentToolCallCompleted)
+                    || rows.contains(&SessionEventType::AgentToolCallFailed)
+                {
+                    self.reorder_buffer.forget_initiation(id);
+                } else {
+                    self.reorder_buffer.mark_initiation_seen(id.clone());
+                }
+            }
+        }
+        self.written_items = written;
+    }
+
+    /// Consumes one matching replay. Either half of a tool call can be delivered first.
+    pub(crate) fn take_written_row(
+        &mut self,
+        run_id: RunId,
+        item_id: &str,
+        kind: SessionEventType,
+    ) -> bool {
+        if self.written_items.is_empty() {
+            return false;
+        }
+        let id = ReorderItemId::new(run_id, item_id);
+        let Some(rows) = self.written_items.get_mut(&id) else {
+            return false;
+        };
+        let written = rows.remove(&kind);
+        if rows.is_empty() {
+            self.written_items.remove(&id);
+        }
+        written
+    }
+
+    /// Register the item before dispatch, so the run still owns a review if writing fails.
+    pub(super) fn open_tool(
+        &mut self,
+        id: String,
+        thread_id: String,
+        turn_id: String,
+        run: CodexRowRun,
+        is_act_unnamed: bool,
+    ) {
+        let openings = self.tool_openings.entry(id).or_default();
+        if !openings
+            .iter()
+            .any(|call| call.matches(run.run_id, &run.binding_id))
+        {
+            openings.push(CodexToolOpening {
+                thread_id,
+                turn_id,
+                run,
+                is_act_unnamed,
+                event_id: None,
+                activity: None,
+            });
+        }
+    }
+
+    /// The item on exactly this execution.
+    pub(super) fn tool_opening(
+        &mut self,
+        id: &str,
+        run_id: RunId,
+        binding_id: &RuntimeBindingId,
+    ) -> Option<&mut CodexToolOpening> {
+        self.tool_openings
+            .get_mut(id)?
+            .iter_mut()
+            .find(|call| call.matches(run_id, binding_id))
+    }
+
+    /// Remove only the item whose completion arrived.
+    pub(super) fn take_tool_opening(
+        &mut self,
+        id: &str,
+        run_id: RunId,
+        binding_id: &RuntimeBindingId,
+    ) -> Option<CodexToolOpening> {
+        let openings = self.tool_openings.get_mut(id)?;
+        let index = openings
+            .iter()
+            .position(|call| call.matches(run_id, binding_id))?;
+        let opening = openings.swap_remove(index);
+        if openings.is_empty() {
+            self.tool_openings.remove(id);
+        }
+        Some(opening)
+    }
+
+    /// A command can outlive its turn. Prefer the reviewed thread and turn, using
+    /// the exact run and binding to disambiguate two items on that conversation.
+    pub(super) fn reviewed_tool(
+        &self,
+        id: &str,
+        thread: &str,
+        turn: Option<&str>,
+        frame: Option<&CodexRowRun>,
+    ) -> Option<&CodexToolOpening> {
+        let mut candidates = self
+            .tool_openings
+            .get(id)?
+            .iter()
+            .filter(|call| call.thread_id == thread);
+        let mut exact = candidates
+            .clone()
+            .filter(|call| turn == Some(call.turn_id.as_str()));
+        if let Some(only) = exact.next()
+            && exact.next().is_none()
+        {
+            return Some(only);
+        }
+        if let Some(frame) = frame {
+            return candidates.find(|call| call.matches(frame.run_id, &frame.binding_id));
+        }
+        let only = candidates.next()?;
+        candidates.next().is_none().then_some(only)
     }
 
     /// Takes only the answer of this turn, after its last message and before retiring its route.
@@ -380,7 +518,7 @@ impl CodexDeliveryMemory {
     /// compaction it ran among it, its open wait, and for each of its items that never ended, an
     /// item the turn's interrupt cut off among them. A command still running keeps its row's ids,
     /// which its own end reads and lets go.
-    pub(crate) fn forget_turn(&mut self, turn_id: &str) {
+    pub(crate) fn forget_turn(&mut self, thread_id: &str, turn_id: &str) {
         self.helper_waits.end_turn(turn_id);
         self.turn_epoch_by_turn_id.remove(turn_id);
         self.started_turn_by_turn_id.remove(turn_id);
@@ -389,18 +527,7 @@ impl CodexDeliveryMemory {
         self.retried_turn_ids.remove(turn_id);
         self.retried_run_id_by_turn_id.remove(turn_id);
         self.reply_started_turn_ids.remove(turn_id);
-        for item_id in self
-            .item_started_at_ms_by_turn_id
-            .remove(turn_id)
-            .unwrap_or_default()
-            .keys()
-            .filter(|item_id| !self.running_command_by_item_id.contains_key(*item_id))
-        {
-            self.tool_row_event_id_by_item_id.remove(item_id);
-            self.tool_row_run_by_item_id.remove(item_id);
-            self.unnamed_act_item_ids.remove(item_id);
-            self.changed_paths_by_item_id.remove(item_id);
-        }
+        self.forget_turn_items(thread_id, turn_id);
         self.unowned_turn_ids.remove(turn_id);
         self.self_started_turn_ids.remove(turn_id);
         if self.is_compaction_turn(turn_id) {
@@ -413,6 +540,38 @@ impl CodexDeliveryMemory {
             .is_some_and(|item| item.turn_id == turn_id)
         {
             self.compaction_item = None;
+        }
+    }
+
+    /// Releases only this conversation's item starts and unfinished calls. A helper turn can
+    /// have the same id as a lead turn, whose bookkeeping remains on the lead.
+    pub(crate) fn forget_turn_items(&mut self, thread_id: &str, turn_id: &str) {
+        for item_id in self
+            .item_starts
+            .remove(&(thread_id.to_owned(), turn_id.to_owned()))
+            .unwrap_or_default()
+            .keys()
+        {
+            let running = self.running_command_by_item_id.get(item_id);
+            if let Some(openings) = self.tool_openings.get_mut(item_id) {
+                openings.retain(|call| {
+                    if call.thread_id != thread_id
+                        || call.turn_id != turn_id
+                        || running.is_some_and(|command| command.row == call.run)
+                    {
+                        return true;
+                    }
+                    self.reorder_buffer
+                        .forget_initiation(&ReorderItemId::new(call.run.run_id, item_id.clone()));
+                    false
+                });
+                if openings.is_empty() {
+                    self.tool_openings.remove(item_id);
+                }
+            }
+            if running.is_none() && !self.tool_openings.contains_key(item_id) {
+                self.changed_paths_by_item_id.remove(item_id);
+            }
         }
     }
 

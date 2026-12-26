@@ -13,6 +13,7 @@ use sidekicks_provider::tool_call_arguments::{KeptToolCallArguments, ToolCallArg
 
 use super::{ClaudeKeptTrace, ClaudeMessageFrame, call_origin, read_raw_value, take_raw_value};
 use crate::delivery::commands::{CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeTaskFrame};
+use crate::delivery::mcp_tasks::ClaudeTaskRun;
 
 /// One call a helper started: the helper, the call, its tool's name and its arguments as Claude
 /// Code sent them.
@@ -21,9 +22,16 @@ pub(crate) struct ClaudeHelperToolCall {
     call_id: String,
     tool_name: String,
     arguments: KeptToolCallArguments,
+    task_run: ClaudeTaskRun,
 }
 
 impl ClaudeHelperToolCall {
+    fn accepts(&mut self, frame: &ClaudeTaskFrame) -> bool {
+        frame.parent_task_id().is_none_or(|id| id == self.helper_id)
+            && frame.tool_use_id().is_none_or(|id| id == self.call_id)
+            && self.task_run.accept(frame.run_id())
+    }
+
     /// The call's `tool_use_id`.
     pub(crate) fn call_id(&self) -> &str {
         &self.call_id
@@ -60,9 +68,13 @@ impl ClaudeHelperToolCalls {
             || self.held.values().any(|call| call.call_id == id)
     }
 
-    /// Whether this task has already taken a helper's opening.
-    pub(crate) fn holds_task(&self, task_id: &str) -> bool {
-        self.held.contains_key(task_id)
+    /// A helper's task keeps its owner across retries even when a later frame omits the parent.
+    pub(crate) fn observe_task_run(&mut self, frame: &ClaudeTaskFrame) -> bool {
+        let Some(call) = frame.task_id().and_then(|task| self.held.get_mut(task)) else {
+            return false;
+        };
+        call.accepts(frame);
+        true
     }
 
     /// Keeps each call the helper `helper_id`'s `assistant` frame starts, its arguments moved off
@@ -97,6 +109,7 @@ impl ClaudeHelperToolCalls {
                     helper_id: helper_id.to_owned(),
                     call_id: call_id.clone(),
                     tool_name: tool_name.clone(),
+                    task_run: ClaudeTaskRun::default(),
                     arguments: arguments.keep(take_raw_value(&mut block.input)),
                 });
         }
@@ -159,8 +172,9 @@ impl ClaudeHelperToolCalls {
             && calls
                 .get(tool_use_id)
                 .is_some_and(|call| call.tool_name.starts_with(TOOL_SERVER_TOOL_PREFIX))
-            && let Some(call) = calls.remove(tool_use_id)
+            && let Some(mut call) = calls.remove(tool_use_id)
         {
+            call.task_run.accept(frame.run_id());
             self.held.insert(task_id.to_owned(), call);
         }
     }
@@ -169,12 +183,7 @@ impl ClaudeHelperToolCalls {
     /// helper call is held by.
     pub(crate) fn release(&mut self, frame: &ClaudeTaskFrame) -> Option<ClaudeHelperToolCall> {
         let task_id = frame.task_id()?;
-        let call = self.held.get(task_id)?;
-        if frame
-            .parent_task_id()
-            .is_some_and(|id| id != call.helper_id)
-            || frame.tool_use_id().is_some_and(|id| id != call.call_id)
-        {
+        if !self.held.get_mut(task_id)?.accepts(frame) {
             return None;
         }
         self.held.remove(task_id)

@@ -106,8 +106,15 @@ pub(crate) fn complete_codex_review(
     let warning = read_non_empty_string(params, "threadId")
         .and_then(|thread_id| memory.guardian_warning_by_thread_id.remove(thread_id));
     let target_item_id = read_non_empty_string(params, "targetItemId");
-    let item_run = target_item_id.and_then(|item_id| memory.tool_row_run_by_item_id.get(item_id));
-    let Some(run) = item_run.or(frame_run).cloned() else {
+    let opening = target_item_id.and_then(|item_id| {
+        memory.reviewed_tool(
+            item_id,
+            read_non_empty_string(params, "threadId")?,
+            read_non_empty_string(params, "turnId"),
+            frame_run,
+        )
+    });
+    let Some(run) = opening.map(|call| &call.run).or(frame_run).cloned() else {
         return CodexReviewCompletion::default();
     };
     let review = params.get("review").and_then(Value::as_object);
@@ -119,9 +126,7 @@ pub(crate) fn complete_codex_review(
         .and_then(|warning| read_provider_words(&warning))
         .filter(|_| status.is_some_and(|status| !status.is_settled_by_review()))
         .map(|text| CodexReviewFlag {
-            about_event_id: target_item_id
-                .and_then(|item_id| memory.tool_row_event_id_by_item_id.get(item_id))
-                .cloned(),
+            about_event_id: opening.and_then(|call| call.event_id.clone()),
             run: run.clone(),
             signal: ModerationReviewSignal::ReviewWarning,
             text,

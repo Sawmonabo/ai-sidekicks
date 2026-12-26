@@ -91,9 +91,9 @@ interface ChildRunHead {
   ancestry: AgentTreeMember[]; // the agents above this child, empty for a step directly under a workflow run
 }
 // What one tool call does and to what, which its driver reads from the call's own input and
-// records on its `agent.toolCall.invoked` row, and on its `agent.toolCall.completed` row only where
-// the end names what the start could not (Codex names a web search's query only when the item
-// completes); a standing rule names the same kinds.
+// records on its `agent.toolCall.invoked` row. A later row can supply a missing or corrected
+// subject. For example, Codex can first name a web search's query when the search completes.
+// A standing rule names the same kinds.
 type ToolCallAction = {
   kind: "command" | "commandInput" | "fileChange" | "fileRead" | "search" | "network" | "tool";
   subject?: string; // the command line, the input, a file's path, the pattern or query, the host, or the tool's own name for `tool`; at most 4096 code points for a file path, 256 otherwise; absent while the provider has not named it, as a Codex web search before its query
@@ -107,8 +107,22 @@ type ToolCallHeading = {
   toolWord?: string; // the driver's shared word, or the tool's own name in PascalCase
   mcpServerLabel?: string; // the server as reported separately by the provider
   toolArgumentSummary?: string[]; // ordered parts for arguments without a typed subject
+  taskId?: string; // only a held call's ending, including stop or failure
   advisor?: AdvisorCall; // only a native consultation
   action?: ToolCallAction;
+};
+// A background handoff keeps the original provider name and call ID. Only new or corrected
+// heading fields accompany it. Recovery joins the invocation within the same session and run.
+// A corrected tool identity discards arguments and server labels from the displaced tool.
+// The stand-in is the body. The invocation keeps the original arguments.
+type BackgroundToolCall = Pick<
+  ToolCallHeading,
+  "toolName" | "toolWord" | "mcpServerLabel" | "action"
+> & {
+  toolCallId: ToolCallId;
+  toolArgumentSummary?: string[] | null; // null clears the opening summary, omission retains it
+  taskId: string;
+  survivesRestart: boolean;
 };
 type AdvisorCall = {
   model?: string; // the attached model, when supplied

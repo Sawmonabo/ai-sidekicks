@@ -15,6 +15,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::record_reading::WrittenItems;
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -105,7 +106,7 @@ impl ResumedRunsFinalize {
             })
             .await?;
         let being_opened = self.read_unbound_runs_being_opened(&resumed).await?;
-        let mut written = std::collections::BTreeSet::new();
+        let mut written = WrittenItems::new();
         let release = resumed.has_process && !resumed.runs.is_empty();
         for answer in resumed.runs {
             let Some(live_run) = live_runs.iter().find(|live| live.run_id == answer.run_id) else {

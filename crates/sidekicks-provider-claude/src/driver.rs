@@ -62,7 +62,7 @@ use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
-use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading};
+use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, WrittenItems};
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
@@ -327,7 +327,7 @@ impl ProviderDriver for ClaudeDriver {
     fn release_resumed_deliveries(
         &self,
         _session_id: SessionId,
-        _written_item_ids: std::collections::BTreeSet<String>,
+        _written_items: WrittenItems,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         // Claude Code does not replay the session file as live notifications.
         Box::pin(async { Ok(()) })

@@ -333,6 +333,7 @@ impl CodexFrameDelivery {
                     self.admit_prose_piece(record, &piece.key, piece.text).await;
                 }
             }
+            self.flush_run_rows(record, run.run_id).await;
             let flag = end_codex_review_turn(
                 &mut record.delivery,
                 child_thread_id,
@@ -343,6 +344,9 @@ impl CodexFrameDelivery {
             if let Some(flag) = flag {
                 self.send_review_flag(record, flag).await;
             }
+        }
+        if let Some(turn_id) = turn_id {
+            record.delivery.forget_turn_items(child_thread_id, turn_id);
         }
         record.delivery.forget_helper_run_marks(child_thread_id);
         let Some(child) = record

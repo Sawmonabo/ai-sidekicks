@@ -201,7 +201,7 @@ pub(crate) async fn run_codex_session_call(
             let _unheard = reply.send(settled);
         }
         CodexSessionCall::ReleaseResumed {
-            written_item_ids,
+            written_items,
             reply,
         } => {
             let released = task
@@ -209,7 +209,7 @@ pub(crate) async fn run_codex_session_call(
                 .release_resumed_deliveries(
                     &dependencies.forks.delivery,
                     task.record,
-                    written_item_ids,
+                    written_items,
                 )
                 .await;
             let _unheard = reply.send(released.map(|frames| {

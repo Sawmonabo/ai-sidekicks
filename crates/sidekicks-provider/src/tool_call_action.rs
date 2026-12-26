@@ -2,15 +2,25 @@
 //! provider's own tool input, cut to the row's field, else the open kind over the tool's own name.
 
 use heck::ToPascalCase as _;
+use jiff::Timestamp;
 use serde_json::Value;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKind};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
 use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use crate::port::permission_ask::ProviderAskAction;
+
+/// Wall-clock elapsed time for a known opening and close. A backwards clock gives no duration.
+pub fn tool_duration_ms(start: Timestamp, end: Timestamp) -> Option<SafeInt<0>> {
+    if end < start {
+        return None;
+    }
+    SafeInt::new(u64::try_from(end.duration_since(start).as_millis()).ok()?)
+}
 
 /// File subjects are exact or absent. Other subjects can be shortened to a row's field.
 pub fn compose_tool_call_action(kind: ToolCallActionKind, subject: &str) -> Option<ToolCallAction> {

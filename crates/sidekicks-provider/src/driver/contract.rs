@@ -64,7 +64,7 @@ use crate::driver::mcp_server::write::{
     McpServerWriteOutcome, McpServerWriteRefusal,
 };
 use crate::driver::message_handing::MessageHanding;
-use crate::driver::record_reading::{ReadRecordParams, RecordReading};
+use crate::driver::record_reading::{ReadRecordParams, RecordReading, WrittenItems};
 use crate::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
@@ -279,11 +279,11 @@ pub trait ProviderDriver:
         params: ReadRecordParams,
     ) -> BoxFuture<'_, Result<RecordReading, DriverError>>;
 
-    /// Releases live notifications held for the resumed record, omitting starts already written.
+    /// Releases live notifications held for the resumed record, omitting rows already written.
     fn release_resumed_deliveries(
         &self,
         session_id: SessionId,
-        written_item_ids: std::collections::BTreeSet<String>,
+        written_items: WrittenItems,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Finds handed messages in the provider's conversation once no live process holds them.

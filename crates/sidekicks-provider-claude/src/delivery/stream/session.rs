@@ -393,7 +393,7 @@ impl ClaudeSessionStream {
             .open_tool_calls
             .get_mut(id)
             .filter(|call| call.run() == &run)
-            .or_else(|| readings.tool_server_tasks.held_call_mut(id, &run))
+            .or_else(|| readings.tool_server_tasks.held_call_mut(id, &run, None))
             && delivered.is_none_or(|name| name == call.tool_name().as_str())
             && call.is_mcp()
         {

@@ -170,22 +170,19 @@ impl CodexFrameDelivery {
         for piece in pieces {
             self.admit_prose_piece(record, &piece.key, piece.text).await;
         }
-        let held = record
-            .delivery
-            .reorder_buffer
-            .flush_all(tokio::time::Instant::now());
-        self.send_rows(record, held).await;
+        let turn_run = self.turn_run_for(record, &turn_id);
+        if let Some(turn_run) = &turn_run {
+            self.flush_run_rows(record, turn_run.run_id).await;
+        }
         if let Some(reroute) = release_reroute(&mut record.delivery, &thread_id) {
             self.send_row(record, reroute).await;
         }
         record.delivery.spawn_calls_by_thread_id.remove(&thread_id);
         let status = read_turn_status(members).and_then(CodexTurnStatus::read);
-        let turn_run = self
-            .turn_run_for(record, &turn_id)
-            .map(|turn_run| CodexTurnRun {
-                ending: read_turn_ending(record, &turn_id, turn_run.ending, status),
-                ..turn_run
-            });
+        let turn_run = turn_run.map(|turn_run| CodexTurnRun {
+            ending: read_turn_ending(record, &turn_id, turn_run.ending, status),
+            ..turn_run
+        });
         // A live turn ending interrupted is one Codex itself stopped, since a turn the daemon
         // interrupted reads interrupted or paused.
         let is_stopped_by_codex = status == Some(CodexTurnStatus::Interrupted);
@@ -288,7 +285,7 @@ impl CodexFrameDelivery {
         }
         self.end_safety_hold(record, &turn_id).await;
         record.delivery.spent_safety_hold_turn_ids.remove(&turn_id);
-        record.delivery.forget_turn(&turn_id);
+        record.delivery.forget_turn(&record.thread_id, &turn_id);
         record.turn_input_by_turn_id.remove(&turn_id);
     }
 
@@ -326,6 +323,7 @@ impl CodexFrameDelivery {
             },
             ending: CodexTurnEnding::Live,
         };
+        self.flush_run_rows(record, turn_run.run_id).await;
         self.end_held_continuation(record, &turn_id, &turn_run)
             .await;
         record.delivery.forget_helper_run_marks(helper_thread_id);
@@ -337,7 +335,9 @@ impl CodexFrameDelivery {
             .run_routes
             .retire_helper_run(turn_run.run_id);
         self.settle_open_file_changes_unread(record, Some(&turn_id));
-        record.delivery.forget_turn(&turn_id);
+        record
+            .delivery
+            .forget_turn_items(helper_thread_id, &turn_id);
         true
     }
 

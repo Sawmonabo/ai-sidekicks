@@ -32,6 +32,7 @@ use crate::delivery::messages::{
     ClaudeKeptTrace, ClaudeOpenToolCall, close_opened_call, record_claude_traces,
 };
 use crate::delivery::run_readings::{ClaudeRow, ClaudeRowDelivery};
+use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::frame_routing::ClaudeMeteredReading;
 use crate::pricing::{price_claude_rows, record_for_price};
@@ -95,19 +96,25 @@ impl ClaudeDeliveryStream {
                 ClaudeWireFrameKind::SystemTaskStarted => {
                     let helpers = &mut readings.helper_tool_calls;
                     if task.task_type() == Some(CLAUDE_TOOL_SERVER_TASK_TYPE)
-                        && let (Some(task_id), Some(id)) = (task.task_id(), task.tool_use_id())
-                        && !helpers.holds_task(task_id)
+                        && let Some(task_id) = task.task_id()
+                        && !helpers.observe_task_run(&task)
                     {
                         let lead_owns = match (
                             held.task_call_id(task_id),
                             task.parent_task_id(),
-                            readings.open_tool_calls.get(id),
+                            task.tool_use_id().and_then(|id| {
+                                readings.open_tool_calls.get(id).map(|call| (id, call))
+                            }),
                         ) {
                             // A restored or retried task keeps its original run.
-                            (Some(original), None, _) => original == id,
+                            (Some(original), None, _) => {
+                                task.tool_use_id().is_none_or(|id| id == original)
+                            }
                             (Some(_), Some(_), _) => false,
                             // A later turn may already hold the lead when this task starts.
-                            (None, None, Some(call)) => call.is_mcp() && !helpers.contains(id),
+                            (None, None, Some((id, call))) => {
+                                call.is_mcp() && !helpers.contains(id)
+                            }
                             (None, _, _) => {
                                 helpers.observe_start(&task);
                                 false
@@ -162,6 +169,7 @@ impl ClaudeDeliveryStream {
                     (ends, None, None)
                 }
                 ClaudeWireFrameKind::SystemTaskProgress => {
+                    readings.helper_tool_calls.observe_task_run(&task);
                     (Vec::new(), held.progress_call(&task), None)
                 }
                 _ => (Vec::new(), None, None),
@@ -386,6 +394,7 @@ impl ClaudeDeliveryStream {
         end: ClaudeHeldCallEnd,
     ) -> Option<ClaudeRowDelivery> {
         let ClaudeHeldCallEnd {
+            task_id,
             tool_use_id,
             opened,
             outcome,
@@ -399,13 +408,18 @@ impl ClaudeDeliveryStream {
             statuses.clear_tool_call_status(session_id, tool_call_id);
         }
         let binding_id = opened.run().binding_id.clone();
-        let Some(row) =
-            close_opened_call(opened, &tool_use_id, session_id, outcome, Timestamp::now())
-        else {
+        let Some(row) = close_opened_call(
+            opened,
+            &tool_use_id,
+            Some(task_id),
+            session_id,
+            outcome,
+            Timestamp::now(),
+        ) else {
             tracing::warn!(
                 %session_id,
                 tool_use_id = %tool_use_id,
-                "a Claude Code background call's id is not one a row can carry, so its close is \
+                "a Claude Code background call or task id exceeds the row limit, so its close is \
                  not recorded"
             );
             return None;
@@ -436,10 +450,9 @@ fn read_traced_ending(session: &ClaudeSessionStream, text: &str) -> Option<Box<R
         .ok()
 }
 
-// The opening of the session log's held call `call`, on its run and binding, timed from its
-// stored time, else from now.
+// No invocation time means no duration, even if the session was just resumed.
 fn rebuilt_opening(call: &HeldToolCall) -> ClaudeOpenToolCall {
-    ClaudeOpenToolCall::new(
+    let mut opened = ClaudeOpenToolCall::new(
         call.tool_name.clone(),
         ClaudeBoundRun {
             run_id: call.run_id,
@@ -447,7 +460,8 @@ fn rebuilt_opening(call: &HeldToolCall) -> ClaudeOpenToolCall {
         },
         call.invoked_at
             .as_ref()
-            .and_then(EventOccurredAt::timestamp)
-            .unwrap_or_else(Timestamp::now),
-    )
+            .and_then(EventOccurredAt::timestamp),
+    );
+    opened.heading = ClaudeToolHeading::restored(&call.heading);
+    opened
 }
