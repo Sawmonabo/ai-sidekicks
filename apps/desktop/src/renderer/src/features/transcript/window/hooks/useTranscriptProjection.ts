@@ -82,6 +82,7 @@ export function useTranscriptProjection(
   const transcript = useSessionStore(sessionStore, selectTranscript);
   const isTailLive = useSessionStore(sessionStore, selectIsTailLive);
   const runEntities = useSessionPartition(sessionStore, "run");
+  const approvals = useSessionPartition(parentStore, "approval");
   const { sentMessages } = sessionStore;
   const { entries: sentEntries, handBackFailures } = useSyncExternalStore(
     sentMessages.subscribe,
@@ -141,9 +142,19 @@ export function useTranscriptProjection(
     () => new Map(counts?.map(({ rowId, live }) => [rowId, live] as const)),
     [counts],
   );
+  const childRunId = child?.childRunId;
   const messageContext = useMemo<SystemMessageContext>(
-    () => ({ providers, agentId, places, interruptedTurns, accounts, locale }),
-    [providers, agentId, places, interruptedTurns, accounts, locale],
+    () => ({
+      providers,
+      agentId,
+      childRunId,
+      places,
+      interruptedTurns,
+      accounts,
+      locale,
+      approvals,
+    }),
+    [providers, agentId, childRunId, places, interruptedTurns, accounts, locale, approvals],
   );
   const deriveHeldWindow = useCallback(
     (heldTranscript: readonly ProjectedSessionEvent[]) =>

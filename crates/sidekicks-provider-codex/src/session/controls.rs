@@ -1,20 +1,21 @@
 //! The session controls Codex carries on the conversation itself: its permission level, moved
 //! from its next turn; Build or Plan as its collaboration mode, sent with the session's model and
 //! the session's requested effort; and `Allow once` on a block its reviewer made at Reviewed,
-//! which starts no turn: Codex adds the approval to the turn running on the conversation or, with
-//! none running, to the conversation's history.
+//! which Codex adds to the running turn or the conversation's history. An idle conversation
+//! returns its exact target for the driver's follow-up.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
-use sidekicks_provider::driver::run_control::OverrideDenialParams;
 use sidekicks_provider::driver::session_control::{
     PermissionCheck, RequestedEffort, SelectedModel, UpdatePermissionLevelParams,
     UpdateSessionModeParams, permission_level_not_offered,
@@ -22,8 +23,7 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_provider::run::posture::{RunDelivery, compose_execution_posture};
 
 use crate::app_server_protocol::{
-    CollaborationMode, THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, THREAD_SETTINGS_UPDATE_METHOD,
-    THREAD_SETTINGS_UPDATED_METHOD, ThreadApproveGuardianDeniedActionParams,
+    CollaborationMode, THREAD_SETTINGS_UPDATE_METHOD, THREAD_SETTINGS_UPDATED_METHOD,
 };
 use crate::lifecycle::CodexDriverParts;
 use crate::notification_routing::CodexRoutedFrames;
@@ -32,25 +32,22 @@ use crate::permission_level::{
     CodexApprovalPolicy, compose_codex_approval_policy, compose_codex_approvals_reviewer,
     compose_codex_level_settings,
 };
-use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
-use crate::session::calls::{
-    CodexSessionReading, CodexSessionTask, call_codex_session, wait_for_codex_turns,
-};
+use crate::service::hook_listing::HookAdmission;
+use crate::session::calls::CodexSessionTask;
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::fork::fork_onto_settings;
-use crate::session::inbound::{CodexHelperReopen, CodexSessionCall, CodexSessionInboundSender};
+use crate::session::inbound::CodexSessionInboundSender;
 use crate::session::slots::CodexSessionSlots;
 use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
     CodexThreadSettingsUpdateParams, compose_codex_collaboration_mode, compose_codex_level_config,
 };
-use crate::thread::view::request_thread_reading;
-use crate::transport::connection::{
-    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, read_codex_object,
-};
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+
+mod approval;
 
 // The native settings event names the affected thread.
 #[derive(Deserialize)]
@@ -71,6 +68,32 @@ struct EffortSettings {
 /// Sends `Allow once` on the blocks Codex's reviewer made.
 pub(crate) struct CodexSessionControls {
     slots: Arc<CodexSessionSlots>,
+}
+
+/// The conversation and approval accepted while no turn was running on that thread.
+pub(crate) struct IdleApproval {
+    /// The session holding the conversation.
+    pub(crate) session_id: SessionId,
+    /// The original session task.
+    pub(crate) inbound: CodexSessionInboundSender,
+    /// The helper's parent when the action was blocked.
+    pub(crate) parent_run_id: Option<RunId>,
+    /// A later turn can have started and ended before the approval reply arrived.
+    pub(crate) last_turn_id: Option<String>,
+    /// The permission level and roots held when the provider accepted the approval.
+    pub(crate) posture: ExecutionPosture,
+    /// The login and hook settings under which the native approval was accepted.
+    pub(crate) hook_admission: Arc<HookAdmission>,
+    /// The blocked conversation, which may be a helper.
+    pub(crate) thread_id: String,
+    /// The lead at the point of approval.
+    pub(crate) root_thread_id: String,
+    /// The payer on which the approval was accepted.
+    pub(crate) provider_account_id: ProviderAccountId,
+    /// Only this connection can receive the follow-up.
+    pub(crate) connection: Arc<CodexAppServerConnection>,
+    /// The approved action, in Codex's own assessment event.
+    pub(crate) event: Value,
 }
 
 /// Moves the conversation `thread_id` to `mode` from its next turn, as Codex's own collaboration
@@ -586,139 +609,6 @@ impl CodexSessionControls {
     pub(crate) fn new(slots: Arc<CodexSessionSlots>) -> Self {
         Self { slots }
     }
-
-    /// Sends `Allow once` for a block Codex's reviewer made, with the review Codex sent as the
-    /// block, on the conversation it was made in, which Codex adds to the turn running there or,
-    /// with none, to the conversation's history, starting no turn. A conversation the service has
-    /// not loaded is resumed first. On the session's own conversation a turn the daemon is stopping
-    /// is waited out first, within the request deadline, past which this fails with
-    /// `CodexError::SessionTurnInFlight`, nothing sent. Fails as the requests fail.
-    pub(crate) async fn override_denial(
-        &self,
-        params: OverrideDenialParams,
-    ) -> Result<(), CodexError> {
-        let event: Value = serde_json::from_str(params.provider_denial.get()).map_err(|error| {
-            CodexError::Transport {
-                detail: "The stored reviewer block does not read as JSON.".to_owned(),
-                cause: Some(Box::new(error)),
-            }
-        })?;
-        let session_id = params.session_id;
-        let inbound = self.slots.require_live(session_id)?;
-        let denial_thread_id = event
-            .get("threadId")
-            .and_then(Value::as_str)
-            .filter(|thread_id| !thread_id.is_empty())
-            .map(str::to_owned);
-        let read_session = |thread_id: Option<String>| {
-            call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
-                thread_id,
-                reply,
-            })
-        };
-        let mut reading = read_session(denial_thread_id.clone()).await?;
-        let thread_id = denial_thread_id.unwrap_or_else(|| reading.thread_id.clone());
-        if thread_id == reading.thread_id {
-            // Sent into a turn the daemon is stopping, the approval would go with the input that
-            // turn drops as it ends.
-            let has_stopped = wait_for_codex_turns(
-                &inbound,
-                CodexTurnWait::StoppedTurns,
-                Some(&CodexTurnEndDeadline::for_request()),
-            )
-            .await?;
-            if !has_stopped {
-                return Err(CodexError::SessionTurnInFlight { session_id });
-            }
-            reading = read_session(Some(thread_id.clone())).await?;
-        }
-        let is_helper = thread_id != reading.thread_id;
-        let sent = send_approval(reading, thread_id.clone(), event, &inbound).await;
-        // A helper Codex no longer holds is let go whole on its session; a session that ended
-        // meanwhile let it go with everything else, and the approval's own failure is the answer.
-        if is_helper
-            && let Err(error) = &sent
-            && error.is_thread_not_found()
-            && let Err(let_go_error) =
-                call_codex_session(&inbound, |reply| CodexSessionCall::LetGoHelper {
-                    helper_thread_id: thread_id,
-                    reply,
-                })
-                .await
-        {
-            tracing::debug!(
-                %session_id,
-                error = &let_go_error as &(dyn std::error::Error + 'static),
-                "a helper codex no longer holds went with its ended session"
-            );
-        }
-        sent
-    }
-}
-
-// An old block may name a previous lead. Only reopen a native child whose
-// ancestry reaches the current conversation, including through nested helpers.
-async fn send_approval(
-    reading: CodexSessionReading,
-    thread_id: String,
-    event: Value,
-    inbound: &CodexSessionInboundSender,
-) -> Result<(), CodexError> {
-    let connection = reading.connection?;
-    let service = reading.service;
-    let call = CodexCall::new(&service, &reading.provider_account_id, &connection)?;
-    let changed = || CodexError::Transport {
-        detail: "This approval does not belong to the open conversation.".to_owned(),
-        cause: None,
-    };
-    if !reading.is_thread_loaded {
-        let payer = call.hold()?;
-        let mut seen = HashSet::new();
-        let mut current = thread_id.clone();
-        tokio::time::timeout(CODEX_REQUEST_TIMEOUT, async {
-            while current != reading.thread_id {
-                if !seen.insert(current.clone()) {
-                    return Err(changed());
-                }
-                current = request_thread_reading(&connection, &current, CODEX_REQUEST_TIMEOUT)
-                    .await?
-                    .filter(|thread| {
-                        thread.id.as_ref() == Some(&current)
-                            && (current != thread_id || thread.can_accept_direct_input)
-                    })
-                    .and_then(|thread| thread.spawned_by)
-                    .ok_or_else(changed)?;
-            }
-            Ok::<_, CodexError>(())
-        })
-        .await
-        .map_err(|_| changed())??;
-        call.check()?;
-        drop(payer);
-        call_codex_session(inbound, |reply| CodexSessionCall::ReopenThread {
-            thread_id: thread_id.clone(),
-            source: CodexHelperReopen::Approval {
-                root: reading.thread_id.clone(),
-                account: reading.provider_account_id.clone(),
-                connection: Arc::clone(&connection),
-            },
-            reply,
-        })
-        .await??;
-    }
-    let _payer = call.hold()?;
-    if !service.registered_on(inbound, &reading.thread_id)
-        || !service.registered_on(inbound, &thread_id)
-    {
-        return Err(changed());
-    }
-    connection
-        .request(
-            THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD,
-            &ThreadApproveGuardianDeniedActionParams { event, thread_id },
-        )
-        .await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -748,12 +638,16 @@ mod tests {
         let controls = CodexSessionControls::new(Arc::clone(&session.slots));
         let denial = json!({
             "threadId": "thread-left",
-            "turnId": "turn-3",
-            "action": {"type": "command", "command": "rm -rf build"},
+            "event": {
+                "turn_id": "turn-3",
+                "status": "denied",
+                "action": {"type": "command", "command": "rm -rf build"},
+            }
         });
         let allow = controls.override_denial(OverrideDenialParams {
             session_id: session.task.record.session_id,
             run_id: new_run_id(),
+            parent_run_id: Some(new_run_id()),
             provider_denial: RawValue::from_string(denial.to_string()).expect("the denial is JSON"),
         });
         let task = &mut session.task;
@@ -805,7 +699,7 @@ mod tests {
             assert_eq!(approved["method"], "thread/approveGuardianDeniedAction");
             assert_eq!(approved["params"]["threadId"], "thread-left");
             assert_eq!(
-                approved["params"]["event"], denial,
+                approved["params"]["event"], denial["event"],
                 "the stored block goes as sent"
             );
             script.answer(&approved, &json!({}));
@@ -816,12 +710,20 @@ mod tests {
         )
         .await
         .expect("the approval settles");
-        allowed.expect("Codex takes the approval");
+        let _follow_up = allowed.expect("Codex takes the approval");
 
-        let idle_denial = json!({"threadId": TEST_THREAD, "turnId": "turn-4"});
+        let idle_denial = json!({
+            "threadId": TEST_THREAD,
+            "event": {
+                "turn_id": "turn-4",
+                "status": "denied",
+                "action": denial["event"]["action"],
+            }
+        });
         let allow_idle = controls.override_denial(OverrideDenialParams {
             session_id: session.task.record.session_id,
             run_id: new_run_id(),
+            parent_run_id: None,
             provider_denial: RawValue::from_string(idle_denial.to_string())
                 .expect("the denial is JSON"),
         });
@@ -838,6 +740,6 @@ mod tests {
         )
         .await
         .expect("the approval on the idle conversation answers at once, waiting for no turn");
-        allowed_idle.expect("Codex records the approval on the idle conversation");
+        let _follow_up = allowed_idle.expect("Codex records the approval on the idle conversation");
     }
 }

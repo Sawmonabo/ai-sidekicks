@@ -67,10 +67,10 @@ use sidekicks_provider::driver::rewind::{
 };
 use sidekicks_provider::driver::run_control::{
     AnswerProviderChoiceParams, AnswerProviderChoiceResult, ApplyInterventionParams,
-    ApplyInterventionResponse, FasterModelRetryOutcome, FasterModelRetryParams,
-    FindTakenMessagesParams, HelperStopOutcome, HelperStopParams, InterruptRunRequest,
-    OverrideDenialParams, PauseRunParams, PickedSkill, ResumeRunOutcome, ResumeRunParams,
-    TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
+    ApplyInterventionResponse, DenialOverrideOutcome, FasterModelRetryOutcome,
+    FasterModelRetryParams, FindTakenMessagesParams, HelperStopOutcome, HelperStopParams,
+    InterruptRunRequest, OverrideDenialParams, PauseRunParams, PickedSkill, ResumeRunOutcome,
+    ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
@@ -289,10 +289,11 @@ impl ProviderDriver for ClaudeDriver {
     fn override_denial(
         &self,
         params: OverrideDenialParams,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+    ) -> BoxFuture<'_, Result<DenialOverrideOutcome, DriverError>> {
         async move {
             let parts = self.run_parts(params.run_id)?;
-            parts.run_controls.override_denial(&params).await
+            parts.run_controls.override_denial(&params).await?;
+            Ok(DenialOverrideOutcome::Delivered)
         }
         .boxed()
     }

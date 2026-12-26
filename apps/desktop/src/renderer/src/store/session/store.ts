@@ -70,7 +70,7 @@ import { EntryCaret } from "./entry-caret.js";
 import { ComposerRequests } from "./composer-requests.js";
 import { SentMessages } from "./sent-messages.js";
 import { HeldValues } from "./held-values.js";
-import { temporaryInput } from "../drafts.js";
+import { hasTemporaryChanges } from "../drafts.js";
 import { toReadableStore, type ReadableStore } from "../readable-store.js";
 import { RepairReplay } from "./repair-replay.js";
 import {
@@ -180,7 +180,7 @@ export class SessionStore {
         .snapshot()
         .some((row) => row.kind === "sent" && row.queueItemId === undefined) ||
       this.composerRequests.editSnapshot()?.hasChanges() ||
-      (temporaryInput(this.heldValues).hasChanges?.() ?? this.composerRequests.hasDraft()) ||
+      hasTemporaryChanges(this.heldValues, () => this.composerRequests.hasDraft()) ||
       [...this.#children.values()].some((child) => child.hasTemporaryInput())
     );
   }

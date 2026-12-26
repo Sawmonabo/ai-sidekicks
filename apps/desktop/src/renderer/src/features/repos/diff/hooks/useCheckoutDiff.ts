@@ -9,7 +9,7 @@ import {
 } from "react";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
-import type { WorkingTreeChange } from "@ai-sidekicks/contracts/repo/git-reads";
+import type { ReviewChange } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
 import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
@@ -32,7 +32,7 @@ import {
 /** Changing a host status or focus never replaces the comparison. A manual reread keeps it drawn. */
 export function useCheckoutDiff(
   review: ReviewSession,
-  change: WorkingTreeChange | undefined,
+  change: ReviewChange | undefined,
   cancelPendingOpen: () => void,
   opening: CheckoutComparison | undefined,
   restoredReview: RestoredReview | undefined,
@@ -333,7 +333,7 @@ interface Reading {
   readonly lost?: AbortSignal | undefined;
   readonly comparison?: CheckoutComparison | undefined;
   readonly revision?: number | undefined;
-  readonly change?: WorkingTreeChange | undefined;
+  readonly change?: ReviewChange | undefined;
   readonly refreshFailed?: ExtendedRefusal | undefined;
 }
 

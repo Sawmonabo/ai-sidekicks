@@ -89,8 +89,12 @@ import {
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { providerNameOf, providerSectionOf } from "#renderer/store/providers/name.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
-import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
+import type {
+  ProjectedTranscriptRow,
+  StoredEntity,
+} from "#renderer/store/session/entities/vocabulary.js";
 import { blockedByHookLine } from "../queue/waiting-rows.js";
+import { reviewerWords } from "../rows/tool-heading.js";
 import { SEND_FAILED_ROW_TYPE, type SystemMessageContent } from "./content.js";
 import { bindingChanged, bindingChangeFailed, type BindingMessageContext } from "./binding.js";
 import { gitSystemMessage } from "./git.js";
@@ -99,6 +103,10 @@ import { settingsIgnoredWords, homeRelativePath, type SettingsFilePlaces } from 
 
 /** What the transcript knows about the agent whose conversation it shows. */
 export interface SystemMessageContext extends BindingMessageContext {
+  /** Native helpers own their run even when the provider shares the lead's agent id. */
+  readonly childRunId?: string | undefined;
+  /** An override may reach the live tail while its block is on a detached page. */
+  readonly approvals?: Readonly<Record<string, StoredEntity>>;
   readonly interruptedTurns?: ReadonlyMap<string, number>;
   readonly places: SettingsFilePlaces | undefined;
 }
@@ -134,6 +142,7 @@ export type SystemMessageKind =
   | "review-started"
   | "review-finished"
   | "reviewer-flagged"
+  | "reviewer-denied"
   | "model-switched"
   | "output-speed-unavailable"
   | "level-unavailable"
@@ -403,6 +412,20 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   "review-finished": {
     noticeKind: "reviewFinished",
     read: () => ({ label: REVIEW_FINISHED_LABEL }),
+  },
+  "reviewer-denied": {
+    wireType: "approval.reviewer.denied",
+    read: (row, context) => {
+      const block = row.toolDecision?.kind === "blocked" ? row.toolDecision.blocks[0] : undefined;
+      if (!block) return undefined;
+      if (
+        context.childRunId === undefined
+          ? block.denial.agentId !== context.agentId
+          : block.denial.runId !== context.childRunId
+      )
+        return undefined;
+      return { label: reviewerWords(block), block };
+    },
   },
   "reviewer-flagged": {
     wireType: "approval.reviewer.flagged",

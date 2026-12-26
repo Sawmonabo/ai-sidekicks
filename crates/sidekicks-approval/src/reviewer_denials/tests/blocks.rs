@@ -10,6 +10,7 @@ use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::MockProviderDriver;
+use sidekicks_provider::port::reviewer_denial::OpeningDelivery;
 
 use super::{ANSWER_WAIT, Fixture};
 use crate::reviewer_denials::ReviewerDenialError;
@@ -50,7 +51,12 @@ async fn a_row_committed_while_the_block_reads_carries_it() {
     let pause = fixture.denials.row_query_pause.arm();
     let denials = Arc::clone(&fixture.denials);
     let block = fixture.block(fixture.run_id, "call-1");
-    let taken = tokio::spawn(async move { denials.take(block).await });
+    let taken = tokio::spawn(async move {
+        denials
+            .take(block, OpeningDelivery::Concurrent)
+            .await
+            .map(drop)
+    });
     tokio::time::timeout(ANSWER_WAIT, pause.reached)
         .await
         .expect("the read finds no row")

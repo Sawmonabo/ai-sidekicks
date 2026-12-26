@@ -20,6 +20,7 @@ import type {
 import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
 import type {
+  ApprovalDenialOverriddenPayload,
   ApprovalRequestedPayload,
   ApprovalResolvedPayload,
   ApprovalReviewerDeniedPayload,
@@ -29,7 +30,9 @@ import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-
 import {
   type ProjectedSessionEvent,
   type ProjectedTranscriptRow,
+  type ReviewerBlock,
 } from "#renderer/store/session/entities/vocabulary.js";
+import { overrideKey } from "#renderer/store/session/events/approval-flow-projection.js";
 import {
   ChildRunIndex,
   type ChildRunEntry,
@@ -202,6 +205,7 @@ class WindowAccumulation {
   // A file edit may reuse an id before the previous background command ends.
   readonly #commandOpenings = new Map<string, number>();
   readonly #callByApproval = new Map<string, { position: number; requestEventId: string }>();
+  readonly #blockPositions = new Map<string, number>();
   readonly #replyIndex = new ReplyIndex();
   #supersededRowIds: ReadonlySet<string> = new Set<string>();
   /** The superseded set this stretch is adding to, copied from the published one on first need. */
@@ -329,8 +333,8 @@ class WindowAccumulation {
     previous?: ProjectedTranscriptRow,
   ): string | undefined {
     this.#pairQuestion(projected);
-    this.#pairToolDecision(projected);
-    let row = this.#pairCommand(this.#sessionTools.admit(this.#pairWorkflow(projected)));
+    const reviewed = this.#pairToolDecision(projected, messageContext);
+    let row = this.#pairCommand(this.#sessionTools.admit(this.#pairWorkflow(reviewed)));
     // Parallel calls can finish after the first opening the window still holds. Its released
     // neighbor already counts once at the edge, so its retained result must not draw again.
     if (previous?.hasToolOpening && !row.hasToolOpening) row = { ...row, hasToolOpening: true };
@@ -437,62 +441,123 @@ class WindowAccumulation {
     return row;
   }
 
-  // Only the request names the held call. A reviewer block names the opening event directly.
-  #pairToolDecision(row: ProjectedTranscriptRow): void {
+  // An approval holds one call. A terminal input is a separate permission and refusing it
+  // leaves its already running command alone. A reviewer can block that command several times.
+  #pairToolDecision(
+    row: ProjectedTranscriptRow,
+    context: SystemMessageContext,
+  ): ProjectedTranscriptRow {
     if (row.type === "approval.requested" && row.kind === "run") {
       const request = row.payload as unknown as ApprovalRequestedPayload;
-      if (request.toolCallId === undefined) return;
+      const action = request.resourceDescriptor?.["action"];
+      if (
+        request.toolCallId === undefined ||
+        (action && typeof action === "object" && "kind" in action && action.kind === "commandInput")
+      )
+        return row;
       const position = this.#callOpenings.get(callKey(row, row.runId, request.toolCallId));
       if (position !== undefined)
         this.#callByApproval.set(request.approvalRequestId, { position, requestEventId: row.id });
-      return;
+      return row;
     }
     if (row.type === "approval.reviewer.denied") {
-      const block = projectedPayload(row) as unknown as ApprovalReviewerDeniedPayload;
-      if (block.eventId === undefined) return;
-      const position = this.#rows.positionOf(block.eventId);
-      if (position !== undefined) {
-        this.#updateCall(
-          position,
-          {
-            ...this.#rows.at(position)!,
-            toolDecision: { kind: "blocked", reason: block.reason },
-          },
-          row,
-        );
+      const denial = projectedPayload(row) as unknown as ApprovalReviewerDeniedPayload;
+      if (this.#blockPositions.has(denial.denialId)) return row;
+      const position =
+        denial.eventId === undefined ? undefined : this.#rows.positionOf(denial.eventId);
+      const block: ReviewerBlock = {
+        denial,
+        ...(context.approvals?.[overrideKey(denial.denialId)] && { allowed: true }),
+        ...(row.kind !== "general" && row.superseded !== undefined && { superseded: true }),
+      };
+      if (position === undefined) {
+        // A network review names no opening. The opening of another review may be off this page.
+        this.#blockPositions.set(denial.denialId, this.#rows.length);
+        return { ...row, toolDecision: { kind: "blocked", blocks: [block] } };
       }
-      return;
+      const opening = this.#rows.at(position)!;
+      if (opening.type !== TOOL_CALL_OPENING_EVENT_TYPE || opening.sessionId !== row.sessionId)
+        return row;
+      const blocks = opening.toolDecision?.kind === "blocked" ? opening.toolDecision.blocks : [];
+      this.#blockPositions.set(denial.denialId, position);
+      this.#updateCall(
+        position,
+        {
+          ...opening,
+          toolDecision: { kind: "blocked", blocks: [...blocks, block] },
+        },
+        row,
+        denial.denialId,
+      );
+      return row;
+    }
+    if (row.type === "approval.denial.overridden") {
+      const { denialId } = projectedPayload(row) as unknown as ApprovalDenialOverriddenPayload;
+      const position = this.#blockPositions.get(denialId);
+      if (position === undefined) return row;
+      const opening = this.#rows.at(position)!;
+      if (opening.toolDecision?.kind !== "blocked" || opening.sessionId !== row.sessionId)
+        return row;
+      const blocks = opening.toolDecision.blocks.map((block) =>
+        block.denial.denialId === denialId ? { ...block, allowed: true as const } : block,
+      );
+      const updated: ProjectedTranscriptRow = {
+        ...opening,
+        toolDecision: { kind: "blocked", blocks },
+      };
+      if (opening.type === "approval.reviewer.denied") {
+        this.#rows.set(position, { ...updated, toolSourceIds: { [row.type]: row.id } });
+        const message = this.#systemMessages.positionOf(opening.id);
+        const reading = this.#classifier.classify(updated, context);
+        if (message !== undefined && reading) this.#systemMessages.set(message, reading);
+      } else {
+        this.#updateCall(position, updated, row, denialId);
+      }
+      return row;
     }
     if (
       row.type !== "approval.rejected" &&
       row.type !== "approval.approved" &&
       row.type !== "approval.canceled"
     )
-      return;
-    const answer = projectedPayload(row);
-    const requestId = answer["approvalRequestId"] as string;
-    const call = this.#callByApproval.get(requestId);
-    this.#callByApproval.delete(requestId);
-    if (call !== undefined && row.type === "approval.rejected") {
-      const { declineReason } = answer as unknown as ApprovalResolvedPayload;
+      return row;
+    const { approvalRequestId, declineReason, editedAction } = projectedPayload(
+      row,
+    ) as unknown as ApprovalResolvedPayload;
+    const call = this.#callByApproval.get(approvalRequestId);
+    this.#callByApproval.delete(approvalRequestId);
+    if (
+      call !== undefined &&
+      (row.type === "approval.rejected" ||
+        (row.type === "approval.approved" && editedAction !== undefined))
+    ) {
       const opening = this.#rows.at(call.position)!;
       this.#updateCall(
         call.position,
         {
           ...opening,
           toolSourceIds: { ...opening.toolSourceIds, "approval.requested": call.requestEventId },
-          toolDecision: { kind: "declined", reason: declineReason },
+          ...(editedAction !== undefined
+            ? { editedAction }
+            : { toolDecision: { kind: "declined" as const, reason: declineReason } }),
         },
         row,
       );
     }
+    return row;
   }
 
-  #updateCall(position: number, row: ProjectedTranscriptRow, source: ProjectedTranscriptRow): void {
+  #updateCall(
+    position: number,
+    row: ProjectedTranscriptRow,
+    source: ProjectedTranscriptRow,
+    denialId?: string,
+  ): void {
     this.#runGroupIndex.updateCall(this.#rows.at(position)!, row);
+    const key = denialId === undefined ? source.type : `${source.type}:${denialId}`;
     this.#rows.set(position, {
       ...row,
-      toolSourceIds: { ...row.toolSourceIds, [source.type]: source.id },
+      toolSourceIds: { ...row.toolSourceIds, [key]: source.id },
     });
   }
 

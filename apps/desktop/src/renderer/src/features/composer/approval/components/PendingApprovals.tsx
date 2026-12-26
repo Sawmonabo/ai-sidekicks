@@ -25,7 +25,10 @@ import type { ApprovalCommandInput } from "../contributions/commands.js";
 import type { ApprovalPlace } from "../summary.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { prefersReducedMotion } from "#renderer/lib/reduced-motion.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
+import { revealInColumn } from "#renderer/lib/scroll/chokepoint.js";
+import { ApprovalLocation, ApprovalSession } from "#renderer/store/session/approval.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -37,11 +40,13 @@ import { usePendingApprovals } from "../hooks/usePendingApprovals.js";
 import { useApprovalArrivalAnnouncement } from "../hooks/useApprovalArrivalAnnouncement.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
 import { QuestionHeader } from "../../question-card/QuestionHeader.js";
-import { ApprovalCard } from "./ApprovalCard.js";
+import { ApprovalCard, type ComposerAnswer } from "./ApprovalCard.js";
 
 const NO_APPROVALS: readonly ApprovalProjectionRow[] = [];
 
 interface ApprovalReading extends ApprovalCommandInput {
+  readonly count: number;
+  readonly composer: React.RefObject<ComposerAnswer | null>;
   readonly draftFor: (id: string) => ApprovalDraft;
   readonly takeArrival: (id: string) => boolean;
   readonly refusal: Refusal | undefined;
@@ -98,6 +103,28 @@ export function ApprovalProvider(props: {
         : NO_APPROVALS,
     [answers, projection, state, settled],
   );
+  const first = pending[0];
+  const composer = useRef<ComposerAnswer>(null);
+  const location = useMemo(
+    () =>
+      first?.holder.kind !== "run"
+        ? undefined
+        : {
+            runId: first.holder.runId,
+            reveal: () => {
+              const target = composer.current;
+              if (!target || target.id !== first.id) return;
+              const { card } = target;
+              if (card.parentElement) revealInColumn(card.parentElement, card, "row-reveal");
+              const view = card.ownerDocument.defaultView;
+              if (!view || prefersReducedMotion(view)) return;
+              card.animate([{ backgroundColor: "var(--meridian-amber-ground)", offset: 0 }], {
+                duration: 900,
+              });
+            },
+          },
+    [first],
+  );
   const resolve = useCallback(
     (request: ApprovalResolveRequest, origin: "card" | "command") => {
       if (
@@ -105,7 +132,9 @@ export function ApprovalProvider(props: {
         read === undefined ||
         read.isDisposed ||
         read.state.kind !== "loaded" ||
-        !read.state.value.some(({ id }) => id === request.approvalRequestId)
+        read.state.value.find(
+          ({ id }) => answers.isPending(id) && !answers.snapshot().settled.has(id),
+        )?.id !== request.approvalRequestId
       )
         return;
       return answers.resolve(request, bridge, frameStore, sessionId, origin);
@@ -114,7 +143,9 @@ export function ApprovalProvider(props: {
   );
   const failure = state?.kind === "failed" && state.retryStanding === "spent" ? state : undefined;
   const reading: ApprovalReading = {
-    pending,
+    pending: pending.slice(0, 1),
+    count: pending.length,
+    composer,
     takeArrival: answers.takeArrival,
     draftFor: answers.draftFor,
     resolvingApprovalIds,
@@ -133,9 +164,17 @@ export function ApprovalProvider(props: {
     sessionId,
     ...(list && { holdFailure: list.holdFailure }),
     resolve: (request) => resolve(request, "command"),
-    pending: pending.filter(({ holder }) => holder.kind !== "wait" || holder.nodeId !== undefined),
+    pending: reading.pending.filter(
+      ({ holder }) => holder.kind !== "wait" || holder.nodeId !== undefined,
+    ),
   });
-  return <Approvals value={read === undefined ? undefined : reading}>{props.children}</Approvals>;
+  return (
+    <Approvals value={read === undefined ? undefined : reading}>
+      <ApprovalSession value={sessionStore}>
+        <ApprovalLocation value={location}>{props.children}</ApprovalLocation>
+      </ApprovalSession>
+    </Approvals>
+  );
 }
 
 /** Another approval card takes the place of the last workflow receipt. */
@@ -170,13 +209,15 @@ export function PendingApprovals(props: {
     resolve,
   } = reading;
   const WorkflowSession = workflowSession.renderer();
-  const shown =
-    props.runId === undefined
-      ? pending
-      : pending.filter(
-          (record) => record.holder.kind === "run" && record.holder.runId === props.runId,
-        );
-  if (shown.length === 0 && refusal === undefined) return null;
+  const record = pending[0];
+  if (
+    props.runId !== undefined &&
+    (record?.holder.kind !== "run" || record.holder.runId !== props.runId)
+  )
+    return null;
+  if (!record && refusal === undefined) return null;
+  const position =
+    reading.count > 1 ? `${formatCount(1)} of ${formatCount(reading.count)}` : undefined;
   return (
     <div ref={cardRoot} className="meridian-pending-approvals">
       {refusal === undefined ? null : (
@@ -189,38 +230,36 @@ export function PendingApprovals(props: {
           onTryAgain={retry}
         />
       )}
-      {shown.map((record, index) =>
-        record.holder.kind === "wait" &&
+      {!record ? null : record.holder.kind === "wait" &&
         record.holder.nodeId === undefined &&
         WorkflowSession !== undefined ? (
-          <section key={record.id} className="meridian-composer-prompt meridian-input-ask">
-            <QuestionHeader header={record.requestedBy} />
-            <WorkflowSession
-              question={{
-                kind: "chain",
-                workflowRunId: record.holder.workflowRunId,
-                onAnswered: refresh,
-              }}
-            />
-          </section>
-        ) : (
-          <ApprovalCard
-            key={record.id}
-            record={record}
-            draft={reading.draftFor(record.id)}
-            position={
-              shown.length > 1
-                ? `${formatCount(index + 1)} of ${formatCount(shown.length)}`
-                : undefined
-            }
-            place={place}
-            askedBy={requester(record)}
-            isResolving={resolvingApprovalIds.has(record.id)}
-            isMirror={props.runId !== undefined}
-            refusal={resolveRefusalByApprovalId.get(record.id)}
-            onResolve={resolve}
+        <section key={record.id} className="meridian-composer-prompt meridian-input-ask">
+          <QuestionHeader header={record.requestedBy}>
+            {position && <span className="meridian-composer-prompt__page">{position}</span>}
+          </QuestionHeader>
+          <WorkflowSession
+            question={{
+              kind: "chain",
+              workflowRunId: record.holder.workflowRunId,
+              onAnswered: refresh,
+            }}
           />
-        ),
+        </section>
+      ) : (
+        <ApprovalCard
+          key={record.id}
+          record={record}
+          draft={reading.draftFor(record.id)}
+          position={position}
+          place={place}
+          askedBy={requester(record)}
+          isResolving={resolvingApprovalIds.has(record.id)}
+          {...(props.runId === undefined
+            ? { ref: reading.composer }
+            : { mirror: reading.composer })}
+          refusal={resolveRefusalByApprovalId.get(record.id)}
+          onResolve={resolve}
+        />
       )}
     </div>
   );

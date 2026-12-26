@@ -9,7 +9,10 @@ import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import type { PublishedText } from "#renderer/lib/text/published.js";
 import type { PatchLocation, PatchProjection } from "#renderer/registries/inline-cards/registry.js";
 import { formatCount, formatToolDuration } from "#renderer/lib/wire/figures.js";
-import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
+import type {
+  ProjectedTranscriptRow,
+  ReviewerBlock,
+} from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { withoutResidualEscapes } from "./ansi/escape-sequences.js";
 
@@ -33,7 +36,11 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
   const action = result?.action ?? input.action;
   const originalName = result?.toolName ?? input.toolName;
   const word = result?.toolWord ?? input.toolWord ?? originalName ?? (ending ? "Command" : "Tool");
-  const subject = action?.kind === "tool" ? undefined : action?.subject;
+  // A search edits the directory, while its subject is still the original pattern.
+  const subject =
+    action?.kind === "search" && row.editedAction !== undefined
+      ? [action.subject, row.editedAction].filter(Boolean).join(" · ")
+      : (row.editedAction ?? (action?.kind === "tool" ? undefined : action?.subject));
   const patches = result?.omittedPatches ?? input.omittedPatches ?? row.omittedPatches;
   const toolCallId = result?.toolCallId ?? input.toolCallId;
   // A command's full output may supply the body while the completion still owns the patches.
@@ -50,7 +57,7 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
           ...(action.line === undefined ? {} : { line: action.line }),
           ...(action.column === undefined ? {} : { column: action.column }),
         }
-      : patches?.[0]
+      : patches?.[0] && row.editedAction === undefined
         ? { path: patches[0].path }
         : undefined;
   const duration = ending?.durationMs ?? result?.durationMs ?? input.durationMs;
@@ -73,7 +80,7 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
     patchCall,
     outputId:
       (!!patches?.length && rowId === bodyId && !(result ?? input).patchOutput) ||
-      decision ||
+      !allowsToolOutput(row) ||
       holdsToolInput(row)
         ? undefined
         : bodyId,
@@ -82,16 +89,29 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
     failed: failed || decision !== undefined,
     exit:
       failed && ending?.exitCode !== undefined ? `exit ${formatCount(ending.exitCode)}` : undefined,
-    outcome: decision
-      ? [decision.kind === "blocked" ? "Blocked" : "Declined", decision.reason]
-          .filter(Boolean)
-          .join(" · ")
-      : ending?.ending === "endedByPerson"
-        ? "Stopped by you"
-        : cause
-          ? END_CAUSE_LABELS[cause]
-          : undefined,
+    outcome:
+      decision?.kind === "blocked"
+        ? decision.blocks.map(reviewerWords).join("\n")
+        : decision
+          ? ["Declined", decision.reason].filter(Boolean).join(" · ")
+          : ending?.ending === "endedByPerson"
+            ? "Stopped by you"
+            : cause
+              ? END_CAUSE_LABELS[cause]
+              : undefined,
   };
+}
+
+/** A review can block one action within a command that still reports its own result. */
+export function allowsToolOutput(row: ProjectedTranscriptRow): boolean {
+  return !row.toolDecision || (row.toolDecision.kind === "blocked" && row.commandEnd !== undefined);
+}
+
+/** The words for each separate review in the row, Find and copied text. */
+export function reviewerWords(block: ReviewerBlock): string {
+  return block.allowed
+    ? "Allowed once"
+    : ["Blocked", block.denial.reason].filter(Boolean).join(" · ");
 }
 
 /** Text in row order for copy and Find. */

@@ -18,9 +18,8 @@ use sidekicks_provider::driver::contract::params_and_results::RespondToRequestPa
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::native_helpers::HelperMessage;
 use sidekicks_provider::driver::run_control::{
-    AnswerProviderChoiceParams, AnswerProviderChoiceResult, OverrideDenialParams, PauseRunParams,
-    ResumeRunOutcome, ResumeRunParams, SteerRank, WithdrawQueuedMessageParams,
-    WithdrawQueuedMessageResult,
+    AnswerProviderChoiceParams, AnswerProviderChoiceResult, PauseRunParams, ResumeRunOutcome,
+    ResumeRunParams, SteerRank, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::lenient_object;
@@ -37,7 +36,6 @@ use crate::attachments::compose_claude_attachment_blocks;
 use crate::delivery::commands::{ClaudeCommandChannels, ClaudeHeldCommand, ClaudeTaskOwner};
 use crate::delivery::dialogs::{ClaudeDialogSession, ClaudeProviderDialogs};
 use crate::delivery::requests::ClaudeInboundRequests;
-use crate::delivery::reviewer::compose_claude_override_sentence;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::hooks::callbacks::answer_released_callbacks;
 use crate::hooks::command_capture::ClaudeCommandWindows;
@@ -62,6 +60,7 @@ use crate::session::transport::user_message::{
     ClaudeUserFrame, ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
 };
 
+mod approval;
 mod lead_writes;
 
 #[derive(Default, serde::Deserialize)]
@@ -538,49 +537,6 @@ impl ClaudeRunControls {
         let running_model = lock(&live.settings).running_model.clone();
         self.dialogs
             .answer(&claude_dialog_session(&live, &running_model), params)
-            .await
-    }
-
-    /// Sends the sentence Claude Code's own `Allow once` sends, which retries nothing itself, to
-    /// the run the block was made in: a helper reads it at its next tool call or as it finishes;
-    /// the lead's session takes it into its running turn, or as its own run while no run holds its
-    /// turn. Fails for a denial the daemon never kept in Claude Code's shape, `NoLiveRun` for a run
-    /// apart from the session's process, and as the write or the run's start fails.
-    pub(crate) async fn override_denial(
-        &self,
-        params: &OverrideDenialParams,
-    ) -> Result<(), DriverError> {
-        let sentence =
-            compose_claude_override_sentence(&params.provider_denial).ok_or_else(|| {
-                DriverError::Internal("the denial is not in Claude Code's shape".into())
-            })?;
-        match self.start.routes.route_of(params.run_id) {
-            Some(ClaudeRunRoute::Child(route)) => {
-                lock(&self.helper_steers).push(
-                    &route,
-                    params.run_id,
-                    [HelperMessage::narration(sentence)],
-                    SteerRank::NextStep,
-                );
-                return Ok(());
-            }
-            Some(ClaudeRunRoute::Apart) => {
-                return Err(ClaudeSessionError::Unavailable {
-                    reason: ClaudeSessionUnavailableReason::NoLiveRun,
-                    detail: None,
-                    session_id: Some(params.session_id),
-                    run_id: Some(params.run_id),
-                }
-                .into());
-            }
-            Some(ClaudeRunRoute::Lead { .. }) | None => {}
-        }
-        // The person's `Allow once` writes it, so it carries the human origin.
-        let text = OutboundText {
-            text: sentence,
-            origin: OutboundTextOrigin::HumanText,
-        };
-        self.write_to_lead(params.session_id, text, mint_uuid_v7().to_string(), None)
             .await
     }
 

@@ -9,6 +9,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
+import { ReviewerDecision } from "../../rows/ReviewerDecision.js";
 import { LimitAction } from "./LimitAction.js";
 import { ForkPrompt } from "../../rows/ForkPrompt.js";
 import { ForkedFrom } from "./ForkedFrom.js";
@@ -68,7 +69,9 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
       )}
       <div className="meridian-system-message__line">
         <div className="meridian-system-message" data-tone={binding.tone}>
-          {systemMessage.parent !== undefined ? (
+          {systemMessage.block !== undefined ? (
+            <ReviewerDecision block={systemMessage.block} />
+          ) : systemMessage.parent !== undefined ? (
             <ForkedFrom parent={systemMessage.parent} label={systemMessage.label} />
           ) : summary === undefined ? (
             <span className="meridian-system-message__label">{systemMessage.label}</span>

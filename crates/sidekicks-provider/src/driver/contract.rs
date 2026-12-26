@@ -65,10 +65,11 @@ use crate::driver::rewind::{
 };
 use crate::driver::run_control::{
     AnswerProviderChoiceParams, AnswerProviderChoiceResult, ApplyInterventionParams,
-    ApplyInterventionResponse, FasterModelRetryOutcome, FasterModelRetryParams,
-    FindTakenMessagesParams, HelperStopOutcome, HelperStopParams, InterruptRunRequest,
-    OverrideDenialParams, PauseRunParams, PickedSkill, ReattachHelpersParams, ResumeRunOutcome,
-    ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
+    ApplyInterventionResponse, DenialOverrideOutcome, FasterModelRetryOutcome,
+    FasterModelRetryParams, FindTakenMessagesParams, HelperStopOutcome, HelperStopParams,
+    InterruptRunRequest, OverrideDenialParams, PauseRunParams, PickedSkill, ReattachHelpersParams,
+    ResumeRunOutcome, ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams,
+    WithdrawQueuedMessageResult,
 };
 use crate::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
@@ -277,7 +278,7 @@ pub trait ProviderDriver:
     fn override_denial(
         &self,
         params: OverrideDenialParams,
-    ) -> BoxFuture<'_, Result<(), DriverError>>;
+    ) -> BoxFuture<'_, Result<DenialOverrideOutcome, DriverError>>;
 
     /// Stops the lead run or a provider subagent's child run after the step in flight, by the
     /// provider's own hooks or a boundary interrupt where it has none; resolves once the provider

@@ -16,6 +16,7 @@ import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/sessi
 import type { SessionToolUpdatedPayload } from "@ai-sidekicks/contracts/session/tool";
 import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
+import type { ApprovalReviewerDeniedPayload } from "@ai-sidekicks/contracts/approval";
 import type { EventEnvelope } from "@ai-sidekicks/contracts/event/envelope";
 import type { SessionEvent } from "@ai-sidekicks/contracts/event/session";
 import type {
@@ -142,6 +143,13 @@ export type ProjectedRowContent =
 /** A large body read in full as the console holds it: available, packed, or unavailable. */
 export type ProjectedFullBody = Exclude<ProjectedRowContent, { readonly status: "large" }>;
 
+/** A review of one action. Several actions can belong to the same command. */
+export interface ReviewerBlock {
+  readonly denial: ApprovalReviewerDeniedPayload;
+  readonly allowed?: true;
+  readonly superseded?: true;
+}
+
 /**
  * A transcript row as the console consumes it: the contract's row, discriminated on `kind`, with
  * its body optional and held as {@link ProjectedRowContent}.
@@ -163,10 +171,11 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
           /** The latest event of each kind that supplies the call's result, timing or decision. */
           readonly toolSourceIds?: Readonly<Record<string, string>>;
           /** A person or the provider's reviewer stopped the call before it could run. */
-          readonly toolDecision?: {
-            readonly kind: "declined" | "blocked";
-            readonly reason: string | undefined;
-          };
+          readonly toolDecision?:
+            | { readonly kind: "declined"; readonly reason: string | undefined }
+            | { readonly kind: "blocked"; readonly blocks: readonly ReviewerBlock[] };
+          /** The actual command or path the person approved, including whitespace. */
+          readonly editedAction?: string;
           /** The result is drawn on its opening. Large bodies are still read by the result's id. */
           readonly toolResult?: {
             readonly id: string;

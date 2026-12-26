@@ -48,6 +48,7 @@ use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
+mod approval;
 pub(crate) mod record;
 mod review;
 
@@ -199,6 +200,7 @@ impl CodexRunStart {
             output_schema: params.output_schema.map(serde_json::Value::Object),
         };
         let begin = CodexTurnBegin {
+            approval: None,
             agent_opening,
             delivery: params.delivery,
             run_id,
@@ -229,6 +231,7 @@ impl CodexRunStart {
         deadline: &CodexTurnEndDeadline,
     ) -> Result<(), CodexError> {
         let begin = CodexTurnBegin {
+            approval: None,
             agent_opening: None,
             delivery: None,
             run_id,
@@ -390,6 +393,7 @@ impl CodexRunStart {
             }
             CodexTurnKind::Message(turn) => turn.held_target.clone(),
         };
+        let approval = begin.approval.clone();
         let run_id = begin.run_id;
         let withdrawn = begin.withdrawn.clone();
         let session_id = inbound.session_id();
@@ -440,6 +444,28 @@ impl CodexRunStart {
                 held.answer.confirm();
             }
             outcome
+        } else if let Some(target) = approval {
+            if !Arc::ptr_eq(&send.connection, &target.connection)
+                || send.thread_id != target.thread_id
+            {
+                CodexTurnStartOutcome::NotStarted(crate::session::slots::no_live_session_refusal(
+                    session_id,
+                ))
+            } else {
+                let mut guards = target.hook_admission.guards();
+                guards.push(&withdrawn);
+                let replied = send
+                    .connection
+                    .request_guarded_start_within(
+                        TURN_START_METHOD,
+                        params,
+                        deadline.remaining(),
+                        &guards,
+                        None,
+                    )
+                    .await;
+                CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD)
+            }
         } else {
             let replied = send
                 .connection

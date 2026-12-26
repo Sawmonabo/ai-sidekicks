@@ -288,6 +288,13 @@ pub(crate) enum CodexSessionCall {
         /// Each agent's own saved hooks, including those of resting helpers.
         reply: oneshot::Sender<Vec<crate::hooks::agents::AgentHookTarget>>,
     },
+    /// Start a v1 helper's next turn only while it has a live carrier on this binding.
+    ContinueApprovedHelper {
+        /// The conversation and login that accepted the action.
+        target: Arc<crate::session::controls::IdleApproval>,
+        /// Fails if the helper has no admission or Codex did not confirm the turn.
+        reply: oneshot::Sender<Result<(), CodexError>>,
+    },
     /// Reads what a turn the daemon starts and `Allow once` act on.
     ReadSession {
         /// A conversation whose load the reading answers, the session's own when `None`.

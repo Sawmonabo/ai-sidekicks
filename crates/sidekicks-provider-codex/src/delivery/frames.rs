@@ -29,6 +29,7 @@ use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
 use sidekicks_provider::driver::diagnostics::OnceReportedDiagnostics;
+use sidekicks_provider::driver::record_reading::ReorderItemId;
 use sidekicks_provider::driver::run_control::RunToolBoundary;
 use sidekicks_provider::port::file_tool_write::FileToolWritePort;
 use sidekicks_provider::port::file_tool_write::settle_queue::FileToolSettleQueue;
@@ -378,6 +379,8 @@ impl CodexFrameDelivery {
         }
         let expired = record.delivery.reorder_buffer.flush_expired(now);
         self.send_rows(record, expired).await;
+        let reviews = record.delivery.pending_reviews.flush_expired(now);
+        self.release_reviews(record, reviews).await;
     }
 
     pub(super) fn lock_diagnostics(&self) -> MutexGuard<'_, OnceReportedDiagnostics> {
@@ -455,6 +458,11 @@ impl CodexFrameDelivery {
         {
             call.event_id = Some(event_id.clone());
             call.activity = activity;
+            let reviews = record
+                .delivery
+                .pending_reviews
+                .release_held_completions_for(&ReorderItemId::new(run_id, id));
+            self.release_reviews(record, reviews).await;
         }
         event_id
     }
@@ -466,6 +474,11 @@ impl CodexFrameDelivery {
             .reorder_buffer
             .flush_run(run_id, tokio::time::Instant::now());
         self.send_rows(record, held).await;
+        let reviews = record
+            .delivery
+            .pending_reviews
+            .flush_run(run_id, tokio::time::Instant::now());
+        self.release_reviews(record, reviews).await;
     }
 
     async fn send_rows(&self, record: &mut CodexSessionRecord, rows: Vec<CodexRowDelivery>) {

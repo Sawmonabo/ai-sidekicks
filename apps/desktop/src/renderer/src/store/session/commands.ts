@@ -39,7 +39,7 @@ export function canOpenCommand(row: ProjectedTranscriptRow): boolean {
   const result = row.toolResult?.payload;
   return (
     !row.sessionTool &&
-    !row.toolDecision &&
+    row.toolDecision?.kind !== "declined" &&
     !result?.omittedPatches?.length &&
     invocation.action?.kind !== "fileChange" &&
     result?.action?.kind !== "fileChange"

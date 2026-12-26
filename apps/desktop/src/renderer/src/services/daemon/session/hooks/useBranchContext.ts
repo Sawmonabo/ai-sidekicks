@@ -15,7 +15,11 @@ import {
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import type { ReadTriggerTarget } from "#renderer/store/reads/triggers.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
+import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+
+/** Either a tree change or an approval that may change the tree after this comparison. */
+export type ReviewChange = WorkingTreeChange | symbol;
 
 /** Refresh the branch from checkout and session events without replacing the displayed diff. */
 export function useBranchContext(
@@ -25,9 +29,9 @@ export function useBranchContext(
   enabled: boolean,
   takeContext?: RestoredReview["takeContext"],
 ): WindowTriggeredReadHold<GitBranchContextReadResponse> & {
-  readonly change: WorkingTreeChange | undefined;
+  readonly change: ReviewChange | undefined;
 } {
-  const [change, setChange] = useState<WorkingTreeChange>();
+  const [change, setChange] = useState<ReviewChange>();
   const clock = useClock();
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
@@ -53,6 +57,13 @@ export function useBranchContext(
             shouldRetryFailedReads: true,
             subscribe: () => () => undefined,
           }),
+  );
+  useEffect(
+    () =>
+      subscribeToSessionEventKinds(session, ["approval.approved"], () =>
+        setChange(Symbol("approval")),
+      ),
+    [session],
   );
   useEffect(
     () =>

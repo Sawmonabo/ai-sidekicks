@@ -32,16 +32,29 @@ pub struct ProviderReviewerDenial {
     pub provider_denial: Box<RawValue>,
 }
 
+/// Where the blocked call's opening can arrive while the service reads the block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpeningDelivery {
+    /// The opening arrives independently, so the service can wait for it.
+    Concurrent,
+    /// The same queue delivers the opening. Give the block back to its reorder buffer.
+    Sequential,
+}
+
+/// The only block returned is one still awaiting an opening on the caller's delivery queue.
+pub type DenialIntake = Result<Option<ProviderReviewerDenial>, Box<dyn Error + Send + Sync>>;
+
 /// The approval pipeline's intake of reviewer blocks, registered through a `PortRegistration`.
 /// Until it is registered, a block stays the provider's own: the agent is told why and nothing is
 /// recorded.
 pub trait ReviewerDenialPort: Send + Sync {
-    /// Records `denial`, waiting for the blocked call's row when the block arrives first; a block
-    /// that names no call is recorded at once. An error when it could not be recorded.
+    /// Records `denial`, returning it only when the same queue must deliver its opening.
+    /// A block that names no call is recorded at once. An error when it could not be recorded.
     fn take_denial(
         &self,
         denial: ProviderReviewerDenial,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
+        opening: OpeningDelivery,
+    ) -> BoxFuture<'_, DenialIntake>;
 
     /// The provider process behind `binding_id` has ended, so an `Allow once` pressed on one of its
     /// blocks and held, or still waiting on its answer, may be pressed again.

@@ -8,6 +8,7 @@ import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { WorktreeId } from "@ai-sidekicks/contracts/worktree/lifecycle";
 
 import type { FilePathRef } from "#shared/preload-api.js";
+import type { ReviewerBlock } from "#renderer/store/session/entities/vocabulary.js";
 
 /** The row type the window assigns to a failed send, which has no event in the service log. */
 export const SEND_FAILED_ROW_TYPE = "send-failed";
@@ -16,6 +17,7 @@ export const SEND_FAILED_ROW_TYPE = "send-failed";
 export interface SystemMessageContent {
   readonly sweptFrom?: WorktreeId;
   readonly label: string;
+  readonly block?: ReviewerBlock;
   readonly command?: ProviderPlaceRequest;
   readonly signInAccount?: ProviderAccountId;
   readonly briefBy?: string;

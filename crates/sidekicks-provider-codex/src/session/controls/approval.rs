@@ -1,0 +1,217 @@
+//! Send the stored reviewer assessment to the exact conversation that was blocked.
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use serde_json::Value;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::run_control::OverrideDenialParams;
+
+use super::{CodexSessionControls, IdleApproval};
+use crate::app_server_protocol::{
+    THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, ThreadApproveGuardianDeniedActionParams,
+};
+use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
+use crate::service::hook_listing::HookAdmission;
+use crate::session::calls::{CodexSessionReading, call_codex_session, wait_for_codex_turns};
+use crate::session::errors::CodexError;
+use crate::session::establishment::mcp_read::CodexCall;
+use crate::session::inbound::{CodexHelperReopen, CodexSessionCall, CodexSessionInboundSender};
+use crate::thread::view::request_thread_reading;
+use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
+
+impl CodexSessionControls {
+    /// Sends `Allow once` for a block Codex's reviewer made, with the review Codex sent as the
+    /// block, on the conversation it was made in, returning the target for a follow-up
+    /// if the native approval went to history. An unloaded conversation is resumed first.
+    /// On the session's own conversation a turn the daemon is stopping
+    /// is waited out first, within the request deadline, past which this fails with
+    /// `CodexError::SessionTurnInFlight`, nothing sent. Fails as the requests fail.
+    pub(crate) async fn override_denial(
+        &self,
+        params: OverrideDenialParams,
+    ) -> Result<Option<IdleApproval>, CodexError> {
+        let ThreadApproveGuardianDeniedActionParams { thread_id, event } =
+            serde_json::from_str(params.provider_denial.get()).map_err(|error| {
+                CodexError::Transport {
+                    detail: "The stored reviewer block does not read as JSON.".to_owned(),
+                    cause: Some(Box::new(error)),
+                }
+            })?;
+        let session_id = params.session_id;
+        let inbound = self.slots.require_live(session_id)?;
+        if thread_id.trim().is_empty()
+            || event.get("status").and_then(Value::as_str) != Some("denied")
+            || !event.get("action").is_some_and(Value::is_object)
+        {
+            return Err(CodexError::Transport {
+                detail: "The stored reviewer block does not name a denied action and conversation."
+                    .to_owned(),
+                cause: None,
+            });
+        }
+        let read_session = |thread_id: Option<String>| {
+            call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+                thread_id,
+                reply,
+            })
+        };
+        let initial = read_session(Some(thread_id.clone())).await?;
+        let changed = || CodexError::Transport {
+            detail: "The blocked action belongs to another conversation.".to_owned(),
+            cause: None,
+        };
+        let is_helper = thread_id != initial.thread_id;
+        if params.parent_run_id.is_some() != is_helper {
+            return Err(changed());
+        }
+        let connection = initial.connection?;
+        let hook_admission =
+            HookAdmission::capture(&initial.service, &connection, &initial.provider_account_id)?;
+        let reading = if is_helper {
+            CodexSessionReading {
+                connection: Ok(connection),
+                ..initial
+            }
+        } else {
+            // Sent into a turn the daemon is stopping, the approval would go with the input that
+            // turn drops as it ends.
+            let has_stopped = wait_for_codex_turns(
+                &inbound,
+                CodexTurnWait::StoppedTurns,
+                Some(&CodexTurnEndDeadline::for_request()),
+            )
+            .await?;
+            if !has_stopped {
+                return Err(CodexError::SessionTurnInFlight { session_id });
+            }
+            let reading = read_session(Some(thread_id.clone())).await?;
+            if thread_id != reading.thread_id
+                || reading.provider_account_id != initial.provider_account_id
+                || !Arc::ptr_eq(&initial.service, &reading.service)
+                || !reading
+                    .connection
+                    .as_ref()
+                    .is_ok_and(|current| Arc::ptr_eq(current, &connection))
+            {
+                return Err(changed());
+            }
+            hook_admission.verify(&reading.service)?;
+            reading
+        };
+        let sent = send_approval(
+            reading,
+            thread_id.clone(),
+            event,
+            &inbound,
+            params.parent_run_id,
+            hook_admission,
+        )
+        .await;
+        // A helper Codex no longer holds is let go whole on its session; a session that ended
+        // meanwhile let it go with everything else, and the approval's own failure is the answer.
+        if is_helper
+            && let Err(error) = &sent
+            && error.is_thread_not_found()
+            && let Err(let_go_error) =
+                call_codex_session(&inbound, |reply| CodexSessionCall::LetGoHelper {
+                    helper_thread_id: thread_id,
+                    reply,
+                })
+                .await
+        {
+            tracing::debug!(
+                %session_id,
+                error = &let_go_error as &(dyn std::error::Error + 'static),
+                "a helper codex no longer holds went with its ended session"
+            );
+        }
+        sent
+    }
+}
+
+// An old block may name a previous lead. Only reopen a native child whose
+// ancestry reaches the current conversation, including through nested helpers.
+async fn send_approval(
+    reading: CodexSessionReading,
+    thread_id: String,
+    event: Value,
+    inbound: &CodexSessionInboundSender,
+    parent_run_id: Option<RunId>,
+    hook_admission: Arc<HookAdmission>,
+) -> Result<Option<IdleApproval>, CodexError> {
+    let connection = reading.connection?;
+    let service = reading.service;
+    let call = CodexCall::new(&service, &reading.provider_account_id, &connection)?;
+    let changed = || CodexError::Transport {
+        detail: "This approval does not belong to the open conversation.".to_owned(),
+        cause: None,
+    };
+    if !reading.is_thread_loaded {
+        let payer = call.hold()?;
+        let mut seen = HashSet::new();
+        let mut current = thread_id.clone();
+        tokio::time::timeout(CODEX_REQUEST_TIMEOUT, async {
+            while current != reading.thread_id {
+                if !seen.insert(current.clone()) {
+                    return Err(changed());
+                }
+                current = request_thread_reading(&connection, &current, CODEX_REQUEST_TIMEOUT)
+                    .await?
+                    .filter(|thread| {
+                        thread.id.as_ref() == Some(&current)
+                            && (current != thread_id || thread.can_accept_direct_input)
+                    })
+                    .and_then(|thread| thread.spawned_by)
+                    .ok_or_else(changed)?;
+            }
+            Ok::<_, CodexError>(())
+        })
+        .await
+        .map_err(|_| changed())??;
+        call.check()?;
+        drop(payer);
+        call_codex_session(inbound, |reply| CodexSessionCall::ReopenThread {
+            thread_id: thread_id.clone(),
+            source: CodexHelperReopen::Approval {
+                root: reading.thread_id.clone(),
+                account: reading.provider_account_id.clone(),
+                connection: Arc::clone(&connection),
+            },
+            reply,
+        })
+        .await??;
+    }
+    let _payer = call.hold()?;
+    if !service.registered_on(inbound, &reading.thread_id)
+        || !service.registered_on(inbound, &thread_id)
+    {
+        return Err(changed());
+    }
+    let running = if thread_id == reading.thread_id {
+        reading.is_turn_in_flight
+    } else {
+        reading.is_helper_turn_in_flight
+    };
+    hook_admission.verify(&service)?;
+    let approval = ThreadApproveGuardianDeniedActionParams { event, thread_id };
+    connection
+        .request_guarded_start(
+            THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD,
+            &approval,
+            &hook_admission.guards(),
+        )
+        .await?;
+    Ok((!running).then(|| IdleApproval {
+        session_id: inbound.session_id(),
+        inbound: inbound.clone(),
+        parent_run_id,
+        last_turn_id: reading.last_turn_id,
+        posture: reading.execution_posture,
+        hook_admission,
+        thread_id: approval.thread_id,
+        root_thread_id: reading.thread_id,
+        provider_account_id: reading.provider_account_id,
+        connection: Arc::clone(&connection),
+        event: approval.event,
+    }))
+}

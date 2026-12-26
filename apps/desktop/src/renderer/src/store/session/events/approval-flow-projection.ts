@@ -9,7 +9,11 @@
 // State is marked, never deleted: a resolution or cancellation sets the entity's state and
 // leaves the row.
 
-import type { ApprovalRequestId, ApprovalState } from "@ai-sidekicks/contracts/approval";
+import type {
+  ApprovalRequestId,
+  ApprovalState,
+  ApprovalDenialOverriddenPayload,
+} from "@ai-sidekicks/contracts/approval";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -22,9 +26,8 @@ import type {
 } from "../entities/vocabulary.js";
 
 /**
- * The `approval.*` events that are not an ask's and carry no `approvalRequestId`. Claiming
- * one here would take it from the feature that renders it. `Extract`ed from the event-type
- * union, so an upstream rename fails to compile.
+ * The reviewer's events have no approval request id. Only settlement is needed outside
+ * their transcript window, when an open page is detached from the stream's tail.
  */
 type NonRequestApprovalCategoryKind = Extract<
   SessionEventType,
@@ -61,12 +64,29 @@ const APPROVAL_EVENT_STATES = {
 } as const satisfies Readonly<Record<ApprovalEventKind, ApprovalState | undefined>>;
 
 /** The projector table the composer feature claims its kinds with, one fold per kind. */
-export const APPROVAL_FLOW_PROJECTORS: EntityProjectorTable = Object.fromEntries(
-  Object.entries(APPROVAL_EVENT_STATES).map(([eventKind, state]) => [
-    eventKind,
-    approvalFlowProjector(state),
-  ]),
-);
+export const APPROVAL_FLOW_PROJECTORS: EntityProjectorTable = {
+  ...Object.fromEntries(
+    Object.entries(APPROVAL_EVENT_STATES).map(([eventKind, state]) => [
+      eventKind,
+      approvalFlowProjector(state),
+    ]),
+  ),
+  "approval.denial.overridden": (event) => {
+    if (!payloadNamesSession(event.payload, event.sessionId)) return [];
+    const { denialId } = event.payload as unknown as ApprovalDenialOverriddenPayload;
+    return [
+      {
+        operation: "upsert",
+        entity: { kind: "approval", id: overrideKey(denialId), touchedAt: event.occurredAt },
+      },
+    ];
+  },
+};
+
+/** Keep denial receipts separate from the request ids in the same partition. */
+export function overrideKey(denialId: string): string {
+  return `override:${denialId}`;
+}
 
 /** The owner the approval-flow kinds are registered under, so a conflicting claim names it. */
 export const APPROVAL_FLOW_PROJECTOR_OWNER = "composer";

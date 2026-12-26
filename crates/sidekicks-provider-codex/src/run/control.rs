@@ -592,18 +592,7 @@ pub(crate) async fn fail_codex_run(
         error = error as &(dyn Error + 'static),
         "{failure}"
     );
-    let change = RunStateReport {
-        failure_category: Some(RunFailureCategory::ProviderFailure),
-        ..RunStateReport::new(
-            run_id,
-            RunStateEntry::Failed {
-                intended_close: None,
-                failure_cause: None,
-                provider_failure_detail: read_codex_failure_words(error),
-                process_exit: None,
-            },
-        )
-    };
+    let change = failed_codex_run(run_id, error);
     Box::pin(dispatch_delivery(
         dispatch,
         DeliveryOrigin {
@@ -622,6 +611,22 @@ pub(crate) async fn fail_codex_run(
         },
     ))
     .await;
+}
+
+/// A refused turn that cannot produce its own provider completion.
+pub(crate) fn failed_codex_run(run_id: RunId, error: &CodexError) -> RunStateReport {
+    RunStateReport {
+        failure_category: Some(RunFailureCategory::ProviderFailure),
+        ..RunStateReport::new(
+            run_id,
+            RunStateEntry::Failed {
+                intended_close: None,
+                failure_cause: None,
+                provider_failure_detail: read_codex_failure_words(error),
+                process_exit: None,
+            },
+        )
+    }
 }
 
 #[cfg(test)]

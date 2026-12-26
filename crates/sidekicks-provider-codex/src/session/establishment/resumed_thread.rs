@@ -394,6 +394,16 @@ impl CodexSessionRecord {
                             .await?;
                         }
                         hooks.confirm(connection, thread_id, &reply).await?;
+                        if matches!(target, ReopenTarget::ApprovedHelper)
+                            && (settings.level != self.effective_level()
+                                || loaded_profile_fallback(&reply, settings).is_some())
+                        {
+                            return Err(CodexError::Transport {
+                                detail: "Codex could not confirm the helper’s permissions."
+                                    .to_owned(),
+                                cause: None,
+                            });
+                        }
                         call.check()?;
                         Ok(reply)
                     }

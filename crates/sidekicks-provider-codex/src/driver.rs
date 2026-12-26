@@ -67,10 +67,11 @@ use sidekicks_provider::driver::rewind::{
 };
 use sidekicks_provider::driver::run_control::{
     AnswerProviderChoiceParams, AnswerProviderChoiceResult, ApplyInterventionParams,
-    ApplyInterventionResponse, FasterModelRetryOutcome, FasterModelRetryParams,
-    FindTakenMessagesParams, HelperStopOutcome, HelperStopParams, InterruptRunRequest,
-    OverrideDenialParams, PauseRunParams, PickedSkill, ReattachHelpersParams, ResumeRunOutcome,
-    ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
+    ApplyInterventionResponse, DenialOverrideOutcome, FasterModelRetryOutcome,
+    FasterModelRetryParams, FindTakenMessagesParams, HelperStopOutcome, HelperStopParams,
+    InterruptRunRequest, OverrideDenialParams, PauseRunParams, PickedSkill, ReattachHelpersParams,
+    ResumeRunOutcome, ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams,
+    WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
@@ -264,10 +265,15 @@ impl ProviderDriver for CodexDriver {
     fn override_denial(
         &self,
         params: OverrideDenialParams,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+    ) -> BoxFuture<'_, Result<DenialOverrideOutcome, DriverError>> {
         async move {
             let parts = self.run_parts(params.run_id)?;
-            Ok(parts.controls.override_denial(params).await?)
+            if let Some(target) = parts.controls.override_denial(params).await?
+                && let Err(error) = parts.peer_delivery.continue_after_approval(target).await
+            {
+                return Ok(DenialOverrideOutcome::ContinuationFailed(error.into()));
+            }
+            Ok(DenialOverrideOutcome::Delivered)
         }
         .boxed()
     }

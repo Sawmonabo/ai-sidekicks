@@ -78,12 +78,16 @@ pub(crate) struct CodexSessionReading {
     pub(crate) connection: Result<Arc<CodexAppServerConnection>, CodexError>,
     /// The session's conversation.
     pub(crate) thread_id: String,
+    /// Last observed turn on the requested thread. An approval must not follow a newer turn.
+    pub(crate) last_turn_id: Option<String>,
     /// Which settled turn and selection an outstanding catalog read still applies to.
     pub(crate) settled_selection: Option<SettledTurnSelection>,
     /// A goal cannot start on this conversation until its pending settings are repaired.
     pub(crate) needs_repair: bool,
     /// Whether a turn runs, starts or still ends, so a turn the daemon starts would fold into it.
     pub(crate) is_turn_in_flight: bool,
+    /// The named helper has an active run or a turn waiting to be attributed to one.
+    pub(crate) is_helper_turn_in_flight: bool,
     /// The runs whose turns are live, one entry per live turn.
     pub(crate) live_turn_runs: Vec<RunId>,
     /// Whether the service holds the conversation the reading was asked about loaded: the
@@ -348,6 +352,14 @@ pub(crate) async fn run_codex_session_call(
         CodexSessionCall::ReadClosingHooks { reply } => {
             let _unheard = reply.send(crate::hooks::agents::AgentHookTarget::closing(task.record));
         }
+        CodexSessionCall::ContinueApprovedHelper { target, reply } => {
+            let result = dependencies
+                .forks
+                .delivery
+                .continue_approved_helper(task, &dependencies.runs, &target)
+                .await;
+            let _unheard = reply.send(result);
+        }
         CodexSessionCall::ReadSession { thread_id, reply } => {
             let _unheard = reply.send(read_codex_session(task, thread_id.as_deref()));
         }
@@ -582,9 +594,21 @@ fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> C
         service: Arc::clone(&record.service),
         connection: record.service.connection(),
         thread_id: record.thread_id.clone(),
+        last_turn_id: match thread_id {
+            Some(thread) if thread != record.thread_id => record
+                .delivery
+                .resting_helper_by_thread_id
+                .get(thread)
+                .and_then(|helper| helper.hook_turn_id.clone()),
+            _ => record.settled_turn_ids.back().cloned(),
+        },
         settled_selection: record.settled_selection(),
         needs_repair: record.needs_turn_repair(),
         is_turn_in_flight: record.is_turn_in_flight(None),
+        is_helper_turn_in_flight: thread_id.is_some_and(|thread| {
+            record.delivery.child_run_by_thread_id.contains_key(thread)
+                || record.delivery.waiting_helper_thread_ids.contains(thread)
+        }),
         live_turn_runs: record
             .active_turns
             .iter()

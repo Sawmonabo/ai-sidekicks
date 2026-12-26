@@ -194,7 +194,8 @@ impl<Event> NormalizedEventReorderBuffer<Event> {
         });
     }
 
-    fn release_held_completions_for(&mut self, tool_call_id: &ReorderItemId) -> Vec<Event> {
+    /// Release a call's held events in arrival order when another path committed its opening.
+    pub fn release_held_completions_for(&mut self, tool_call_id: &ReorderItemId) -> Vec<Event> {
         self.held_completions
             .extract_if(.., |held| &held.tool_call_id == tool_call_id)
             .map(|held| held.event)

@@ -30,6 +30,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
 
+use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::RunOpeningItem;
 use crate::run::delivery::RunSetupRefusal;
 
@@ -298,8 +299,25 @@ pub struct OverrideDenialParams {
     pub session_id: SessionId,
     /// The run the block was made in.
     pub run_id: RunId,
+    /// The run that launched this helper. A retired helper cannot grant the lead permission.
+    pub parent_run_id: Option<RunId>,
     /// The provider's own record of the block.
     pub provider_denial: Box<RawValue>,
+}
+
+/// A confirmed override, including the separate outcome of waking an idle conversation.
+#[derive(Debug)]
+pub enum DenialOverrideOutcome {
+    /// The approval reached the agent's turn or a follow-up started.
+    Delivered,
+    /// The provider took the approval but the follow-up could not be confirmed.
+    ContinuationFailed(DriverError),
+}
+
+/// Tell an agent it may retry the approved action, as its own driver describes it.
+#[must_use]
+pub fn approval_retry_message(action: &str) -> String {
+    format!("Permission granted for: {action}. You may now retry this command if you would like.")
 }
 
 /// The person's answer to a choice the provider holds a run on, one arm per kind of choice.

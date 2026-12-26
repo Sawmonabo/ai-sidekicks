@@ -8,6 +8,7 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import { RefusalError, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { temporaryInput } from "#renderer/store/drafts.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { WaitingOnPersonRecords } from "#renderer/store/session/waiting-on-person/register.js";
 import { approvalRequestKey } from "#renderer/store/session/waiting-on-person/states.js";
@@ -133,6 +134,15 @@ class ApprovalAnswers {
 
   public constructor(session: SessionStore | undefined) {
     this.#session = session;
+    if (import.meta.env.DEV && session) {
+      temporaryInput(session.heldValues).hasApprovalInput = () => {
+        for (const [id, draft] of this.#drafts) {
+          const { editedAction, declineReason } = draft.read();
+          if ((editedAction !== undefined || declineReason) && this.isPending(id)) return true;
+        }
+        return false;
+      };
+    }
   }
 
   /** The stream can settle an ask while an older list is in flight. */
@@ -211,10 +221,12 @@ class ApprovalAnswers {
     };
     this.#changes.emit();
 
-    // The approval event can remove the card before the provider reports a rule failure.
+    // The settlement event can remove the card before delivery reports a failure.
     if (reply.status !== "refused" || !frame.toasts.acceptsResult(sessionId, pending)) return;
     if (reply.refusal.code === APPROVAL_RULE_NOT_KEPT_CODE) {
       frame.reportAct(ruleFailureAct(reply.refusal.reason), reply.refusal, sessionId, id);
+    } else if (!answered && withdrawn) {
+      frame.reportAct("deliver answer", reply.refusal, sessionId, id);
     } else if (!answered && !withdrawn && origin === "command") {
       throw new RefusalError(reply.refusal);
     }

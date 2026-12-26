@@ -48,6 +48,7 @@ use crate::run::routes::CodexRunRoutes;
 use crate::run::start::CodexRunStart;
 use crate::run::turn_end_waiters::CodexTurnWait;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
+use crate::session::controls::IdleApproval;
 use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionCall;
 use crate::session::slots::CodexSessionSlots;
@@ -102,6 +103,12 @@ enum HeldPlace {
 
 type CodexHeldMessage = Arc<SessionMessageDelivery>;
 
+#[derive(Clone)]
+enum IdleTurn {
+    Message(CodexHeldMessage),
+    Approval(Arc<IdleApproval>),
+}
+
 impl CodexPeerDelivery {
     /// The delivery acting through `dependencies`, holding nothing yet.
     pub(crate) fn new(dependencies: CodexPeerDeliveryDependencies) -> Self {
@@ -136,7 +143,10 @@ impl CodexPeerDelivery {
             self.hold(session_id, VecDeque::from([message]), HeldPlace::Last);
             return Ok(SessionMessageSent::Sent);
         }
-        match self.open_turn(session_id, &message).await {
+        match self
+            .open_turn(session_id, IdleTurn::Message(Arc::clone(&message)))
+            .await
+        {
             Ok(_run_id) => Ok(SessionMessageSent::Sent),
             Err(CodexError::SessionTurnInFlight { .. }) => {
                 self.hold(session_id, VecDeque::from([message]), HeldPlace::Last);
@@ -291,7 +301,10 @@ impl CodexPeerDelivery {
         let Some(message) = first else {
             return;
         };
-        match self.open_turn(session_id, &message).await {
+        match self
+            .open_turn(session_id, IdleTurn::Message(Arc::clone(&message)))
+            .await
+        {
             Ok(_run_id) if is_more_held => self.hold(session_id, VecDeque::new(), HeldPlace::Last),
             Ok(_run_id) => {}
             Err(CodexError::SessionTurnInFlight { .. }) => {
@@ -362,18 +375,35 @@ impl CodexPeerDelivery {
         }
     }
 
-    /// Opens a new turn of the session's own with `message`, as a run the engine starts at the
+    /// Continue a confirmed approval on its original conversation. A new turn that
+    /// loses its admission or its target fails separately from the accepted override.
+    pub(crate) async fn continue_after_approval(
+        &self,
+        target: IdleApproval,
+    ) -> Result<(), CodexError> {
+        let target = Arc::new(target);
+        if target.parent_run_id.is_some() {
+            return call_codex_session(&target.inbound, |reply| {
+                CodexSessionCall::ContinueApprovedHelper {
+                    target: Arc::clone(&target),
+                    reply,
+                }
+            })
+            .await?;
+        }
+        self.open_turn(target.session_id, IdleTurn::Approval(target))
+            .await
+            .map(drop)
+    }
+
+    /// Opens a new turn of the session's own as a run the engine starts at the
     /// session's posture on the account its process was admitted against, and answers the run's
     /// id. Fails with `CodexError::SessionTurnInFlight`, before any run exists, while a turn of
     /// the session runs, starts or still ends, or the engine holds the session's turn for another
     /// run, and once the run's start was refused for a turn a newer lead run took, the run then
     /// ended `stopped`; as the session's slot and reading fail; and as the engine's start fails
     /// otherwise, the run then ended `failed` by the engine.
-    async fn open_turn(
-        &self,
-        session_id: SessionId,
-        message: &CodexHeldMessage,
-    ) -> Result<RunId, CodexError> {
+    async fn open_turn(&self, session_id: SessionId, input: IdleTurn) -> Result<RunId, CodexError> {
         let (admitted_provider_account_id, execution_posture) =
             if let Ok(inbound) = self.dependencies.slots.require_live(session_id) {
                 let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
@@ -381,11 +411,22 @@ impl CodexPeerDelivery {
                     reply,
                 })
                 .await?;
+                if let IdleTurn::Approval(target) = &input {
+                    target.verify(
+                        &inbound,
+                        &reading.service,
+                        &reading.thread_id,
+                        &reading.provider_account_id,
+                    )?;
+                }
                 if reading.is_turn_in_flight {
                     return Err(CodexError::SessionTurnInFlight { session_id });
                 }
                 (reading.provider_account_id, reading.execution_posture)
             } else {
+                if matches!(&input, IdleTurn::Approval(_)) {
+                    return Err(CodexError::SessionClosed { session_id });
+                }
                 let admission = self
                     .dependencies
                     .daemon_turn_bindings
@@ -397,7 +438,6 @@ impl CodexPeerDelivery {
                     admission.execution_posture,
                 )
             };
-        let message = Arc::clone(message);
         let sent = Arc::clone(&self.dependencies.sent);
         let bindings = Arc::clone(&self.dependencies.daemon_turn_bindings);
         let run_start = Arc::clone(&self.dependencies.run_start);
@@ -412,54 +452,64 @@ impl CodexPeerDelivery {
                 let bindings = Arc::clone(&bindings);
                 let run_start = Arc::clone(&run_start);
                 let sent = Arc::clone(&sent);
-                let message = Arc::clone(&message);
+                let input = input.clone();
                 async move {
+                    let process = match &input {
+                        IdleTurn::Message(_) => DaemonTurnProcess::OpenWhenAbsent,
+                        IdleTurn::Approval(_) => DaemonTurnProcess::LiveOnly,
+                    };
                     let binding = bindings
-                        .open_daemon_turn_binding(
-                            run_id,
-                            session_id,
-                            DaemonTurnProcess::OpenWhenAbsent,
-                        )
+                        .open_daemon_turn_binding(run_id, session_id, process)
                         .await?;
-                    sent.track(session_id, run_id, Arc::clone(&message), true);
-                    run_start
-                        .start_run(
-                            StartRunParams {
-                                run_id,
-                                opening: RunOpening {
-                                    session_id,
-                                    binding_id: binding.binding_id,
-                                    agent_id: binding.agent_id,
-                                    message_id: message.message_id,
-                                    item: RunOpeningItem::Message {
-                                        content: compose_codex_message(
-                                            &message,
-                                            CodexArrivalMoment::Idle,
-                                        )
-                                        .into(),
-                                        attachments: Vec::new(),
-                                        skills: Vec::new(),
+                    match input {
+                        IdleTurn::Approval(target) => {
+                            run_start
+                                .start_approved_turn(run_id, &binding, target)
+                                .await
+                                .map_err(DriverError::from)?;
+                        }
+                        IdleTurn::Message(message) => {
+                            sent.track(session_id, run_id, Arc::clone(&message), true);
+                            run_start
+                                .start_run(
+                                    StartRunParams {
+                                        run_id,
+                                        opening: RunOpening {
+                                            session_id,
+                                            binding_id: binding.binding_id,
+                                            agent_id: binding.agent_id,
+                                            message_id: message.message_id,
+                                            item: RunOpeningItem::Message {
+                                                content: compose_codex_message(
+                                                    &message,
+                                                    CodexArrivalMoment::Idle,
+                                                )
+                                                .into(),
+                                                attachments: Vec::new(),
+                                                skills: Vec::new(),
+                                            },
+                                        },
+                                        origin: OutboundTextOrigin::HumanText,
+                                        model: None,
+                                        larger_window: None,
+                                        effort: None,
+                                        conversation_history: None,
+                                        output_speed: None,
+                                        options: Vec::new(),
+                                        output_speed_for_turn: None,
+                                        delivery: Some(binding.delivery.clone()),
+                                        output_schema: None,
+                                        step_bound: binding.step_bound,
                                     },
-                                },
-                                origin: OutboundTextOrigin::HumanText,
-                                model: None,
-                                larger_window: None,
-                                effort: None,
-                                conversation_history: None,
-                                output_speed: None,
-                                options: Vec::new(),
-                                output_speed_for_turn: None,
-                                delivery: Some(binding.delivery.clone()),
-                                output_schema: None,
-                                step_bound: binding.step_bound,
-                            },
-                            None,
-                        )
-                        .await
-                        .inspect_err(|_| {
-                            sent.settle(session_id, message.message_id);
-                        })
-                        .map_err(DriverError::from)?;
+                                    None,
+                                )
+                                .await
+                                .inspect_err(|_| {
+                                    sent.settle(session_id, message.message_id);
+                                })
+                                .map_err(DriverError::from)?;
+                        }
+                    }
                     Ok(binding
                         .delivery
                         .sent()

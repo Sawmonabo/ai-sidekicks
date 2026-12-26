@@ -15,7 +15,6 @@
 //!   sends nothing. A block raises no card and settles no ask.
 
 use std::collections::HashMap;
-use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -32,6 +31,7 @@ use sidekicks_contracts::approval::{
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -44,8 +44,10 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::RequestUnanswered;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::driver::run_control::OverrideDenialParams;
-use sidekicks_provider::port::reviewer_denial::{ProviderReviewerDenial, ReviewerDenialPort};
+use sidekicks_provider::driver::run_control::{DenialOverrideOutcome, OverrideDenialParams};
+use sidekicks_provider::port::reviewer_denial::{
+    DenialIntake, OpeningDelivery, ProviderReviewerDenial, ReviewerDenialPort,
+};
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::run::agent::{
     RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader,
@@ -75,7 +77,7 @@ use crate::refusals::{reviewer_denial_not_found, reviewer_denial_not_overridable
 
 /// The statements [`ReviewerDenials`] prepares on a read connection: the blocked call's row, the
 /// session's state, the block, its override, the run and its provider, and the run's agent.
-pub const REVIEWER_DENIALS_STATEMENT_CAPACITY: usize = 6 + RUN_AGENT_STATEMENT_CAPACITY;
+pub const REVIEWER_DENIALS_STATEMENT_CAPACITY: usize = 7 + RUN_AGENT_STATEMENT_CAPACITY;
 
 // The blocked call's own row: the newest opening of the call in the block's run, outside every
 // range its session skipped. A provider may reuse a call's key in a later run or after a cut.
@@ -108,8 +110,9 @@ static SELECT_DENIAL_SQL: LazyLock<String> = LazyLock::new(|| {
   JOIN session_events AS event
     ON event.session_id = denial.session_id AND event.type = '{}'
    AND json_extract(event.payload, '$.denialId') = denial.denial_id
-  WHERE denial.denial_id = @denial_id AND denial.session_id = @session_id",
-        SessionEventType::ApprovalReviewerDenied.as_str()
+  WHERE denial.denial_id = @denial_id AND denial.session_id = @session_id AND {}",
+        SessionEventType::ApprovalReviewerDenied.as_str(),
+        outside_skipped_ranges_sql("event")
     )
 });
 
@@ -173,6 +176,7 @@ enum HeldPress {
 /// The block a press names, as stored.
 struct StoredDenial {
     run_id: RunId,
+    parent_run_id: Option<RunId>,
     is_overridable: bool,
     provider_denial: String,
     run_provider: Option<RunProvider>,
@@ -330,7 +334,11 @@ impl ReviewerDenials {
     /// first; a block that names no call is recorded at once, as a row of its own. Fails with
     /// [`ReviewerDenialError::NoRow`] when the run ends with no row for it, with
     /// [`ReviewerDenialError::Stopped`] once the daemon stops, and as the reads and the append do.
-    async fn take(&self, denial: ProviderReviewerDenial) -> Result<(), ReviewerDenialError> {
+    async fn take(
+        &self,
+        denial: ProviderReviewerDenial,
+        opening: OpeningDelivery,
+    ) -> Result<Option<ProviderReviewerDenial>, ReviewerDenialError> {
         let (session_id, run_id) = (denial.session_id, denial.run_id);
         let Some(tool_call_id) = denial.tool_call_id.clone() else {
             if self.is_stopped.load(Ordering::SeqCst) {
@@ -345,7 +353,8 @@ impl ReviewerDenials {
                     )
                 })
                 .await?;
-            return self.record(denial, None, agent_id).await;
+            self.record(denial, None, agent_id).await?;
+            return Ok(None);
         };
         let blocked_call = BlockedCall {
             session_id,
@@ -376,6 +385,9 @@ impl ReviewerDenials {
                 (event_id, agent_id)
             }
             BlockedCallRead::RunEnded => return Err(no_row(session_id, run_id, tool_call_id)),
+            BlockedCallRead::Waiting { .. } if opening == OpeningDelivery::Sequential => {
+                return Ok(Some(denial));
+            }
             BlockedCallRead::Waiting { agent_id } => {
                 #[cfg(test)]
                 self.row_read_pause.pass().await;
@@ -386,7 +398,8 @@ impl ReviewerDenials {
                 }
             }
         };
-        self.record(denial, Some(event_id), agent_id).await
+        self.record(denial, Some(event_id), agent_id).await?;
+        Ok(None)
     }
 
     // One write: the block's event, on its call's row where it names one, and the provider's record
@@ -436,9 +449,8 @@ impl ReviewerDenials {
     /// `approval.denial.notFound`, `approval.denial.notOverridable`, `session.alreadyClosed`,
     /// `session.changeRefused` and `provider.notFound`, in that order, with nothing sent, then the
     /// driver's refusal; a press whose request got no answer answers that refusal, and so does
-    /// every later press until the process it went to has ended. A caller awaits a press to its
-    /// end and never drops it mid-send; the method layer cancels through its token, not by
-    /// dropping the future.
+    /// every later press until the process it went to has ended. An interrupted send holds the
+    /// same reservation even if its caller stopped before the driver answered.
     pub async fn override_denial(
         &self,
         request: &ApprovalDenialOverrideRequest,
@@ -463,6 +475,7 @@ impl ReviewerDenials {
             return Err(reviewer_denial_not_found(session_id, denial_id).into());
         };
         if let Some(overridden_at) = overridden_at {
+            lock(&self.held_presses).remove(&denial_id);
             return Ok(ApprovalDenialOverrideResponse {
                 denial_id,
                 overridden_at,
@@ -476,9 +489,12 @@ impl ReviewerDenials {
         let held = match lock(&self.held_presses).get(&denial_id) {
             Some(HeldPress::Unanswered { refusal, .. }) => Some(Err(copy_of_refusal(refusal))),
             Some(HeldPress::Answered { overridden_at }) => Some(Ok(overridden_at.clone())),
-            // A press settles its own pending mark before it ends, and no caller drops a press
-            // mid-send, so a pending mark is never met here by another press.
-            None | Some(HeldPress::Pending { .. }) => None,
+            // This press holds the per-denial lock. A pending send lost its caller.
+            Some(HeldPress::Pending { .. }) => Some(Err(DomainError::new(
+                "The provider may already have received this approval.",
+                RefusalCode::ProviderTimeout,
+            ))),
+            None => None,
         };
         match held {
             Some(Err(refusal)) => return Err(refusal.into()),
@@ -508,13 +524,21 @@ impl ReviewerDenials {
             .override_denial(OverrideDenialParams {
                 session_id,
                 run_id: denial.run_id,
+                parent_run_id: denial.parent_run_id,
                 provider_denial,
             })
             .await;
         match sent {
-            Ok(()) => {
-                self.record_override(session_id, denial_id, WireInstant::now())
-                    .await
+            Ok(outcome) => {
+                let receipt = self
+                    .record_override(session_id, denial_id, WireInstant::now())
+                    .await?;
+                match outcome {
+                    DenialOverrideOutcome::Delivered => Ok(receipt),
+                    DenialOverrideOutcome::ContinuationFailed(error) => {
+                        Err(DenialOverrideError::Driver(error))
+                    }
+                }
             }
             Err(DriverError::Unanswered(unanswered)) => {
                 let RequestUnanswered { refusal } = *unanswered;
@@ -538,14 +562,20 @@ impl ReviewerDenials {
         }
     }
 
-    // Records the override the provider took at `overridden_at`; a failed record holds that
-    // instant, so the next press records it without telling the provider again.
+    // Keep acceptance before building or awaiting the append. Even if interrupted, a later press
+    // only completes this record at the original instant.
     async fn record_override(
         &self,
         session_id: SessionId,
         denial_id: ReviewerDenialId,
         overridden_at: WireInstant,
     ) -> Result<ApprovalDenialOverrideResponse, DenialOverrideError> {
+        lock(&self.held_presses).insert(
+            denial_id,
+            HeldPress::Answered {
+                overridden_at: overridden_at.clone(),
+            },
+        );
         let draft = SessionEventDraft::new(
             ApprovalDenialOverriddenPayload {
                 session_id,
@@ -553,8 +583,7 @@ impl ReviewerDenials {
             },
             SessionEvent::ApprovalDenialOverridden,
         )?;
-        let recorded = self
-            .events
+        self.events
             .append(
                 draft,
                 SessionEventLinkage {
@@ -562,21 +591,12 @@ impl ReviewerDenials {
                     ..SessionEventLinkage::default()
                 },
             )
-            .await;
-        let mut held_presses = lock(&self.held_presses);
-        match recorded {
-            Ok(_receipt) => {
-                held_presses.remove(&denial_id);
-                Ok(ApprovalDenialOverrideResponse {
-                    denial_id,
-                    overridden_at,
-                })
-            }
-            Err(failure) => {
-                held_presses.insert(denial_id, HeldPress::Answered { overridden_at });
-                Err(failure.into())
-            }
-        }
+            .await?;
+        lock(&self.held_presses).remove(&denial_id);
+        Ok(ApprovalDenialOverrideResponse {
+            denial_id,
+            overridden_at,
+        })
     }
 }
 
@@ -584,8 +604,9 @@ impl ReviewerDenialPort for ReviewerDenials {
     fn take_denial(
         &self,
         denial: ProviderReviewerDenial,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        Box::pin(async move { Ok(self.take(denial).await?) })
+        opening: OpeningDelivery,
+    ) -> BoxFuture<'_, DenialIntake> {
+        Box::pin(async move { Ok(self.take(denial, opening).await?) })
     }
 
     /// The process behind `binding_id` has ended, so nothing can still take an override sent to
@@ -689,12 +710,19 @@ fn read_press(
         })
         .optional()?;
     let denial = match denial {
-        Some((run_id, is_overridable, provider_denial)) => Some(StoredDenial {
-            run_provider: read_run_provider(reader, &run_id)?,
-            run_id,
-            is_overridable,
-            provider_denial,
-        }),
+        Some((run_id, is_overridable, provider_denial)) => {
+            let run = RunStateReader::new(reader)
+                .read_run_parentage(&run_id)?
+                .filter(|run| run.session_id == session_id)
+                .ok_or_else(|| reviewer_denial_not_found(session_id, denial_id))?;
+            Some(StoredDenial {
+                run_provider: read_run_provider(reader, &run_id)?,
+                run_id,
+                parent_run_id: run.parent_run_id,
+                is_overridable,
+                provider_denial,
+            })
+        }
         None => None,
     };
     let overridden_at = reader

@@ -35,7 +35,7 @@ use crate::run::routes::CodexRunRoutes;
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::calls::CodexSessionTask;
-use crate::session::controls::update_codex_session_mode;
+use crate::session::controls::{IdleApproval, update_codex_session_mode};
 use crate::session::errors::CodexError;
 use crate::session::establishment::answer_steer::CodexAnswerTarget;
 use crate::session::establishment::continuation::receipt;
@@ -98,6 +98,8 @@ pub(crate) enum CodexTurnKind {
 /// A turn's run, its opening and the binding the session takes for it.
 #[derive(Clone)]
 pub(crate) struct CodexTurnBegin {
+    /// A guardian approval can only continue its original conversation.
+    pub(crate) approval: Option<Arc<IdleApproval>>,
     /// The independent opening recorded before any last-minute repair.
     pub(crate) agent_opening: Option<Arc<ProviderSessionHandle>>,
     /// An opening's gate and receipt. Turns of an existing run have no new opening.
@@ -234,6 +236,11 @@ pub(crate) async fn begin_codex_turn_start(
             run_id: begin.run_id,
         });
     }
+    if let Some(target) = &begin.approval
+        && let Err(error) = target.check_idle_lead(record)
+    {
+        return CodexTurnBeginAnswer::Refused(error);
+    }
     let held_target = match &begin.turn {
         CodexTurnKind::Message(turn) => turn.held_target.clone(),
         CodexTurnKind::Review { .. } => None,
@@ -328,7 +335,7 @@ pub(crate) async fn begin_codex_turn_start(
     .await
     {
         Err(error) => return CodexTurnBeginAnswer::Refused(error),
-        Ok(CodexTurnAuthority::ForkOwed) if held_target.is_some() => {
+        Ok(CodexTurnAuthority::ForkOwed) if held_target.is_some() || begin.approval.is_some() => {
             // An answer accepted for the prior thread cannot start its replacement.
             return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
         }

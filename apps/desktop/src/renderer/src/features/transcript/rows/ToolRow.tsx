@@ -32,6 +32,7 @@ import { FullBodyReadsContext } from "./full-body-reads.js";
 import { hasToolBody, toolMark } from "./kind.js";
 import { SessionToolRow } from "./SessionToolRow.js";
 import {
+  allowsToolOutput,
   holdsToolInput,
   isShortToolOutput,
   toolResultLine,
@@ -39,6 +40,7 @@ import {
 } from "./tool-heading.js";
 import { ToolInput } from "./ToolInput.js";
 import { ToolLine } from "./ToolLine.js";
+import { ReviewerDecision } from "./ReviewerDecision.js";
 import "./ToolRow.css";
 
 /** One tool's input and result, including live commands and calls to another session. */
@@ -62,7 +64,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const inputOnly = holdsToolInput(row);
   const input = inputOnly ? row.content : row.toolResult?.arguments;
   const hasOutput =
-    !row.toolDecision &&
+    allowsToolOutput(row) &&
     (liveText !== undefined || (heading.outputId !== undefined && hasToolBody(row)));
   const output = hasOutput
     ? (liveText ?? (row.content?.status === "available" ? row.content.body : undefined))
@@ -89,15 +91,17 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
 
   const open = props.density === "expanded";
   const moreInput =
-    input?.status === "large"
-      ? { rowId: row.id, contentLength: input.contentLength }
-      : input?.status === "available" &&
-          input.body.length > 0 &&
-          (input.body.length !== argument.length || input.body.slice(0) !== argument)
-        ? input.body
-        : undefined;
+    row.editedAction !== undefined
+      ? undefined
+      : input?.status === "large"
+        ? { rowId: row.id, contentLength: input.contentLength }
+        : input?.status === "available" &&
+            input.body.length > 0 &&
+            (input.body.length !== argument.length || input.body.slice(0) !== argument)
+          ? input.body
+          : undefined;
   const short = output !== undefined && !liveText && isShortToolOutput(output);
-  const hasDetails = (hasOutput && !short) || !!patchCall || !!moreInput;
+  const hasDetails = (hasOutput && (!short || !!outcome)) || !!patchCall || !!moreInput;
   const summary = failed || !open || outcome !== undefined ? toolResultLine(heading, output) : "";
   const body =
     open && hasOutput && !(failed && short && !outcome) ? (
@@ -113,22 +117,28 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       />
     ) : null;
   const hasReason = !!summary || exit !== undefined;
-  const reason = hasReason ? (
-    <div className="meridian-transcript-tool__reason">
-      {exit === undefined ? null : <span className="meridian-transcript-tool__exit">{exit}</span>}
-      {exit && summary ? " " : null}
-      {summary ? (
-        <HoverLabel text={summary} textRole="visible-text">
-          <span
-            className="meridian-transcript-tool__summary"
-            data-complete={(open && (short || !hasOutput)) || undefined}
-          >
-            {summary}
-          </span>
-        </HoverLabel>
-      ) : null}
-    </div>
-  ) : null;
+  const reason =
+    row.toolDecision?.kind === "blocked" ? (
+      <div>
+        {exit && <span className="meridian-transcript-tool__exit">{exit}</span>}
+        <ReviewerLines row={row} />
+      </div>
+    ) : hasReason ? (
+      <div className="meridian-transcript-tool__reason">
+        {exit === undefined ? null : <span className="meridian-transcript-tool__exit">{exit}</span>}
+        {exit && summary ? " " : null}
+        {summary ? (
+          <HoverLabel text={summary} textRole="visible-text">
+            <span
+              className="meridian-transcript-tool__summary"
+              data-complete={(open && (short || !hasOutput)) || undefined}
+            >
+              {summary}
+            </span>
+          </HoverLabel>
+        ) : null}
+      </div>
+    ) : null;
   const renderChanges: InlineCardPropsByKind["patches"]["renderChanges"] = (changes, counts) => (
     <ToolLine
       word={word}
@@ -218,6 +228,19 @@ function ToolFile({
   );
 }
 
+function ReviewerLines({ row }: Pick<ToolRowProps, "row">): React.JSX.Element | null {
+  if (row.toolDecision?.kind !== "blocked") return null;
+  return (
+    <>
+      {row.toolDecision.blocks.map((block) => (
+        <div key={block.denial.denialId}>
+          <ReviewerDecision block={block} />
+        </div>
+      ))}
+    </>
+  );
+}
+
 // Only the running command subscribes to changes of the clock.
 function RunningTool({
   command,
@@ -241,6 +264,13 @@ function RunningTool({
           locale={locale}
           output={<RunningOutput command={command} row={row} />}
         />
+        {row.row.toolDecision?.kind === "blocked" && (
+          <div className="meridian-tool-card__result">
+            <div>
+              <ReviewerLines row={row.row} />
+            </div>
+          </div>
+        )}
       </div>
     </TranscriptRowLayout>
   );

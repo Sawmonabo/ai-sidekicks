@@ -22,6 +22,7 @@ use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_provider::driver::record_reading::{ReorderItemId, WrittenItems};
 use sidekicks_provider::driver::reorder_buffer::NormalizedEventReorderBuffer;
 use sidekicks_provider::driver::streamed_text::StreamedText;
+use sidekicks_provider::port::reviewer_denial::ProviderReviewerDenial;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
 use sidekicks_provider::run::state_entry::StructuredRunOutput;
 use sidekicks_provider::run::turn_end::StartedTurn;
@@ -252,7 +253,9 @@ pub(crate) struct CodexDeliveryMemory {
     /// A reviewer warning waiting for the next review on its thread, by thread id.
     pub(crate) guardian_warning_by_thread_id: HashMap<String, String>,
     /// The reviews already handled, oldest first and at most 64, so a repeat is dropped.
-    pub(crate) seen_review_ids: VecDeque<String>,
+    seen_review_ids: VecDeque<(String, String)>,
+    /// Reviews waiting for the same session queue to write their call's opening.
+    pub(super) pending_reviews: NormalizedEventReorderBuffer<ProviderReviewerDenial>,
     /// A reroute row waiting for its sentence, by thread id.
     pub(crate) pending_reroute_by_thread_id: HashMap<String, CodexRowDelivery>,
     /// Helpers' child runs, by the helper's thread id.
@@ -367,6 +370,11 @@ impl CodexDeliveryMemory {
             reply_started_turn_ids: HashSet::new(),
             guardian_warning_by_thread_id: HashMap::new(),
             seen_review_ids: VecDeque::new(),
+            pending_reviews: NormalizedEventReorderBuffer::new(
+                DESCRIPTOR.provider_id(),
+                REORDER_MAX_BUFFERED_EVENTS,
+                REORDER_PAIRING_TIMEOUT,
+            ),
             pending_reroute_by_thread_id: HashMap::new(),
             child_run_by_thread_id: HashMap::new(),
             helper_models: HashMap::new(),
@@ -550,6 +558,7 @@ impl CodexDeliveryMemory {
         [
             self.streamed_text.next_deadline(),
             self.reorder_buffer.next_release(),
+            self.pending_reviews.next_release(),
         ]
         .into_iter()
         .flatten()
@@ -658,14 +667,19 @@ impl CodexDeliveryMemory {
     }
 
     /// Records a review as handled; `false` when it already was, so the repeat is dropped.
-    pub(crate) fn remember_review(&mut self, review_id: &str) -> bool {
-        if self.seen_review_ids.iter().any(|seen| seen == review_id) {
+    pub(super) fn remember_review(&mut self, thread_id: &str, review_id: &str) -> bool {
+        if self
+            .seen_review_ids
+            .iter()
+            .any(|(thread, seen)| thread == thread_id && seen == review_id)
+        {
             return false;
         }
         if self.seen_review_ids.len() == CODEX_SEEN_REVIEW_MEMORY {
             self.seen_review_ids.pop_front();
         }
-        self.seen_review_ids.push_back(review_id.to_owned());
+        self.seen_review_ids
+            .push_back((thread_id.to_owned(), review_id.to_owned()));
         true
     }
 }

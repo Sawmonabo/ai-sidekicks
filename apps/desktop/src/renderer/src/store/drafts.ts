@@ -6,6 +6,7 @@ import { HeldValueKey, HeldValues } from "./session/held-values.js";
 /** Input beyond the line itself, such as files still being copied into a draft. */
 interface TemporaryInput {
   hasChanges?: () => boolean;
+  hasApprovalInput?: () => boolean;
 }
 
 const TEMPORARY_INPUT = new HeldValueKey<TemporaryInput>();
@@ -91,7 +92,7 @@ export class DraftStore {
     if (!import.meta.env.DEV) return false;
     for (const [key, { entry, values }] of this.#draftsByKey) {
       if (entry && !this.#retained.has(key) && !this.#savedLines?.has(entry)) return true;
-      if (values && temporaryInput(values).hasChanges?.()) return true;
+      if (values && hasTemporaryChanges(values)) return true;
     }
     return false;
   }
@@ -213,4 +214,10 @@ export class DraftStore {
 /** The composer and its session or new pick own the same pending input across views. */
 export function temporaryInput(values: HeldValues): TemporaryInput {
   return values.valueOf(TEMPORARY_INPUT, () => ({}));
+}
+
+/** Approval edits live alongside the draft, including while the composer is unmounted. */
+export function hasTemporaryChanges(values: HeldValues, hasDraft?: () => boolean): boolean {
+  const input = temporaryInput(values);
+  return input.hasApprovalInput?.() || (input.hasChanges?.() ?? hasDraft?.() ?? false);
 }

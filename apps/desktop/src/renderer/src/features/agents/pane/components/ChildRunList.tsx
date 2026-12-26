@@ -22,6 +22,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
+import { ApprovalLocation } from "#renderer/store/session/approval.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { linkMemberKeyOf, memberKeyOf, type ChildRunTreeRow } from "../child-run-tree.js";
@@ -154,6 +155,11 @@ function ChildRunRow(props: {
           onClick: () => onOpen(link),
         };
   const { head, state } = link;
+  const approval = useContext(ApprovalLocation);
+  const reveal =
+    state === "waitingForApproval" && approval?.runId === link.childRunId
+      ? approval.reveal
+      : undefined;
   const isSettled = isRunSettled(state);
   const className = [
     "meridian-child-runs__row",
@@ -235,7 +241,9 @@ function ChildRunRow(props: {
             </>
           )}
         </span>
-        {isWaiting ? <span className="meridian-child-runs__waiting">Waiting on you</span> : null}
+        {isWaiting && !reveal ? (
+          <span className="meridian-child-runs__waiting">Waiting on you</span>
+        ) : null}
         {activityLine === undefined && !inBackground ? null : (
           <span className="meridian-child-runs__activity">
             {inBackground ? <BackgroundMark>{activityLine}</BackgroundMark> : activityLine}
@@ -266,6 +274,15 @@ function ChildRunRow(props: {
           ].join(" · ")}
         </span>
       </Row>
+      {reveal && (
+        <button
+          type="button"
+          className="meridian-clickable-word meridian-child-runs__waiting"
+          onClick={reveal}
+        >
+          Waiting on you
+        </button>
+      )}
       {props.preview === undefined ? null : (
         <HoverLabel text={props.preview} textRole="visible-text">
           <button

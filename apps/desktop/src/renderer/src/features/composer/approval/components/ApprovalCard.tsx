@@ -16,7 +16,15 @@ import type {
   ApprovalResolveRequest,
   RememberedScope,
 } from "@ai-sidekicks/contracts/approval";
-import { useCallback, useContext, useId, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useContext,
+  useId,
+  useImperativeHandle,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { isHTMLElement } from "@floating-ui/utils/dom";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -45,8 +53,16 @@ import {
 
 import "./ApprovalCard.css";
 
+/** The mounted composer owns both the visible buttons and their scope menu choices. */
+export interface ComposerAnswer {
+  readonly id: string;
+  readonly card: HTMLElement;
+  readonly choose: ApprovalAnswerPress;
+}
+
 /** One approval record, whether its answer is in flight, and how the last one was refused. */
 export interface ApprovalCardProps {
+  readonly ref?: React.Ref<ComposerAnswer>;
   readonly record: ApprovalProjectionRow;
   readonly draft: ApprovalDraft;
   /** The position beside the heading when several approvals are waiting. */
@@ -56,7 +72,7 @@ export interface ApprovalCardProps {
   /** The refusal this record's last answer came back with, if any. */
   readonly refusal: Refusal | undefined;
   /** The lead card already speaks refusals mirrored into a child view. */
-  readonly isMirror?: boolean;
+  readonly mirror?: React.RefObject<ComposerAnswer | null>;
   readonly onResolve: (request: ApprovalResolveRequest) => void;
   /** Where the ask acts; absent for a session with no worktree, which drops the place. */
   readonly place?: ApprovalPlace | undefined;
@@ -104,7 +120,8 @@ export function findApprovalCardAction(
 
 /** One approval request: what it asks for, its state, and the controls that answer it. */
 export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
-  const { record, onResolve, draft } = props;
+  const { record, onResolve, draft, mirror } = props;
+  const card = useRef<HTMLElement>(null);
   const titleId = useId();
   const actionRowRef = useRef<HTMLDivElement>(null);
 
@@ -121,10 +138,36 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
 
   const answer = useCallback<ApprovalAnswerPress>(
     (decision, remembered) => {
+      if (mirror) {
+        const owner = mirror.current;
+        if (owner?.id === record.id) owner.choose(decision, remembered);
+        return;
+      }
       const request = approvalAnswer(record, decision, remembered, draft.read());
       if (request !== undefined) onResolve(request);
     },
-    [onResolve, record, draft],
+    [onResolve, record, draft, mirror],
+  );
+
+  useImperativeHandle(
+    props.ref,
+    (): ComposerAnswer => ({
+      id: record.id,
+      card: card.current!,
+      choose: (decision, remembered) => {
+        if (props.isResolving || !answerable) return;
+        if (remembered && (remembered.kind === "project" || decision === "rejected")) {
+          answer(decision, remembered);
+          return;
+        }
+        const faces = actionRowRef.current?.querySelectorAll<HTMLButtonElement>(
+          `.${APPROVAL_CARD_ACTION_CLASS}`,
+        );
+        const index = decision === "rejected" ? 0 : remembered ? 1 : (faces?.length ?? 0) - 1;
+        faces?.[index]?.click();
+      },
+    }),
+    [record.id, props.isResolving, answerable, answer],
   );
 
   // Only the view whose Decline button opened the shared line takes focus.
@@ -159,6 +202,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
 
   return (
     <article
+      ref={card}
       className="meridian-composer-prompt meridian-approval-card"
       aria-labelledby={titleId}
       // A JSX attribute name is syntax, so this spells out `APPROVAL_CARD_ID_ATTRIBUTE`.
@@ -298,7 +342,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
             code="approval-answer-failed"
             detail={refusedActWords("answer request", props.refusal)}
             attempt={props.refusal}
-            isStanding={props.isMirror || props.refusal === standingRefusal}
+            isStanding={mirror !== undefined || props.refusal === standingRefusal}
           />
         </div>
       )}

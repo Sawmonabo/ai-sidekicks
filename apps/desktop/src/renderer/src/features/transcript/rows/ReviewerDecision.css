@@ -1,0 +1,9 @@
+.meridian-reviewer-decision {
+  color: var(--meridian-red-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.meridian-reviewer-decision[data-allowed] {
+  color: var(--meridian-text-muted);
+}

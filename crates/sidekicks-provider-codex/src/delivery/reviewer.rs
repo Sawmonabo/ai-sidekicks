@@ -7,7 +7,6 @@
 //! that blocked an action goes to the approval service with the review as the event Codex takes
 //! back, built as Codex's own app builds it, each review once.
 
-use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -22,7 +21,7 @@ use sidekicks_provider::run::delivery::UnstampedRow;
 
 use crate::app_server_protocol::{
     AUTO_APPROVAL_REVIEW_STRICT_REVIEW_REQUIRED_METHOD, ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD,
-    TURN_COMPLETED_METHOD,
+    TURN_COMPLETED_METHOD, ThreadApproveGuardianDeniedActionParams,
 };
 use crate::delivery::memory::CodexDeliveryMemory;
 use crate::delivery::reviewer::assessment::{
@@ -134,9 +133,14 @@ pub(crate) fn complete_codex_review(
             turn_id: read_non_empty_string(params, "turnId").map(str::to_owned),
         });
     let is_block = status.is_some_and(GuardianAssessmentStatus::is_block);
-    let is_new = read_non_empty_string(params, "reviewId")
-        .is_some_and(|review_id| memory.remember_review(review_id));
-    let denial = (is_block && is_new).then(|| read_review_block(params, &run));
+    let denial = is_block
+        .then(|| read_review_block(params, &run))
+        .filter(|block| {
+            block.is_err()
+                || read_non_empty_string(params, "threadId")
+                    .zip(read_non_empty_string(params, "reviewId"))
+                    .is_some_and(|(thread, id)| memory.remember_review(thread, id))
+        });
     CodexReviewCompletion { flag, denial }
 }
 
@@ -203,14 +207,17 @@ fn read_review_block(
     let thread_id = completed.thread_id.clone();
     let tool_call_id = completed.target_item_id.clone();
     let event = GuardianAssessmentEvent::from(completed);
-    let record = serde_json::json!({ "threadId": thread_id, "event": event });
+    let record = ThreadApproveGuardianDeniedActionParams {
+        thread_id,
+        event: serde_json::to_value(event)?,
+    };
     Ok(ProviderReviewerDenial {
         session_id: run.session_id,
         run_id: run.run_id,
         tool_call_id,
         reason,
         is_overridable,
-        provider_denial: RawValue::from_string(record.to_string())?,
+        provider_denial: serde_json::value::to_raw_value(&record)?,
     })
 }
 

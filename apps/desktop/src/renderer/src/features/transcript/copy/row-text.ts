@@ -27,6 +27,7 @@ import { type TranscriptRowDensity } from "../rows/renderer.js";
 import { sessionToolReading, sessionToolOpen } from "../rows/session-tool.js";
 import {
   isShortToolOutput,
+  allowsToolOutput,
   toolResultLine,
   toolRowHeadingOf,
   toolRowHeadingText,
@@ -313,7 +314,7 @@ function rowBodyOf(row: ProjectedTranscriptRow, sources: RowBodySources): RowBod
         : { from: "drawing", text: drawn.text, flavor: drawn.flavor };
     }
     case "tool-call": {
-      if (row.sessionTool || row.toolDecision) return undefined;
+      if (row.sessionTool || !allowsToolOutput(row)) return undefined;
       const liveText = sources.reveal.publishedTextFor(row.id);
       if (!liveText && toolRowHeadingOf(row).outputId === undefined) return undefined;
       const isOpen =

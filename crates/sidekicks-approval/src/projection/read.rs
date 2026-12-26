@@ -124,9 +124,19 @@ fn projection_row_of(
         .and_then(|offer| NonEmptyText::new(offer.project_prefix()?.to_owned()));
     // The row carries the action typed, so its descriptor record leaves it out.
     let action = resource_descriptor.action.take();
-    let action = action.as_ref().map(|action| ApprovalAction {
-        tool_server: resource_descriptor.tool_server.take(),
-        ..ApprovalAction::from(action)
+    let action = action.as_ref().map(|action| {
+        let mut projected = ApprovalAction::from(action);
+        projected.tool_server = resource_descriptor.tool_server.take();
+        // A correction replaces the one command or path, preserving a search's pattern.
+        if let Some(edit) = resolution
+            .as_ref()
+            .and_then(|answer| answer.edited_action.as_ref())
+            && action.corrected_subject().is_some()
+            && let Some(target) = projected.targets.last_mut()
+        {
+            edit.as_str().clone_into(target);
+        }
+        projected
     });
     let resource_descriptor = resource_descriptor.to_record();
     let row = match (state, resolution) {

@@ -1,14 +1,15 @@
 //! A reviewer-denial port for the drivers' tests: it keeps whether each block it takes may be
 //! allowed once, and hands each released binding to the test.
 
-use std::error::Error;
 use std::sync::Mutex;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_std::mutex_lock::lock;
 
-use crate::port::reviewer_denial::{ProviderReviewerDenial, ReviewerDenialPort};
+use crate::port::reviewer_denial::{
+    DenialIntake, OpeningDelivery, ProviderReviewerDenial, ReviewerDenialPort,
+};
 
 /// The approval pipeline's intake as a test sees it: each block's `is_overridable`, in order, and
 /// each release handed to `on_release`.
@@ -36,9 +37,10 @@ impl ReviewerDenialPort for RecordingReviewerDenials {
     fn take_denial(
         &self,
         denial: ProviderReviewerDenial,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        _opening: OpeningDelivery,
+    ) -> BoxFuture<'_, DenialIntake> {
         lock(&self.overridable).push(denial.is_overridable);
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(None) })
     }
 
     fn release_held_presses(&self, binding_id: &RuntimeBindingId) {

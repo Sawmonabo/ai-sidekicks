@@ -26,12 +26,14 @@ use sidekicks_provider::run::delivery::{
 use sidekicks_provider::run::state_entry::RunStateEntry;
 
 use crate::DESCRIPTOR;
-use crate::app_server_protocol::{ITEM_COMPLETED_METHOD, TURN_COMPLETED_METHOD};
+use crate::app_server_protocol::{ITEM_COMPLETED_METHOD, TURN_COMPLETED_METHOD, TURN_START_METHOD};
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, CodexSpawnCall, HelperAdmission};
 use crate::delivery::reviewer::end_codex_review_turn;
 use crate::delivery::rows::CodexRowRun;
+use crate::run::control::failed_codex_run;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
+use crate::session::errors::CodexError;
 use crate::session::establishment::helpers::bind_codex_helper_run;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{CodexThreadReading, request_thread_reading};
@@ -345,6 +347,19 @@ impl CodexFrameDelivery {
         if let Some(turn_id) = turn_id {
             record.delivery.forget_turn_items(child_thread_id, turn_id);
         }
+        self.finish_child(record, child_thread_id, turn_id, Ok(turn_params))
+            .await;
+    }
+
+    // A helper admitted before a direct start also needs its route and row
+    // settled if the request never starts. Only Codex can report a real turn end.
+    async fn finish_child(
+        &self,
+        record: &mut CodexSessionRecord,
+        child_thread_id: &str,
+        turn_id: Option<&str>,
+        completion: Result<&RawValue, &CodexError>,
+    ) {
         record.delivery.forget_helper_run_marks(child_thread_id);
         let Some(mut child) = record
             .delivery
@@ -357,7 +372,11 @@ impl CodexFrameDelivery {
         // A replay of this start cannot open the helper's next run, even if
         // the only frame we observed before it rested was the completion.
         child.hook_turn_id = turn_id.map(str::to_owned);
-        let completion = child.bound.take().map(|bound| {
+        let was_admitted = child.admission.is_some();
+        if completion.is_err() {
+            child.admission = None;
+        }
+        let settled = child.bound.take().map(|bound| {
             let row = subagent_row(
                 record,
                 &child,
@@ -370,7 +389,7 @@ impl CodexFrameDelivery {
             .delivery
             .resting_helper_by_thread_id
             .insert(child_thread_id.to_owned(), child);
-        let Some((bound, completed, binding_id)) = completion else {
+        let Some((bound, completed, binding_id)) = settled else {
             return;
         };
         let helper_route = self
@@ -389,12 +408,22 @@ impl CodexFrameDelivery {
             row: LateAppendableRow::AgentSubagentCompleted(completed),
             content: None,
         };
-        self.send(record, row, TURN_COMPLETED_METHOD).await;
-        let mut change = compose_codex_child_terminal(
-            bound.child_run_id,
-            turn_params.get(),
-            &mut self.lock_diagnostics(),
-        );
+        let method = if completion.is_ok() {
+            TURN_COMPLETED_METHOD
+        } else {
+            TURN_START_METHOD
+        };
+        self.send(record, row, method).await;
+        let mut change = match completion {
+            Ok(turn) => compose_codex_child_terminal(
+                bound.child_run_id,
+                turn.get(),
+                &mut self.lock_diagnostics(),
+            ),
+            Err(error) if was_admitted => failed_codex_run(bound.child_run_id, error),
+            // A setup refusal already ended the run.
+            Err(_) => return,
+        };
         // The limit's stop interrupts the helper's turn, which may still finish first; a failure
         // keeps its own words.
         if is_stopped_at_token_limit
@@ -424,8 +453,10 @@ impl CodexFrameDelivery {
             is_daemon_interrupt_end: helper_route
                 .is_some_and(|route| route.is_interrupted_by_daemon),
         };
-        self.send(record, end, TURN_COMPLETED_METHOD).await;
-        if let Some(hook) = crate::hooks::agents::AgentHookTarget::on(record, Some(child_thread_id))
+        self.send(record, end, method).await;
+        if completion.is_ok()
+            && let Some(hook) =
+                crate::hooks::agents::AgentHookTarget::on(record, Some(child_thread_id))
         {
             hook.notify_idle(bound.child_run_id, binding_id);
         }
@@ -499,13 +530,17 @@ impl CodexFrameDelivery {
                 Some(run_id)
             }
             Some(InboundOutcome::ChildRunRefused { run_id, reason }) => {
-                self.dependencies.stopped_helpers.stop_running(
-                    record,
-                    child_thread_id,
-                    run_id,
-                    child.hook_turn_id.clone(),
-                    HelperStopReason::SetupRefused { refusal: reason },
-                );
+                // A direct start asks the engine first. It has no running turn to
+                // interrupt and a later turn on this thread is not this request's.
+                if method != TURN_START_METHOD {
+                    self.dependencies.stopped_helpers.stop_running(
+                        record,
+                        child_thread_id,
+                        run_id,
+                        child.hook_turn_id.clone(),
+                        HelperStopReason::SetupRefused { refusal: reason },
+                    );
+                }
                 Some(run_id)
             }
             Some(

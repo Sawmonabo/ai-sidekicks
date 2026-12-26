@@ -22,7 +22,7 @@ use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::test_registry::{
     bind_run_to_first_provider, registry_of_first_providers,
 };
-use sidekicks_provider::port::reviewer_denial::ProviderReviewerDenial;
+use sidekicks_provider::port::reviewer_denial::{OpeningDelivery, ProviderReviewerDenial};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_session::run::projection::insert_queued_run_statement;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -210,7 +210,12 @@ impl Fixture {
     ) {
         let pause = self.denials.row_read_pause.arm();
         let denials = Arc::clone(&self.denials);
-        let taken = tokio::spawn(async move { denials.take(block).await });
+        let taken = tokio::spawn(async move {
+            denials
+                .take(block, OpeningDelivery::Concurrent)
+                .await
+                .map(drop)
+        });
         tokio::time::timeout(ANSWER_WAIT, pause.reached)
             .await
             .expect("the block reads no row and waits")
@@ -220,9 +225,13 @@ impl Fixture {
 
     /// Takes `block` and answers how it went.
     async fn take(&self, block: ProviderReviewerDenial) -> Result<(), ReviewerDenialError> {
-        tokio::time::timeout(ANSWER_WAIT, self.denials.take(block))
-            .await
-            .expect("the block is answered")
+        tokio::time::timeout(
+            ANSWER_WAIT,
+            self.denials.take(block, OpeningDelivery::Concurrent),
+        )
+        .await
+        .expect("the block is answered")
+        .map(drop)
     }
 
     /// The row each recorded block names, in record order.

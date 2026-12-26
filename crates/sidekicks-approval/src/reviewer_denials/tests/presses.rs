@@ -18,6 +18,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::unanswered;
+use sidekicks_provider::driver::run_control::DenialOverrideOutcome;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort as _;
 use sidekicks_store::database::writer::test_file::test_session_id;
@@ -370,7 +371,7 @@ fn driver_answering(
     let mut driver = MockProviderDriver::new();
     driver.expect_override_denial().returning(move |_| {
         let answer = answers(calls.fetch_add(1, Ordering::SeqCst));
-        async move { answer }.boxed()
+        async move { answer.map(|()| DenialOverrideOutcome::Delivered) }.boxed()
     });
     driver
 }
@@ -397,7 +398,7 @@ fn driver_recording(handed: &Arc<Mutex<Vec<(RunId, String)>>>) -> MockProviderDr
                 .lock()
                 .expect("the test's list locks")
                 .push((params.run_id, params.provider_denial.get().to_owned()));
-            async { Ok(()) }.boxed()
+            async { Ok(DenialOverrideOutcome::Delivered) }.boxed()
         });
     driver
 }

@@ -56,7 +56,9 @@ use sidekicks_provider::port::permission_ask::{
     PermissionAskPort, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
 use sidekicks_provider::port::repository_reader::{RepositoryReader, RepositoryReading};
-use sidekicks_provider::port::reviewer_denial::{ProviderReviewerDenial, ReviewerDenialPort};
+use sidekicks_provider::port::reviewer_denial::{
+    DenialIntake, OpeningDelivery, ProviderReviewerDenial, ReviewerDenialPort,
+};
 use sidekicks_provider::port::session_message_reading_publisher::{
     DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
     SessionMessageReadingPublisher,
@@ -223,8 +225,11 @@ impl ReviewerDenialPort for RecordingPorts {
     fn take_denial(
         &self,
         denial: ProviderReviewerDenial,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        _opening: OpeningDelivery,
+    ) -> BoxFuture<'_, DenialIntake> {
         self.record(PortCall::Denial(denial.run_id))
+            .map(|result| result.map(|()| None))
+            .boxed()
     }
 
     fn release_held_presses(&self, binding_id: &RuntimeBindingId) {

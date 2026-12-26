@@ -18,7 +18,10 @@ use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::port::reviewer_denial::{ProviderReviewerDenial, ReviewerDenialPort};
+use sidekicks_provider::driver::run_control::approval_retry_message;
+use sidekicks_provider::port::reviewer_denial::{
+    OpeningDelivery, ProviderReviewerDenial, ReviewerDenialPort,
+};
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
@@ -61,7 +64,7 @@ pub(crate) struct ClaudeBlockReport {
 /// Captures each block once per session and tool call and hands it to the approval pipeline.
 pub(crate) struct ClaudeReviewerCapture {
     denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
-    captured_by_session: Mutex<HashMap<SessionId, HashSet<String>>>,
+    captured_by_session: Mutex<HashMap<SessionId, HashSet<(RunId, String)>>>,
 }
 
 /// The block a `PermissionDenied` hook callback's `input` reports: the classifier's own, with the
@@ -70,12 +73,15 @@ pub(crate) struct ClaudeReviewerCapture {
 pub(crate) fn read_claude_hook_denial(input: &Map<String, Value>) -> Option<ClaudeBlockReport> {
     let tool_name = read_non_empty_string(input, "tool_name")?;
     let tool_call_id = read_non_empty_string(input, "tool_use_id")?;
-    let reason = read_non_empty_string(input, "reason");
+    let reason = read_non_empty_string(input, "reason").filter(|reason| !reason.trim().is_empty());
     Some(ClaudeBlockReport {
         tool_call_id: tool_call_id.to_owned(),
         reason: read_reason(reason),
-        is_overridable: !reason
-            .is_some_and(|reason| reason.starts_with(CLAUDE_NO_VERDICT_REASON_START)),
+        is_overridable: reason.is_some_and(|reason| {
+            !reason
+                .trim_start()
+                .starts_with(CLAUDE_NO_VERDICT_REASON_START)
+        }) && input.get("tool_input").is_some_and(Value::is_object),
         provider_denial: compose_provider_denial(
             tool_name,
             input.get("tool_input").unwrap_or(&Value::Null),
@@ -120,22 +126,14 @@ fn read_claude_result_denials(
 pub(crate) fn compose_claude_override_sentence(provider_denial: &RawValue) -> Option<String> {
     let denial: Map<String, Value> = serde_json::from_str(provider_denial.get()).ok()?;
     let tool_name = read_non_empty_string(&denial, "tool_name")?;
-    let target = denial
-        .get("tool_input")
-        .and_then(Value::as_object)
-        .map(|input| {
-            ["command", "file_path", "notebook_path"]
-                .into_iter()
-                .find_map(|member| read_non_empty_string(input, member))
-                .map_or_else(|| Value::Object(input.clone()).to_string(), str::to_owned)
-        });
-    let action = match target {
-        Some(target) => format!("{tool_name}({target})"),
-        None => tool_name.to_owned(),
-    };
-    Some(format!(
-        "Permission granted for: {action}. You may now retry this command if you would like."
-    ))
+    read_non_empty_string(&denial, "tool_use_id")?;
+    let input = denial.get("tool_input")?.as_object()?;
+    let target = ["command", "file_path", "notebook_path"]
+        .into_iter()
+        .find_map(|member| read_non_empty_string(input, member))
+        .map_or_else(|| Value::Object(input.clone()).to_string(), str::to_owned);
+    let action = format!("{tool_name}({target})");
+    Some(approval_retry_message(&action))
 }
 
 // The reviewer's words, made safe to show; none where Claude Code sent none, so the row reads
@@ -176,7 +174,7 @@ impl ClaudeReviewerCapture {
             .lock()
             .entry(session_id)
             .or_default()
-            .insert(report.tool_call_id.clone())
+            .insert((run_id, report.tool_call_id.clone()))
         {
             return;
         }
@@ -192,7 +190,7 @@ impl ClaudeReviewerCapture {
             provider_denial: report.provider_denial,
         };
         tokio::spawn(async move {
-            if let Err(error) = port.take_denial(denial).await {
+            if let Err(error) = port.take_denial(denial, OpeningDelivery::Concurrent).await {
                 report_hand_off_failure(session_id, error.as_ref());
             }
         });
@@ -216,7 +214,7 @@ impl ClaudeReviewerCapture {
         self.lock().remove(&session_id);
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, HashSet<String>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, HashSet<(RunId, String)>>> {
         lock(&self.captured_by_session)
     }
 }

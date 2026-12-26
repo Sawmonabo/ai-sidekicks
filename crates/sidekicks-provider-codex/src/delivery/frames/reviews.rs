@@ -7,7 +7,9 @@
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::port::reviewer_denial::ProviderReviewerDenial;
+use sidekicks_provider::driver::record_reading::ReorderItemId;
+use sidekicks_provider::driver::reorder_buffer::{ReorderBufferedEvent, ReorderPairingRole};
+use sidekicks_provider::port::reviewer_denial::{OpeningDelivery, ProviderReviewerDenial};
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery};
 
@@ -133,7 +135,7 @@ impl CodexFrameDelivery {
     // block stays Codex's own.
     async fn hand_over_block(
         &self,
-        record: &CodexSessionRecord,
+        record: &mut CodexSessionRecord,
         denial: Result<ProviderReviewerDenial, serde_json::Error>,
         helper_thread_id: Option<&str>,
     ) {
@@ -149,18 +151,62 @@ impl CodexFrameDelivery {
                         .await
                         .is_some_and(|reading| reading.can_accept_direct_input);
                 }
-                port.take_denial(denial).await
+                port.take_denial(denial, OpeningDelivery::Sequential).await
             }
-            Err(error) => Err(Box::new(error).into()),
+            Err(error) => Err(error.into()),
         };
-        if let Err(error) = result {
-            CodexTransportDiagnostic::PortDeliveryFailed {
-                provider_account_id: Some(record.provider_account_id.clone()),
-                port: CodexDeliveryPort::ReviewerDenial,
-                session_id: Some(record.session_id),
-                error,
+        match result {
+            Ok(None) => {}
+            Err(error) => report_block_error(record, error),
+            Ok(Some(denial)) => {
+                // The same queue must deliver the opening. Share its timer and pairing limits.
+                let released = record.delivery.pending_reviews.admit(
+                    ReorderBufferedEvent {
+                        tool_call_id: denial
+                            .tool_call_id
+                            .as_ref()
+                            .map(|id| ReorderItemId::new(denial.run_id, id)),
+                        pairing_role: ReorderPairingRole::Completion,
+                        event: denial,
+                    },
+                    tokio::time::Instant::now(),
+                );
+                self.release_reviews(record, released).await;
             }
-            .report();
         }
     }
+
+    // The opening committed, the run ended or the pairing buffer flushed. A missing row on
+    // this last read is a failed attribution, never a new unlinked permission.
+    pub(super) async fn release_reviews(
+        &self,
+        record: &CodexSessionRecord,
+        reviews: Vec<ProviderReviewerDenial>,
+    ) {
+        let Some(port) = self.dependencies.reviewer_denials.port() else {
+            return;
+        };
+        for review in reviews {
+            match port.take_denial(review, OpeningDelivery::Sequential).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    report_block_error(record, "The reviewed tool call never opened.".into())
+                }
+                Err(error) => report_block_error(record, error),
+            }
+        }
+    }
+}
+
+fn report_block_error(
+    record: &CodexSessionRecord,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) {
+    CodexTransportDiagnostic::PortDeliveryFailed {
+        provider_account_id: Some(record.provider_account_id.clone()),
+        port: CodexDeliveryPort::ReviewerDenial,
+        session_id: Some(record.session_id),
+        error,
+    }
+    .report();
 }
