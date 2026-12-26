@@ -13,8 +13,9 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::wsl::{self, Operation};
 use sidekicks_platforms::{ChildEnd, ChildExit, ChildTree, PathRules, Spawner, read_child_exit};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::watch;
-use tokio::task::JoinError;
+use tokio::task::{JoinError, JoinHandle};
 
 use super::{LOGIN_VARIABLES, SandboxCommand, SandboxInput, SandboxRequest, StepCommands};
 use crate::child_ending::ChildEnds;
@@ -75,6 +76,24 @@ pub struct SandboxPipes {
     pub ends: Arc<ChildEnds>,
     /// Completes after the tree exits.
     pub exit: BoxFuture<'static, io::Result<ChildExit>>,
+}
+
+/// The local launch keeps its native pipes until the host or guest takes over the output.
+pub(crate) struct LocalSandbox<Registration> {
+    /// The recorded launcher's process id.
+    pub(crate) process_id: u32,
+    /// The caller's claim on the original child, taken before the reaper starts.
+    pub(crate) registration: Registration,
+    /// The protected helper's input.
+    pub(crate) input: ChildStdin,
+    /// The helper's output pipe.
+    pub(crate) output: ChildStdout,
+    /// The launcher's and helper's diagnostics.
+    pub(crate) error: ChildStderr,
+    /// Dropping the last handle ends the sandbox tree.
+    pub(crate) ends: Arc<ChildEnds>,
+    /// The recorded launcher's cleanup and exit.
+    pub(crate) exit: JoinHandle<io::Result<ChildExit>>,
 }
 
 impl SandboxPipes {
@@ -178,18 +197,27 @@ impl StdioSandbox {
                 child.exit,
             ))
         } else {
-            self.launch(driver, spawner, records).await
+            let child = self.launch(driver, spawner, records, |_| Ok(())).await?;
+            Ok(SandboxPipes::new(
+                child.process_id,
+                child.input,
+                child.output,
+                child.error,
+                child.ends,
+                child.exit,
+            ))
         }
     }
 
     /// Starts the protected helper on the local spawner. A failed wrap or spawn refuses
     /// the helper without starting its command.
-    pub(crate) async fn launch(
+    pub(crate) async fn launch<Registration: Send + 'static>(
         self,
         driver: &dyn StepCommands,
         spawner: &Spawner,
         records: &Arc<dyn DaemonChildRecords>,
-    ) -> io::Result<SandboxPipes> {
+        register: impl FnOnce(u32) -> io::Result<Registration> + Send + 'static,
+    ) -> io::Result<LocalSandbox<Registration>> {
         let scratch = tokio::task::spawn_blocking(tempfile::tempdir).await??;
         let mode = match self.helper {
             StdioHelper::Server => STDIO_SERVER_MODE,
@@ -237,6 +265,8 @@ impl StdioSandbox {
             let output = recorded.child.stdout().take().expect("piped output");
             let error = recorded.child.stderr().take().expect("piped diagnostics");
             let (ends, asked) = ChildEnds::new();
+            // A failed registration still needs the reaper to end the tree and retire the record.
+            let registration = register(process_id);
             let exit = tokio::spawn(async move {
                 let mut tree = ChildTree::from_process(recorded.child);
                 let end = wait_for_end(&mut tree, asked).await;
@@ -263,14 +293,15 @@ impl StdioSandbox {
                 tokio::task::spawn_blocking(move || scratch.close()).await??;
                 Ok(read_child_exit(&tree.wait().await?, end?))
             });
-            Ok::<_, io::Error>(SandboxPipes::new(
+            Ok::<_, io::Error>(LocalSandbox {
                 process_id,
+                registration: registration?,
                 input,
                 output,
                 error,
-                Arc::new(ends),
+                ends: Arc::new(ends),
                 exit,
-            ))
+            })
         })
         .await??;
         if let Some(prefix) = input {

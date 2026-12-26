@@ -13,17 +13,20 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::wsl::{self, WslReceiver, WslSender, WslStream};
 use sidekicks_platforms::{
     ChildEnd, ChildExit, ChildTree, Spawner, check_private_run_folder,
-    create_missing_private_folders, read_child_exit, secret_pipe, wrap_leading_child_command,
+    create_missing_private_folders, read_child_exit, read_stderr_left_at_exit,
+    read_stdout_left_at_exit, secret_pipe, wrap_leading_child_command,
 };
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
-use tokio::process::{ChildStdin, Command};
+use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::command::GuestExecutable;
 use super::{GuestHome, Request};
 use crate::child_ending::ChildEnds;
+use crate::command::channel::guest::ChildRegistration;
 use crate::driver::child_records::DaemonChildRecords;
 use crate::driver::command_sandbox::StepCommands;
 use crate::driver::command_sandbox::stdio::StdioSandbox;
@@ -79,7 +82,7 @@ pub struct GuestChild {
     pub error: DuplexStream,
     /// Stop or kill requests for the provider.
     pub ends: Arc<ChildEnds>,
-    /// Completes after both output pipes have drained.
+    /// Completes after the guest relays both pipes' buffered output at exit.
     pub exit: AbortOnDropHandle<io::Result<ChildExit>>,
     release_start_lock: CancellationToken,
 }
@@ -195,10 +198,23 @@ pub async fn receive_child(mut stream: WslStream) -> io::Result<GuestChild> {
     let release_start_lock = CancellationToken::new();
     let release = release_start_lock.clone();
     let exit = AbortOnDropHandle::new(tokio::spawn(async move {
+        let shutdown = wait_for_forced_close(requests.clone());
+        let relay = async {
+            let reading = read_output(receiver, from_child, from_error);
+            tokio::pin!(reading);
+            tokio::select! {
+                biased;
+                result = &mut reading => result,
+                failed = relay_input(sender, to_child, requests, release) => {
+                    // The guest can close its request half with the complete reply still queued.
+                    tokio::time::timeout(wsl::CALL_DEADLINE, reading).await.unwrap_or(failed)
+                }
+            }
+        };
         tokio::select! {
             biased;
-            result = read_output(receiver, from_child, from_error) => result,
-            result = relay_input(sender, to_child, requests, release) => result,
+            result = relay => result,
+            () = shutdown => Err(io::ErrorKind::TimedOut.into()),
         }
     }));
     Ok(GuestChild {
@@ -222,24 +238,40 @@ pub async fn serve_sandboxed_stdio(
     records: &Arc<dyn DaemonChildRecords>,
 ) -> io::Result<()> {
     let sandbox = stream.read_reply::<StdioSandbox>().await?;
-    let mut child = sandbox.launch(driver, spawner, records).await?;
-    let provider = crate::command::channel::guest::ChildRegistration::new(child.process_id)?;
-    stream.reply(&(child.process_id, provider.key())).await?;
-    let (mut receiver, mut sender) = stream.split();
+    let mut child = sandbox
+        .launch(driver, spawner, records, ChildRegistration::new)
+        .await?;
+    stream
+        .reply(&(child.process_id, child.registration.key()))
+        .await?;
+    let (mut receiver, sender) = stream.split();
     let input = async {
         let mut stdin = Some(child.input);
         let mut start_lock = None;
         let mut bytes = vec![0; CHUNK];
         loop {
             tokio::select! {
-                result = &mut child.exit => return result,
-                end = read_input(&mut receiver, &mut stdin, &mut bytes, &mut start_lock) => child.ends.ask(end?),
+                result = &mut child.exit => return result.map_err(io::Error::other)?,
+                end = read_input(&mut receiver, &mut stdin, &mut bytes, &mut start_lock) => {
+                    child.ends.ask(end?);
+                }
             }
         }
     };
-    let (exit, ()) =
-        tokio::try_join!(input, write_output(&mut sender, child.output, child.error),)?;
-    send_exit(&mut sender, exit).await
+    write_output(sender, child.output, child.error, child.registration, input).await
+}
+
+// Stop and kill travel behind input on the same stream. If a blocked pipe or send window
+// prevents delivery, dropping both halves resets the stream and cancels the guest's owner.
+async fn wait_for_forced_close(mut ends: watch::Receiver<Option<ChildEnd>>) {
+    const REAP_GRACE: Duration = Duration::from_secs(2);
+    if ends.changed().await.is_ok() && *ends.borrow_and_update() == Some(ChildEnd::Stop) {
+        tokio::select! {
+            () = tokio::time::sleep(STOP_GRACE) => {}
+            _ = ends.changed() => {}
+        }
+    }
+    tokio::time::sleep(REAP_GRACE).await;
 }
 
 async fn relay_input(
@@ -254,16 +286,17 @@ async fn relay_input(
     let mut released = false;
     loop {
         let request = tokio::select! {
-            () = release.cancelled(), if !released => {
-                released = true;
-                Input::ReleaseStartLock
-            }
+            biased;
             changed = ends.changed(), if has_caller => {
                 has_caller = changed.is_ok();
                 match *ends.borrow_and_update() {
                     Some(ChildEnd::Stop) if has_caller => Input::Stop,
                     _ => Input::Kill,
                 }
+            }
+            () = release.cancelled(), if !released => {
+                released = true;
+                Input::ReleaseStartLock
             }
             read = input.read(&mut bytes), if is_open => match read? {
                 0 => { is_open = false; Input::Close }
@@ -422,37 +455,30 @@ pub(super) async fn serve(
             })
             .await?
     };
-    let (mut child, process_id, stdin, stdout, stderr) = tokio::select! {
+    let (child, process_id, stdin, stdout, stderr) = tokio::select! {
         biased;
         ended = super::wait_for_end(&mut stream) => return ended,
         spawned = spawning => spawned?,
     };
     drop(reservation);
-    let provider = crate::command::channel::guest::ChildRegistration::new(process_id)?;
+    let provider = ChildRegistration::new(process_id)?;
     stream.reply(&(process_id, provider.key())).await?;
-    let (receiver, mut sender) = stream.split();
-    let (exit, ()) = tokio::try_join!(
-        own_child(&mut child, receiver, stdin),
-        write_output(&mut sender, stdout, stderr),
-    )?;
-    send_exit(&mut sender, read_child_exit(&exit, None)).await
-}
-
-async fn send_exit(sender: &mut WslSender, exit: ChildExit) -> io::Result<()> {
-    sender
-        .reply(&Output::Exit {
-            code: exit.exit_code,
-            number: exit.signal_number,
-            name: exit.signal_name,
-        })
-        .await
+    let (receiver, sender) = stream.split();
+    write_output(
+        sender,
+        stdout,
+        stderr,
+        provider,
+        own_child(child, receiver, stdin),
+    )
+    .await
 }
 
 async fn own_child(
-    child: &mut GuestProcess,
+    mut child: GuestProcess,
     mut receiver: WslReceiver,
     stdin: ChildStdin,
-) -> io::Result<std::process::ExitStatus> {
+) -> io::Result<ChildExit> {
     let tree = &mut child.tree;
     let mut stdin = Some(stdin);
     let mut bytes = vec![0; CHUNK];
@@ -463,7 +489,9 @@ async fn own_child(
                 status?;
                 break;
             }
-            result = read_input(&mut receiver, &mut stdin, &mut bytes, &mut child.start_lock) => result?,
+            result = read_input(&mut receiver, &mut stdin, &mut bytes, &mut child.start_lock) => {
+                result?
+            }
             () = async {
                 if let Some(deadline) = kill_at {
                     tokio::time::sleep_until(deadline).await;
@@ -475,13 +503,13 @@ async fn own_child(
         match request {
             ChildEnd::Stop => {
                 tree.ask_tree_to_stop().await?;
-                kill_at = Some(tokio::time::Instant::now() + STOP_GRACE);
+                kill_at = Some(Instant::now() + STOP_GRACE);
             }
             ChildEnd::Kill => break,
         }
     }
     tree.end_tree().await?;
-    tree.wait().await
+    Ok(read_child_exit(&tree.wait().await?, None))
 }
 
 async fn read_input(
@@ -511,26 +539,89 @@ async fn read_input(
 }
 
 async fn write_output(
-    sender: &mut WslSender,
-    mut output: impl AsyncRead + Unpin,
-    mut error: impl AsyncRead + Unpin,
+    mut sender: WslSender,
+    mut output: ChildStdout,
+    mut error: ChildStderr,
+    registration: ChildRegistration,
+    waiting: impl Future<Output = io::Result<ChildExit>>,
 ) -> io::Result<()> {
+    // Release the launch and its authority at reap, even if the host has stopped reading.
+    let waiting = async {
+        let exit = waiting.await?;
+        drop(registration);
+        Ok::<_, io::Error>((exit, Instant::now() + wsl::CALL_DEADLINE))
+    };
+    tokio::pin!(waiting);
     let mut out = vec![0; CHUNK];
     let mut err = vec![0; CHUNK];
     let mut has_output = true;
     let mut has_error = true;
-    while has_output || has_error {
-        let (message, chunk) = tokio::select! {
+    let ((exit, deadline), (out, err)) = loop {
+        let writing = tokio::select! {
+            result = &mut waiting => break (result?, read_final_output(output, error).await?),
             read = output.read(&mut out), if has_output => match read? {
                 0 => { has_output = false; continue; }
-                size => (Output::Stdout(size), &out[..size]),
+                size => write_chunks(&mut sender, Output::Stdout, &out[..size]),
             },
             read = error.read(&mut err), if has_error => match read? {
                 0 => { has_error = false; continue; }
-                size => (Output::Stderr(size), &err[..size]),
+                size => write_chunks(&mut sender, Output::Stderr, &err[..size]),
             },
         };
-        sender.reply(&message).await?;
+        // Keep servicing stop and kill under backpressure. Once a frame has started, finish it
+        // before sending anything else. A timeout fails the stream instead of appending an exit.
+        tokio::pin!(writing);
+        tokio::select! {
+            biased;
+            result = &mut waiting => {
+                let (exit, deadline) = result?;
+                let buffered = read_final_output(output, error).await?;
+                timeout_at(deadline, writing).await??;
+                break ((exit, deadline), buffered);
+            }
+            written = &mut writing => written?,
+        }
+    };
+
+    timeout_at(deadline, async {
+        write_chunks(&mut sender, Output::Stdout, &out).await?;
+        write_chunks(&mut sender, Output::Stderr, &err).await?;
+        sender
+            .reply(&Output::Exit {
+                code: exit.exit_code,
+                number: exit.signal_number,
+                name: exit.signal_name,
+            })
+            .await
+    })
+    .await?
+}
+
+// Collect both pipes before waiting for transport capacity. A descendant that kept a pipe
+// open cannot delay the exit, and overflow fails the stream instead of reporting partial output.
+async fn read_final_output(
+    mut output: ChildStdout,
+    mut error: ChildStderr,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    const LEFT_AT_EXIT: usize = 1024 * 1024;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    read_stdout_left_at_exit(&mut output, &mut out, LEFT_AT_EXIT)
+        .await
+        .map_err(io::Error::other)?;
+    read_stderr_left_at_exit(&mut error, &mut err, LEFT_AT_EXIT)
+        .await
+        .map_err(io::Error::other)?;
+    Ok((out, err))
+}
+
+async fn write_chunks(
+    sender: &mut WslSender,
+    message: fn(usize) -> Output,
+    bytes: &[u8],
+) -> io::Result<()> {
+    for chunk in bytes.chunks(CHUNK) {
+        sender.reply(&message(chunk.len())).await?;
         sender.write_all(chunk).await?;
     }
     Ok(())

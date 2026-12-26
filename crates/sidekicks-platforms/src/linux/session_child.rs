@@ -4,6 +4,7 @@
 use std::io;
 use std::process::Stdio;
 
+use nix::sys::signal::Signal;
 use nix::unistd::setsid;
 use tokio::process::{Child, ChildStdout, Command};
 
@@ -63,14 +64,9 @@ impl SessionChild {
         &mut self.output
     }
 
-    /// Kills every process of the child's session's group, the child and what it started with it,
-    /// the child ended or not, on a blocking thread; a group already ended is no failure. Must be
-    /// called within the runtime. Fails with the system's error when the kill is refused.
+    /// Kills the session child's process group while the child still holds its id. A group
+    /// already ended is no failure. Fails with the system's error when the kill is refused.
     pub async fn end_group(&mut self) -> io::Result<()> {
-        // Unreaped until the drop, the child keeps its id, so its group's id names no other group.
-        let Some(id) = self.child.id() else {
-            return Ok(());
-        };
-        group::end_group(id).await
+        group::signal_unreaped_group(self.child.id(), Signal::SIGKILL).await
     }
 }

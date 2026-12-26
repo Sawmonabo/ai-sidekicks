@@ -15,8 +15,10 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 
 #[cfg(unix)]
 use crate::posix::child_tree::{
-    end_dropped_child_tree, read_ready_output, signal_child_group, spawn_child_tree_process,
+    end_dropped_child_tree, read_ready_output, spawn_child_tree_process,
 };
+#[cfg(unix)]
+use crate::posix::process::group::signal_unreaped_group;
 #[cfg(windows)]
 use crate::windows::child_tree::{
     end_child_tree_now, read_output_left_at_exit, spawn_child_tree_process,
@@ -265,24 +267,24 @@ impl ChildTree {
 
 /// Asks `child`, which leads a tree of its own as [`start_child_tree`] or
 /// [`wrap_leading_child_command`](crate::wrap_leading_child_command) starts it, to stop with its
-/// whole tree. On macOS and Linux a blocking thread sends `SIGTERM` to its group so each process
+/// whole tree. On macOS and Linux sends `SIGTERM` to its group so each process
 /// may clean up. On Windows, where no process can be asked
 /// ([`CAN_SIGNAL_A_STOP`](crate::CAN_SIGNAL_A_STOP) is false), the job's end at once. A tree
 /// already gone, or a child already reaped, is no failure. Fails with the system's error.
 pub async fn ask_child_tree_to_stop(child: &mut dyn ChildWrapper) -> io::Result<()> {
     #[cfg(unix)]
-    return signal_child_group(child, Signal::SIGTERM).await;
+    return signal_unreaped_group(child.id(), Signal::SIGTERM).await;
     #[cfg(windows)]
     return end_child_tree_now(child);
 }
 
 /// Kills every process of `child`'s tree, as [`ask_child_tree_to_stop`] reaches it, without reaping
-/// `child`: on macOS and Linux `SIGKILL` to its group on a blocking thread, an unreaped child
+/// `child`: on macOS and Linux `SIGKILL` to its group, an unreaped child
 /// keeping the group's id so the kill reaches no other group; on Windows the job's end. A child
 /// already reaped has nothing killed on macOS and Linux. Fails with the system's error.
 pub async fn end_child_tree(child: &mut dyn ChildWrapper) -> io::Result<()> {
     #[cfg(unix)]
-    return signal_child_group(child, Signal::SIGKILL).await;
+    return signal_unreaped_group(child.id(), Signal::SIGKILL).await;
     #[cfg(windows)]
     return end_child_tree_now(child);
 }

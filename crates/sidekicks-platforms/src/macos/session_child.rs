@@ -54,13 +54,11 @@ impl SessionChild {
         &mut self.output
     }
 
-    /// Kills every process of the child's session's group, the child and what it started with it,
-    /// the child ended or not, on a blocking thread, the kill sent again until no member is left;
-    /// a group already ended is no failure. Must be called within the runtime. Fails as the group
-    /// kill does: with `EPERM` when members refuse it, or `TimedOut` naming those it leaves.
+    /// Kills the session child's process group while the child still holds its id, repeating
+    /// until no member is left. A group already ended is no failure. Fails with `EPERM` when
+    /// members refuse the kill or `TimedOut` naming those it leaves.
     pub async fn end_group(&mut self) -> io::Result<()> {
-        // Unreaped until the drop, the child keeps its id, so its group's id names no other group.
-        group::end_group(self.id).await
+        group::signal_unreaped_group(Some(self.id), Signal::SIGKILL).await
     }
 }
 

@@ -29,24 +29,6 @@ pub(crate) fn spawn_child_tree_process(
     Ok(Box::new(command.spawn()?))
 }
 
-/// Sends `signal` to every process in the group the child leads, in a blocking task, since a macOS
-/// signal to a group may list its members and wait between tries, and a macOS kill repeats until
-/// no member is left; an unreaped child keeps the group's id, so the signal reaches no other group,
-/// and a reaped one has no id and nothing is signaled. A group already gone is no failure. Fails
-/// as `signal_group` does, or when the task cannot run.
-pub(crate) async fn signal_child_group(
-    process: &mut dyn ChildWrapper,
-    signal: Signal,
-) -> io::Result<()> {
-    let Some(id) = process.id() else {
-        return Ok(());
-    };
-    tokio::task::spawn_blocking(move || signal_group(id, signal))
-        .await
-        .map_err(io::Error::other)??;
-    Ok(())
-}
-
 /// Kills every process in the dropped child's group without sleeping on an async worker: one kill
 /// on this thread, then, where a kill repeats until no member is left, the repeat on a blocking
 /// thread when a runtime is current, else on this thread. The repeat holds the leader unreaped and

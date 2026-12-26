@@ -88,14 +88,28 @@ pub(crate) fn signal_group(id: u32, signal: Signal) -> io::Result<bool> {
     }
 }
 
-/// Kills every member of the group process `id` leads on a blocking thread, as [`signal_group`]
-/// sends a `SIGKILL`; a group already ended is no failure. Must be called within the runtime. Fails
-/// as `signal_group` does.
-pub(crate) async fn end_group(id: u32) -> io::Result<()> {
-    tokio::task::spawn_blocking(move || signal_group(id, Signal::SIGKILL))
-        .await
-        .map_err(io::Error::other)?
-        .map(drop)
+/// Signals a group while its owner holds the leader unreaped. A reaped leader has no id,
+/// and a group already gone is no failure. Fails as [`signal_group`] does.
+#[expect(
+    clippy::unused_async,
+    reason = "defer the signal until polled and finish it before cancellation can release the leader"
+)]
+pub(crate) async fn signal_unreaped_group(id: Option<u32>, signal: Signal) -> io::Result<()> {
+    let Some(id) = id else {
+        return Ok(());
+    };
+    // A detached task could send to a reused group id after its caller dropped the leader.
+    // Only macOS can sleep between listings. Let Tokio hand off the worker where supported.
+    let send = || signal_group(id, signal).map(drop);
+    if IS_GROUP_KILL_REPEATED
+        && tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+            runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        })
+    {
+        tokio::task::block_in_place(send)
+    } else {
+        send()
+    }
 }
 
 /// Sends `signal` once to every member of the group process `id` leads, never listing or sleeping;
