@@ -82,7 +82,10 @@ impl ClaudeSessionEstablishment {
         // A fork copies its predecessor's legs. Decide again here for every new process,
         // including a resume, without keeping any of the plan's words in the process state.
         let has_hand_off_plan = match (sources.agent.as_ref(), sources.ports.plans.port()) {
-            (None, Some(plans)) => match plans.read_hand_off_plan(session_id).await {
+            (None, Some(plans)) => match plans
+                .read_hand_off_plan(session_id, crate::DESCRIPTOR.provider_id())
+                .await
+            {
                 Ok(plan) => plan.is_some(),
                 Err(error) => {
                     callback_tools.roll_back();

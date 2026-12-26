@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use bytes::Bytes as ByteBuffer;
 use rusqlite::{OptionalExtension as _, named_params};
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::ArtifactType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::plan::{
@@ -50,6 +51,7 @@ use crate::manifest_write::{
 use crate::payload_store::ContentHash;
 use crate::plans::service::{PLAN_MEDIA_TYPE, PlanError};
 use crate::plans::store::{hold_end_write, restored_plan_run, settle_verdict_statement};
+use crate::plans::text::SeedManifest;
 use crate::publish::{ArtifactPublishService, DaemonPayload};
 
 pub(crate) mod pending;
@@ -64,9 +66,15 @@ const PLAN_BY_ID_SQL: &str =
   FROM plans WHERE id = @planId";
 
 // The hash and size of the plan's own artifact. Seed copies carry the same plan id.
-const PLAN_TEXT_SQL: &str = "SELECT artifact_manifests.content_hash, artifact_manifests.size_bytes
-  FROM plans JOIN artifact_manifests ON artifact_manifests.id = plans.artifact_id
-  WHERE plans.id = @planId";
+const PLAN_TEXT_SQL: &str = "SELECT m.content_hash, m.size_bytes, seed.id IS NOT NULL
+  FROM plans AS p JOIN artifact_manifests AS m
+    ON m.id = p.artifact_id AND m.session_id = p.session_id AND m.plan_id = p.id
+  LEFT JOIN artifact_manifests AS seed
+    ON seed.session_id = p.fresh_session_id AND seed.plan_id = p.id
+  WHERE p.id = @planId AND p.session_id = @source AND p.fresh_session_id = @destination
+    AND (seed.id IS NULL OR (seed.run_id IS NULL AND seed.content_hash = m.content_hash
+         AND seed.size_bytes = m.size_bytes
+         AND json_extract(seed.metadata, '$.sourceSessionId') = p.session_id))";
 
 // Holds a seed copy's write to one manifest of its plan in its fresh session: the one the write
 // itself inserts, so a second copy refuses here and leaves the first.
@@ -189,37 +197,75 @@ impl PlanVerdicts {
             .await
     }
 
-    /// The Markdown of `plan_id`'s own artifact, or `None` when no plan has the id. Fails as the
-    /// row read fails, and with [`PlanError::Artifact`] as the payload file's read fails or its
-    /// bytes differ from the manifest or are not UTF-8.
-    pub async fn read_plan_text(&self, plan_id: PlanId) -> Result<Option<String>, PlanError> {
-        let payload = self
+    /// The writer's original Markdown, unless this destination already has its copy.
+    /// Fails if the plan no longer names this hand-off or its stored bytes fail verification.
+    pub async fn read_seed_source(
+        &self,
+        hand_off: &SessionHandOff,
+    ) -> Result<Option<String>, PlanError> {
+        let plan_id = hand_off.plan_id;
+        let source = hand_off.planning_session_id;
+        let destination = hand_off.session_id;
+        let (content_hash, size, copied) = self
             .reads
             .read(ReadLength::Short, move |reader| {
-                let payload = reader
-                    .prepare_cached(PLAN_TEXT_SQL)?
-                    .query_row(
-                        named_params! { "@planId": plan_id.text().as_str() },
-                        |row| {
-                            Ok((
-                                text_column(row, 0, ContentHash::from_stored)?,
-                                safe_int_column::<0>(row, 1)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
+                let payload = reader.prepare_cached(PLAN_TEXT_SQL)?.query_one(
+                    named_params! {
+                        "@planId": plan_id.text().as_str(),
+                        "@source": source.text().as_str(),
+                        "@destination": destination.text().as_str(),
+                    },
+                    |row| {
+                        Ok((
+                            text_column(row, 0, ContentHash::from_stored)?,
+                            safe_int_column::<0>(row, 1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    },
+                )?;
                 Ok::<_, PlanError>(payload)
             })
             .await?;
-        let Some((content_hash, size)) = payload else {
+        if copied {
             return Ok(None);
-        };
+        }
         Ok(Some(
             self.publisher
                 .payload_store()
                 .read_text(&content_hash, size)
                 .await?,
         ))
+    }
+
+    /// Reads the destination's verified copy for the first send. A late commit wins
+    /// before another vocabulary lookup. Missing or mismatched hand-offs fail the read.
+    pub async fn seed_for_delivery(
+        &self,
+        hand_off: &SessionHandOff,
+    ) -> Result<Option<(ArtifactId, String)>, PlanError> {
+        let session = hand_off.session_id;
+        let (seed, queued) = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                SeedManifest::read(reader, session)?.ok_or(PlanError::SeedMismatch)
+            })
+            .await?;
+        if seed.plan != hand_off.plan_id
+            || seed.source != hand_off.planning_session_id
+            || seed.key != hand_off.client_idempotency_key
+            || seed.provider != hand_off.lead.selected().provider_name
+        {
+            return Err(PlanError::SeedMismatch);
+        }
+        if queued {
+            return Ok(None);
+        }
+        let text = self
+            .publisher
+            .payload_store()
+            .read_text(&seed.hash, seed.size)
+            .await?;
+        Ok(Some((seed.artifact, text)))
     }
 
     /// Resolves a lost provider request even when its withdrawal notification is still in flight.

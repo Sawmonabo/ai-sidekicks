@@ -15,15 +15,16 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
+use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::draft_store::returned_messages_statement;
 use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
-use sidekicks_session::run::start_request::DaemonStopRefusal;
+use sidekicks_session::run::start_request::{DaemonStopRefusal, RunningCompanions};
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::WriteStatement;
@@ -44,7 +45,89 @@ static START_FAILED_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_
             .expect("the fallback is non-blank and within the cap")
     });
 
+/// A seed or message delivered with a brief commits with the run, even when
+/// recording the start fails. An unsent ordinary brief keeps the draft path.
+pub(super) fn opening_delivery<'attempt>(
+    item: &'attempt QueueItemRecord,
+    run_id: RunId,
+    carries_brief: bool,
+    receipt: &'attempt mut Option<QueueItemOutcome>,
+) -> Option<RunningCompanions<'attempt>> {
+    let is_seed = item.body.is_hand_off_seed();
+    if !is_seed && !carries_brief {
+        return None;
+    }
+    Some(RunningCompanions::Opening(Box::new(move |failure| {
+        let outcome = match failure {
+            None => QueueItemOutcome::Admitted { run_id },
+            Some(_) if !is_seed => return RunWriteCompanions::default(),
+            Some(error) => {
+                let uncertain =
+                    std::iter::successors(Some(error as &(dyn Error + 'static)), |&cause| {
+                        cause.source()
+                    })
+                    .any(|cause| {
+                        matches!(
+                            cause.downcast_ref::<DriverError>(),
+                            Some(DriverError::Unanswered(_))
+                        )
+                    });
+                let cause = if uncertain {
+                    QueueItemDeliveryFailureCause::ProviderRecordUnreadable
+                } else {
+                    QueueItemDeliveryFailureCause::StartFailed
+                };
+                failed_delivery_outcome(item, error, cause)
+            }
+        };
+        let write = outcome_companions([(item, &outcome)], &WireInstant::now())
+            .expect("checked ids and bounded delivery errors form a queue event");
+        *receipt = Some(outcome);
+        write
+    })))
+}
+
 impl QueueAdmission {
+    /// A failed call can still have committed before a terminal hook failed. Only
+    /// write separately if neither transition settled this exact opening.
+    pub(super) async fn finish_failed_opening(
+        &self,
+        item: &QueueItemRecord,
+        run_id: RunId,
+        receipt: QueueItemOutcome,
+        error: RunEngineError,
+    ) -> Result<(), QueueError> {
+        let settled = async {
+            let Some(current) = self.read_item(item).await? else {
+                return Ok(());
+            };
+            if current.target_run_id == Some(run_id) {
+                if super::is_waiting(&current) {
+                    self.deps
+                        .recorder
+                        .record_outcome(item, receipt.clone(), &WireInstant::now())
+                        .await?;
+                } else {
+                    self.deps.recorder.raise_outcome(item, &receipt);
+                }
+            }
+            Ok::<_, QueueError>(())
+        }
+        .await;
+        // End settlement can still write a confirmed admission after a storage failure.
+        if settled.is_ok() || !matches!(receipt, QueueItemOutcome::Admitted { .. }) {
+            self.deps.openings.remove(run_id);
+        }
+        match settled {
+            Ok(()) => Err(error.into()),
+            Err(cleanup) => Err(QueueError::Unsettled(Box::new(CleanupFailures::new(
+                error.into(),
+                vec![cleanup],
+                "settling the opening",
+            )))),
+        }
+    }
+
     /// Settles a rejected destination under the caller's switch lock if still pending.
     /// A failed switch returns an unsent opening to the draft and leaves compactions queued.
     pub(super) async fn fail_admission(

@@ -11,7 +11,6 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemState;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::record_reading::WrittenItems;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
@@ -22,7 +21,7 @@ use sidekicks_session::interventions::service::{InterventionError, InterventionS
 use sidekicks_session::interventions::store::run_at_version_statement;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::{RunStateReader, read_run_provider};
+use sidekicks_session::run::read::{LiveRun, RunStateReader, read_run_provider};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::restart::ResumedRunMove;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
@@ -123,8 +122,7 @@ impl ResumedRunsFinalize {
             }
             // A run still queued never ran a conversation, so no message went into it.
             let (turn, unread) = if live_run.is_lead() && live_run.run.state != RunState::Queued {
-                self.settle_sent(driver, session_id, live_run.run_id, answer.turn)
-                    .await?
+                self.settle_sent(driver, live_run, answer.turn).await?
             } else {
                 (answer.turn, None)
             };
@@ -210,10 +208,10 @@ impl ResumedRunsFinalize {
     async fn settle_sent(
         &self,
         driver: &dyn ProviderDriver,
-        session_id: SessionId,
-        run_id: RunId,
+        live: &LiveRun,
         answered: ProviderTurnAnswer,
     ) -> Result<SentSettle, ResumedRunsFinalizeError> {
+        let (session_id, run_id) = (live.run.session_id, live.run_id);
         let delivery = &self.deps.delivery;
         let waiting = self
             .deps
@@ -225,7 +223,7 @@ impl ResumedRunsFinalize {
                     .map_err(ResumedRunsFinalizeError::from)
             })
             .await?;
-        let Some(messages) = WaitingMessages::of(delivery, session_id, run_id, waiting) else {
+        let Some(messages) = WaitingMessages::of(delivery, live, &waiting) else {
             return Ok((answered, None));
         };
         let receipts = messages.read(driver).await;
@@ -241,7 +239,7 @@ impl ResumedRunsFinalize {
         if items.iter().any(|item| item.body.as_message().is_some()) {
             return Ok((ProviderTurnAnswer::Gone, Some((items, companions))));
         }
-        // A failed lookup of a build steer says nothing about the live turn. End only those
+        // A failed lookup of a plan message says nothing about the live turn. End only those
         // items before the turn can finish and hand its leftovers to another run.
         if !items.is_empty() {
             delivery.fail_unread_after_restart(&items).await?;
@@ -590,7 +588,7 @@ mod tests {
                 opening_words: None,
                 provider: test_provider(),
                 output_speed: None,
-                running_statements: None,
+                running_companions: None,
             });
         let answer = |run_id, turn| ResumedRunAnswer { run_id, turn };
 

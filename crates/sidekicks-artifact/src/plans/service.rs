@@ -14,10 +14,11 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::artifacts::manifest::ArtifactType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_provider::port::plan::{
-    PlanIntake, PlanPort, PlanRequests, ProviderPlan, ProviderPlanHoldEnd,
+    HandOffPlan, PlanIntake, PlanPort, PlanRequests, ProviderPlan, ProviderPlanHoldEnd,
 };
 use sidekicks_session::plan_holds::HeldPlan;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
@@ -48,9 +49,9 @@ use crate::validation::file_name_metadata;
 pub mod test_fixture;
 
 /// The statements the plans' services prepare on a read connection: the plans of a session still
-/// waiting with and without a held request, a verdict's row and text, the seed id and text,
+/// waiting with and without a held request, a verdict's row and text, the seed manifest,
 /// and the outstanding proposal and failed hand-offs.
-pub const PLANS_STATEMENT_CAPACITY: usize = 8;
+pub const PLANS_STATEMENT_CAPACITY: usize = 7;
 
 /// The media type a plan's artifact, and its seed copy in a fresh session, is kept under.
 pub(crate) const PLAN_MEDIA_TYPE: &str = "text/markdown";
@@ -59,6 +60,9 @@ pub(crate) const PLAN_MEDIA_TYPE: &str = "text/markdown";
 /// nothing of the failed write is kept.
 #[derive(Debug, thiserror::Error)]
 pub enum PlanError {
+    /// The saved artifact, hand-off and queue item must all name one seed.
+    #[error("the saved plan does not match the fresh session's hand-off")]
+    SeedMismatch,
     /// The plan's artifact was not kept, or its write was refused.
     #[error(transparent)]
     Artifact(#[from] ArtifactError),
@@ -289,8 +293,9 @@ impl PlanPort for PlansService {
     fn read_hand_off_plan(
         &self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<Option<String>, Box<dyn Error + Send + Sync>>> {
-        read_seed(&self.reads, &self.publisher, session_id)
+        provider: ProviderId,
+    ) -> BoxFuture<'_, Result<Option<HandOffPlan>, Box<dyn Error + Send + Sync>>> {
+        read_seed(&self.reads, &self.publisher, session_id, provider)
             .map(|result| result.map_err(Into::into))
             .boxed()
     }

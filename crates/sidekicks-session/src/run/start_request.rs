@@ -11,8 +11,23 @@ use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_provider::run::start_request::DriverStep;
-use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_workspace::run_setup_gates::ParentRun;
+
+use super::engine::errors::RunEngineError;
+use super::state_change::RunWriteCompanions;
+
+/// The queue work that commits with the run after a driver attempt.
+pub enum RunningCompanions<'attempt> {
+    /// Only a running provider turn takes over the previous lead's waiting messages.
+    TakeOver,
+    /// An opening settles with the run. The argument is the error if delivery failed.
+    Opening(Box<dyn FnOnce(Option<&RunEngineError>) -> RunWriteCompanions + Send + 'attempt>),
+}
+
+/// The driver accepted the opening before a later step of the start failed.
+#[derive(Debug, thiserror::Error)]
+#[error("the provider took the opening but completing the start failed")]
+pub struct AfterDelivery(#[source] pub Box<dyn Error + Send + Sync>);
 
 /// What a run's start and its continue both take: the run, the workspace its send bound, the
 /// posture requested, and the driver's start and interrupt of the run's turn.
@@ -34,9 +49,9 @@ pub struct RunTurnStart {
 }
 
 /// What the engine's `start_run` needs beside the run's turn start: the item the queue admitted,
-/// the provider the run runs on, the output speed it starts at, and the statements its `running`
+/// the provider the run runs on, the output speed it starts at, and what its `running`
 /// write carries.
-pub struct RunStartRequest {
+pub struct RunStartRequest<'attempt> {
     /// The run and how its turn reaches the driver.
     pub turn: RunTurnStart,
     /// The words of the item that starts the run, a message's or a plan message's; absent for a
@@ -46,9 +61,8 @@ pub struct RunStartRequest {
     pub provider: ProviderId,
     /// The output speed the run starts at, held until its provider reports the speed settled.
     pub output_speed: Option<ProviderToken>,
-    /// Builds the statements that go in the run's `running` write, when it is written; a send's
-    /// run carries none.
-    pub running_statements: Option<Box<dyn FnOnce() -> Vec<WriteStatement> + Send>>,
+    /// Builds the queue changes for the driver's answer.
+    pub running_companions: Option<RunningCompanions<'attempt>>,
 }
 
 /// A driver step refused because the daemon's stop has begun. The engine's start leaves a run

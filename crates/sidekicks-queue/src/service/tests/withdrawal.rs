@@ -6,16 +6,28 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::run::queue::{MessageText, PlanMessageKind};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::directory::SessionLead;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_provider::driver::ports::{
     MessageDispatch, MessageReceipt, MessageTakenListener as _,
+};
+use sidekicks_session::create::hand_off::{
+    HandOffLead, SessionHandOff, delete_unseeded_hand_off_statement, has_hand_off,
+    record_hand_off_statement,
 };
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use tokio::time::timeout;
 
 use super::sends::{new_plan_id, queue_item_id_of};
-use super::{DriverCalls, Fixture, WAIT, client_key, fixture, recording_driver, start_failed};
+use super::{
+    DriverCalls, Fixture, WAIT, client_key, first_provider, fixture, recording_driver, start_failed,
+};
 use crate::service::withdrawal::CancelOutcome;
 
 // A seed waiting behind a running turn is taken back and reads canceled, its cancel recorded,
@@ -179,6 +191,38 @@ async fn a_seed_a_starting_run_opens_with_is_answered_taken() {
 }
 
 impl Fixture {
+    /// Give each seed its hand-off, including a seed beside an older plan's waiting message.
+    pub(super) async fn record_hand_off(&self, plan_id: PlanId, key: ClientUuid) -> SessionId {
+        let hand_off = SessionHandOff {
+            session_id: self.session_id,
+            planning_session_id: SessionId::try_from(mint_uuid_v7()).expect("a session id"),
+            client_idempotency_key: key,
+            plan_id,
+            lead: HandOffLead::Inherited(SessionLead {
+                provider_name: first_provider(),
+                model_id: ProviderToken::new("model".to_owned()).expect("a model"),
+                effort: None,
+                output_speed: None,
+                options: None,
+                larger_window: None,
+            }),
+            permission_level: PermissionLevel::Ask,
+            title: "Plan".to_owned(),
+            device_id: DeviceId::new("device-verdict".to_owned()).expect("a device"),
+        };
+        let mut writes = Vec::new();
+        if has_hand_off(&self.database.reader(), &self.session_id).expect("the hand-off reads") {
+            writes.push(delete_unseeded_hand_off_statement(&self.session_id));
+        }
+        writes.push(record_hand_off_statement(&hand_off));
+        self.log
+            .writer
+            .write(writes)
+            .await
+            .expect("the hand-off is recorded");
+        hand_off.planning_session_id
+    }
+
     /// Withdraws the session's hand-off seed of `plan_id` as the hand-off's end does.
     async fn withdraw_seed(&self, plan_id: PlanId) -> Option<CancelOutcome> {
         timeout(

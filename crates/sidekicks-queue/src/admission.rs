@@ -15,7 +15,10 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::queue::{
+    MessageContent, PlanMessage, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason,
+    read_message_words,
+};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -26,7 +29,9 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::process_identity::ProviderProcessIds;
+use sidekicks_session::create::hand_off::read_hand_off_by_session;
 use sidekicks_session::driver_resolution::read_session_driver;
+use sidekicks_session::queue_store::plan_message::require_seed_destination;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemOutcome, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
     session_takes_messages,
@@ -48,7 +53,8 @@ use tracing::Instrument as _;
 
 use self::compactions::{CompactionsRun, QueuedCompactions};
 use self::gate::{LeadAdmission, Placed};
-use self::opening::{DriverOpening, opening_words};
+use self::opening::DriverOpening;
+use self::queued_run_end::opening_delivery;
 use self::refused_turn_cut::RefusedTurnCuts;
 use self::run_changes::SessionRunChanges;
 use crate::agent_switch::AgentSwitchBoundary;
@@ -375,10 +381,8 @@ impl QueueAdmission {
         }
     }
 
-    /// Writes the `admitted` outcome the opening of the ended run `run_id` still owes, its driver
-    /// having started with it, and forgets the opening once written. Called at the run's end under
-    /// the session lock; fails as the read or the write fails, the opening then kept for a settle
-    /// tried again.
+    /// Write any admission still owed when the run ends, under the session lock.
+    /// A read or write failure keeps the opening for the next settlement.
     pub(crate) async fn settle_opening(&self, run_id: RunId) -> Result<(), QueueError> {
         let Some(opening) = self.deps.openings.get(run_id) else {
             return Ok(());
@@ -389,14 +393,7 @@ impl QueueAdmission {
             .as_ref()
             .is_some_and(is_waiting)
         {
-            self.deps
-                .recorder
-                .record_outcome(
-                    &opening,
-                    QueueItemOutcome::Admitted { run_id },
-                    &WireInstant::now(),
-                )
-                .await?;
+            self.record_admitted(&opening, run_id).await?;
         }
         self.deps.openings.remove(run_id);
         Ok(())
@@ -614,6 +611,7 @@ impl QueueAdmission {
                 None
             };
             let hand_over = binding.hand_over.clone();
+            let mut receipt = None;
             let output_speed = driver_opening
                 .output_speed_for_turn
                 .clone()
@@ -633,16 +631,20 @@ impl QueueAdmission {
                     opening_words: opening.as_ref().and_then(|item| opening_words(&item.body)),
                     provider,
                     output_speed,
-                    running_statements: None,
+                    running_companions: opening.as_ref().and_then(|item| {
+                        opening_delivery(item, run_id, hand_over.is_some(), &mut receipt)
+                    }),
                 })
                 .await;
             if let Err(start_error) = started {
-                // The opening never reached the provider's turn: a run the engine ended, or failed to
-                // end, keeps the rest for the next run, and one an interrupt claimed leaves the
-                // opening to the interrupt's choice.
+                if let Some((item, receipt)) = opening.as_ref().zip(receipt) {
+                    return self
+                        .finish_failed_opening(item, run_id, receipt, start_error)
+                        .await;
+                }
+                // A live interrupt decides an unstarted opening. A stop leaves it for recovery.
                 self.deps.openings.remove(run_id);
-                // A start that gave way to a newer lead run ended `stopped`, and what waited for it,
-                // the opening among it, goes on at that end.
+                // A newer lead takes over this stopped run's waiting items.
                 if let RunEngineError::Refused(RunRefusal::TurnTaken { .. }) = start_error {
                     return Ok(());
                 }
@@ -669,7 +671,7 @@ impl QueueAdmission {
                         .as_ref()
                         .is_some_and(is_waiting)
                 {
-                    if undelivered.is_some() {
+                    if undelivered.is_some() && !opening.body.is_hand_off_seed() {
                         self.deps
                             .recorder
                             .return_to_draft(std::slice::from_ref(&opening))
@@ -687,17 +689,19 @@ impl QueueAdmission {
                 return Err(start_error.into());
             }
             drop(switch_hold);
-            // The provider can steer this turn only once it has begun. Its durable running event
-            // also keeps a reconnect from applying the same goal again.
+            // The running record prevents reconnect from applying the goal again.
             if let Some(goal) = goal {
                 self.deps
                     .provider_sessions
                     .set_initial_goal(session_id, driver.as_ref(), goal)
                     .await;
             }
-            // Kept as the opening until this write lands, so a failed write never hands it again.
             if let Some(opening) = opening {
-                self.record_admitted(&opening, run_id).await?;
+                if let Some(receipt) = receipt {
+                    self.deps.recorder.raise_outcome(&opening, &receipt);
+                } else {
+                    self.record_admitted(&opening, run_id).await?;
+                }
             }
             self.deps.openings.remove(run_id);
             return Ok(());
@@ -821,8 +825,28 @@ impl QueueAdmission {
             .await
     }
 
-    // The admission's state. No holder awaits or panics while it changes the state, so a poisoned
-    // lock still guards a whole state.
+    // The pending switch can land between the enqueue and an opening, including on retry.
+    async fn check_seed(
+        &self,
+        session: SessionId,
+        seed: PlanMessage,
+        provider: &ProviderId,
+    ) -> Result<(), QueueError> {
+        let record = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                if !session_takes_messages(&snapshot, &session)? {
+                    return Ok::<_, QueueError>(None);
+                }
+                Ok(read_hand_off_by_session(&snapshot, session)?)
+            })
+            .await?;
+        Ok(require_seed_destination(record.as_ref(), &seed, provider)?)
+    }
+
+    // Holders neither await nor panic during an update, so poisoning leaves a whole state.
     fn lock(&self) -> MutexGuard<'_, AdmissionState> {
         lock(&self.state)
     }
@@ -859,4 +883,16 @@ fn log_failure(session_id: SessionId, run_id: RunId, error: &QueueError, what: &
         error = error as &(dyn Error + 'static),
         "{what}"
     );
+}
+
+// Words for session naming. A file-only message already has its own row.
+fn opening_words(body: &QueueItemBody) -> Option<MessageContent> {
+    match body {
+        QueueItemBody::Message(message) => read_message_words(&message.content),
+        QueueItemBody::PlanMessage { plan_message, .. } => Some(
+            MessageContent::new(plan_message.kind.label().to_owned())
+                .expect("the plan label is visible text"),
+        ),
+        QueueItemBody::Review { .. } | QueueItemBody::Compaction {} => None,
+    }
 }

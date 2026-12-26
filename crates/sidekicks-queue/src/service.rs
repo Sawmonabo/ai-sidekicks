@@ -20,8 +20,8 @@ use sidekicks_contracts::run::queue::summary::{
     AgentQueueItemListRequest, AgentQueueItemListResponse,
 };
 use sidekicks_contracts::run::queue::{
-    AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, MessageContent, PlanMessage,
-    QueueItemId, QueueItemState, SessionMention,
+    AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, PlanMessage, QueueItemId,
+    QueueItemState, SessionMention,
 };
 use sidekicks_contracts::session::controls::methods::SessionCodeReviewStartRequest;
 use sidekicks_contracts::session::id::SessionId;
@@ -43,6 +43,7 @@ use sidekicks_session::checkpoints::resends::{
     read_staged_resends, return_staged_resend_statements,
 };
 use sidekicks_session::interventions::store::read_sessions_with_unreleased_interrupts;
+use sidekicks_session::queue_store::plan_message::PlanPrompt;
 use sidekicks_session::queue_store::summary::read_queue_item_summaries;
 use sidekicks_session::queue_store::{
     QueueItemReader, QueueItemRecord, QueueMessageBody, RecordedQueueItemState,
@@ -562,7 +563,7 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         plan_message: PlanMessage,
-        text: MessageContent,
+        text: PlanPrompt,
         client_idempotency_key: ClientUuid,
         device_id: DeviceId,
         verdict: PlanVerdictWrite,

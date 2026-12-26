@@ -31,7 +31,9 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout;
 
 use super::{DriverCalls, WAIT, fixture, recording_driver};
-use crate::agent_switch::{AgentSwitchBoundary, RunHandOver, RunTarget, SettledRunBinding};
+use crate::agent_switch::{
+    AgentSwitchBoundary, HandOverDelivery, RunHandOver, RunTarget, SettledRunBinding,
+};
 
 fn brief() -> Arc<ComposedBrief> {
     Arc::new(ComposedBrief {
@@ -248,7 +250,7 @@ async fn an_immediate_move_opens_one_daemon_turn_without_a_persons_message() {
         account: test_provider_account_id(),
     };
     let brief = brief();
-    timeout(
+    let delivery = timeout(
         WAIT,
         fixture
             .queue
@@ -258,6 +260,7 @@ async fn an_immediate_move_opens_one_daemon_turn_without_a_persons_message() {
     .await
     .expect("the start answers")
     .expect("the daemon turn starts");
+    assert!(matches!(delivery, HandOverDelivery::Started));
     let starts = lock(&calls.starts);
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0].origin, OutboundTextOrigin::SystemNarration);

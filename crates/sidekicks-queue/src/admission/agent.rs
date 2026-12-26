@@ -668,7 +668,7 @@ impl AgentStart {
                     provider: self.agent.binding.provider_name.clone(),
                     output_speed: self.agent.binding.output_speed.clone(),
                     opening_words,
-                    running_statements: None,
+                    running_companions: None,
                 })
                 .await?;
         }

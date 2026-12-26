@@ -38,6 +38,7 @@ use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
+use sidekicks_session::queue_store::plan_message::{PlanPrompt, SeedMarkdown};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, RecordedQueueItemState};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use tokio::time::{sleep, timeout};
@@ -729,6 +730,21 @@ impl Fixture {
         kind: PlanMessageKind,
         key: ClientUuid,
     ) -> QueueItemId {
+        let words = FreeFormText::new(PLAN_MESSAGE_TEXT.to_owned()).expect("a test message");
+        let (source_session_id, prompt) = match kind {
+            PlanMessageKind::Build => (None, PlanPrompt::Build(words)),
+            PlanMessageKind::Seed => {
+                let source = self.record_hand_off(plan_id, key.clone()).await;
+                (
+                    Some(source),
+                    PlanPrompt::Seed {
+                        markdown: SeedMarkdown::Original(words.into()),
+                        pointer: FreeFormText::new("See the transcript.".to_owned())
+                            .expect("a pointer"),
+                    },
+                )
+            }
+        };
         let queued = timeout(
             WAIT,
             self.queue.send_plan_message(
@@ -740,9 +756,9 @@ impl Fixture {
                         ArtifactId::try_from(mint_uuid_v7())
                             .expect("a minted UUID is an artifact id")
                     }),
-                    source_session_id: None,
+                    source_session_id,
                 },
-                FreeFormText::new(PLAN_MESSAGE_TEXT.to_owned()).expect("a test message"),
+                prompt,
                 key,
                 DeviceId::new(VERDICT_DEVICE.to_owned()).expect("a test device id"),
                 (

@@ -51,7 +51,7 @@ async fn a_provider_report_during_a_start_waits_for_its_running_write() {
         opening_words: None,
         provider: test_provider(),
         output_speed: None,
-        running_statements: None,
+        running_companions: None,
     };
 
     let report_during_start = Box::pin(async {
@@ -137,7 +137,7 @@ async fn a_run_that_ended_during_its_gate_lets_go_its_resolved_posture() {
         opening_words: None,
         provider: test_provider(),
         output_speed: None,
-        running_statements: None,
+        running_companions: None,
     };
     // The posture gate's read of the root, held until the run has ended.
     let held = hold_reads_of(&git_folder);

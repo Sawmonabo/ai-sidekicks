@@ -1,9 +1,5 @@
-//! Records each change to a queue in its session's log, its row moving in the same write as its
-//! `agent.queueItem.*` event, and raises the queue's change once the write commits. A send is one
-//! write: its row, its `user.message.sent` for a message or a plan message (a review has no words),
-//! its `agent.queueItem.created` and, when it starts a run, the `agent.run.queued` and row of that
-//! run, and, for an edit or a retry, the superseding of the message it replaces, so an acknowledged
-//! send never exists without its transcript row and a refused one leaves nothing.
+//! Queue rows and events commit together before the queue signals a change. A send includes
+//! its transcript entry, any new run and the supersession of any item it edits or retries.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -492,6 +488,12 @@ impl QueueRecorder {
             drafts.extend(moved_message_drafts(std::slice::from_ref(item), run_id)?);
         }
         self.append_all(drafts, statements).await?;
+        self.raise_outcome(item, &outcome);
+        Ok(())
+    }
+
+    /// Notify once after a standalone outcome or one committed with the run.
+    pub(crate) fn raise_outcome(&self, item: &QueueItemRecord, outcome: &QueueItemOutcome) {
         if matches!(
             outcome,
             QueueItemOutcome::NotDelivered { .. } | QueueItemOutcome::HandedBack { .. }
@@ -500,7 +502,6 @@ impl QueueRecorder {
         } else {
             self.raise_queues(std::slice::from_ref(item), false);
         }
-        Ok(())
     }
 
     /// Returns the undelivered lead messages in queue order. The draft and the outcomes

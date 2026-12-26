@@ -5,10 +5,8 @@
 //! A chat's files are those of the chat folder it holds, whichever holding chat wrote them, so
 //! every holder lists the same versions; each version's manifest names the chat that recorded it.
 //!
-//! A hand-off's seed plan, written again in the fresh session, lists there as accepted, from the
-//! fresh session's hand-off row once the planning session's purge has deleted the plan row. A plan
-//! manifest with neither row is no entry, since an entry needs its title. A fresh session whose
-//! hand-off ended before its first turn keeps its seed manifest, which lists the plan's own word.
+//! A hand-off's seed lists as accepted using the destination's own hand-off row, even after
+//! a purge removes the planning session. Withdrawing the hand-off removes that entry.
 
 use std::sync::LazyLock;
 
@@ -26,17 +24,13 @@ use crate::manifest_write::{
 };
 use crate::refusals::ArtifactError;
 
-// The session's plans, oldest first, each with the word its record holds, or accepted where this
-// session is the one the plan was handed off to. A seed plan whose plan row is gone takes its title
-// from this session's hand-off row and lists accepted; a plan manifest with neither row is left
-// out, since an entry's title is required.
+// A session lists only plans it proposed or received through a hand-off it still holds.
 static PLAN_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {MANIFEST_COLUMNS}, manifests.plan_id, COALESCE(plans.title, hand_off.title),
-       CASE WHEN plans.id IS NULL OR plans.fresh_session_id = manifests.session_id
-            THEN '{accepted}' ELSE plans.state END
+       CASE WHEN plans.id IS NULL THEN '{accepted}' ELSE plans.state END
   FROM artifact_manifests AS manifests
-  LEFT JOIN plans ON plans.id = manifests.plan_id
+  LEFT JOIN plans ON plans.id = manifests.plan_id AND plans.session_id = manifests.session_id
   LEFT JOIN session_hand_offs AS hand_off
     ON hand_off.session_id = manifests.session_id AND hand_off.plan_id = manifests.plan_id
   WHERE manifests.session_id = @sessionId AND manifests.plan_id IS NOT NULL

@@ -8,10 +8,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-pub(crate) mod writer_vocabulary;
+use sidekicks_contracts::run::queue::{MessageContent, MessageText};
+use sidekicks_contracts::wire::text::TextError;
+use sidekicks_session::queue_store::plan_message::{PlanPrompt, SeedMarkdown};
 
-/// The line every seed opens with, on every provider.
-const SEED_OPENING: &str = "Implement the following plan:";
+pub(crate) mod writer_vocabulary;
 
 /// The pointer sentence up to the transcript file's absolute path.
 const POINTER_BEFORE_PATH: &str = "If you need specific details from the planning conversation \
@@ -88,24 +89,26 @@ struct IndexedName<'a> {
     replacement: Option<String>,
 }
 
-/// Composes a fresh session's seed: the opening, a blank line, the plan's Markdown, a blank line,
-/// then the pointer naming `transcript_file`, an absolute path. `crossing` holds the writer's
-/// vocabulary when the fresh session runs on another provider, and is `None` on the same one,
-/// where the plan goes as written.
+/// Prepares the plan and its transcript pointer for the queue. Rejects NUL in either.
+/// Only a crossing uses the writer's vocabulary. The pointer never goes through the rewrite.
 pub(crate) fn compose_seed(
     plan_markdown: &str,
     transcript_file: &Path,
     crossing: Option<&WriterVocabulary>,
-) -> String {
-    let plan = match crossing {
-        Some(vocabulary) => rewrite_for_crossing(plan_markdown, vocabulary),
-        None => plan_markdown.to_owned(),
+) -> Result<PlanPrompt, TextError> {
+    let markdown = match crossing {
+        Some(vocabulary) => {
+            let mut text = rewrite_for_crossing(plan_markdown, vocabulary);
+            text.truncate(text.trim_end().len());
+            SeedMarkdown::Crossing(MessageText::new(text)?)
+        }
+        None => SeedMarkdown::Original(MessageText::new(plan_markdown.trim_end().to_owned())?),
     };
-    format!(
-        "{SEED_OPENING}\n\n{}\n\n{POINTER_BEFORE_PATH}{}{POINTER_AFTER_PATH}",
-        plan.trim_end(),
+    let pointer = MessageContent::new(format!(
+        "{POINTER_BEFORE_PATH}{}{POINTER_AFTER_PATH}",
         transcript_file.to_string_lossy()
-    )
+    ))?;
+    Ok(PlanPrompt::Seed { markdown, pointer })
 }
 
 /// The plan with every attribution, commit-trailer and permission-identifier line dropped and every
@@ -118,35 +121,44 @@ fn rewrite_for_crossing(plan_markdown: &str, vocabulary: &WriterVocabulary) -> S
         .map(|identifier| identifier.trim().to_ascii_lowercase())
         .filter(|identifier| !identifier.is_empty())
         .collect();
-    let mut rewritten = String::with_capacity(plan_markdown.len());
-    for line in plan_markdown.split_inclusive('\n') {
-        let is_dropped = is_attribution_or_trailer(line) || {
+    let forbidden = |line: &str| {
+        is_attribution_or_trailer(line) || {
             let lowered = line.to_ascii_lowercase();
             identifiers
                 .iter()
                 .any(|identifier| names_identifier(&lowered, identifier))
-        };
-        if !is_dropped {
-            names.rewrite_line(line, &mut rewritten);
+        }
+    };
+    let mut rewritten = String::with_capacity(plan_markdown.len());
+    for line in plan_markdown.split_inclusive('\n') {
+        if forbidden(line) {
+            continue;
+        }
+        let start = rewritten.len();
+        names.rewrite_line(line, &mut rewritten);
+        // A description can itself supply a permission or trailer. Check its result once,
+        // without expanding names supplied by the description.
+        if rewritten[start..].lines().any(forbidden) {
+            rewritten.truncate(start);
         }
     }
     rewritten
 }
 
-/// Whether `line` credits a tool (`Generated with …`) or is a `…-by:` commit trailer
-/// (`Co-Authored-By:`, `Signed-off-by:`, `Reviewed-by:`).
+/// Whether a line credits a tool or carries a commit trailer, including Markdown lists.
 fn is_attribution_or_trailer(line: &str) -> bool {
-    let text = line.trim();
-    let words = text.trim_start_matches(|character: char| !character.is_alphanumeric());
+    // A numbered list can precede a block quote, punctuation or emphasis.
+    let words = line.trim_start_matches(|character: char| !character.is_alphabetic());
     if words
         .get(..ATTRIBUTION_OPENING.len())
         .is_some_and(|opening| opening.eq_ignore_ascii_case(ATTRIBUTION_OPENING))
     {
         return true;
     }
-    let Some((token, value)) = text.split_once(':') else {
+    let Some((token, value)) = words.split_once(':') else {
         return false;
     };
+    let token = token.trim_end_matches(['*', '_', '`', '~', ' ']);
     let mut token_words = token.split('-');
     let is_by_token = token.len() > "-by".len()
         && token
@@ -154,7 +166,7 @@ fn is_attribution_or_trailer(line: &str) -> bool {
             .is_some_and(|ending| ending.eq_ignore_ascii_case("-by"))
         && token_words
             .all(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphabetic()));
-    is_by_token && !value.trim().is_empty()
+    (is_by_token || token.eq_ignore_ascii_case("Agent-Run")) && !value.trim().is_empty()
 }
 
 /// Whether `line` names `identifier`, both in ASCII lower case so the match ignores ASCII case,
@@ -386,8 +398,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        POINTER_BEFORE_PATH, SEED_OPENING, WriterBareName, WriterName, WriterNameKind,
-        WriterVocabulary, compose_seed,
+        POINTER_BEFORE_PATH, WriterBareName, WriterName, WriterNameKind, WriterVocabulary,
+        compose_seed,
     };
     use crate::hand_over::PLANNING_TRANSCRIPT_FILE_NAME;
 
@@ -444,8 +456,14 @@ mod tests {
                     Plan mode is on.\n\
                     🛠 Generated with a planning assistant\n\
                     Signed-off-by: A Writer\n  Reviewed-by: Another\n";
-        let unchanged = compose_seed(plan, &transcript, None);
-        let rewritten = compose_seed(plan, &transcript, Some(&vocabulary()));
+        let unchanged = compose_seed(plan, &transcript, None)
+            .expect("a seed")
+            .provider_words()
+            .into_string();
+        let rewritten = compose_seed(plan, &transcript, Some(&vocabulary()))
+            .expect("a seed")
+            .provider_words()
+            .into_string();
         let (opening, rest) = unchanged.split_once("\n\n").expect("the seed opens");
         let (unchanged_plan, pointer) = rest.rsplit_once("\n\n").expect("the pointer follows");
         assert_eq!(opening, "Implement the following plan:");
@@ -488,7 +506,10 @@ mod tests {
     fn a_crossing_line(#[case] line: &str, #[case] expected: &str) {
         let transcript = std::env::temp_dir().join(PLANNING_TRANSCRIPT_FILE_NAME);
         let plan = format!("Keep this.\n{line}\n");
-        let seed = compose_seed(&plan, &transcript, Some(&vocabulary()));
+        let seed = compose_seed(&plan, &transcript, Some(&vocabulary()))
+            .expect("a seed")
+            .provider_words()
+            .into_string();
         let expected_plan = if expected.is_empty() {
             "Keep this.".to_owned()
         } else {
@@ -496,7 +517,7 @@ mod tests {
         };
         assert!(
             seed.starts_with(&format!(
-                "{SEED_OPENING}\n\n{expected_plan}\n\n{POINTER_BEFORE_PATH}"
+                "Implement the following plan:\n\n{expected_plan}\n\n{POINTER_BEFORE_PATH}"
             )),
             "{seed}"
         );

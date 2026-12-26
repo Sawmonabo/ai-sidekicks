@@ -29,12 +29,12 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::QueueDelivery;
-use sidekicks_queue::delivery::run_end::stop_message_ends_with_taken;
+use sidekicks_queue::delivery::run_end::{seed_opening_ends, stop_message_ends_with_taken};
 use sidekicks_session::driver_resolution::{LiveRunDriverError, read_run_driver};
 use sidekicks_session::interventions::store::{
     InterruptedRequest, read_interrupted_requests, settle_request_after_restart,
 };
-use sidekicks_session::queue_store::QueueItemReader;
+use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::pause::read_is_continued_with_no_turn;
@@ -457,14 +457,42 @@ impl RestartSettle {
         hold: Option<&SessionAppendHold>,
     ) -> Result<RunRead, RunEngineError> {
         let engine = &self.deps.run_engine;
+        let run_id = live_run.run_id;
+        let mut waiting = Vec::new();
+        // Stop settles all waiting items. A cold restart without a resume needs a receipt
+        // only for an opening seed that could have reached the wire before `running`.
+        if live_run.is_lead()
+            && live_run.run.state != RunState::Queued
+            && (matches!(end, LiveRunsEnd::AtStop) || live_run.run.state == RunState::Starting)
+        {
+            waiting = self
+                .deps
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    QueueItemReader::new(reader)
+                        .list_waiting_for_run(&run_id)
+                        .map_err(RunEngineError::from)
+                })
+                .await?;
+            if matches!(end, LiveRunsEnd::AfterRestart(_)) {
+                waiting.retain(|item| item.body.is_hand_off_seed());
+            }
+        }
+        let taken = self.read_taken(live_run, &waiting).await?;
         match end {
             LiveRunsEnd::AfterRestart(provider_words) => {
+                let companions = seed_opening_ends(&waiting, run_id, &taken)?;
                 engine
-                    .settle_run_after_restart(live_run, is_stopping, provider_words, hold)
+                    .settle_run_after_restart(
+                        live_run,
+                        is_stopping,
+                        provider_words,
+                        companions,
+                        hold,
+                    )
                     .await
             }
             LiveRunsEnd::AtStop => {
-                let taken = self.read_taken_at_stop(live_run).await?;
                 engine
                     .settle_run_at_stop(live_run, stop_message_ends_with_taken, &taken, hold)
                     .await
@@ -472,31 +500,17 @@ impl RestartSettle {
         }
     }
 
-    // The messages waiting for `live_run` that its provider took, by its own record of the
-    // conversation, so the Stop admits them rather than put them back into the draft. None for a
-    // helper or a queued run, whose waiting messages no conversation was handed, nor where none
-    // waits; none either, as though the provider took nothing, where it cannot be asked: no driver
-    // answers the run, or its record cannot be read, as with no process to read it through. Fails
-    // as a read fails.
-    async fn read_taken_at_stop(
+    // Only a positive record admits an item. No driver means no confirmed delivery.
+    async fn read_taken(
         &self,
         live_run: &LiveRun,
+        waiting: &[QueueItemRecord],
     ) -> Result<Vec<QueueItemId>, RunEngineError> {
-        if !live_run.is_lead() || live_run.run.state == RunState::Queued {
+        if waiting.is_empty() {
             return Ok(Vec::new());
         }
         let (session_id, run_id) = (live_run.run.session_id, live_run.run_id);
-        let waiting = self
-            .deps
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                QueueItemReader::new(reader)
-                    .list_waiting_for_run(&run_id)
-                    .map_err(RunEngineError::from)
-            })
-            .await?;
-        let Some(messages) = WaitingMessages::of(&self.deps.delivery, session_id, run_id, waiting)
-        else {
+        let Some(messages) = WaitingMessages::of(&self.deps.delivery, live_run, waiting) else {
             return Ok(Vec::new());
         };
         let driver =
@@ -509,8 +523,7 @@ impl RestartSettle {
                         session_id = %session_id,
                         run_id = %run_id,
                         error = &unasked as &(dyn Error + 'static),
-                        "no driver answers a run the Stop ends; its waiting messages end as though \
-                         the provider took none"
+                        "no driver can confirm delivery before the run ends"
                     );
                     return Ok(Vec::new());
                 }

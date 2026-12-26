@@ -27,6 +27,7 @@ use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::controls::BuildPermission;
 use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_queue::service::RunQueue;
+use sidekicks_session::queue_store::plan_message::PlanPrompt;
 use sidekicks_std::keyed_lock::KeyHold;
 
 use crate::plan_verdict::resolve::PlanResolveError;
@@ -156,7 +157,7 @@ impl PlanBuild<'_, '_> {
                     seed_artifact_id: None,
                     source_session_id: None,
                 },
-                content,
+                PlanPrompt::Build(content),
                 ClientUuid::new(plan_id.text().as_str().to_owned())
                     .expect("a plan's id is a client UUID"),
                 self.device_id.clone(),

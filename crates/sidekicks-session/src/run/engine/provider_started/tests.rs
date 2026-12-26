@@ -482,7 +482,7 @@ async fn start_ask_parent(
             opening_words: None,
             provider: test_provider(),
             output_speed: None,
-            running_statements: None,
+            running_companions: None,
         })
         .await
         .expect("the parent starts at Ask");

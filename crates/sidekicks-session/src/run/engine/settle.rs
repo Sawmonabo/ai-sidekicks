@@ -89,6 +89,8 @@ pub(super) enum SettleCaller<'detail> {
     Restart {
         /// The provider's words a `failed` end carries.
         provider_words: Option<&'detail FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+        /// The queue outcome of an opening left in flight.
+        companions: RunWriteCompanions,
     },
     /// A resume that found the run's turn gone, whose caller's companions, given once, ride each
     /// attempt's write.
@@ -115,7 +117,7 @@ impl SettleCaller<'_> {
     )]
     fn restart_words(&self) -> Option<Option<&FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>> {
         match self {
-            Self::Restart { provider_words } => Some(*provider_words),
+            Self::Restart { provider_words, .. } => Some(*provider_words),
             Self::TurnGone { .. } | Self::Stop { .. } => None,
         }
     }
@@ -470,6 +472,7 @@ impl RunEngine {
     /// wins over the run, read by the caller before any run of its session settled, since a lead's
     /// own settle discharges the stop its helper waits on. An interrupt that moved or appeared
     /// since the facts were read refuses the write, and the run and its facts are read again once.
+    /// The caller's `companions` commit in the same write as the end.
     /// Every write goes under `hold` where the caller holds the run's session, and an end written
     /// under it owes its terminal hooks until the caller hands the hold to
     /// [`RunEngine::release_session_hold`]. Fails as [`RunEngine::transition`] does, the second
@@ -479,13 +482,17 @@ impl RunEngine {
         run: &LiveRun,
         is_stopping: bool,
         provider_words: Option<&FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+        companions: RunWriteCompanions,
         hold: Option<&SessionAppendHold>,
     ) -> Result<RunRead, RunEngineError> {
         self.settle_after_restart(
             run,
             decide_restart_settlement,
             is_stopping,
-            &SettleCaller::Restart { provider_words },
+            &SettleCaller::Restart {
+                provider_words,
+                companions,
+            },
             hold,
         )
         .await
@@ -657,8 +664,10 @@ impl RunEngine {
             companions.settled_choices.push(ChoiceDialog::Refusal);
         }
         let is_stop = match caller {
-            SettleCaller::Restart { .. } => false,
-            SettleCaller::TurnGone { companions: added } => {
+            SettleCaller::Restart {
+                companions: added, ..
+            }
+            | SettleCaller::TurnGone { companions: added } => {
                 add_caller_companions(&mut companions, added.clone());
                 false
             }

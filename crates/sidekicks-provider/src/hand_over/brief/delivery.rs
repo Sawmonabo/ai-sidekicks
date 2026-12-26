@@ -11,6 +11,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_std::mutex_lock::lock;
 
+use crate::driver::contract::error::DriverError;
 use crate::outbound_text::{OutboundText, OutboundTextOrigin};
 
 /// A target a coordinator established, named by its provider session id alone: a resume handle may
@@ -59,7 +60,12 @@ pub enum BriefSendOutcome {
     NotSent(BriefSendError),
     /// The turn may have reached the provider: a timeout, a dropped connection or a restart came
     /// between the send and its answer.
-    Uncertain(BriefSendError),
+    Uncertain {
+        /// The driver abandoned the opening without receiving its answer.
+        cause: Arc<DriverError>,
+        /// Whether the gateway can prove absence and let this coordinator resend.
+        retry_if_absent: bool,
+    },
 }
 
 /// The target as this coordinator sees it: the send, and the lookup that settles an uncertain one.
@@ -75,8 +81,18 @@ pub trait BriefTargetGateway: Send + Sync {
 /// Whether the brief landed. A failed brief fails the switch.
 #[derive(Clone, Debug)]
 pub enum BriefDeliveryDisposition {
-    /// The provider took the brief.
+    /// The provider acknowledged the turn and the driver is running it.
     Delivered,
+    /// The provider recorded the brief but the driver could not adopt its turn.
+    ReceiptOnly {
+        /// The unanswered start.
+        cause: Arc<DriverError>,
+    },
+    /// The record confirmed neither delivery nor a safe retry.
+    Unconfirmed {
+        /// The unanswered start.
+        cause: Arc<DriverError>,
+    },
     /// Nothing reached the provider, or its record of the conversation could not be read.
     Failed {
         /// Why.
@@ -199,9 +215,13 @@ fn send_once(gateway: Arc<dyn BriefTargetGateway>, turn: BriefTurn) -> SharedDel
                 BriefSendOutcome::NotSent(cause) => {
                     break BriefDeliveryDisposition::Failed { cause };
                 }
-                BriefSendOutcome::Uncertain(_) => match gateway.find_brief(&turn).await {
-                    Ok(true) => break BriefDeliveryDisposition::Delivered,
-                    Ok(false) => {}
+                BriefSendOutcome::Uncertain {
+                    cause,
+                    retry_if_absent,
+                } => match gateway.find_brief(&turn).await {
+                    Ok(true) => break BriefDeliveryDisposition::ReceiptOnly { cause },
+                    Ok(false) if retry_if_absent => {}
+                    Ok(false) => break BriefDeliveryDisposition::Unconfirmed { cause },
                     Err(cause) => break BriefDeliveryDisposition::Failed { cause },
                 },
             }
@@ -227,6 +247,7 @@ mod tests {
         BriefDeliveryCoordinator, BriefDeliveryDisposition, BriefSendError, BriefSendOutcome,
         BriefTargetGateway, BriefTurn,
     };
+    use crate::driver::error_causes::unanswered;
     use crate::driver::test_registry::{new_message_id, new_run_id};
 
     /// What the scripted gateway was asked, in order, with the message id each call carried.
@@ -277,7 +298,10 @@ mod tests {
             let outcome = match self.next(GatewayCall::Sending(turn.message_id)) {
                 Scripted::Sent => BriefSendOutcome::Sent,
                 Scripted::NotSent => BriefSendOutcome::NotSent(cause("nothing reached it")),
-                Scripted::Uncertain => BriefSendOutcome::Uncertain(cause("the connection dropped")),
+                Scripted::Uncertain => BriefSendOutcome::Uncertain {
+                    cause: Arc::new(unanswered()),
+                    retry_if_absent: true,
+                },
                 Scripted::Found | Scripted::Absent | Scripted::Unreadable => {
                     panic!("a lookup's answer scripted for a send")
                 }
@@ -321,7 +345,10 @@ mod tests {
         use GatewayCall::{Lookup, Sending};
 
         let (found, calls, id) = settle([Scripted::Uncertain, Scripted::Found]).await;
-        assert!(matches!(found, BriefDeliveryDisposition::Delivered));
+        assert!(matches!(
+            found,
+            BriefDeliveryDisposition::ReceiptOnly { .. }
+        ));
         assert_eq!(calls, [Sending(id), Lookup(id)]);
 
         let (resent, calls, id) =
@@ -361,7 +388,10 @@ mod tests {
             &second.expect("the coordinator established the target")
         ));
         assert!(Arc::ptr_eq(&first, &later));
-        assert!(matches!(*first, BriefDeliveryDisposition::Delivered));
+        assert!(matches!(
+            *first,
+            BriefDeliveryDisposition::ReceiptOnly { .. }
+        ));
 
         // A target another coordinator established is refused before anything is sent.
         let other =

@@ -9,7 +9,6 @@ use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use jiff::Timestamp;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -34,7 +33,6 @@ use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_workspace::run_setup_gates::{
     RunSetupContext, RunSetupGateError, RunTerminalContext, RunTerminalReleaseError,
 };
@@ -49,7 +47,8 @@ use crate::run::engine::{RunEngine, with_cleanup_failures};
 use crate::run::read::{RunRead, RunStateReader, read_run_provider, read_turn_taken_through};
 use crate::run::refusals::{RunRefusal, require_expected_version};
 use crate::run::start_request::{
-    DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
+    AfterDelivery, DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
+    RunningCompanions,
 };
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
@@ -90,7 +89,7 @@ impl RunEngine {
     /// run of its session, a turn its provider started, counts as current gives way to it: it
     /// ends `stopped` and returns [`RunRefusal::TurnTaken`]. An interrupt that
     /// arrives after the gates is routed once the start settles (see `RunEngine::route_interrupt`).
-    pub async fn start_run(&self, request: RunStartRequest) -> Result<RunRead, RunEngineError> {
+    pub async fn start_run(&self, request: RunStartRequest<'_>) -> Result<RunRead, RunEngineError> {
         let RunStartRequest {
             turn:
                 RunTurnStart {
@@ -104,7 +103,7 @@ impl RunEngine {
             opening_words,
             provider,
             output_speed,
-            running_statements,
+            running_companions,
         } = request;
         // Resolve the driver before writing, including for an explicit reset.
         let carried_output_speed = match output_speed {
@@ -204,8 +203,16 @@ impl RunEngine {
         if let Some(speed) = carried_output_speed {
             lock(&self.live).carried_output_speeds.insert(run_id, speed);
         }
+        let (takeover, opening) = match running_companions {
+            Some(RunningCompanions::TakeOver) => (true, None),
+            Some(RunningCompanions::Opening(build)) => (false, Some(build)),
+            None => (false, None),
+        };
         let delivered = match start_driver().await {
-            Ok(posture) => posture,
+            Ok(posture) => Ok(posture),
+            Err(source) if source.is::<AfterDelivery>() => {
+                Err(RunEngineError::Driver { run_id, source })
+            }
             Err(source) => {
                 // The stop is no failure of the run, so no end is written; the run stays `starting`
                 // for the stop's settle of the runs it finds live, or the next start's.
@@ -218,41 +225,56 @@ impl RunEngine {
                 if let RunEngineError::Refused(RunRefusal::TurnTaken { .. }) = driver_error {
                     return Err(self.yield_start(run_id, driver_error).await);
                 }
-                return Err(self.fail_start(run_id, driver_error).await);
+                let companions = opening.map_or_default(|build| build(Some(&driver_error)));
+                return Err(self.fail_start(run_id, driver_error, companions).await);
             }
         };
         guard.has_driver_run = true;
         drop(start_in_flight);
-        // Written before a waiting interrupt is released, so a stop the driver applies never ends
-        // the run under its own `running` write.
-        let running = self
-            .change(
-                RunStateChange {
-                    expected_state: Some(RunState::Starting),
-                    ..RunStateChange::new(
-                        run_id,
-                        RunStateEntry::Running {
-                            execution_posture: Some(delivered),
-                        },
-                    )
-                },
-                RunWriteCompanions {
-                    statements: running_statements.map_or_default(|build| build()),
-                    ..RunWriteCompanions::default()
-                },
-                None,
-            )
-            .await;
+        // Settle delivery before releasing a waiting interrupt. Only one transition
+        // out of starting can win, so both can carry the same admission.
+        let receipt = opening.map_or_default(|build| build(None));
+        let running = match delivered {
+            Ok(posture) => {
+                let companions = if takeover {
+                    let now = WireInstant::now();
+                    RunWriteCompanions {
+                        statements: vec![take_over_interrupted_statement(
+                            &starting.session_id,
+                            &run_id,
+                            &now,
+                        )],
+                        ..RunWriteCompanions::default()
+                    }
+                } else {
+                    receipt.clone()
+                };
+                self.change(
+                    RunStateChange {
+                        expected_state: Some(RunState::Starting),
+                        ..RunStateChange::new(
+                            run_id,
+                            RunStateEntry::Running {
+                                execution_posture: Some(posture),
+                            },
+                        )
+                    },
+                    companions,
+                    None,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         match running {
             Ok(run) => Ok(run),
             Err(running_error) => {
-                // The driver runs a turn the run never records as running, so the turn is
-                // interrupted and the run ends: a live run with no recorded turn would hold the
-                // session for good.
+                // A turn left running after a local failure would hold the session.
+                // The failed transition checks that the running write did not land.
                 let interrupted = interrupt_driver()
                     .await
                     .map_err(|source| RunEngineError::Driver { run_id, source });
-                let ended = self.end_failed_start(run_id, &running_error).await;
+                let ended = self.end_failed_start(run_id, &running_error, receipt).await;
                 Err(with_cleanup_failures(
                     running_error,
                     [interrupted, ended],
@@ -301,16 +323,6 @@ impl RunEngine {
             interrupt_turn,
             ..
         } = request;
-        let running_statements: Option<Box<dyn FnOnce() -> Vec<WriteStatement> + Send>> =
-            is_provider_started.then(|| {
-                let take_over: Box<dyn FnOnce() -> Vec<WriteStatement> + Send> =
-                    Box::new(move || {
-                        let now = WireInstant::from_timestamp(Timestamp::now())
-                            .expect("the clock reads after year 0000");
-                        vec![take_over_interrupted_statement(&session_id, &run_id, &now)]
-                    });
-                take_over
-            });
         self.start_run(RunStartRequest {
             turn: RunTurnStart {
                 run_id,
@@ -323,7 +335,7 @@ impl RunEngine {
             opening_words: None,
             provider,
             output_speed: None,
-            running_statements,
+            running_companions: is_provider_started.then_some(RunningCompanions::TakeOver),
         })
         .await?;
         Ok(run_id)
@@ -576,8 +588,16 @@ impl RunEngine {
     }
 
     // Ends a run whose driver could not start it `failed`. Returns what the start fails with.
-    async fn fail_start(&self, run_id: RunId, driver_error: RunEngineError) -> RunEngineError {
-        match self.end_failed_start(run_id, &driver_error).await {
+    async fn fail_start(
+        &self,
+        run_id: RunId,
+        driver_error: RunEngineError,
+        companions: RunWriteCompanions,
+    ) -> RunEngineError {
+        match self
+            .end_failed_start(run_id, &driver_error, companions)
+            .await
+        {
             Ok(()) => driver_error,
             Err(fail_error) => with_cleanup_failures(
                 driver_error,
@@ -697,6 +717,7 @@ impl RunEngine {
         &self,
         run_id: RunId,
         start_error: &RunEngineError,
+        companions: RunWriteCompanions,
     ) -> Result<(), RunEngineError> {
         let (failure_category, failure_cause, provider_failure_detail) =
             match driver_run_refusal(start_error) {
@@ -734,9 +755,7 @@ impl RunEngine {
                 },
             )
         };
-        self.change(failed, RunWriteCompanions::default(), None)
-            .await
-            .map(drop)
+        self.change(failed, companions, None).await.map(drop)
     }
 
     // Lets go of what the gates took for a failed continue of `run_id`, read once after the
@@ -795,6 +814,9 @@ fn driver_run_refusal(start_error: &RunEngineError) -> Option<&DriverRunRefusal>
     let RunEngineError::Driver { source, .. } = start_error else {
         return None;
     };
+    if source.is::<AfterDelivery>() {
+        return None;
+    }
     std::iter::successors(Some(&**source as &(dyn Error + 'static)), |&cause| {
         cause.source()
     })

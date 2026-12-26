@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use sidekicks_provider::lenient_object;
-use sidekicks_provider::port::plan::PlanPort;
+use sidekicks_provider::port::plan::{HandOffPlan, PlanPort};
 
 use super::callbacks::{ClaudeRequestRoute, answer_claude_request};
 use super::pause::ClaudeHookAnswer;
@@ -73,8 +73,11 @@ impl ClaudePlanRequest {
             && live.provider_session_id == self.conversation
             && current()
         {
-            match plans.read_hand_off_plan(session_id).await {
-                Ok(Some(context)) if current() => {
+            match plans
+                .read_hand_off_plan(session_id, crate::DESCRIPTOR.provider_id())
+                .await
+            {
+                Ok(Some(HandOffPlan::Ready(context))) if current() => {
                     answer = ClaudeHookAnswer::AddContext {
                         hook_event_name: SESSION_START,
                         context,

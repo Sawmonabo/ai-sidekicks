@@ -38,6 +38,7 @@ use crate::session::calls::CodexSessionTask;
 use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
 use crate::session::establishment::answer_steer::CodexAnswerTarget;
+use crate::session::establishment::continuation::receipt;
 use crate::session::fork::binding::bind_codex_opening;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::slots::no_live_session_refusal;
@@ -800,7 +801,7 @@ impl CodexTurnStartOutcome {
         match reply {
             Ok(reply) => match read_turn_id(&reply, method) {
                 Ok(turn_id) => Self::Started { turn_id },
-                Err(error) => Self::Unclear(error),
+                Err(_) => Self::Unclear(receipt::unconfirmed(method)),
             },
             Err(
                 error @ (CodexError::ProviderRequest { .. }

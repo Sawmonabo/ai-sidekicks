@@ -18,7 +18,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
 use sidekicks_contracts::run::queue::{
-    FirstSendDestination, MessageContent, PlanMessage, QueueItemId, SessionMention,
+    FirstSendDestination, MessageContent, PlanMessage, PlanMessageKind, QueueItemId, SessionMention,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
@@ -31,7 +31,9 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::session_control::PermissionCheck;
 use sidekicks_session::changes::refuse_unchangeable_session;
+use sidekicks_session::create::hand_off::read_hand_off_by_session;
 use sidekicks_session::queue_store::limits::LimitRelease;
+use sidekicks_session::queue_store::plan_message::{PlanPrompt, require_seed_destination};
 use sidekicks_session::queue_store::summary::read_attachment_summaries;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
@@ -121,7 +123,7 @@ pub(crate) enum QueueSendItem {
         /// The plan it carries out and what it is for.
         plan_message: PlanMessage,
         /// The instruction the driver receives.
-        text: MessageContent,
+        text: PlanPrompt,
         /// The device whose verdict it carries out, or that sends it again.
         device_id: DeviceId,
         /// The send's own key.
@@ -223,16 +225,23 @@ impl QueueSends {
             // The route can change while admission is waiting for a provider or skills.
             // A parent's child dispatch has its own target checks.
             if !matches!(&item, QueueSendItem::Message { message, .. } if message.body.followup.is_some())
-                && self
-                    .deps
-                    .admission
-                    .work_target(session_id)
-                    .await?
-                    .launch
-                    .provider_account_id
-                    != *admitted_with(&item).0
             {
-                return Err(run_changed(session_id).into());
+                let target = self.deps.admission.work_target(session_id).await?;
+                if let QueueSendItem::PlanMessage { plan_message, .. } = &item
+                    && plan_message.kind == PlanMessageKind::Seed
+                {
+                    let hand_off = self
+                        .deps
+                        .pool
+                        .read(ReadLength::Short, move |reader| {
+                            Ok::<_, QueueError>(read_hand_off_by_session(reader, session_id)?)
+                        })
+                        .await?;
+                    require_seed_destination(hand_off.as_ref(), plan_message, &target.provider)?;
+                }
+                if target.launch.provider_account_id != *admitted_with(&item).0 {
+                    return Err(run_changed(session_id).into());
+                }
             }
             // A pending edit only settles when a new run opens. Never steer the old one.
             if first_send

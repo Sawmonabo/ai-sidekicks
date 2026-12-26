@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 
 use rusqlite::{Connection, OptionalExtension};
-use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::plan::{
     FailedPlanHandOff, PlanFreshSession, PlanHandOffCompletedPayload, PlanHandOffFailedPayload,
@@ -36,9 +35,6 @@ const HAND_OFFS: &str = "SELECT p.hand_off_failure, h.lead, h.permission_level
     ON h.session_id = p.fresh_session_id AND h.plan_id = p.id
  WHERE p.session_id = ?1 AND h.seed_queued = 0 AND h.end_requested = 0
  ORDER BY p.resolved_at, p.id";
-
-const SEED_MANIFEST: &str = "SELECT id FROM artifact_manifests
- WHERE session_id = ?1 AND plan_id = ?2";
 
 impl PlanVerdicts {
     /// The waiting plan and failed attempts in one snapshot. Returns None for an unknown session.
@@ -88,23 +84,6 @@ impl PlanVerdicts {
             is_handing_off,
             failures,
         }))
-    }
-
-    /// Reads the fresh session's own copy to identify the plan its opening message shows.
-    /// Fails if activation left no seed or the stored id does not read.
-    pub async fn seed_artifact_id(
-        &self,
-        session_id: SessionId,
-        plan_id: PlanId,
-    ) -> Result<ArtifactId, PlanError> {
-        self.reads
-            .read(ReadLength::Short, move |reader| {
-                Ok(reader.prepare_cached(SEED_MANIFEST)?.query_row(
-                    [session_id.text().as_str(), plan_id.text().as_str()],
-                    |row| text_column(row, 0, |id| ArtifactId::new(&id)),
-                )?)
-            })
-            .await
     }
 
     /// Records a step failure on the planning log. A late success or a withdrawal wins.

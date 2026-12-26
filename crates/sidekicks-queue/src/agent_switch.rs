@@ -9,7 +9,9 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::provider_binding::SwitchId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::run::queue::MessageText;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
@@ -19,9 +21,12 @@ use sidekicks_provider::hand_over::brief::delivery::{
     BriefTargetGateway, BriefTurn,
 };
 use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
+use sidekicks_provider::port::run_host::RunHostError;
 use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::run::agent::SessionLead;
+use sidekicks_session::run::start_request::{AfterDelivery, DaemonStopRefusal};
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -130,8 +135,56 @@ impl RunHandOver {
     }
 }
 
+/// A standalone brief the destination accepted, even if its turn then failed.
+#[must_use]
+#[derive(Debug)]
+pub enum HandOverDelivery {
+    /// The turn is running.
+    Started,
+    /// The brief arrived, but its run failed to start or to commit.
+    FailedAfterDelivery(RunHostError),
+}
+
+impl HandOverDelivery {
+    /// Return the committed move even when its run failed. Keep both errors
+    /// when recording the move failed too.
+    pub fn settled<T, E>(
+        self,
+        settlement: Result<T, E>,
+        run_failure: impl FnOnce(RunHostError) -> E,
+    ) -> Result<T, E>
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        match (self, settlement) {
+            (Self::Started, result) => result,
+            (Self::FailedAfterDelivery(error), Ok(settled)) => {
+                tracing::warn!(
+                    error = &*error as &(dyn Error + 'static),
+                    "the hand-over settled but its run failed to start"
+                );
+                Ok(settled)
+            }
+            (Self::FailedAfterDelivery(error), Err(failure)) => {
+                Err(run_failure(Box::new(CleanupFailures::new(
+                    AfterDelivery(error),
+                    vec![failure],
+                    "recording the hand-over",
+                ))))
+            }
+        }
+    }
+}
+
+/// A receipt proves the provider took the input even if the driver abandoned the run.
+pub(crate) enum OpeningAnswer {
+    Started(Option<ExecutionPosture>),
+    ReceiptOnly(DriverError),
+}
+
 // Each gateway owns one run start, including the files and skills on the original message.
 struct OpeningGateway {
+    is_seed: bool,
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
     // Keep the exact attempt until the provider confirms whether it landed.
@@ -171,9 +224,10 @@ impl BriefTargetGateway for OpeningGateway {
             params.origin = turn.brief.origin;
             match self.driver.start_run(params).await {
                 Ok(()) => BriefSendOutcome::Sent,
-                Err(error @ DriverError::Unanswered(_)) => {
-                    BriefSendOutcome::Uncertain(Arc::new(error))
-                }
+                Err(error @ DriverError::Unanswered(_)) => BriefSendOutcome::Uncertain {
+                    cause: Arc::new(error),
+                    retry_if_absent: !self.is_seed,
+                },
                 Err(error) => BriefSendOutcome::NotSent(Arc::new(error)),
             }
         }
@@ -182,15 +236,21 @@ impl BriefTargetGateway for OpeningGateway {
 
     fn find_brief(&self, turn: &BriefTurn) -> BoxFuture<'_, Result<bool, BriefSendError>> {
         let message_id = turn.message_id;
-        let request = FindTakenMessagesParams {
-            session_id: lock(&self.params).opening.session_id,
-            run_id: turn.run_id,
-            message_ids: vec![message_id],
-        };
+        let run_id = turn.run_id;
+        let session_id = lock(&self.params).opening.session_id;
         async move {
+            if self.is_seed {
+                return Ok(
+                    confirm_seed(self.driver.as_ref(), session_id, run_id, message_id).await,
+                );
+            }
             let found = self
                 .driver
-                .find_taken_messages(request)
+                .find_taken_messages(FindTakenMessagesParams {
+                    session_id,
+                    run_id,
+                    message_ids: vec![message_id],
+                })
                 .await
                 .map_err(|error| Arc::new(error) as BriefSendError)?;
             Ok(found.taken.contains(&message_id))
@@ -206,18 +266,19 @@ pub(crate) async fn deliver_brief(
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
     params: StartRunParams,
-) -> Result<ExecutionPosture, QueueError> {
+    is_seed: bool,
+) -> Result<OpeningAnswer, QueueError> {
     let text = match &params.opening.item {
         RunOpeningItem::Message { content, .. } if !content.as_str().is_empty() => {
             brief.with_persons_message(content.as_str())
         }
         RunOpeningItem::Message { .. } | RunOpeningItem::Review { .. } => brief.text.clone(),
     };
-    let session_id = params.opening.session_id;
     let run_id = params.run_id;
     let message_id = params.opening.message_id;
     let destination = params.opening.binding_id.as_str().to_owned();
     let gateway = Arc::new(OpeningGateway {
+        is_seed,
         driver,
         sessions,
         params: Mutex::new(params),
@@ -228,11 +289,18 @@ pub(crate) async fn deliver_brief(
     coordinator.release_target(&destination);
     let answer = delivered.map_err(|error| QueueError::Switch(Box::new(error)))?;
     match answer.as_ref() {
-        BriefDeliveryDisposition::Delivered => Ok(lock(&gateway.params)
-            .delivery
-            .as_ref()
-            .and_then(RunDelivery::sent)
-            .ok_or(ProviderSessionError::NoPosture { session_id })?),
+        BriefDeliveryDisposition::ReceiptOnly { cause } => {
+            Ok(OpeningAnswer::ReceiptOnly(DriverError::shared(cause)))
+        }
+        BriefDeliveryDisposition::Unconfirmed { cause } => {
+            Err(QueueError::Driver(DriverError::shared(cause)))
+        }
+        BriefDeliveryDisposition::Delivered => Ok(OpeningAnswer::Started(
+            lock(&gateway.params)
+                .delivery
+                .as_ref()
+                .and_then(RunDelivery::sent),
+        )),
         BriefDeliveryDisposition::Failed { cause } => Err(QueueError::Switch(Box::new(
             BriefDeliveryFailed(Arc::clone(cause)),
         ))),
@@ -242,3 +310,102 @@ pub(crate) async fn deliver_brief(
 #[derive(Debug, thiserror::Error)]
 #[error("the provider could not take the hand-over brief")]
 struct BriefDeliveryFailed(#[source] BriefSendError);
+
+/// An empty lookup can also mean there is no readable conversation.
+async fn confirm_seed(
+    driver: &dyn ProviderDriver,
+    session_id: SessionId,
+    run_id: RunId,
+    id: QueueItemId,
+) -> bool {
+    match driver
+        .find_taken_messages(FindTakenMessagesParams {
+            session_id,
+            run_id,
+            message_ids: vec![id],
+        })
+        .await
+    {
+        Ok(answer) => answer.taken == [id],
+        Err(lookup) => {
+            tracing::warn!(
+                %session_id, %run_id, error = &lookup as &(dyn Error + 'static),
+                "could not confirm the hand-off seed"
+            );
+            false
+        }
+    }
+}
+
+/// Check an unanswered seed once. A receipt cannot restore the driver's routing.
+pub(crate) async fn send_opening(
+    driver: &dyn ProviderDriver,
+    params: StartRunParams,
+    is_seed: bool,
+    delivery: RunDelivery,
+) -> Result<OpeningAnswer, DriverError> {
+    let (session_id, run_id, id) = (
+        params.opening.session_id,
+        params.run_id,
+        params.opening.message_id,
+    );
+    match driver.start_run(params).await {
+        Ok(()) => Ok(OpeningAnswer::Started(delivery.sent())),
+        Err(error @ DriverError::Unanswered(_))
+            if is_seed && confirm_seed(driver, session_id, run_id, id).await =>
+        {
+            Ok(OpeningAnswer::ReceiptOnly(error))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Settle a confirmed delivery even if the run has no live driver or the switch write fails.
+pub(crate) async fn finish_opening(
+    session_id: SessionId,
+    hand_over: Option<&RunHandOver>,
+    carries_seed_or_brief: bool,
+    started: Result<OpeningAnswer, QueueError>,
+) -> Result<ExecutionPosture, Box<dyn Error + Send + Sync>> {
+    let delivered = started.is_ok();
+    let after_send = |error: Box<dyn Error + Send + Sync>| -> Box<dyn Error + Send + Sync> {
+        if carries_seed_or_brief && delivered {
+            Box::new(AfterDelivery(error))
+        } else {
+            error
+        }
+    };
+    let settlement = if let Some(hand_over) = hand_over
+        && !started
+            .as_ref()
+            .is_err_and(|error| DaemonStopRefusal::is_among_causes(error))
+    {
+        hand_over.settle(delivered).await.err()
+    } else {
+        None
+    };
+    match (started, settlement) {
+        // Keep the typed driver error even when recording the switch failed too.
+        (Ok(OpeningAnswer::ReceiptOnly(error)) | Err(QueueError::Driver(error)), cleanup) => {
+            Err(after_send(match cleanup {
+                Some(failure) => Box::new(CleanupFailures::new(
+                    error,
+                    vec![failure],
+                    "settling the hand-over",
+                )),
+                None => Box::new(error),
+            }))
+        }
+        (Err(error), Some(failure)) => Err(Box::new(CleanupFailures::new(
+            error,
+            vec![failure],
+            "settling the hand-over",
+        ))),
+        (Ok(_), Some(error)) => Err(after_send(Box::new(error))),
+        (Ok(OpeningAnswer::Started(Some(posture))), None) => Ok(posture),
+        (Ok(OpeningAnswer::Started(None)), None) => Err(after_send(Box::new(QueueError::from(
+            ProviderSessionError::NoPosture { session_id },
+        )))),
+        (Err(error), None) => Err(Box::new(error)),
+    }
+}

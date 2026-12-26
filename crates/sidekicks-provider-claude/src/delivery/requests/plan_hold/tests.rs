@@ -5,11 +5,12 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::plan_verdict::PlanVerdict;
 use sidekicks_provider::driver::diagnostics::RecordedEvents;
 use sidekicks_provider::port::plan::{
-    PlanIntake, PlanPort, PlanRequests, ProviderPlan, ProviderPlanHoldEnd,
+    HandOffPlan, PlanIntake, PlanPort, PlanRequests, ProviderPlan, ProviderPlanHoldEnd,
 };
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Semaphore;
@@ -234,7 +235,8 @@ impl PlanPort for PlanRecord {
     fn read_hand_off_plan(
         &self,
         _session_id: SessionId,
-    ) -> BoxFuture<'_, Result<Option<String>, Box<dyn Error + Send + Sync>>> {
+        _provider: ProviderId,
+    ) -> BoxFuture<'_, Result<Option<HandOffPlan>, Box<dyn Error + Send + Sync>>> {
         async { Ok(None) }.boxed()
     }
 

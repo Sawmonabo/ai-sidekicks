@@ -10,6 +10,7 @@ use sidekicks_provider::driver::message_handing::{
     HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
 };
 use sidekicks_provider::driver::run_control::{SteerPayload, SteerRank};
+use sidekicks_session::queue_store::plan_message::PlanPrompt;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
 
 use crate::delivery::state::DeliveryState;
@@ -120,7 +121,9 @@ pub(super) fn now_and_reviews_behind_turn(
             continue;
         }
         if let QueueItemBody::PlanMessage {
-            plan_message, text, ..
+            plan_message,
+            text: PlanPrompt::Build(text),
+            ..
         } = &item.body
             && plan_message.kind == PlanMessageKind::Build
             && handing.hands_at == moment

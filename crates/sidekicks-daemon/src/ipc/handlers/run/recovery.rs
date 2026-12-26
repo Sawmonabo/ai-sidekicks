@@ -57,11 +57,12 @@ impl RunRecovery {
                     .settle(&self.switches.providers)
                     .await
                     .map_err(refusal)?;
-                self.admission
+                let delivered = self
+                    .admission
                     .send_hand_over(session_id, target, brief)
                     .await
                     .map_err(failed)?;
-                answer.hand_over_sent().await.map_err(refusal)?;
+                delivered.settled(answer.hand_over_sent().await.map_err(refusal), failed)?;
             }
             RunRecoveryChoice::KeepProvider | RunRecoveryChoice::ContinueProvider => {
                 answer

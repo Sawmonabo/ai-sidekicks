@@ -266,7 +266,7 @@ pub enum QueueItemBody {
         /// The plan it carries out and what it is for.
         plan_message: PlanMessage,
         /// The instruction the driver receives.
-        text: MessageContent,
+        text: plan_message::PlanPrompt,
         /// Only a retry takes its key from the client sending into this session.
         is_retry: bool,
     },
@@ -275,8 +275,20 @@ pub enum QueueItemBody {
 impl QueueItemBody {
     /// A fresh session's seed stays in place until its run takes it or the hand-off ends.
     pub fn is_hand_off_seed(&self) -> bool {
-        matches!(self, Self::PlanMessage { plan_message, .. }
-            if plan_message.kind == PlanMessageKind::Seed)
+        self.hand_off_seed().is_some()
+    }
+
+    /// The seed identity an opening checks against the hand-off's destination.
+    pub fn hand_off_seed(&self) -> Option<&PlanMessage> {
+        let Self::PlanMessage {
+            plan_message, text, ..
+        } = self
+        else {
+            return None;
+        };
+        (plan_message.kind == PlanMessageKind::Seed
+            || matches!(text, plan_message::PlanPrompt::Seed { .. }))
+        .then_some(plan_message)
     }
 
     /// The person's message the item carries, `None` for a review, a compaction or a plan message.

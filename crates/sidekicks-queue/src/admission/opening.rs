@@ -7,6 +7,7 @@ use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::FutureExt as _;
@@ -16,9 +17,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{
-    MessageContent, MessageText, QueueItemId, read_message_words,
-};
+use sidekicks_contracts::run::queue::{MessageText, PlanMessage, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -43,13 +42,16 @@ use sidekicks_session::queue_store::{
 };
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_session::run::read::read_turn_taken_through;
-use sidekicks_session::run::start_request::{DaemonStopRefusal, RunTurnStart};
+use sidekicks_session::run::start_request::RunTurnStart;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use super::{Placed, QueueAdmission};
-use crate::agent_switch::{RunTarget, SettledRunBinding, deliver_brief, prepare_delivery};
+use crate::agent_switch::{
+    HandOverDelivery, OpeningAnswer, RunTarget, SettledRunBinding, deliver_brief, finish_opening,
+    prepare_delivery, send_opening,
+};
 use crate::changes::{QueueChangeSignals, QueueKey};
 use crate::delivery::OpeningMessages;
 use crate::error::QueueError;
@@ -78,6 +80,7 @@ struct OpeningsTable {
 #[derive(Clone)]
 pub(super) struct DriverOpening {
     id: QueueItemId,
+    seed: Option<PlanMessage>,
     /// The item the driver receives.
     pub(super) item: RunOpeningItem,
     /// The same one-turn selection the driver receives and the engine compares.
@@ -371,14 +374,14 @@ impl QueueAdmission {
         Ok((binding, goal))
     }
 
-    /// Starts a daemon turn carrying just the brief on the target provider. Failure to admit,
-    /// open or deliver the turn fails the pending move.
+    /// Starts a daemon turn carrying just the brief. A delivered brief settles the move
+    /// even if the engine fails to record the run after the driver call.
     pub async fn send_hand_over(
         self: &Arc<Self>,
         session_id: SessionId,
         target: RunTarget,
         brief: Arc<ComposedBrief>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<HandOverDelivery, Box<dyn Error + Send + Sync>> {
         let provider = target.lead.binding.provider_name.clone();
         let driver = self.deps.providers.lookup(&provider)?;
         let execution_posture = self
@@ -389,7 +392,10 @@ impl QueueAdmission {
         let opening = DriverOpening::for_brief();
         let start_driver = Arc::clone(&driver);
         let admission = Arc::clone(self);
-        RunHost::start_daemon_turn(
+        // A standalone turn has no queue item to carry its delivery through a failed write.
+        let delivered = Arc::new(AtomicBool::new(false));
+        let receipt = Arc::clone(&delivered);
+        let run = RunHost::start_daemon_turn(
             self.deps.engine.as_ref(),
             DaemonTurnStartRequest {
                 session_id,
@@ -398,6 +404,7 @@ impl QueueAdmission {
                 execution_posture,
                 is_provider_started: false,
                 start_turn: Box::new(move |run_id| {
+                    let receipt = Arc::clone(&receipt);
                     let admission = Arc::clone(&admission);
                     let driver = Arc::clone(&start_driver);
                     let target = target.clone();
@@ -422,7 +429,7 @@ impl QueueAdmission {
                                 );
                             }
                         }
-                        admission
+                        let started = admission
                             .start_driver(
                                 session_id,
                                 run_id,
@@ -430,8 +437,9 @@ impl QueueAdmission {
                                 opening,
                                 Some((&target, Some(&brief))),
                             )
-                            .await
-                            .map_err(box_start_failure)
+                            .await;
+                        receipt.store(started.is_ok(), Ordering::Release);
+                        finish_opening(session_id, None, true, started).await
                     }
                     .boxed()
                 }),
@@ -450,8 +458,14 @@ impl QueueAdmission {
                 }),
             },
         )
-        .await?;
-        Ok(())
+        .await;
+        match run {
+            Ok(_) => Ok(HandOverDelivery::Started),
+            Err(error) if delivered.load(Ordering::Acquire) => {
+                Ok(HandOverDelivery::FailedAfterDelivery(error))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The turn start of `run_id` opening with `opening`: the driver's start of it once the run's
@@ -477,33 +491,20 @@ impl QueueAdmission {
                 let opening = opening.clone();
                 let binding = binding.clone();
                 async move {
-                    let started = admission
-                        .start_driver(
-                            session_id,
-                            run_id,
-                            driver,
-                            opening,
-                            binding.as_deref().map(|binding| {
-                                (
-                                    &binding.target,
-                                    binding
-                                        .hand_over
-                                        .as_ref()
-                                        .map(|hand_over| hand_over.brief.as_ref()),
-                                )
-                            }),
-                        )
-                        .await;
-                    if let Some(hand_over) = binding
+                    let hand_over = binding
                         .as_ref()
-                        .and_then(|binding| binding.hand_over.as_ref())
-                        && !started
-                            .as_ref()
-                            .is_err_and(|error| DaemonStopRefusal::is_among_causes(error))
-                    {
-                        hand_over.settle(started.is_ok()).await?;
-                    }
-                    started.map_err(box_start_failure)
+                        .and_then(|binding| binding.hand_over.as_deref());
+                    let target = binding.as_ref().map(|binding| {
+                        (
+                            &binding.target,
+                            hand_over.map(|pending| pending.brief.as_ref()),
+                        )
+                    });
+                    let carries_seed_or_brief = opening.seed.is_some() || hand_over.is_some();
+                    let started = admission
+                        .start_driver(session_id, run_id, driver, opening, target)
+                        .await;
+                    finish_opening(session_id, hand_over, carries_seed_or_brief, started).await
                 }
                 .boxed()
             }
@@ -556,9 +557,10 @@ impl QueueAdmission {
         driver: Arc<dyn ProviderDriver>,
         opening: DriverOpening,
         binding: Option<(&RunTarget, Option<&ComposedBrief>)>,
-    ) -> Result<ExecutionPosture, QueueError> {
+    ) -> Result<OpeningAnswer, QueueError> {
         let DriverOpening {
             id: opening_id,
+            seed,
             item,
             output_speed_for_turn,
             ..
@@ -578,6 +580,12 @@ impl QueueAdmission {
         }
         if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
             return Err(turn_in_flight());
+        }
+        let is_seed = seed.is_some();
+        if let Some(seed) = seed {
+            let (target, _) = binding.ok_or_else(turn_in_flight)?;
+            self.check_seed(session_id, seed, &target.lead.binding.provider_name)
+                .await?;
         }
         let target = binding.map(|(target, brief)| match brief {
             Some(_) => OpeningTarget::HandOver(target),
@@ -633,14 +641,14 @@ impl QueueAdmission {
                 driver,
                 Arc::clone(&self.deps.provider_sessions),
                 params,
+                is_seed,
             )
             .await
         } else {
             let delivery = prepare_delivery(&self.deps.provider_sessions, &mut params)?;
-            driver.start_run(params).await?;
-            Ok(delivery
-                .sent()
-                .ok_or(ProviderSessionError::NoPosture { session_id })?)
+            send_opening(driver.as_ref(), params, is_seed, delivery)
+                .await
+                .map_err(QueueError::from)
         }
     }
 }
@@ -650,6 +658,7 @@ impl DriverOpening {
     pub(super) fn for_brief() -> Self {
         Self {
             id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
+            seed: None,
             item: RunOpeningItem::Message {
                 content: MessageText::new(String::new()).expect("an empty message has no NUL"),
                 attachments: Vec::new(),
@@ -671,11 +680,12 @@ impl DriverOpening {
             QueueItemBody::PlanMessage { text, .. } => RunOpeningItem::Message {
                 attachments: Vec::new(),
                 skills: Vec::new(),
-                content: text.clone().into(),
+                content: text.provider_words(),
             },
         };
         Some(Self {
             id: opening.id,
+            seed: opening.body.hand_off_seed().cloned(),
             item,
             output_speed_for_turn: None,
             workspace_id: None,
@@ -688,6 +698,7 @@ impl DriverOpening {
     pub(super) fn of_message(id: QueueItemId, message: &QueueMessageBody) -> Self {
         Self {
             id,
+            seed: None,
             item: RunOpeningItem::Message {
                 attachments: message.attachment_ids(),
                 skills: message.skills.clone().unwrap_or_default(),
@@ -820,16 +831,6 @@ impl DaemonTurnBindingResolver for QueueAdmission {
     }
 }
 
-// A start's failure as the engine reads it: the driver's own error boxed bare, since the queue's
-// wrapping of it is transparent and would hide it from a walk of the failure's causes, and any
-// other failure whole.
-fn box_start_failure(error: QueueError) -> Box<dyn Error + Send + Sync> {
-    if let QueueError::Driver(driver_error) = error {
-        return Box::new(driver_error);
-    }
-    Box::new(error)
-}
-
 // A daemon turn on `session_id` whose admission failed: a refusal kept for the client to read by
 // its code, as a handler would answer it, and any other failure a fault.
 fn not_admitted(session_id: SessionId, failure: impl Into<HandlerError>) -> DaemonTurnBindingError {
@@ -884,17 +885,4 @@ pub(super) async fn read_step_bound(
         Ok::<_, QueueError>(read_session_max_steps_per_turn(reader, &session_id)?)
     })
     .await
-}
-
-/// Words used to name a session before its first message is recorded. A file-only message
-/// already has its own row by this point.
-pub(super) fn opening_words(body: &QueueItemBody) -> Option<MessageContent> {
-    match body {
-        QueueItemBody::Message(message) => read_message_words(&message.content),
-        QueueItemBody::PlanMessage { plan_message, .. } => Some(
-            MessageContent::new(plan_message.kind.label().to_owned())
-                .expect("the plan label is visible text"),
-        ),
-        QueueItemBody::Review { .. } | QueueItemBody::Compaction {} => None,
-    }
 }

@@ -145,6 +145,29 @@ pub fn stop_message_ends_with_taken(
     ends_at_stop(items, outcome_of, now)
 }
 
+/// Settle a hand-off seed whose opening was in flight when its run was lost.
+/// Only the provider's exact receipt authorizes admission. Otherwise retry is explicit.
+pub fn seed_opening_ends(
+    seeds: &[QueueItemRecord],
+    run_id: RunId,
+    taken: &[QueueItemId],
+) -> Result<RunWriteCompanions, SessionEventDraftError> {
+    let admitted = QueueItemOutcome::Admitted { run_id };
+    let unknown = failed_delivery(
+        QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+        None,
+    );
+    let outcomes = seeds.iter().map(|seed| {
+        let outcome = if taken.contains(&seed.id) {
+            &admitted
+        } else {
+            &unknown
+        };
+        (seed, outcome)
+    });
+    outcome_companions(outcomes, &WireInstant::now())
+}
+
 /// The ends of `items`, every one not delivered, its delivery failed, for the write that ends
 /// their run or for a write of their own. Fails when an item's event cannot be drafted.
 pub(crate) fn not_delivered_ends(

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -53,6 +54,14 @@ pub struct ProviderPlanHoldEnd {
     pub reason: PlanHoldEndedReason,
 }
 
+/// A destination can start its process before the first message is committed.
+pub enum HandOffPlan {
+    /// Register for compaction but wait for the provider's own copy before supplying text.
+    Pending,
+    /// The Markdown for this provider, without the opening instruction or transcript pointer.
+    Ready(String),
+}
+
 /// The plan record's intake, registered through a `PortRegistration`. A plan that cannot reach
 /// it, unregistered or failing to record, records nothing, and a provider request held for it is
 /// refused at once.
@@ -60,12 +69,13 @@ pub trait PlanPort: Send + Sync {
     /// The held requests shared by all the drivers that hand this record their plans.
     fn requests(&self) -> &Arc<PlanRequests>;
 
-    /// Reads the saved Markdown of an active hand-off destination's own seed. Returns
-    /// `None` without a current hand-off and fails if the seed cannot be read.
+    /// Reads the seed of an active hand-off to this provider. Returns `None` without a
+    /// matching hand-off and fails if the seed cannot be read.
     fn read_hand_off_plan(
         &self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<Option<String>, Box<dyn Error + Send + Sync>>>;
+        provider: ProviderId,
+    ) -> BoxFuture<'_, Result<Option<HandOffPlan>, Box<dyn Error + Send + Sync>>>;
 
     /// Records `plan` under its `plan_id` and releases the requests of the plans its record
     /// set aside. Returns `Withdrawn` if the request ended before the write, or an error

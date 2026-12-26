@@ -14,6 +14,7 @@ use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_session::queue_store::plan_message::PlanPrompt;
 use sidekicks_session::queue_store::test_items::{insert_item, words};
 use sidekicks_session::queue_store::{QueueItemBody, QueueMessageBody};
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -80,7 +81,9 @@ impl Form {
                     seed_artifact_id: None,
                     source_session_id: None,
                 },
-                text: FreeFormText::new("Implement the plan.".to_owned()).expect("a plan message"),
+                text: PlanPrompt::Build(
+                    FreeFormText::new("Implement the plan.".to_owned()).expect("a plan message"),
+                ),
             },
         }
     }

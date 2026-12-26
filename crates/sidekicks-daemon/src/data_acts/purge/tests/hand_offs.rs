@@ -9,7 +9,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, PlanMessageKind};
+use sidekicks_contracts::run::queue::{MessageContent, MessageText, PlanMessage, PlanMessageKind};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
@@ -19,6 +19,7 @@ use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_session::create::hand_off::{HandOffLead, SessionHandOff, record_hand_off_statement};
+use sidekicks_session::queue_store::plan_message::{PlanPrompt, SeedMarkdown};
 use sidekicks_session::queue_store::test_items::test_queue_item;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemExit, QueueItemOutcome, insert_queue_item_statement,
@@ -191,8 +192,12 @@ fn seed_item(plan_id: PlanId, planning: SessionId, fresh: SessionId) -> NewQueue
                 ),
                 source_session_id: Some(planning),
             },
-            text: MessageContent::new("Implement the plan.".to_owned())
-                .expect("the words are a message"),
+            text: PlanPrompt::Seed {
+                markdown: SeedMarkdown::Original(
+                    MessageText::new("Implement the plan.".to_owned()).expect("the plan"),
+                ),
+                pointer: MessageContent::new("See the transcript.".to_owned()).expect("a pointer"),
+            },
         },
     );
     seed.device_id = Some(DeviceId::new("device-1".to_owned()).expect("a device id"));

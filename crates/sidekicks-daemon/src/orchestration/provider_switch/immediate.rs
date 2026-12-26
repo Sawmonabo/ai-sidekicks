@@ -13,6 +13,7 @@ use sidekicks_contracts::run::intervention::{
     AgentRunInterveneRequest, AgentRunInterveneResponse, InterventionInterruptRequest,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_queue::admission::QueueAdmission;
 use sidekicks_session::agents::projection::{InterruptDispatch, write_pending_switch};
 use sidekicks_session::interventions::mint_client_key;
@@ -89,17 +90,23 @@ impl ProviderSwitches {
                     Arc::clone(&hand_over.brief),
                 )
                 .await;
-            if let Err(error) = &sent {
-                if DaemonStopRefusal::is_among_causes(&**error) {
-                    // The pending switch will be rearmed when the daemon starts.
-                    return Ok(SwitchSettlement::Abandoned);
+            let delivered = match sent {
+                Ok(delivered) => delivered,
+                Err(error) => {
+                    if DaemonStopRefusal::is_among_causes(&*error) {
+                        // The pending switch will be rearmed when the daemon starts.
+                        return Ok(SwitchSettlement::Abandoned);
+                    }
+                    tracing::warn!(
+                        error = &*error,
+                        "the target could not take the hand-over brief"
+                    );
+                    return self.finish_hand_over(&hand_over, false).await;
                 }
-                tracing::warn!(
-                    error = &**error,
-                    "the target could not take the hand-over brief"
-                );
-            }
-            self.finish_hand_over(&hand_over, sent.is_ok()).await
+            };
+            delivered.settled(self.finish_hand_over(&hand_over, true).await, |error| {
+                ProviderSwitchError::Driver(DriverError::Internal(error))
+            })
         } else {
             Ok(result)
         }

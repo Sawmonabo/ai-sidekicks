@@ -1,10 +1,11 @@
 //! Match a lead's waiting queue items with its provider's conversation at restart or stop.
-//! A continue can send several messages under its first id. Each build steer has its own id.
+//! A continue can send several messages under its first id. Each plan delivery has its own id.
 
 use std::error::Error;
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{PlanMessageKind, QueueItemId};
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -12,6 +13,7 @@ use sidekicks_provider::driver::message_handing::PlanHandMoment;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_queue::delivery::QueueDelivery;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
+use sidekicks_session::run::read::LiveRun;
 
 /// The queue ids whose provider record can settle a pending delivery.
 pub(crate) struct WaitingMessages {
@@ -19,10 +21,11 @@ pub(crate) struct WaitingMessages {
     run_id: RunId,
     messages: Vec<QueueItemId>,
     builds: Vec<QueueItemId>,
+    seeds: Vec<QueueItemId>,
 }
 
-/// An unanswered continue waits for its next settle. A build steer has no surviving hand
-/// after restart, so a failed lookup must keep that item out of automatic delivery.
+/// An unanswered continue waits for its next settle. A plan delivery has no surviving
+/// hand after restart, so a failed lookup keeps that item out of automatic delivery.
 #[derive(Default)]
 pub(crate) struct Receipts {
     /// Items the provider took.
@@ -32,60 +35,76 @@ pub(crate) struct Receipts {
 }
 
 impl WaitingMessages {
-    /// Selects the same messages as a continue and the build instructions addressed to this
-    /// run. A held continuation owns its own receipts.
+    /// A held continuation owns its own receipts. A seed can be in flight only at
+    /// start, since admission commits with the run entering `running`.
     pub(crate) fn of(
         delivery: &QueueDelivery,
-        session_id: SessionId,
-        run_id: RunId,
-        waiting: Vec<QueueItemRecord>,
+        live: &LiveRun,
+        waiting: &[QueueItemRecord],
     ) -> Option<Self> {
+        let (session_id, run_id) = (live.run.session_id, live.run_id);
         let held = delivery.held_continue_messages(session_id);
         let mut messages = Vec::new();
         let mut builds = Vec::new();
+        let mut seeds = Vec::new();
         for item in waiting {
             if held.contains(&item.id) {
                 continue;
             }
-            match item.body {
+            match &item.body {
                 QueueItemBody::Message(_) => messages.push(item.id),
                 QueueItemBody::PlanMessage { plan_message, .. }
-                    if plan_message.kind == PlanMessageKind::Build
-                        && item.target_run_id == Some(run_id) =>
+                    if item.target_run_id == Some(run_id) =>
                 {
-                    builds.push(item.id);
+                    match plan_message.kind {
+                        PlanMessageKind::Build => builds.push(item.id),
+                        PlanMessageKind::Seed if live.run.state == RunState::Starting => {
+                            seeds.push(item.id);
+                        }
+                        PlanMessageKind::Seed => {}
+                    }
                 }
                 QueueItemBody::PlanMessage { .. }
                 | QueueItemBody::Review { .. }
                 | QueueItemBody::Compaction {} => {}
             }
         }
-        (!messages.is_empty() || !builds.is_empty()).then_some(Self {
+        (!messages.is_empty() || !builds.is_empty() || !seeds.is_empty()).then_some(Self {
             session_id,
             run_id,
             messages,
             builds,
+            seeds,
         })
     }
 
-    /// Checks each possible write separately. A record of a continue proves nothing about a
-    /// build instruction that might still be waiting behind it.
+    /// A continue, a build steer and a seed opening each need their own receipt.
     pub(crate) async fn read(self, driver: &dyn ProviderDriver) -> Receipts {
         let Self {
             session_id,
             run_id,
             messages,
             mut builds,
+            seeds,
         } = self;
         if !builds.is_empty() && driver.message_handing().hands_plan_at == PlanHandMoment::AtTurnEnd
         {
             builds.clear();
         }
         let mut receipts = Receipts::default();
-        let continuation = (!messages.is_empty()).then_some((messages, false));
-        for (ids, is_build) in continuation
+        let continuation = (!messages.is_empty()).then_some((messages, None));
+        for (ids, kind) in continuation
             .into_iter()
-            .chain(builds.into_iter().map(|id| (vec![id], true)))
+            .chain(
+                builds
+                    .into_iter()
+                    .map(|id| (vec![id], Some(PlanMessageKind::Build))),
+            )
+            .chain(
+                seeds
+                    .into_iter()
+                    .map(|id| (vec![id], Some(PlanMessageKind::Seed))),
+            )
         {
             let result = driver
                 .find_taken_messages(FindTakenMessagesParams {
@@ -95,6 +114,11 @@ impl WaitingMessages {
                 })
                 .await;
             match result {
+                // An empty answer can also mean that no conversation is available. A
+                // missing seed receipt must never authorize a second automatic opening.
+                Ok(found) if kind == Some(PlanMessageKind::Seed) && found.taken != ids => {
+                    receipts.unreadable.extend(ids);
+                }
                 Ok(found) => receipts.taken.extend(found.taken),
                 Err(error) => {
                     tracing::warn!(
@@ -103,7 +127,7 @@ impl WaitingMessages {
                         error = &error as &(dyn Error + 'static),
                         "the provider could not confirm delivery of queued messages"
                     );
-                    if is_build || !matches!(error, DriverError::Unanswered(_)) {
+                    if kind.is_some() || !matches!(error, DriverError::Unanswered(_)) {
                         receipts.unreadable.extend(ids);
                     }
                 }

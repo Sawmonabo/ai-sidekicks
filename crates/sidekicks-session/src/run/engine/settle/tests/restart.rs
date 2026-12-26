@@ -24,7 +24,7 @@ use crate::run::engine::test_fixture::{
 use crate::run::engine::tests::{events, stored_events, turn_started_at};
 use crate::run::read::{LiveRun, RunRead};
 use crate::run::restart::{RestartFacts, decide_restart_settlement, read_restart_facts};
-use crate::run::state_change::RunWriteError;
+use crate::run::state_change::{RunWriteCompanions, RunWriteError};
 
 // Killed by the owed read joining the interventions, where the failed token interrupt and its
 // requested event read as discharging the limit; by the person's pending interrupt or the
@@ -107,6 +107,7 @@ async fn a_restart_stops_a_run_at_the_token_limit_its_log_still_owes() {
             &running_at(session_id, run_id, 1),
             is_run_stopping(&database, &run_id),
             None,
+            RunWriteCompanions::default(),
             None,
         )
         .await
@@ -209,6 +210,7 @@ async fn a_message_queued_while_a_restart_settles_a_queued_run_leaves_it_queued(
             decide_restart_settlement(&run, &facts),
             &SettleCaller::Restart {
                 provider_words: None,
+                companions: RunWriteCompanions::default(),
             },
             SettleAttemptRead::default(),
             None,
@@ -277,6 +279,7 @@ async fn a_restart_settle_is_refused_by_an_interrupt_asked_for_after_its_read() 
             decide_restart_settlement(&run, &facts),
             &SettleCaller::Restart {
                 provider_words: None,
+                companions: RunWriteCompanions::default(),
             },
             SettleAttemptRead::default(),
             None,

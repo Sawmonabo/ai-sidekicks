@@ -16,7 +16,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_artifact::plans::verdict::PlanVerdicts;
 use sidekicks_contracts::plan::{PlanHandOffStep, PlanState};
-use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, PlanMessageKind};
+use sidekicks_contracts::run::queue::{PlanMessage, PlanMessageKind};
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdict, PlanVerdictAnswer,
@@ -26,6 +26,7 @@ use sidekicks_queue::service::RunQueue;
 use sidekicks_session::checkpoints::copies::COPIES_LOCK;
 use sidekicks_session::create::SessionCreation;
 use sidekicks_session::create::hand_off::{HandOffSeeding, SessionHandOff};
+use sidekicks_session::queue_store::plan_message::require_seed_destination;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::run_statement;
@@ -96,11 +97,6 @@ struct StepsBoundPassed;
 #[derive(Debug, thiserror::Error)]
 #[error("the plan does not read handed off to the fresh session its hand-off names")]
 struct PlanNotHandedOff;
-
-/// A hand-off's plan whose own artifact no longer reads.
-#[derive(Debug, thiserror::Error)]
-#[error("the plan's text is no longer stored")]
-struct PlanTextGone;
 
 impl PlanHandOff {
     /// A hand-off over `deps`.
@@ -222,15 +218,15 @@ impl PlanHandOff {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let fresh_session_id = hand_off.session_id;
         let key = hand_off.client_idempotency_key.clone();
-        let seed_artifact_id = self
-            .verdicts
-            .seed_artifact_id(fresh_session_id, hand_off.plan_id)
-            .await?;
-        let text = self
-            .verdicts
-            .read_plan_text(hand_off.plan_id)
-            .await?
-            .ok_or(PlanTextGone)?;
+        let Some((artifact, text)) = self.verdicts.seed_for_delivery(hand_off).await? else {
+            return Ok(());
+        };
+        let message = PlanMessage {
+            plan_id: hand_off.plan_id,
+            kind: PlanMessageKind::Seed,
+            seed_artifact_id: Some(artifact),
+            source_session_id: Some(hand_off.planning_session_id),
+        };
         let bound = session_read_bound(
             self.read_damaged_from_sequence.as_ref(),
             &fresh_session_id,
@@ -240,6 +236,7 @@ impl PlanHandOff {
             .creation
             .seed_destination(fresh_session_id, bound)
             .await?;
+        require_seed_destination(Some(hand_off), &message, &destination.provider)?;
         let crossing = if destination.provider == planning.provider {
             None
         } else {
@@ -259,20 +256,14 @@ impl PlanHandOff {
             &text,
             &self.transcripts.planning_transcript_path(fresh_session_id),
             crossing.as_ref(),
-        );
+        )?;
         let (completion, mut linkage) = PlanVerdicts::hand_off_completion(hand_off);
         linkage.transactional_prelude.extend(destination.guards);
         self.queue
             .send_plan_message(
                 fresh_session_id,
-                PlanMessage {
-                    plan_id: hand_off.plan_id,
-                    kind: PlanMessageKind::Seed,
-                    seed_artifact_id: Some(seed_artifact_id),
-                    source_session_id: Some(hand_off.planning_session_id),
-                },
-                // The plan's own bytes may hold what a message refuses, a NUL among them.
-                MessageContent::new(seed)?,
+                message,
+                seed,
                 key,
                 hand_off.device_id.clone(),
                 (completion, linkage),
@@ -322,13 +313,9 @@ impl HandOffSeeding for PlanHandOff {
         hand_off: &'a SessionHandOff,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
-            let plan_id = hand_off.plan_id;
-            let text = self
-                .verdicts
-                .read_plan_text(plan_id)
-                .await?
-                .ok_or(PlanTextGone)?;
-            Box::pin(self.verdicts.write_seed_manifest(hand_off, text)).await?;
+            if let Some(text) = self.verdicts.read_seed_source(hand_off).await? {
+                Box::pin(self.verdicts.write_seed_manifest(hand_off, text)).await?;
+            }
             Ok(())
         }
         .boxed()
