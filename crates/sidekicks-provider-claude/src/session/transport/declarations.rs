@@ -209,6 +209,8 @@ pub(crate) struct ClaudeInboundFrameObservation {
     pub(crate) backgrounded_helper_id: Option<String>,
     /// The tool calls a `user` frame's tool results answer.
     pub(crate) answered_call_ids: Vec<String>,
+    /// The helper named by a single successful Agent result reporting completion.
+    pub(crate) completed_helper_id: Option<String>,
     /// The `SendMessage` calls an `assistant` frame makes.
     pub(crate) message_call_ids: Vec<String>,
     /// The calls of MCP servers an `assistant` frame makes.

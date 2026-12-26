@@ -33,7 +33,7 @@ use tokio::time::Instant;
 use crate::DESCRIPTOR;
 use crate::delivery::mcp_tasks::ClaudeTaskRun;
 use crate::event_normalizer::{
-    ClaudeSubagentSignal, classify_claude_frame_family_for_routing,
+    ClaudeHelperOutcome, ClaudeSubagentSignal, classify_claude_frame_family_for_routing,
     normalize_claude_subagent_lifecycle,
 };
 use crate::handshake_register::{ClaudeHandshakeRegister, ClaudeSettledOutputSpeed};
@@ -788,15 +788,19 @@ fn complete_ended_helpers(
     }
     // Only the parent that issued this call can end its child by answering it.
     for call_id in &observation.answered_call_ids {
-        if let Some(helper_id) = band.helper_started_by(call_id)
-            && band.router.child_waiting_on_call(call_id) == Some(helper_id)
+        if let Some(helper_id) = band.helper_started_by(call_id).map(str::to_owned)
+            && band.router.child_waiting_on_call(call_id) == Some(helper_id.as_str())
             && let Some(start) = band
                 .helper_tasks
-                .get(helper_id)
-                .and_then(|task| task.registered.as_ref())
+                .get_mut(&helper_id)
+                .and_then(|task| task.registered.as_mut())
             && start.launcher == frame.thread_id
         {
-            let helper_id = helper_id.to_owned();
+            // The notification can arrive after the next start. Keep the native outcome
+            // of this invocation without overriding an explicit terminal task update.
+            if observation.completed_helper_id.as_deref() == Some(helper_id.as_str()) {
+                start.terminal.get_or_insert(ClaudeHelperOutcome::Completed);
+            }
             complete_helper(band, &helper_id, Some(call_id.clone()), routed);
         }
     }

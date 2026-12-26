@@ -93,6 +93,8 @@ pub(crate) struct ClaudeStreamFrameRead {
     patch: Option<ClaudeTaskPatch>,
     #[serde(default, deserialize_with = "read_lenient")]
     message: Option<ClaudeFrameMessage>,
+    #[serde(default, alias = "toolUseResult", deserialize_with = "read_lenient")]
+    tool_use_result: Option<ClaudeAgentResult>,
     #[serde(default, deserialize_with = "read_lenient")]
     tool_use_meta: Option<LenientList<ClaudeToolUseMetadata>>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -193,6 +195,17 @@ struct ClaudeContentBlock {
     name: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     tool_use_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    is_error: Option<bool>,
+}
+
+// Only an Agent result with a matching foreground call can attest to a helper's outcome.
+#[derive(Deserialize)]
+struct ClaudeAgentResult {
+    #[serde(rename = "agentId", default, deserialize_with = "read_lenient")]
+    agent_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    status: Option<String>,
 }
 
 // The memory store folders a `system/init` frame names.
@@ -268,6 +281,7 @@ lenient_object!(
     ClaudeStreamFrameRead,
     ClaudeFrameMessage,
     ClaudeContentBlock,
+    ClaudeAgentResult,
     ClaudeToolUseMetadata,
     ClaudeTaskPatch,
     ClaudeCompactMetadata,
@@ -389,17 +403,27 @@ impl ClaudeStreamFrameRead {
             });
         let subagent_lifecycle = self.read_helper_lifecycle(&frame_kind);
         let helper_task_runs = self.read_helper_task_runs(&frame_kind);
-        let answered_call_ids = (frame_kind == "user")
+        let results: Vec<_> = (frame_kind == "user")
             .then(|| self.message.as_ref()?.content.as_ref())
             .flatten()
-            .map_or_default(|content| {
-                content
-                    .0
-                    .iter()
-                    .filter(|block| block.block_type.as_deref() == Some("tool_result"))
-                    .filter_map(|block| filter_non_empty(block.tool_use_id.clone()))
-                    .collect()
-            });
+            .into_iter()
+            .flat_map(|content| &content.0)
+            .filter(|block| block.block_type.as_deref() == Some("tool_result"))
+            .collect();
+        // A frame's structured result belongs to a single call. Launch is not completion.
+        let completed_helper_id = match (results.as_slice(), &self.tool_use_result) {
+            ([block], Some(output))
+                if block.is_error != Some(true)
+                    && output.status.as_deref() == Some("completed") =>
+            {
+                filter_non_empty(output.agent_id.clone())
+            }
+            _ => None,
+        };
+        let answered_call_ids = results
+            .into_iter()
+            .filter_map(|block| filter_non_empty(block.tool_use_id.clone()))
+            .collect();
         let message_call_ids = self
             .tool_uses(&frame_kind)
             .filter(|(_, name)| *name == CLAUDE_MESSAGE_TOOL_NAME)
@@ -448,6 +472,7 @@ impl ClaudeStreamFrameRead {
             helper_task_runs,
             backgrounded_helper_id,
             answered_call_ids,
+            completed_helper_id,
             message_call_ids,
             mcp_tool_calls,
             invalid_mcp_servers,
