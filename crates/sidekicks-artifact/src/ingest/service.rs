@@ -440,7 +440,7 @@ impl ArtifactIngestService {
         let derived_media_type = manifest.media_type.clone();
         if let Err(failure) = self
             .pipeline
-            .validate_and_store(&self.appender, payload, manifest)
+            .validate_and_store(&self.appender, payload, manifest, None)
             .await
         {
             return Err(self.end_with(&ingest_id, failure).await);

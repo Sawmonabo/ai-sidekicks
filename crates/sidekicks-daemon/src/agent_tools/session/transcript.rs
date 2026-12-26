@@ -67,7 +67,9 @@ impl SessionToolExecutor {
             Ok(words) if tool == ask::DESCRIPTION.name => {
                 ask::SessionAskResult::visible_answer(words).to_owned()
             }
-            Ok(words) | Err(AgentToolError::Refused(words)) => words.clone(),
+            Ok(words) | Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) => {
+                words.clone()
+            }
         };
         if let Some((first, rest)) = result.split_once('\n') {
             row.result = Some(first.to_owned());

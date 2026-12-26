@@ -192,7 +192,7 @@ impl PlansService {
                     let linkage = SessionEventLinkage {
                         // A withdrawal during staging or event composition cancels the
                         // entire proposal until the writer takes it, including on retry.
-                        cancel_before_queue: withdrawn.clone(),
+                        cancel_before_queue: withdrawn.clone().map(Into::into),
                         occurred_at: Some(created_at.clone()),
                         transactional_prelude,
                         preceding_events,

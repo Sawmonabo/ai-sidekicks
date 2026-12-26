@@ -222,8 +222,9 @@ impl StepPayloadArtifacts for WorkflowPayloads {
         item_count: u64,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         Box::pin(async move {
-            let publish =
-                |manifest| published_manifest_write(manifest).append(&self.publisher.appender);
+            let publish = |manifest| {
+                published_manifest_write(manifest).append(&self.publisher.appender, None)
+            };
             match source {
                 StepPayloadSource::Bytes(bytes) => {
                     let payload = step_payload(

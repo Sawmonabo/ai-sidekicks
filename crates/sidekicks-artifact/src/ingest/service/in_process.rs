@@ -13,6 +13,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_std::utf8_stream::Utf8Check;
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::session::appender::SessionEventAppendError;
 
 use super::{ArtifactIngestService, SPOOL_FILE_MODE, remove_spool};
 use crate::detection::detect_media_type;
@@ -25,6 +28,27 @@ use crate::refusals::ArtifactError;
 use crate::validation::{
     SpooledPayload, attachment_metadata, keep_leading_bytes, normalize_file_name,
 };
+
+/// A source opened for its copy into the spool.
+pub(crate) struct OpenedSource {
+    /// Name for the manifest.
+    pub(crate) file_name: String,
+    /// Size observed at open, used for admission.
+    pub(crate) size_bytes: u64,
+    /// The source still open at the first byte.
+    pub(crate) reader: Box<dyn Read + Send>,
+}
+
+impl OpenedSource {
+    /// Open an in-memory source for ingestion.
+    pub(crate) fn bytes(file_name: String, bytes: Vec<u8>) -> Self {
+        Self {
+            file_name,
+            size_bytes: u64::try_from(bytes.len()).expect("a length fits in u64"),
+            reader: Box::new(io::Cursor::new(bytes)),
+        }
+    }
+}
 
 /// What the daemon's own ingest came to, short of a fault of the daemon.
 pub(crate) enum InProcessIngest<Refusal> {
@@ -67,34 +91,38 @@ pub(crate) enum Spooled {
 }
 
 impl ArtifactIngestService {
-    /// Copies `size_bytes` from `source` into `session_id`'s artifacts under `file_name`, through
+    /// Copies the opened source into `session_id`'s artifacts under its own name, through
     /// the uploads' one admission and the pipeline a stream's completion runs. `refuse` is asked,
     /// with the media type read from the bytes and their size, before any manifest is written; a
     /// refusal keeps nothing. Fails with `session.notFound`, with the admission's refusals,
     /// `artifact.tooLarge` and `artifact.ingest.capacityExhausted`, and with a fault of the
-    /// spool, the store or the manifest's write.
+    /// spool, the store or the manifest's write. A canceled copy publishes no manifest.
     pub(crate) async fn ingest_in_process<Refusal>(
         &self,
         session_id: SessionId,
-        file_name: &str,
+        opened: OpenedSource,
         marks: Option<serde_json::Value>,
-        size_bytes: u64,
-        source: Box<dyn Read + Send>,
+        cancel_before_queue: Option<AppendCancellation>,
         refuse: impl FnOnce(&str, u64) -> Option<Refusal> + Send,
     ) -> Result<InProcessIngest<Refusal>, ArtifactError>
     where
         Refusal: Send,
     {
         check_artifact_owner(&self.reads, session_id, None).await?;
+        let OpenedSource {
+            file_name,
+            size_bytes,
+            reader: source,
+        } = opened;
         // A mark label contains the page's path, never a source file path.
         let file_name = if marks.is_some() {
             BoundedText::new(
-                sidekicks_std::text_cut::cut_to_code_points(file_name, FILE_PATH_MAX_LEN)
+                sidekicks_std::text_cut::cut_to_code_points(&file_name, FILE_PATH_MAX_LEN)
                     .to_owned(),
             )
             .expect("a mark label is not empty")
         } else {
-            normalize_file_name(file_name)
+            normalize_file_name(&file_name)
         };
         // Held until the copy is stored or refused, which gives its place and room back.
         let upload = self
@@ -104,9 +132,19 @@ impl ArtifactIngestService {
             .await?;
         let spool_path = new_spool_path(self.pipeline.admission.spool_folder());
         let copied_path = spool_path.clone();
-        let spooled =
-            tokio::task::spawn_blocking(move || spool_source(source, &copied_path, size_bytes))
-                .await;
+        let before_copy = cancel_before_queue.clone();
+        let spooled = tokio::task::spawn_blocking(move || {
+            if before_copy
+                .as_ref()
+                .is_some_and(AppendCancellation::is_canceled)
+            {
+                return Err(ArtifactError::Append(SessionEventAppendError::Append(
+                    EventAppendError::Canceled,
+                )));
+            }
+            spool_source(source, &copied_path, size_bytes).map_err(ArtifactError::from)
+        })
+        .await;
         let (content_hash, leading_bytes, is_utf8, copied_bytes) = match spooled {
             Ok(Ok(Spooled::Whole {
                 content_hash,
@@ -121,7 +159,7 @@ impl ArtifactIngestService {
                 return discard_spool(spool_path, InProcessIngest::SourceGrew).await;
             }
             Ok(Err(failure)) => {
-                return Err(fail_with_spool_discarded(spool_path, failure.into()).await);
+                return Err(fail_with_spool_discarded(spool_path, failure).await);
             }
             Err(interrupted) => {
                 return Err(fail_with_spool_discarded(spool_path, interrupted.into()).await);
@@ -159,7 +197,7 @@ impl ArtifactIngestService {
         };
         if let Err(failure) = self
             .pipeline
-            .validate_and_store(&self.appender, payload, manifest)
+            .validate_and_store(&self.appender, payload, manifest, cancel_before_queue)
             .await
         {
             return Err(fail_with_spool_discarded(spool_path, failure).await);

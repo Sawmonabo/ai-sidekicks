@@ -29,54 +29,52 @@ impl SessionToolExecutor {
             CallerReference::Refused(not_asked_self),
         )?;
         let target = other.session_id()?;
-        let terminal_driver = other
-            .origin
-            .is_typed_in_terminal()
-            .then(|| self.providers.lookup(&other.provider))
-            .transpose()
-            .map_err(tool_error)?;
+        let caller = self.actions.tasks.caller_of(call).await?;
+        // Only the driver's work may move to the background. Finish looking
+        // up the conversation before a handle can count as an accepted ask.
+        let hosted = !other.origin.is_typed_in_terminal();
+        let (driver, resume) = if hosted {
+            let resume = self
+                .actions
+                .providers
+                .read_stored_resume(target)
+                .await
+                .map_err(tool_error)?
+                .ok_or_else(|| {
+                    AgentToolError::Refused(
+                        "The session has no conversation to ask about yet.".into(),
+                    )
+                })?;
+            (resume.driver, Some((resume.binding_id, resume.resume)))
+        } else {
+            (
+                self.providers.lookup(&other.provider).map_err(tool_error)?,
+                None,
+            )
+        };
         let name = other.label();
         let question = request.question.into_string();
-        let id = mint_uuid_v7();
-        let side_question_id = SideQuestionId::try_from(id).expect("a minted question id");
-        let providers = Arc::clone(&self.actions.providers);
         let cursors = Arc::clone(&self.actions.cursors);
-        if call.terminal.is_none() && terminal_driver.is_none() {
-            links.push(CallbackToolSessionLink {
-                source_session_id: call.session_id,
-                target_session_id: target,
-                kind: SessionLinkKind::Asked,
-            });
-        }
-        let caller = call.clone();
+        let invocation = call.clone();
         let ask = async move {
-            let answer = if let Some(driver) = terminal_driver {
-                super::acting_level(&caller)?;
+            super::acting_level(&invocation)?;
+            let answer = if let Some((binding_id, resume)) = resume {
+                let _copy = cursors.hold_copy(target, binding_id.clone());
+                let side_question_id =
+                    SideQuestionId::try_from(mint_uuid_v7()).expect("a minted question id");
                 driver
-                    .ask_terminal_session(target.to_string(), question)
-                    .await
-            } else {
-                let resume = providers
-                    .read_stored_resume(target)
-                    .await
-                    .map_err(tool_error)?
-                    .ok_or_else(|| {
-                        AgentToolError::Refused(
-                            "The session has no conversation to ask about yet.".into(),
-                        )
-                    })?;
-                super::acting_level(&caller)?;
-                let _copy = cursors.hold_copy(target, resume.binding_id.clone());
-                resume
-                    .driver
                     .ask_side_question(AskSideQuestionParams {
                         session_id: target,
                         purpose: SideQuestionPurpose::SessionAsk,
-                        binding_id: resume.binding_id,
+                        binding_id,
                         side_question_id,
                         question,
-                        resume: Some(resume.resume),
+                        resume: Some(resume),
                     })
+                    .await
+            } else {
+                driver
+                    .ask_terminal_session(target.to_string(), question)
                     .await
             }
             .map_err(tool_error)?
@@ -89,6 +87,14 @@ impl SessionToolExecutor {
                 .to_string(),
             )
         };
-        self.actions.tasks.hold_ask(call, ask).await
+        let result = self.actions.tasks.hold_ask(call, caller, ask).await?;
+        if call.terminal.is_none() && hosted {
+            links.push(CallbackToolSessionLink {
+                source_session_id: call.session_id,
+                target_session_id: target,
+                kind: SessionLinkKind::Asked,
+            });
+        }
+        Ok(result)
     }
 }

@@ -24,6 +24,7 @@ use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{BoundedText, is_ecmascript_whitespace};
 use sidekicks_std::text_cut::cut_to_code_points;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use unicode_normalization::UnicodeNormalization as _;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
@@ -146,6 +147,7 @@ impl ArtifactPipeline {
         appender: &SessionEventAppender,
         payload: SpooledPayload,
         mut manifest: PublishedManifest,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<ArtifactManifest, ArtifactError> {
         if let Some(picture) = payload.format.and_then(PictureFormat::from_file_format) {
             let path = payload.spool_path.clone();
@@ -153,7 +155,7 @@ impl ArtifactPipeline {
                 tokio::task::spawn_blocking(move || read_picture_size(&path, picture)).await??;
         }
         self.store(Some(payload.spool_path), manifest, |manifest| {
-            published_manifest_write(manifest).append(appender)
+            published_manifest_write(manifest).append(appender, cancel_before_queue)
         })
         .await
     }

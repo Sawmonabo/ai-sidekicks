@@ -122,7 +122,7 @@ impl SessionDirectoryEntry {
 // the sender's level, never the session lead's stored preference.
 pub(super) fn acting_level(call: &CallbackToolInvocation) -> ToolResult<PermissionLevel> {
     call.acting_level()
-        .ok_or_else(|| AgentToolError::Refused(CallbackToolStanding::REFUSAL.into()))
+        .ok_or_else(|| AgentToolError::Denied(CallbackToolStanding::REFUSAL.into()))
 }
 
 impl SessionToolExecutor {

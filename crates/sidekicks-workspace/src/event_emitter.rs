@@ -151,7 +151,7 @@ impl WorkspaceEventEmitter {
             notices.push((
                 draft,
                 SessionEventLinkage {
-                    cancel_before_queue: cancellation.take().cloned(),
+                    cancel_before_queue: cancellation.take().cloned().map(Into::into),
                     transactional_prelude: std::mem::take(&mut statements),
                     ..SessionEventLinkage::default()
                 },

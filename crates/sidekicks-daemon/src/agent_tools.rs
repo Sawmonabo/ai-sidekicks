@@ -18,6 +18,9 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 /// Why an agent tool answered no result.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AgentToolError {
+    /// The original caller lost authority before the action started.
+    #[error("{0}")]
+    Denied(String),
     /// The call is refused, with the text the calling model reads.
     #[error("{0}")]
     Refused(String),

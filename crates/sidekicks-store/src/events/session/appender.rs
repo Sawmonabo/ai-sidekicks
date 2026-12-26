@@ -23,7 +23,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
-use tokio_util::sync::CancellationToken;
 
 use crate::database::statement::WriteStatement;
 use crate::database::writer::WriteError;
@@ -33,6 +32,7 @@ use crate::events::content::append::{
     compose_patch_file_rows, is_patch_bearing,
 };
 use crate::events::content::codec::StoredBody;
+use crate::events::log_service::admission::AppendCancellation;
 use crate::events::log_service::{
     EventAppendError, EventLogAppendOptions, EventLogAppendReceipt, EventLogService,
 };
@@ -124,7 +124,7 @@ pub struct SessionEventAppender {
 #[derive(Clone, Debug, Default)]
 pub struct SessionEventLinkage {
     /// Withdraw the entire write if canceled before the append locks admit it.
-    pub cancel_before_queue: Option<CancellationToken>,
+    pub cancel_before_queue: Option<AppendCancellation>,
     /// The instant the main event records, for a producer whose rows in the same write carry it
     /// too; its draft's when `None`, else the clock's. A preceding event records its own draft's.
     pub occurred_at: Option<WireInstant>,

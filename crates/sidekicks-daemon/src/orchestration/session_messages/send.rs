@@ -16,18 +16,18 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::attachments::{ProviderAttachment, compose_attachment_text};
-use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
+use sidekicks_provider::driver::callback_tool::{CallbackToolStanding, CallbackWrite};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
     SessionMessageTarget,
 };
+use sidekicks_session::messaging::SessionMessagingError;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 
 use super::SessionMessageService;
 use super::states::SendContext;
 use crate::orchestration::session_directory::SessionDirectoryError;
-use sidekicks_session::messaging::SessionMessagingError;
-use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 
 /// An approved message, with paths resolved against the sending session's folder.
 #[derive(Clone, Debug)]
@@ -77,6 +77,9 @@ pub(crate) enum SessionSendError {
     /// A service needed for the handoff failed.
     #[error(transparent)]
     Internal(#[from] Box<dyn std::error::Error + Send + Sync>),
+    /// The original callback was no longer authorized when the action was ready.
+    #[error("{}", CallbackToolStanding::REFUSAL)]
+    Denied,
     /// The reason delivery was refused, ready to show the caller.
     #[error("{0}")]
     Refused(String),
@@ -95,6 +98,16 @@ pub(crate) enum SessionSendAnswer {
     },
     /// Nothing was sent, for the reason the text gives.
     NotSent(String),
+}
+
+/// Check the original route immediately before an independent handoff.
+pub(super) fn require_sender(
+    standing: Option<&CallbackToolStanding>,
+) -> Result<(), SessionSendError> {
+    if standing.is_some_and(|held| !held.is_current()) {
+        return Err(SessionSendError::Denied);
+    }
+    Ok(())
 }
 
 impl SessionMessageService {
@@ -162,12 +175,21 @@ impl SessionMessageService {
             let picture_refusal = driver.picture_refusal();
             let mut copies = Vec::with_capacity(attachments.len());
             for file in &attachments {
-                match self
-                    .staging
-                    .copy_for_message(target_id, file.as_str().into(), picture_refusal.as_ref())
-                    .await
-                    .map_err(|error| SessionSendError::Staging(error.into()))?
-                {
+                require_sender(standing)?;
+                let copied = CallbackWrite::Action
+                    .submit(standing, |cancel| {
+                        self.staging.copy_for_message(
+                            target_id,
+                            file.as_str().into(),
+                            picture_refusal.as_ref(),
+                            cancel,
+                        )
+                    })
+                    .await;
+                match copied.map_err(|error| match error {
+                    HandlerError::Canceled => SessionSendError::Denied,
+                    other => SessionSendError::Staging(other),
+                })? {
                     Ok(summary) => copies.push(summary.artifact_id),
                     Err(cause) => {
                         return Ok(SessionSendAnswer::NotSent(format!(
@@ -190,6 +212,7 @@ impl SessionMessageService {
                 .await?;
             if let Some(place) = sidekicks_workspace::wsl::distribution_place(place.as_ref()) {
                 let descriptor = self.directory.providers.descriptor(&target.provider)?;
+                require_sender(standing)?;
                 let home =
                     sidekicks_provider::wsl::prepare_home(&self.paths.0, place, descriptor, None)
                         .await
@@ -202,11 +225,7 @@ impl SessionMessageService {
                 }
             }
         }
-        if standing.is_some_and(|held| !held.is_current()) {
-            return Err(SessionSendError::Refused(
-                CallbackToolStanding::REFUSAL.into(),
-            ));
-        }
+        require_sender(standing)?;
         let message_id = send.message_id;
         let id = target_id.to_string();
         let name = context.target_name.clone();
@@ -218,7 +237,7 @@ impl SessionMessageService {
                 .hop_chain(context.sender_session_id, context.run_id),
         };
         let result = match self
-            .dispatch(context, message_id, kind, attachments)
+            .dispatch(context, message_id, kind, attachments, standing)
             .await?
         {
             SessionMessageSent::Sent => SessionSendResult::Sent { name, id },
@@ -267,7 +286,7 @@ impl SessionMessageService {
             composer_mentions: None,
             composer_attachments: Vec::new(),
         };
-        match self.dispatch(context, id, kind, Vec::new()).await? {
+        match self.dispatch(context, id, kind, Vec::new(), None).await? {
             SessionMessageSent::Sent | SessionMessageSent::Queued => Ok(()),
             SessionMessageSent::Refused { words } => Err(SessionSendError::Refused(words)),
         }
@@ -328,6 +347,7 @@ impl SessionMessageService {
         message_id: QueueItemId,
         kind: SessionMessageKind,
         attachments: Vec<FilesystemPath>,
+        standing: Option<&CallbackToolStanding>,
     ) -> Result<SessionMessageSent, SessionSendError> {
         let delivery = SessionMessageDelivery {
             message_id,
@@ -343,7 +363,7 @@ impl SessionMessageService {
         };
         let target = context.target_session_id;
         let inserted = self.states.open(&delivery, context);
-        let sent = self.deliver(delivery, inserted).await;
+        let sent = self.deliver(delivery, inserted, standing).await;
         if matches!(
             sent,
             Ok(SessionMessageSent::Sent | SessionMessageSent::Queued)

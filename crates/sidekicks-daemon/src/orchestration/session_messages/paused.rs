@@ -15,6 +15,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::callback_tool::{CallbackToolStanding, CallbackWrite};
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
@@ -34,13 +35,13 @@ use sidekicks_session::run::read::{LiveRun, RunStateReader};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
-use sidekicks_store::events::log_service::EventLogAppendOptions;
+use sidekicks_store::events::log_service::{EventAppendError, EventLogAppendOptions};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventLinkage, UnsequencedEventEnvelope,
 };
 
 use super::SessionMessageService;
-use super::send::SessionSendError;
+use super::send::{SessionSendError, require_sender};
 use super::states::{SendContext, SendMove};
 use crate::daemon::process::session_services::SessionServices;
 
@@ -50,6 +51,7 @@ pub(super) type MessageAppend = (UnsequencedEventEnvelope, EventLogAppendOptions
 #[derive(Clone, Copy)]
 enum Progress<'a> {
     Initial(Option<&'a WriteStatement>),
+    Pending(&'a CallbackToolStanding),
     Continued(&'a HeldMessage),
     Reading(&'a str),
 }
@@ -258,10 +260,11 @@ impl SessionMessageService {
     }
 
     /// Hand a delivery to a running or idle receiver, or queue it without waking a paused one.
-    pub(crate) async fn deliver(
+    pub(super) async fn deliver(
         &self,
         delivery: SessionMessageDelivery,
         inserted: bool,
+        standing: Option<&CallbackToolStanding>,
     ) -> Result<SessionMessageSent, SessionSendError> {
         let id = delivery.message_id.to_string();
         let context = self
@@ -302,12 +305,16 @@ impl SessionMessageService {
             if !context.is_terminal_target {
                 self.drain_running(target, None).await?;
             }
-            self.hand_over(delivery.clone()).await?
+            self.hand_over(delivery.clone(), standing).await?
         };
         let (state, reason) = initial_state(&result);
         let send = payload_of(delivery, &context, state, reason);
-        self.write_move(send, &context, None, Progress::Initial(None))
-            .await?;
+        // After the driver accepts the message its receipt belongs to the delivery.
+        let progress = match standing {
+            Some(held) if result != SessionMessageSent::Sent => Progress::Pending(held),
+            _ => Progress::Initial(None),
+        };
+        self.write_move(send, &context, None, progress).await?;
         if result == SessionMessageSent::Queued {
             self.states.close(&id);
         }
@@ -317,6 +324,7 @@ impl SessionMessageService {
     async fn hand_over(
         &self,
         delivery: SessionMessageDelivery,
+        standing: Option<&CallbackToolStanding>,
     ) -> Result<SessionMessageSent, SessionSendError> {
         let provider = match &delivery.target {
             SessionMessageTarget::Terminal(id) => self
@@ -341,7 +349,13 @@ impl SessionMessageService {
             });
         };
         let driver = self.directory.providers.lookup(&provider)?;
-        Ok(driver.deliver_session_message(delivery).await?)
+        require_sender(standing)?;
+        let id = delivery.message_id;
+        let result = driver.deliver_session_message(delivery).await?;
+        if result == SessionMessageSent::Sent {
+            self.states.accepted(&id.to_string());
+        }
+        Ok(result)
     }
 
     async fn drain(&self, target: SessionId) -> Result<(), SessionSendError> {
@@ -417,7 +431,7 @@ impl SessionMessageService {
                 }
             }
             self.states.open(&delivery, context.clone());
-            match self.hand_over(delivery).await {
+            match self.hand_over(delivery, None).await {
                 Ok(SessionMessageSent::Queued) => {
                     self.states.close(&send.message_id);
                     break;
@@ -574,7 +588,7 @@ impl SessionMessageService {
     ) -> Result<(), SessionSendError> {
         let source = context.sender_session_id;
         let target = context.target_session_id;
-        let initial = matches!(progress, Progress::Initial(_));
+        let initial = matches!(progress, Progress::Initial(_) | Progress::Pending(_));
         let (sender_exists, receiver_exists) = self
             .directory
             .pool
@@ -613,6 +627,7 @@ impl SessionMessageService {
                 writes.extend(receipt.cloned());
                 envelope.id.as_str()
             }
+            Progress::Pending(_) => envelope.id.as_str(),
             Progress::Reading(id) => id,
             Progress::Continued(held) => held.source_event_id.as_str(),
         };
@@ -661,10 +676,22 @@ impl SessionMessageService {
                 send.reason.as_deref(),
             ));
         }
-        self.log
-            .append_together(events)
+        let standing = match progress {
+            Progress::Pending(standing) => Some(standing),
+            _ => None,
+        };
+        CallbackWrite::Action
+            .submit(standing, |cancel| {
+                if let Some(cancel) = cancel {
+                    events[0].1.cancel_before_queue = Some(cancel);
+                }
+                self.log.append_together(events)
+            })
             .await
-            .map_err(SessionEventAppendError::from)?;
+            .map_err(|error| match error {
+                EventAppendError::Canceled => SessionSendError::Denied,
+                other => SessionSendError::Event(other.into()),
+            })?;
         self.list_feed.refresh([source, target]);
         if sender {
             if matches!(progress, Progress::Continued(_))

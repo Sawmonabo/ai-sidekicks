@@ -38,7 +38,6 @@ use sidekicks_contracts::session::recovery::{
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
 use crate::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool, ReadLength};
 use crate::database::statement::{StatementResult, WriteStatement};
@@ -49,6 +48,7 @@ use crate::events::content::append::{
     ContentDescriptionSeededError, ContentPartitionRefusedError, PatchFilesRefusedError,
     assert_no_seeded_content_description,
 };
+use crate::events::log_service::admission::AppendCancellation;
 use crate::events::session::append_lock::{SESSION_APPEND_LOCK, SessionAppendHold};
 use crate::events::session::appender::UnsequencedEventEnvelope;
 use crate::events::session::followers::{CommittedEvent, SessionEventFollowers};
@@ -58,6 +58,7 @@ use crate::events::session::read::{
     resolve_event_cursor,
 };
 
+pub mod admission;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
 
@@ -115,7 +116,7 @@ type LogReads<'reader> = SessionEventReads<'reader, &'reader DamagedFromSequence
 #[derive(Debug, Default)]
 pub struct EventLogAppendOptions {
     /// A cancellation before enqueue withdraws the entire write, including a batch.
-    pub cancel_before_queue: Option<CancellationToken>,
+    pub cancel_before_queue: Option<AppendCancellation>,
     /// The event's machine-authored prose, kept in `content_payload`; only a body-bearing type
     /// takes one, and a body over the bound is cut at a character boundary.
     pub content_body: Option<String>,
@@ -339,7 +340,7 @@ pub struct EventLogService {
 
 /// A write of one or more appends, composed and checked, ready to queue.
 struct ComposedWrite {
-    cancellations: Vec<CancellationToken>,
+    cancellations: Vec<AppendCancellation>,
     job: WriteJob,
     /// Where each append's receipt is read from the committed write, in the order the appends
     /// were given.
@@ -452,7 +453,7 @@ impl EventLogService {
             let canceled = joined
                 .cancellations
                 .iter()
-                .map(|token| Box::pin(token.cancelled()));
+                .map(|cancel| Box::pin(cancel.token.cancelled()));
             tokio::select! {
                 _ = futures::future::select_all(canceled) => return Err(EventAppendError::Canceled),
                 holds = waiting => holds,
@@ -772,7 +773,7 @@ impl EventLogService {
             .map(|row| Arc::clone(&row.envelope))
             .collect();
         let on_commit = publish_on_commit(stored_envelopes, Arc::clone(&self.followers));
-        if cancellations.iter().any(CancellationToken::is_cancelled) {
+        if cancellations.iter().any(AppendCancellation::is_canceled) {
             return Err(EventAppendError::Canceled);
         }
         let pending = self.writer.enqueue(job, Some(on_commit))?;

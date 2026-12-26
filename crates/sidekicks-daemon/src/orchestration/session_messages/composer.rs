@@ -171,6 +171,7 @@ fn refused(reason: String) -> HandlerError {
 
 fn send_error(error: SessionSendError) -> HandlerError {
     match error {
+        SessionSendError::Denied => refused(error.to_string()),
         SessionSendError::Refused(reason) => refused(reason),
         SessionSendError::Provider(error) => error.into(),
         SessionSendError::Staging(error) => error,

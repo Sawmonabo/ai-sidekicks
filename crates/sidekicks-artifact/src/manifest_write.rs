@@ -49,6 +49,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
@@ -338,6 +339,7 @@ impl PublishedManifestWrite {
     pub(crate) async fn append(
         self,
         appender: &SessionEventAppender,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<ArtifactManifest, ArtifactError> {
         let PublishedManifestWrite {
             statements,
@@ -348,6 +350,7 @@ impl PublishedManifestWrite {
             .append(
                 event,
                 SessionEventLinkage {
+                    cancel_before_queue,
                     occurred_at: Some(manifest.created_at.clone()),
                     transactional_prelude: statements,
                     ..SessionEventLinkage::default()
@@ -541,7 +544,7 @@ mod tests {
             plan_id: None,
             created_at: manifest_created_at(&clock),
         })
-        .append(&store.appender)
+        .append(&store.appender, None)
         .await;
 
         let expected = Some(RefusalCode::AgentRunNotFound);

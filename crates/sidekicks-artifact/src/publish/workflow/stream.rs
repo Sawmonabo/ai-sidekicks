@@ -172,7 +172,7 @@ impl ArtifactPublishService {
                             expected_row_count: Some(1),
                         });
                     }
-                    publication.append(&self.appender)
+                    publication.append(&self.appender, None)
                 },
             )
             .await?;

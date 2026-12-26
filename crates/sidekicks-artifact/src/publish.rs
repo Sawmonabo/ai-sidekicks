@@ -197,7 +197,7 @@ impl ArtifactPublishService {
         };
         match self
             .pipeline
-            .validate_and_store(&self.appender, spooled, manifest)
+            .validate_and_store(&self.appender, spooled, manifest, None)
             .await
         {
             Ok(manifest) => Ok(ArtifactPublishResponse { manifest }),
@@ -221,7 +221,7 @@ impl ArtifactPublishService {
                     media_type: request.media_type.as_str().to_owned(),
                     metadata: request.metadata.unwrap_or_else(empty_metadata),
                 },
-                |manifest| published_manifest_write(manifest).append(&self.appender),
+                |manifest| published_manifest_write(manifest).append(&self.appender, None),
             )
             .await?;
         Ok(ArtifactPublishResponse { manifest })

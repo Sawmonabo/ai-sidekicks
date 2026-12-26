@@ -171,7 +171,7 @@ impl StagedAttachmentStore {
                             expected_row_count: Some(1),
                         });
                     }
-                    match write.append(&self.ingest.appender).await {
+                    match write.append(&self.ingest.appender, None).await {
                         Err(ArtifactError::Append(error))
                             if error.refused_statement_index().is_some() =>
                         {

@@ -25,7 +25,7 @@ use sidekicks_mcp::client::dispatch::agent::{
 use sidekicks_provider::callback_tools::tasks::{
     BackgroundCall, BackgroundCalls, BackgroundResult, BackgroundStart, RecordStop,
 };
-use sidekicks_provider::driver::agent_tools::AgentToolLongCall;
+use sidekicks_provider::driver::agent_tools::{AgentToolLongCall, AgentToolWait};
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
@@ -57,7 +57,12 @@ pub(crate) struct BackgroundTasks {
     messages: Arc<SessionMessageService>,
 }
 
-struct Caller {
+/// The provider and delivery rules of the acting run, including an independent helper.
+pub(super) struct Caller {
+    /// The provider that will receive the answer.
+    pub(super) provider: ProviderId,
+    /// How that provider waits for a reply.
+    pub(super) wait: AgentToolWait,
     terminal: Option<ProviderId>,
     child: bool,
     handles: bool,
@@ -80,17 +85,9 @@ impl BackgroundTasks {
     pub(super) async fn hold_ask(
         &self,
         call: &CallbackToolInvocation,
+        caller: Caller,
         ask: impl Future<Output = ToolResult> + Send + 'static,
     ) -> ToolResult {
-        let caller = self
-            .caller(
-                call.session_id,
-                call.run_id,
-                call.terminal
-                    .as_ref()
-                    .map(|terminal| terminal.provider.clone()),
-            )
-            .await?;
         if !caller.handles {
             return ask.await;
         }
@@ -112,7 +109,9 @@ impl BackgroundTasks {
                 ask,
                 move |answer| match answer {
                     Ok(body) => BackgroundResult::Completed(body),
-                    Err(AgentToolError::Refused(words)) => BackgroundResult::Failed(words),
+                    Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) => {
+                        BackgroundResult::Failed(words)
+                    }
                     Err(AgentToolError::Failed(error)) => {
                         tracing::error!(
                             error = error.as_ref() as &(dyn Error + 'static),
@@ -132,7 +131,18 @@ impl BackgroundTasks {
         }
     }
 
-    // The driver's own run is authoritative. A helper can run on another provider than its lead.
+    /// Resolve the acting provider for waits and long calls. Fail if the run or binding is gone.
+    pub(super) async fn caller_of(&self, call: &CallbackToolInvocation) -> ToolResult<Caller> {
+        self.caller(
+            call.session_id,
+            call.run_id,
+            call.terminal
+                .as_ref()
+                .map(|terminal| terminal.provider.clone()),
+        )
+        .await
+    }
+
     async fn caller(
         &self,
         session: SessionId,
@@ -162,6 +172,8 @@ impl BackgroundTasks {
             .descriptor(&provider)
             .map_err(AgentToolError::failed)?;
         Ok(Caller {
+            provider,
+            wait: descriptor.agent_tool_wait,
             terminal,
             child,
             handles: descriptor.agent_tool_long_call == AgentToolLongCall::DaemonHandle,

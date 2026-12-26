@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -31,6 +31,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::attachments::PictureRefusal;
 use sidekicks_session::directory::lookups::{SessionWriteError, write_while_session_exists};
 use sidekicks_session::queue_store::summary::read_attachment_summaries;
@@ -44,10 +45,13 @@ use sidekicks_store::database::stored_column::{
     optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::session::appender::SessionEventAppendError;
 
 use crate::attachment_resolver::{ArtifactAttachmentResolver, StoredTextUnfit};
 use crate::ingest::service::ArtifactIngestService;
-use crate::ingest::service::in_process::{InProcessIngest, IngestedCopy};
+use crate::ingest::service::in_process::{InProcessIngest, IngestedCopy, OpenedSource};
 use crate::refusals::ArtifactError;
 use crate::validation::{MANIFEST_FILE_NAME_SQL, MANIFEST_MARKS_SQL};
 
@@ -139,23 +143,6 @@ pub struct EarlierStaging {
     pub refused: Vec<SessionAttachmentRefusal>,
 }
 
-/// A source opened for its copy: its name, its size when opened and its reader.
-struct OpenedSource {
-    file_name: String,
-    size_bytes: u64,
-    reader: Box<dyn Read + Send>,
-}
-
-impl OpenedSource {
-    fn bytes(file_name: String, bytes: Vec<u8>) -> Self {
-        Self {
-            file_name,
-            size_bytes: u64::try_from(bytes.len()).expect("a length fits in u64"),
-            reader: Box::new(io::Cursor::new(bytes)),
-        }
-    }
-}
-
 /// Each session's staged files, staged and unstaged through the daemon's writer and read through
 /// its read pool, with the latest refusals in memory.
 pub struct StagedAttachmentStore {
@@ -196,18 +183,26 @@ impl StagedAttachmentStore {
         picture_limit: Option<&PictureRefusal>,
     ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, ArtifactError>
     {
-        self.copy(session_id, Some(client_staging_id), source, picture_limit)
-            .await
+        self.copy(
+            session_id,
+            Some(client_staging_id),
+            source,
+            picture_limit,
+            None,
+        )
+        .await
     }
 
-    /// Copies a file directly into an incoming message. It never joins the person's draft.
+    /// Copy a file directly into an incoming message without staging it on the draft.
+    /// Return a per-file refusal or a store error as for staging. Losing authority
+    /// before publication returns `HandlerError::Canceled` even if cleanup also fails.
     pub async fn copy_for_message(
         &self,
         session_id: SessionId,
         path: PathBuf,
         picture_limit: Option<&PictureRefusal>,
-    ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, ArtifactError>
-    {
+        cancel_before_queue: Option<AppendCancellation>,
+    ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, HandlerError> {
         self.copy(
             session_id,
             None,
@@ -216,8 +211,29 @@ impl StagedAttachmentStore {
                 file_name: None,
             },
             picture_limit,
+            cancel_before_queue,
         )
         .await
+        .map_err(|error| {
+            let mut original = &error;
+            while let ArtifactError::WithCleanup(failures) = original {
+                original = failures.original();
+            }
+            if matches!(
+                original,
+                ArtifactError::Append(SessionEventAppendError::Append(EventAppendError::Canceled))
+            ) {
+                if matches!(error, ArtifactError::WithCleanup(_)) {
+                    tracing::error!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "could not clean up a canceled message attachment"
+                    );
+                }
+                HandlerError::Canceled
+            } else {
+                error.into()
+            }
+        })
     }
 
     async fn copy(
@@ -226,6 +242,7 @@ impl StagedAttachmentStore {
         client_staging_id: Option<&ClientUuid>,
         source: StagingSource,
         picture_limit: Option<&PictureRefusal>,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, ArtifactError>
     {
         let mut marks = None;
@@ -262,10 +279,9 @@ impl StagedAttachmentStore {
             .ingest
             .ingest_in_process(
                 session_id,
-                &opened.file_name,
+                opened,
                 marks,
-                opened.size_bytes,
-                opened.reader,
+                cancel_before_queue,
                 move |media_type, size_bytes| {
                     if mark_count.is_some() && !media_type.starts_with("image/") {
                         return Some(copy_failed("The page capture is not a picture"));

@@ -90,7 +90,6 @@ impl SessionToolExecutor {
             Some(
                 self.begin_wait(
                     call,
-                    listing,
                     &[target.wait_target(call, Some(message_id), started)?],
                 )
                 .await?,
@@ -136,7 +135,7 @@ impl SessionToolExecutor {
             });
         }
         if let Some(ticket) = ticket {
-            self.wait_answer(call, listing, ticket).await
+            self.wait_answer(ticket).await
         } else {
             Ok(prompt.started.unwrap_or_else(|| result.to_string()))
         }
@@ -225,11 +224,10 @@ impl SessionToolExecutor {
 }
 
 fn send_error(error: SessionSendError) -> AgentToolError {
-    if let SessionSendError::Refused(words) = error {
-        AgentToolError::Refused(words)
-    } else if let SessionSendError::Internal(error) = error {
-        AgentToolError::Failed(error)
-    } else {
-        AgentToolError::failed(error)
+    match error {
+        SessionSendError::Denied => AgentToolError::Denied(error.to_string()),
+        SessionSendError::Refused(words) => AgentToolError::Refused(words),
+        SessionSendError::Internal(error) => AgentToolError::Failed(error),
+        other => AgentToolError::failed(other),
     }
 }

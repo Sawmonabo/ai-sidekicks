@@ -184,6 +184,9 @@ impl CallbackToolExecutor for SessionToolExecutor {
                     output: Some(Value::String(text)),
                     session_links: links,
                 }),
+                Err(AgentToolError::Denied(words)) => {
+                    Ok(CallbackToolResult::Denied { error: Some(words) })
+                }
                 Err(AgentToolError::Refused(words)) => {
                     Ok(CallbackToolResult::Failed { error: Some(words) })
                 }

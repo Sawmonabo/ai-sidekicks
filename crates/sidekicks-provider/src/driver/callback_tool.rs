@@ -17,6 +17,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
 
 use crate::run::posture::PendingToolAccess;
@@ -92,12 +93,6 @@ impl CallbackToolStanding {
         self.until(async move { access.revoked().await })
     }
 
-    /// Direct cancellation of a pending decision follows the caller up to the
-    /// store's enqueue boundary, even if the owner is waiting on an append lock.
-    pub fn before_answer(&self) -> CancellationToken {
-        self.withdrawal.child_token()
-    }
-
     /// Once withdrawal wins, a later disconnect cannot turn this decision
     /// into a recoverable orphan. The token belongs to this call alone.
     pub fn is_withdrawn(&self) -> bool {
@@ -108,9 +103,8 @@ impl CallbackToolStanding {
         self.request_lost.is_cancelled() || self.service_lost.is_cancelled()
     }
 
-    /// A closed transport alone leaves a durable card for restart. Explicit
-    /// withdrawal and loss of the original grant cancel it instead.
-    pub async fn end_of_wait(&self) -> bool {
+    /// Stop admitting new effects on route loss without withdrawing an accepted call.
+    async fn until_lost(&self) {
         if self.is_current() {
             tokio::select! {
                 biased;
@@ -120,6 +114,16 @@ impl CallbackToolStanding {
                 () = self.revoked.clone() => {}
             }
         }
+    }
+
+    /// A closed transport alone leaves a durable card for restart. Explicit
+    /// withdrawal and loss of the original grant cancel it instead.
+    pub async fn end_of_wait(&self) -> bool {
+        self.until_lost().await;
+        self.finish_lost_wait()
+    }
+
+    fn finish_lost_wait(&self) -> bool {
         if !self.disconnected() {
             self.withdrawal.cancel();
         }
@@ -154,6 +158,60 @@ impl CallbackToolStanding {
                 .access
                 .as_ref()
                 .is_none_or(PendingToolAccess::is_current)
+    }
+}
+
+/// Which part of a callback is about to write to the session log.
+#[derive(Clone, Copy)]
+pub enum CallbackWrite {
+    /// A live approval answer. Loss of the grant withdraws the pending card.
+    Answer,
+    /// A tool effect. Loss of authority prevents only a new write.
+    Action,
+}
+
+impl CallbackWrite {
+    /// Keep the original caller through the store's enqueue check, including
+    /// when the write never yields. Return the actual result even if the
+    /// caller disappears after enqueue. Return the store's cancellation error
+    /// when authority expires before enqueue. Daemon-owned work has no caller.
+    pub async fn submit<T>(
+        self,
+        standing: Option<&CallbackToolStanding>,
+        submit: impl FnOnce(Option<AppendCancellation>) -> T,
+    ) -> T::Output
+    where
+        T: Future,
+    {
+        let Some(standing) = standing else {
+            return submit(None).await;
+        };
+        let cancel = standing.withdrawal.child_token();
+        let original = standing.clone();
+        let guard = AppendCancellation::while_current(cancel.clone(), move || {
+            if original.is_current() {
+                return true;
+            }
+            self.lost(&original);
+            false
+        });
+        let write = submit(Some(guard));
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            () = standing.until_lost() => {
+                self.lost(standing);
+                cancel.cancel();
+                write.await
+            }
+            result = &mut write => result,
+        }
+    }
+
+    fn lost(self, standing: &CallbackToolStanding) {
+        if matches!(self, Self::Answer) {
+            standing.finish_lost_wait();
+        }
     }
 }
 

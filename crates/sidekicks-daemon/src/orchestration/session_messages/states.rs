@@ -125,6 +125,14 @@ impl SendStates {
         true
     }
 
+    /// A reservation alone cannot release a long call. Keep any reading the
+    /// driver published before it returned its acceptance.
+    pub(super) fn accepted(&self, message_id: &str) {
+        if let Some(entry) = self.lock().get_mut(message_id) {
+            entry.state.get_or_insert(SessionMessageState::Sent);
+        }
+    }
+
     /// A peer prompt already in transit should also release a long call.
     pub(super) fn has_incoming(&self, session: SessionId) -> bool {
         self.lock().values().any(|entry| {
@@ -132,7 +140,7 @@ impl SendStates {
                 && entry.context.sender_session_id != session
                 && matches!(
                     entry.state,
-                    None | Some(SessionMessageState::Sent | SessionMessageState::Held)
+                    Some(SessionMessageState::Sent | SessionMessageState::Held)
                 )
         })
     }
