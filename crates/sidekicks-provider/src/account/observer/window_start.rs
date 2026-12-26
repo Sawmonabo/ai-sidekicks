@@ -15,10 +15,8 @@
 //! - It runs only under the machine's freshness and window switches, and never while a
 //!   turn is live on the account, a turn that starts the window itself, nor on a login or a home
 //!   gone. A pasted token uses its own limits read for the turn and restarts its cadence.
-//! - With the machine's wake switch on, the machine's wake helper books a wake for the timer's
-//!   reset, so a machine asleep then wakes a minute before it; the booking follows the timer and
-//!   is canceled once the switch or the window start is off or the account is removed. A time
-//!   two accounts share stays booked while either holds it.
+//! - With wakes enabled, each distinct reset gets a wake one minute ahead. A booking is
+//!   canceled when the switch or its parent is off or its last account lets go.
 //! - The windows are read before the home is taken, so a look that finds none closed never holds
 //!   it; the turn runs under the account's home lock, the windows read again there, joined by any
 //!   look while it runs, and one at a time on a provider whose processes run one at a time.
@@ -44,8 +42,8 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observer::{
-    ObserverShared, ProviderAccountObserver, ProviderAccountObserverError, READ_BOUND, ladder,
-    log_read_failure, signed_out_token,
+    ClosedWindow, ObserverShared, ProviderAccountObserver, ProviderAccountObserverError,
+    READ_BOUND, ladder, log_read_failure, signed_out_token,
 };
 use crate::account::registry::{HealthObserver, RegisteredAccount, refusal_or_failure};
 use crate::account::usage_turns::unpriced::UnpricedUsageKey;
@@ -169,13 +167,11 @@ impl AccountWindows {
             })
     }
 
-    // The earliest reset ahead of `now`.
-    fn next_reset(&self, now: jiff::Timestamp) -> Option<SystemTime> {
+    fn upcoming(&self, now: jiff::Timestamp) -> impl Iterator<Item = SystemTime> {
         self.resets
             .iter()
             .flatten()
-            .filter(|reset| **reset > now)
-            .min()
+            .filter(move |reset| **reset > now)
             .map(|reset| SystemTime::from(*reset))
     }
 }
@@ -192,8 +188,7 @@ impl ProviderAccountObserver {
 }
 
 impl ObserverShared {
-    /// Looks at `provider_account_id`'s windows in a task no caller waits on, its failure written
-    /// to the service log.
+    /// Check the account after a reset or sign-in.
     pub(super) fn spawn_window_start(self: Arc<Self>, provider_account_id: ProviderAccountId) {
         tokio::spawn(async move {
             if let Err(error) = self.start_windows(provider_account_id).await {
@@ -212,19 +207,14 @@ impl ObserverShared {
         });
     }
 
-    /// Looks at every registered account's windows, one after another, in a task of its own.
-    pub(super) fn spawn_every_window_start(self: Arc<Self>) {
+    /// Restore the current accounts after wake before asking any of them to start a window.
+    fn spawn_every_window_start(self: Arc<Self>) {
         tokio::spawn(async move {
-            let accounts = match self.registry.list(None).await {
-                Ok(accounts) => accounts,
-                Err(error) => {
-                    log_read_failure(&ProviderAccountObserverError::Registry(error));
-                    return;
-                }
-            };
-            for account in accounts {
-                if let Err(error) = self.start_windows(account.account_id).await {
-                    log_read_failure(&error);
+            let _publication = self.registry.publication().await;
+            if super::windows_enabled(&self.settings.borrow()) {
+                match self.registry.list(None).await {
+                    Ok(accounts) => self.arm_accounts(&accounts).await,
+                    Err(error) => log_read_failure(&ProviderAccountObserverError::Registry(error)),
                 }
             }
         });
@@ -251,7 +241,8 @@ impl ObserverShared {
                         if let Err(error) = observer.sync_maintenance(None).await {
                             log_read_failure(&error);
                             if matches!(error, ProviderAccountObserverError::Registry(_))
-                                && let Err(error) = observer.shared.schedule.recover_maintenance(this.clone())
+                                && let Err(error) = observer.shared.schedule
+                                    .recover_maintenance(this.clone())
                             {
                                 log_read_failure(&error.into());
                             }
@@ -269,20 +260,40 @@ impl ObserverShared {
         })
     }
 
-    /// Looks at `provider_account_id`'s windows and spends one turn where one is closed and not
-    /// started, as the module doc says. Fails when the account or its windows cannot be read, its
-    /// timer cannot be armed or its turn's usage cannot be written.
+    /// Start one turn for closed windows. Fails on a read, schedule, or usage write error.
     pub(super) async fn start_windows(
         self: &Arc<Self>,
         provider_account_id: ProviderAccountId,
     ) -> Result<(), ProviderAccountObserverError> {
-        let Some((account, legs)) = self.refresh_windows(&provider_account_id).await? else {
+        let Some(turn) = self.refresh_windows(&provider_account_id).await? else {
             return Ok(());
         };
+        self.start_closed_windows(turn).await
+    }
+
+    pub(super) fn spawn_closed_windows(
+        self: Arc<Self>,
+        closed: impl ExactSizeIterator<Item = ClosedWindow> + Send + 'static,
+    ) {
+        if closed.len() > 0 {
+            tokio::spawn(async move {
+                for turn in closed {
+                    if let Err(error) = self.start_closed_windows(turn).await {
+                        log_read_failure(&error);
+                    }
+                }
+            });
+        }
+    }
+
+    async fn start_closed_windows(
+        self: &Arc<Self>,
+        (account, legs): ClosedWindow,
+    ) -> Result<(), ProviderAccountObserverError> {
         let shared = Arc::clone(self);
         let answer = self
             .window_starts
-            .run_if_free(provider_account_id, move || {
+            .run_if_free(account.account_id.clone(), move || {
                 async move {
                     shared
                         .send_window_turn(account, legs)
@@ -300,13 +311,10 @@ impl ObserverShared {
 
     // Read and arm under the same hold as switch changes and removal. Only a closed window
     // needs a turn. Neither the turn nor helper I/O runs under the publication hold.
-    async fn refresh_windows(
+    pub(super) async fn refresh_windows(
         self: &Arc<Self>,
         id: &ProviderAccountId,
-    ) -> Result<
-        Option<(RegisteredAccount, Arc<dyn ProviderWindowTurnLegs>)>,
-        ProviderAccountObserverError,
-    > {
+    ) -> Result<Option<ClosedWindow>, ProviderAccountObserverError> {
         let turn = async {
             let _publication = self.registry.publication().await;
             let account = match self.registry.read(id.clone()).await {
@@ -317,28 +325,39 @@ impl ObserverShared {
                 }
                 Err(error) => return Err(error.into()),
             };
-            let Some(legs) = self
-                .window_turn_legs
-                .get(&account.provider)
-                .filter(|_| self.can_start_windows(&account))
-            else {
-                self.windows.forget(id);
-                return Ok(None);
-            };
-            let windows = AccountWindows::read(&self.database_reads, id.clone()).await?;
-            let now = ladder::timestamp(self.wall_clock.now());
-            self.windows.arm(
-                id,
-                self.settings.borrow().wake_for_window_start,
-                windows.next_reset(now),
-            )?;
-            Ok(windows
-                .has_unstarted_closed_window(now)
-                .then(|| (account, Arc::clone(legs))))
+            self.arm_windows(&account).await
         }
         .await;
         Arc::clone(self).spawn_wake_update();
         turn
+    }
+
+    // Startup and later looks select the same timers under account publication.
+    pub(super) async fn arm_windows(
+        &self,
+        account: &RegisteredAccount,
+    ) -> Result<Option<ClosedWindow>, ProviderAccountObserverError> {
+        let id = &account.account_id;
+        let Some(legs) = self
+            .window_turn_legs
+            .get(&account.provider)
+            .filter(|_| self.can_start_windows(account))
+        else {
+            self.windows.forget(id);
+            return Ok(None);
+        };
+        let windows = AccountWindows::read(&self.database_reads, id.clone()).await?;
+        let hold = self.registry.read_hold(id.clone()).await?;
+        let now = ladder::timestamp(self.wall_clock.now());
+        self.windows.arm(
+            id,
+            self.settings.borrow().wake_for_window_start,
+            &hold,
+            windows.upcoming(now),
+        )?;
+        Ok(windows
+            .has_unstarted_closed_window(now)
+            .then(|| (account.clone(), Arc::clone(legs))))
     }
 
     /// Whether the machine's switches and this login permit window starts.

@@ -1,26 +1,37 @@
-//! One timer per account and one helper booking per wake time. Changes to the same
+//! One job per account and one booking per wake time. Changes to the same
 //! second coalesce while a helper call is in flight. A shared time stays booked until
 //! its last timer lets go.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::{WakeRefusal, WakeReply, WallClock};
+use sidekicks_platforms::{WakeRefusal, WakeReply, WakeTimer, WallClock};
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::{JobCondition, ScheduleError, ScheduledJobHandle, Scheduler};
+use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
+use sidekicks_std::scheduler::{ScheduleError, ScheduledJobOutcome, Scheduler};
 use tokio::sync::Notify;
 
-use super::{TurnPurpose, WINDOW_START_JOB};
+use super::{ObserverShared, TurnPurpose, WINDOW_START_JOB};
 use crate::account::registry::HealthObserver;
+use crate::account::registry::read_hold::ReadHold;
 use crate::account::wake_helper::MachineWakeHelper;
 
 struct Timer {
-    handle: ScheduledJobHandle,
-    reset: SystemTime,
+    job: Arc<ResetJob>,
+    wake_resets: BTreeSet<SystemTime>,
     wake: bool,
+}
+
+// The account keeps one job. Only the currently enrolled job can retry a refused instant.
+struct ResetJob {
+    armed: ArmedInstant,
+    observer: Weak<ObserverShared>,
+    account: ProviderAccountId,
+    reset: SystemTime,
 }
 
 #[derive(Default)]
@@ -30,13 +41,16 @@ struct Timers {
     admissions: HashMap<ProviderAccountId, (TurnPurpose, Arc<()>)>,
     pending: BTreeSet<u64>,
     updating: bool,
+    // A stop drops the service's timer handles as soon as any in-flight update ends.
+    booked: Arc<tokio::sync::Mutex<HashMap<u64, Booking>>>,
 }
 
 impl Timers {
     fn withdraw(&mut self, previous: Timer) {
-        previous.handle.cancel();
+        ArmedInstant::arm(&previous.job, None);
         if previous.wake {
-            self.pending.insert(booking_second(previous.reset));
+            self.pending
+                .extend(previous.wake_resets.into_iter().map(booking_second));
         }
     }
 }
@@ -46,6 +60,8 @@ impl Timers {
 struct Booking {
     reset: SystemTime,
     confirmed: bool,
+    // A direct wake is canceled by dropping this handle. A helper owns its own queue.
+    timer: Option<WakeTimer>,
 }
 
 enum WakeChange {
@@ -53,15 +69,13 @@ enum WakeChange {
     Cancel { second: u64, retry: bool },
 }
 
-/// Timers are updated under account publication. Only the helper's own operations wait
-/// for the booked wakes, always after letting publication go.
+/// Jobs change under account publication. Publication never waits for helper I/O.
 pub(in crate::account::observer) struct WindowSchedule {
     scheduler: Arc<Scheduler>,
-    on_due: Arc<dyn Fn(ProviderAccountId) + Send + Sync>,
+    observer: Weak<ObserverShared>,
     timers: Mutex<Option<Timers>>,
     idle: Notify,
     helper: Option<Arc<dyn MachineWakeHelper>>,
-    booked: tokio::sync::Mutex<HashMap<u64, Booking>>,
 }
 
 // The wake protocol identifies a booking by whole seconds. Keep the original reset for
@@ -73,66 +87,110 @@ fn booking_second(reset: SystemTime) -> u64 {
         .as_secs()
 }
 
+fn release_held_resets(resets: &mut BTreeSet<SystemTime>, hold: &ReadHold) {
+    if let Some(until) = hold.held_until.as_ref().and_then(|until| until.timestamp()) {
+        *resets = resets.split_off(&SystemTime::from(until));
+    }
+}
+
 impl WindowSchedule {
     /// Timers on `scheduler`'s wall clock, with wakes where the machine supports them.
     pub(in crate::account::observer) fn new(
         scheduler: Arc<Scheduler>,
         helper: Option<Arc<dyn MachineWakeHelper>>,
-        on_due: Arc<dyn Fn(ProviderAccountId) + Send + Sync>,
+        observer: Weak<ObserverShared>,
     ) -> Self {
         Self {
             scheduler,
-            on_due,
+            observer,
             timers: Mutex::new(Some(Timers::default())),
             idle: Notify::new(),
             helper,
-            booked: tokio::sync::Mutex::default(),
         }
     }
 
-    /// Replace this account's timer and wake together, or clear both. Fails when the
-    /// scheduler cannot arm the timer or the observer has stopped.
+    /// Replace this account's job and wakes together. A refused job stays enrolled for
+    /// the scheduler's retry with only its current wakes. Fails if observation stopped.
     pub(super) fn arm(
         &self,
         id: &ProviderAccountId,
         wake: bool,
-        reset: Option<SystemTime>,
+        hold: &ReadHold,
+        resets: impl Iterator<Item = SystemTime>,
     ) -> Result<(), ScheduleError> {
+        // Keep the ordinary check at the earliest reset. Only a reset outside the
+        // account's durable hold can warrant waking the machine.
+        let mut wake_resets: BTreeSet<_> = resets.collect();
+        let next = wake_resets.first().copied();
+        release_held_resets(&mut wake_resets, hold);
         let mut timers = lock(&self.timers);
         let timers = timers.as_mut().ok_or(ScheduleError::Stopped {
             job: WINDOW_START_JOB,
         })?;
-        let previous = if let Some(reset) = reset {
-            let on_due = Arc::clone(&self.on_due);
-            let due_account = id.clone();
-            let handle = self.scheduler.schedule_at(
-                WINDOW_START_JOB,
-                JobCondition::Always,
-                reset,
-                move |_| {
-                    on_due(due_account.clone());
-                    async { Ok(()) }.boxed()
-                },
-            )?;
-            let wake = wake && self.helper.is_some();
-            if wake {
-                timers.pending.insert(booking_second(reset));
+        let Some(reset) = next else {
+            if let Some(previous) = timers.accounts.remove(id) {
+                timers.withdraw(previous);
             }
-            timers.accounts.insert(
-                id.clone(),
-                Timer {
-                    handle,
-                    reset,
-                    wake,
-                },
-            )
-        } else {
-            timers.accounts.remove(id)
+            return Ok(());
         };
-        if let Some(previous) = previous {
+        if wake {
+            timers
+                .pending
+                .extend(wake_resets.iter().copied().map(booking_second));
+        }
+        if let Some(timer) = timers.accounts.get_mut(id)
+            && timer.job.reset == reset
+        {
+            if timer.wake {
+                timers
+                    .pending
+                    .extend(timer.wake_resets.iter().copied().map(booking_second));
+            }
+            timer.wake_resets = wake_resets;
+            timer.wake = wake;
+            // A fire may have disarmed the job just before the clock moved back.
+            // Reusing the same owner leaves an already armed instant alone.
+            ArmedInstant::arm(&timer.job, Some(reset));
+            return Ok(());
+        }
+        if let Some(previous) = timers.accounts.remove(id) {
             timers.withdraw(previous);
         }
+        let job = Arc::new(ResetJob {
+            armed: ArmedInstant::new(
+                Arc::clone(&self.scheduler),
+                WINDOW_START_JOB,
+                "provider account window retry",
+            ),
+            observer: self.observer.clone(),
+            account: id.clone(),
+            reset,
+        });
+        ArmedInstant::arm(&job, Some(reset));
+        timers.accounts.insert(
+            id.clone(),
+            Timer {
+                job,
+                wake_resets,
+                wake,
+            },
+        );
         Ok(())
+    }
+
+    /// Remove only this account's affected bookings as its stored hold advances.
+    pub(in crate::account::observer) fn apply_hold(&self, id: &ProviderAccountId, hold: &ReadHold) {
+        let mut timers = lock(&self.timers);
+        if let Some(timers) = timers.as_mut()
+            && let Some(timer) = timers.accounts.get_mut(id)
+        {
+            if timer.wake {
+                timers
+                    .pending
+                    .extend(timer.wake_resets.iter().copied().map(booking_second));
+            }
+            release_held_resets(&mut timer.wake_resets, hold);
+        }
     }
 
     /// Apply the machine switches to every armed timer without scheduling an extra turn.
@@ -145,11 +203,13 @@ impl WindowSchedule {
             for timer in std::mem::take(&mut timers.accounts).into_values() {
                 timers.withdraw(timer);
             }
-        } else if self.helper.is_some() {
+        } else {
             for timer in timers.accounts.values_mut() {
                 if timer.wake != wake {
                     timer.wake = wake;
-                    timers.pending.insert(booking_second(timer.reset));
+                    timers
+                        .pending
+                        .extend(timer.wake_resets.iter().copied().map(booking_second));
                 }
             }
         }
@@ -166,9 +226,10 @@ impl WindowSchedule {
 
     /// Disarm every local timer and refuse any later attempt to rearm it.
     pub(in crate::account::observer) fn stop(&self) {
-        if let Some(timers) = lock(&self.timers).take() {
+        let removed = lock(&self.timers).take();
+        if let Some(timers) = removed {
             for timer in timers.accounts.into_values() {
-                timer.handle.cancel();
+                ArmedInstant::arm(&timer.job, None);
             }
             self.idle.notify_waiters();
         }
@@ -208,7 +269,7 @@ impl WindowSchedule {
         }
     }
 
-    /// Claim the helper queue for one task, picking up later changes before it ends.
+    /// Claim the wake queue for one task, picking up later changes before it ends.
     pub(super) fn begin_update(&self) -> bool {
         let mut timers = lock(&self.timers);
         let Some(timers) = timers.as_mut() else {
@@ -221,27 +282,43 @@ impl WindowSchedule {
         true
     }
 
-    fn next_update(&self, retries: &mut BTreeSet<u64>) -> Option<WakeChange> {
+    fn next_update(
+        &self,
+        batch: &mut BTreeMap<u64, Option<SystemTime>>,
+        retries: &mut BTreeSet<u64>,
+    ) -> Option<WakeChange> {
         let mut timers = lock(&self.timers);
         let timers = timers.as_mut()?;
-        if let Some(second) = timers.pending.pop_first() {
-            // A new request for this time supersedes any failed cancellation.
-            retries.remove(&second);
-            return Some(
-                timers
-                    .accounts
-                    .values()
-                    .filter(|timer| timer.wake)
-                    .map(|timer| timer.reset)
-                    .find(|reset| booking_second(*reset) == second)
-                    .map_or(
+        loop {
+            while let Some((second, reset)) = batch.pop_first() {
+                // If the time changed during a helper call, the next batch decides it.
+                if !timers.pending.contains(&second) {
+                    retries.remove(&second);
+                    return Some(reset.map_or(
                         WakeChange::Cancel {
                             second,
                             retry: true,
                         },
                         WakeChange::Book,
-                    ),
+                    ));
+                }
+            }
+            if timers.pending.is_empty() {
+                break;
+            }
+            // Take one snapshot for all changed seconds, including shared wakes.
+            batch.extend(
+                std::mem::take(&mut timers.pending)
+                    .into_iter()
+                    .map(|second| (second, None)),
             );
+            for timer in timers.accounts.values().filter(|timer| timer.wake) {
+                for &reset in &timer.wake_resets {
+                    if let Some(selected) = batch.get_mut(&booking_second(reset)) {
+                        *selected = Some(selected.map_or(reset, |prior| prior.min(reset)));
+                    }
+                }
+            }
         }
         // A new or rearmed timer always queues its time above before this lock drops.
         if let Some(second) = retries.pop_first() {
@@ -255,8 +332,16 @@ impl WindowSchedule {
         None
     }
 
+    /// Direct timers must be restored by startup. A helper owns its timers across
+    /// service restarts, so a slow helper never holds up startup.
+    pub(in crate::account::observer) async fn wait_for_direct_timers(&self) {
+        if self.helper.is_none() {
+            self.wait_idle().await;
+        }
+    }
+
     /// Wait for the detached task to settle its changes, including any already in flight.
-    pub(super) async fn wait_idle(&self) {
+    pub(in crate::account::observer) async fn wait_idle(&self) {
         loop {
             let idle = self.idle.notified();
             if !lock(&self.timers)
@@ -269,19 +354,26 @@ impl WindowSchedule {
         }
     }
 
-    /// Check the current need for each changed time just before its helper call. Neither
+    async fn bookings(&self) -> Option<tokio::sync::OwnedMutexGuard<HashMap<u64, Booking>>> {
+        let booked = Arc::clone(&lock(&self.timers).as_ref()?.booked);
+        Some(booked.lock_owned().await)
+    }
+
+    /// Check the current need for each changed time just before booking. Neither
     /// a failed booking nor a failed cancellation retries on an unrelated account's look.
     pub(super) async fn apply_pending(&self, clock: &dyn WallClock) {
-        let helper = self.helper.as_deref().expect("only a helper queues wakes");
-        let mut booked = self.booked.lock().await;
+        let Some(mut booked) = self.bookings().await else {
+            return;
+        };
         let now = clock.now();
         booked.retain(|_, booking| booking.reset > now);
+        let mut batch = BTreeMap::new();
         let mut retries = BTreeSet::new();
-        while let Some(change) = self.next_update(&mut retries) {
+        while let Some(change) = self.next_update(&mut batch, &mut retries) {
             let reset = match change {
                 WakeChange::Book(reset) => reset,
                 WakeChange::Cancel { second, retry } => {
-                    cancel(helper, &mut booked, second).await;
+                    cancel(self.helper.as_deref(), &mut booked, second).await;
                     if retry && booked.contains_key(&second) {
                         retries.insert(second);
                     }
@@ -289,10 +381,49 @@ impl WindowSchedule {
                 }
             };
             let second = booking_second(reset);
-            if reset <= clock.now() || booked.get(&second).is_some_and(|booking| booking.confirmed)
-            {
+            if reset <= clock.now() {
                 continue;
             }
+            if let Some(booking) = booked.get_mut(&second)
+                && booking.confirmed
+            {
+                // A direct wake can have fired even though the clock now reads
+                // before its due time. A helper still owns its own queue.
+                let Some(timer) = &mut booking.timer else {
+                    continue;
+                };
+                match timer.take_signal() {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "could not verify a wake timer before replacing it"
+                    ),
+                }
+                booked.remove(&second);
+            }
+            let Some(helper) = &self.helper else {
+                // As on the wire, all resets within a second share its start.
+                let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(second);
+                match clock.wake_for_reset(reset) {
+                    Ok(Some(timer)) => {
+                        booked.insert(
+                            second,
+                            Booking {
+                                reset,
+                                confirmed: true,
+                                timer: Some(timer),
+                            },
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "a window's wake could not be scheduled"
+                    ),
+                }
+                continue;
+            };
             match helper.book(reset).await {
                 Ok(WakeReply::Booked) => {
                     booked.insert(
@@ -300,6 +431,7 @@ impl WindowSchedule {
                         Booking {
                             reset,
                             confirmed: true,
+                            timer: None,
                         },
                     );
                 }
@@ -312,6 +444,7 @@ impl WindowSchedule {
                         Booking {
                             reset,
                             confirmed: false,
+                            timer: None,
                         },
                     );
                     tracing::warn!(
@@ -326,11 +459,10 @@ impl WindowSchedule {
     /// Before the last uninstall, retry each outstanding cancellation once. Never remove
     /// the helper while a timer still needs it or a booking may remain on the machine.
     pub(in crate::account::observer) async fn release_wakes(&self, clock: &dyn WallClock) -> bool {
-        let Some(helper) = &self.helper else {
-            return true;
-        };
         self.wait_idle().await;
-        let mut booked = self.booked.lock().await;
+        let Some(mut booked) = self.bookings().await else {
+            return false;
+        };
         if !lock(&self.timers)
             .as_ref()
             .is_some_and(|timers| timers.accounts.values().all(|timer| !timer.wake))
@@ -340,13 +472,67 @@ impl WindowSchedule {
         let now = clock.now();
         booked.retain(|_, booking| booking.reset > now);
         for second in booked.keys().copied().collect::<Vec<_>>() {
-            cancel(helper.as_ref(), &mut booked, second).await;
+            cancel(self.helper.as_deref(), &mut booked, second).await;
         }
         booked.is_empty()
     }
 }
 
-async fn cancel(helper: &dyn MachineWakeHelper, booked: &mut HashMap<u64, Booking>, second: u64) {
+impl ResetJob {
+    // Cancellation can race work the scheduler has already handed off.
+    fn while_current(self: &Arc<Self>, apply: impl FnOnce(&Arc<ObserverShared>)) {
+        let Some(observer) = self.observer.upgrade() else {
+            return;
+        };
+        let timers = lock(&observer.windows.timers);
+        if let Some(timers) = timers.as_ref()
+            && let Some(timer) = timers.accounts.get(&self.account)
+            && Arc::ptr_eq(&timer.job, self)
+        {
+            apply(&observer);
+        }
+    }
+}
+
+impl InstantJob for ResetJob {
+    fn armed_instant(&self) -> &ArmedInstant {
+        &self.armed
+    }
+
+    fn fire(self: Arc<Self>, _instant: SystemTime) -> BoxFuture<'static, ScheduledJobOutcome> {
+        async move {
+            self.while_current(|observer| {
+                // The clock can move back between the signal and this handoff.
+                if self.reset > observer.wall_clock.now() {
+                    ArmedInstant::arm(&self, Some(self.reset));
+                } else {
+                    Arc::clone(observer).spawn_window_start(self.account.clone());
+                }
+            });
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn rearm(self: Arc<Self>) -> BoxFuture<'static, ()> {
+        async move {
+            self.while_current(|_| {
+                ArmedInstant::arm(&self, Some(self.reset));
+            });
+        }
+        .boxed()
+    }
+}
+
+async fn cancel(
+    helper: Option<&dyn MachineWakeHelper>,
+    booked: &mut HashMap<u64, Booking>,
+    second: u64,
+) {
+    let Some(helper) = helper else {
+        booked.remove(&second);
+        return;
+    };
     let Some(booking) = booked.get_mut(&second) else {
         return;
     };

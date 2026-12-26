@@ -118,20 +118,35 @@ impl ObserverShared {
             .reads
             .run_if_free(provider_account_id.clone(), move || {
                 async move {
-                    shared
+                    let answer = shared
                         .take_reading(account, legs, asker, interval)
                         .await
-                        .map_err(Arc::new)
+                        .map_err(Arc::new)?;
+                    // The home's task can outlive all its askers. Reconcile the committed
+                    // windows here, after the provider queue is released. A scheduled turn
+                    // can start only after the task has also released the home.
+                    match answer {
+                        ControlFlow::Break(answer) => Ok((answer, None)),
+                        ControlFlow::Continue(reading) => {
+                            let closed = match shared.refresh_windows(&provider_account_id).await {
+                                Ok(closed) => closed,
+                                Err(error) => {
+                                    log_read_failure(&error);
+                                    None
+                                }
+                            };
+                            Ok((AccountReadAnswer::Read(reading), closed))
+                        }
+                    }
                 }
                 .boxed()
             })
             .await?;
         match answer {
             None => Ok(AccountReadAnswer::NotNow { last }),
-            Some(Ok(ControlFlow::Break(answer))) => Ok(answer),
-            Some(Ok(ControlFlow::Continue(reading))) => {
-                Arc::clone(self).spawn_window_start(provider_account_id);
-                Ok(AccountReadAnswer::Read(reading))
+            Some(Ok((answer, closed))) => {
+                Arc::clone(self).spawn_closed_windows(closed.into_iter());
+                Ok(answer)
             }
             Some(Err(error)) => Err(ProviderAccountObserverError::ReadFailed(error)),
         }

@@ -20,19 +20,13 @@ use sidekicks_contracts::event::usage::{
     UsageRateLimitUpdatedPayload, UsageTokenCountRecordedPayload,
 };
 use sidekicks_contracts::machine::settings::MachineSettings;
-use sidekicks_contracts::provider::account::record::{
-    PROVIDER_QUOTA_DEFAULT_LIMIT_ID, ProviderAccountNotification,
-};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::transcript::run_facts::RunStateEventType;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeSignedInt;
 use sidekicks_platforms::{Spawner, WallClock, wake_helper};
 use sidekicks_provider::account::credential_home::ACCOUNT_SIGN_OUT_BOUND;
-use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::home_lock::AccountHomeLock;
-use sidekicks_provider::account::observer::window_store::read_usage_windows;
 use sidekicks_provider::account::observer::{
     AccountLiveTurns, AccountTurnObserver, ProviderAccountObserver, ProviderAccountObserverDeps,
 };
@@ -40,8 +34,7 @@ use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::account::registry::publication::AccountUpdate;
 use sidekicks_provider::account::resolver::ProviderAccounts;
 use sidekicks_provider::account::sign_in::{
-    AccountsInFlight, ProviderAccountNotificationPublisher, ProviderSignInBroker,
-    SignedInAccountWatcher,
+    AccountsInFlight, ProviderSignInBroker, SignedInAccountWatcher,
 };
 use sidekicks_provider::account::token_custody::{ProviderTokenCustody, ProviderTokenSweepError};
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, SystemWakeHelper};
@@ -195,8 +188,6 @@ pub(crate) struct ProviderAccountObservation {
     sign_in: Arc<ProviderSignInBroker>,
     account_switch: Arc<AccountSwitch>,
     machine_device_id: DeviceId,
-    // The window projection's reads, and where each reading it keeps goes out.
-    reads: Arc<DatabaseReadPool>,
     publisher: Arc<ProviderAccountNotifications>,
     // The start's sweep of the homes a stop left minted for new accounts, until the stop ends it.
     minted_home_sweep: Option<JoinHandle<()>>,
@@ -388,7 +379,7 @@ pub(crate) async fn build_provider_account_plane(
             home_lock: Arc::clone(&home_lock),
             live_turns,
             publisher: Arc::clone(&publisher),
-            database_reads: Arc::clone(&reads),
+            database_reads: reads,
             machine_device_id: machine_device_id.clone(),
             account_switch: Arc::clone(&account_switch),
         },
@@ -402,7 +393,6 @@ pub(crate) async fn build_provider_account_plane(
             sign_in,
             account_switch,
             machine_device_id,
-            reads,
             publisher,
             minted_home_sweep: Some(minted_home_sweep),
             home_setup,
@@ -517,19 +507,15 @@ impl ProviderAccountObservation {
             Arc::clone(&self.account_switch)
                 .follow_accounts_able_to_run(notices, self.machine_device_id.clone()),
         ));
-        self.observer.start().await?;
+        // Subscribe before the first staggered check can push a quota reading.
         let observer = Arc::clone(&self.observer);
-        let reads = Arc::clone(&self.reads);
-        let publisher: Arc<dyn ProviderAccountNotificationPublisher> =
-            Arc::clone(&self.publisher) as _;
         let runtime = Handle::current();
         // The binding cursors' follow, attached before this one, has recorded an ended run by the
         // time this hears it, so the run's turn no longer reads as live.
-        self.usage_events = Some(followers.follow_all(move |event| {
-            Ok(follow_usage_event(
-                &*observer, &reads, &publisher, event, &runtime,
-            )?)
-        }));
+        self.usage_events = Some(
+            followers.follow_all(move |event| Ok(follow_usage_event(&*observer, event, &runtime)?)),
+        );
+        self.observer.start().await?;
         Ok(())
     }
 
@@ -578,99 +564,32 @@ impl ProviderAccountObservation {
     }
 }
 
-/// The follow of each committed `event` once the observer has started, run on the writer's pump,
-/// so it only reads the event and hands it on inside `runtime`: a metered turn's end or a run's
-/// end to `observer`, and a quota reading a turn pushed to `publisher` as the window projection
-/// over `reads` keeps it. Fails as the event's payload does not read.
+/// Hand committed turn and quota changes to the observer. The writer's pump never
+/// waits for an account read. Fails if the event's stored payload does not read.
 pub(super) fn follow_usage_event(
     observer: &dyn AccountTurnObserver,
-    reads: &Arc<DatabaseReadPool>,
-    publisher: &Arc<dyn ProviderAccountNotificationPublisher>,
     event: &CommittedEvent,
     runtime: &Handle,
 ) -> Result<(), serde_json::Error> {
-    if hand_turn_end(observer, event, runtime)? {
-        return Ok(());
-    }
-    if event.envelope.event_type() == SessionEventType::UsageRateLimitUpdated {
-        let updated = UsageRateLimitUpdatedPayload::deserialize(event.envelope.payload())?;
-        // A limits read's whole set goes out from the observer once the read's time is on the
-        // account's row; only what a turn pushed goes out from here.
-        if updated.whole_set.is_some() {
-            return Ok(());
-        }
-        let (reads, publisher) = (Arc::clone(reads), Arc::clone(publisher));
-        runtime.spawn(async move {
-            if let Err(error) = publish_usage_window(&reads, &*publisher, &updated).await {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a quota reading was not published; the next list reads it"
-                );
-            }
-        });
-    }
-    Ok(())
-}
-
-/// Publishes the window `updated` names as the window projection now keeps it, the newest reading
-/// of that account, limit and length, or label where it has no length; nothing where the
-/// projection keeps none, as for a reading it takes no row for. Fails when the stored readings
-/// cannot be read.
-pub(super) async fn publish_usage_window(
-    reads: &DatabaseReadPool,
-    publisher: &dyn ProviderAccountNotificationPublisher,
-    updated: &UsageRateLimitUpdatedPayload,
-) -> Result<(), ProviderAccountRegistryError> {
-    let limit_id = updated
-        .limit_id
-        .as_ref()
-        .map_or(PROVIDER_QUOTA_DEFAULT_LIMIT_ID, |limit_id| {
-            limit_id.as_str()
-        });
-    let window = read_usage_windows(reads, Some(updated.provider.clone()))
-        .await?
-        .into_iter()
-        .find(|window| {
-            window.account_id == updated.provider_account_id
-                && window.limit_id.as_str() == limit_id
-                && window
-                    .window_mins
-                    .map(|window_mins| window_mins.get().cast_signed())
-                    == updated.window_mins.map(SafeSignedInt::get)
-                && window.label == updated.label
-        });
-    if let Some(window) = window {
-        publisher.publish(ProviderAccountNotification::UsageWindowUpdated {
-            account_id: window.account_id.clone(),
-            window,
-        });
-    }
-    Ok(())
-}
-
-// Hands `observer`, inside `runtime`, the turn `event` metered as ended on its account, or the
-// run whose terminal state it records as closed; answers whether `event` was either. Fails as a
-// metered turn's payload does not read.
-fn hand_turn_end(
-    observer: &dyn AccountTurnObserver,
-    event: &CommittedEvent,
-    runtime: &Handle,
-) -> Result<bool, serde_json::Error> {
     let event_type = event.envelope.event_type();
     if event_type == SessionEventType::UsageTokenCountRecorded {
         let recorded = UsageTokenCountRecordedPayload::deserialize(event.envelope.payload())?;
         let _runtime = runtime.enter();
         observer.turn_ended(recorded.provider_account_id);
-        return Ok(true);
-    }
-    if RunStateEventType::try_from(event_type)
+    } else if event_type == SessionEventType::UsageRateLimitUpdated {
+        let updated = UsageRateLimitUpdatedPayload::deserialize(event.envelope.payload())?;
+        // A whole set goes out once its read time is on the account row.
+        if updated.whole_set.is_none() {
+            let _runtime = runtime.enter();
+            observer.quota_pushed(updated);
+        }
+    } else if RunStateEventType::try_from(event_type)
         .is_ok_and(|run_state| run_state.state().is_terminal())
     {
         let _runtime = runtime.enter();
         observer.turn_closed();
-        return Ok(true);
     }
-    Ok(false)
+    Ok(())
 }
 
 // One pass at startup and another after each change to the attached roots. A launch also

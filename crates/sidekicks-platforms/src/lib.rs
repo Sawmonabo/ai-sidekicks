@@ -638,7 +638,7 @@ pub use wake_helper::message::{UnknownWakeMessage, WakeRefusal, WakeReply, WakeR
 pub use wake_helper::{WakeHelper, wake_helper};
 pub use wake_helper::{WakeHelperError, WakeHelperStatus};
 pub use wake_watch::WakeWatchError;
-pub use wall_clock::{WallClock, WallClockWait};
+pub use wall_clock::{WakeTimer, WallClock, WallClockWait};
 pub use watch::{FileAppendWatch, FolderArrivalWait, FolderArrivalWatch};
 pub use windowless_app::WindowlessLaunch;
 #[cfg(target_os = "windows")]

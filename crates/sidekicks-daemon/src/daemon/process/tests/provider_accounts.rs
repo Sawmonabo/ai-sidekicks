@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde_json::json;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::event::usage::UsageRateLimitUpdatedPayload;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -12,16 +13,11 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::account::credential_home::ACCOUNT_SIGN_OUT_BOUND;
 use sidekicks_provider::account::credential_home::test_legs::RecordedSignOuts;
 use sidekicks_provider::account::observer::AccountTurnObserver;
-use sidekicks_provider::account::registry::{
-    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY, open_test_registry,
-};
-use sidekicks_provider::account::sign_in::ProviderAccountNotificationPublisher;
+use sidekicks_provider::account::registry::open_test_registry;
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
 use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
 use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope};
 use sidekicks_store::events::session::followers::CommittedEvent;
 use tokio::runtime::Handle;
@@ -30,7 +26,6 @@ use tokio_util::task::TaskTracker;
 use crate::daemon::process::provider_accounts::{follow_usage_event, start_minted_home_sweep};
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
 use crate::daemon::schema::schema_parts;
-use crate::ipc::handlers::provider_account::notifications::ProviderAccountNotifications;
 
 // The longest a test waits on the start's sweep of new accounts' homes, well within one sign-out's
 // bound.
@@ -92,9 +87,14 @@ async fn a_start_goes_on_while_the_sign_outs_of_new_accounts_homes_hang() {
 struct RecordedTurnEnds {
     ended: Mutex<Vec<ProviderAccountId>>,
     closed: Mutex<usize>,
+    pushed: Mutex<Vec<ProviderAccountId>>,
 }
 
 impl AccountTurnObserver for RecordedTurnEnds {
+    fn quota_pushed(&self, updated: UsageRateLimitUpdatedPayload) {
+        lock(&self.pushed).push(updated.provider_account_id);
+    }
+
     fn turn_ended(&self, provider_account_id: ProviderAccountId) {
         lock(&self.ended).push(provider_account_id);
     }
@@ -123,19 +123,9 @@ async fn a_run_end_hands_the_observer_a_closed_run() {
     }))
     .expect("the test writes a session event");
     let observer = RecordedTurnEnds::default();
-    let data_folder = tempfile::tempdir().expect("a data folder");
-    // Never opened: a run's end reads nothing.
-    let reads = Arc::new(DatabaseReadPool::new(
-        data_folder.path().join(DAEMON_DATABASE_FILE_NAME),
-        PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY,
-    ));
-    let publisher: Arc<dyn ProviderAccountNotificationPublisher> =
-        Arc::new(ProviderAccountNotifications::new());
 
     follow_usage_event(
         &observer,
-        &reads,
-        &publisher,
         &CommittedEvent {
             envelope: Arc::new(test_envelope(session_id, &event)),
             sequence: SafeInt::new(1).expect("a sequence"),
@@ -146,4 +136,5 @@ async fn a_run_end_hands_the_observer_a_closed_run() {
 
     assert_eq!(*lock(&observer.closed), 1);
     assert_eq!(*lock(&observer.ended), []);
+    assert_eq!(*lock(&observer.pushed), []);
 }

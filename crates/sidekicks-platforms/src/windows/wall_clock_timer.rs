@@ -6,11 +6,15 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::FALSE;
+use windows_sys::Win32::Foundation::{
+    ERROR_NOT_SUPPORTED, ERROR_SUCCESS, FALSE, GetLastError, SetLastError, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Threading::{
     CancelWaitableTimer, CreateWaitableTimerExW, SetWaitableTimer, TIMER_ALL_ACCESS,
+    WaitForSingleObject,
 };
 
 use crate::wall_clock::{WallClock, WallClockWait};
@@ -33,58 +37,119 @@ pub struct WallClockTimer {
     wait: HandleWait,
 }
 
+/// A one-shot wake held only by this service. Closing its last handle also removes
+/// the timer if the process ends before cancellation.
+pub struct WakeTimer(OwnedHandle);
+
+impl WakeTimer {
+    /// Takes a one-shot firing without waiting. Fails if Windows cannot report the signal.
+    pub fn take_signal(&mut self) -> io::Result<bool> {
+        // SAFETY: the private handle stays open and only this check consumes its signal.
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            result => Err(io::Error::other(format!(
+                "unexpected timer wait result {result}"
+            ))),
+        }
+    }
+}
+
+impl Drop for WakeTimer {
+    fn drop(&mut self) {
+        if let Err(error) = cancel(&self.0) {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "could not cancel a scheduled wake before closing the timer"
+            );
+        }
+    }
+}
+
+fn create_timer() -> io::Result<OwnedHandle> {
+    // SAFETY: no attributes and no name, so the handle is private and not inheritable.
+    let raw_timer = unsafe {
+        CreateWaitableTimerExW(
+            ptr::null(),
+            ptr::null(),
+            SYNCHRONIZATION_TIMER,
+            TIMER_ALL_ACCESS,
+        )
+    };
+    if raw_timer.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle was just created and is owned by nothing else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw_timer) })
+}
+
+fn set_timer(timer: &OwnedHandle, instant: SystemTime, resume: bool) -> io::Result<()> {
+    // A positive due time is absolute, in UTC.
+    let due_time = file_time(instant);
+    // Windows can report unsupported resume even when arming succeeds. Clear a
+    // stale last error and inspect it immediately on this thread.
+    // SAFETY: the timer and due time stay live across the call, with no callback.
+    unsafe {
+        if resume {
+            SetLastError(ERROR_SUCCESS);
+        }
+        if SetWaitableTimer(
+            timer.as_raw_handle(),
+            &raw const due_time,
+            0,
+            None,
+            ptr::null(),
+            i32::from(resume),
+        ) == FALSE
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if resume && GetLastError() == ERROR_NOT_SUPPORTED {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn cancel(timer: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: the handle is the timer's own.
+    if unsafe { CancelWaitableTimer(timer.as_raw_handle()) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl WallClockTimer {
     /// A timer armed for no instant. Fails when the system refuses the timer or the wait on it.
     pub fn new() -> io::Result<Self> {
-        // SAFETY: no attributes and no name; the access asked is the timer's own.
-        let raw_timer = unsafe {
-            CreateWaitableTimerExW(
-                ptr::null(),
-                ptr::null(),
-                SYNCHRONIZATION_TIMER,
-                TIMER_ALL_ACCESS,
-            )
-        };
-        if raw_timer.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the handle was just created and is owned by nothing else.
-        let timer = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_timer) });
+        let timer = Arc::new(create_timer()?);
         let wait = HandleWait::new(Arc::clone(&timer))?;
         Ok(Self { timer, wait })
     }
 }
 
 impl WallClock for WallClockTimer {
-    fn arm(&self, instant: SystemTime) -> io::Result<()> {
-        // Set before the timer, so the wait is in place for its signal.
-        self.wait.set();
-        // A positive due time is absolute, in UTC.
-        let due_time = file_time(instant);
-        // SAFETY: the due time is a local that lives across the call; no completion routine, and
-        // the timer never wakes the machine.
-        let is_set = unsafe {
-            SetWaitableTimer(
-                self.timer.as_raw_handle(),
-                &raw const due_time,
-                0,
-                None,
-                ptr::null(),
-                FALSE,
-            )
+    fn wake_for_reset(&self, reset: SystemTime) -> io::Result<Option<WakeTimer>> {
+        let Ok(ahead) = reset.duration_since(self.now()) else {
+            return Ok(None);
         };
-        if is_set == FALSE {
-            return Err(io::Error::last_os_error());
+        let lead = Duration::from_mins(1);
+        if ahead <= lead || ahead > Duration::from_hours(8 * 24) {
+            return Ok(None);
         }
-        Ok(())
+        let timer = create_timer()?;
+        set_timer(&timer, reset - lead, true)?;
+        Ok(Some(WakeTimer(timer)))
+    }
+
+    fn arm(&self, instant: SystemTime) -> io::Result<()> {
+        self.wait.set();
+        set_timer(&self.timer, instant, false)
     }
 
     fn disarm(&self) -> io::Result<()> {
-        // SAFETY: the handle is the timer's own.
-        if unsafe { CancelWaitableTimer(self.timer.as_raw_handle()) } == FALSE {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        cancel(&self.timer)
     }
 
     fn wait(&self) -> WallClockWait<'_> {

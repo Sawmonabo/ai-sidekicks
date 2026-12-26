@@ -7,6 +7,21 @@ use std::io;
 use std::pin::Pin;
 use std::time::SystemTime;
 
+#[cfg(windows)]
+pub use crate::windows::wall_clock_timer::WakeTimer;
+
+/// A clock without direct wake support never returns a timer.
+#[cfg(not(windows))]
+pub enum WakeTimer {}
+
+#[cfg(not(windows))]
+impl WakeTimer {
+    /// Checks for a firing. No clock on this platform returns a direct wake timer.
+    pub fn take_signal(&mut self) -> io::Result<bool> {
+        match *self {}
+    }
+}
+
 /// What [`WallClock::wait`] returns: a wait that borrows the timer.
 pub type WallClockWait<'timer> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'timer>>;
 
@@ -17,6 +32,13 @@ pub trait WallClock: Send + Sync {
     /// The wall clock's reading now.
     fn now(&self) -> SystemTime {
         SystemTime::now()
+    }
+
+    /// Books a service-owned wake one minute before a reset, canceled on drop.
+    /// Returns none outside the booking horizon or on clocks without direct wake support.
+    /// Fails if the system refuses the timer or reports that it cannot resume on a timer.
+    fn wake_for_reset(&self, _reset: SystemTime) -> io::Result<Option<WakeTimer>> {
+        Ok(None)
     }
 
     /// Arms the timer for `instant`, in place of any instant it held: one already reached fires at

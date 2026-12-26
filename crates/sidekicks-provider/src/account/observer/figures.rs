@@ -8,12 +8,15 @@
 //! then. Neither moves the account's generation.
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
+use sidekicks_contracts::event::usage::UsageRateLimitUpdatedPayload;
 use sidekicks_contracts::provider::account::record::{
-    CredentialGeneration, ProviderAccountNotification,
+    CredentialGeneration, PROVIDER_QUOTA_DEFAULT_LIMIT_ID, ProviderAccountId,
+    ProviderAccountNotification, ProviderAccountUsageWindow,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeSignedInt;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -43,8 +46,8 @@ static RECORD_READ_SQL: LazyLock<String> = LazyLock::new(|| {
 impl ObserverShared {
     /// Records `figures` under the generation returned by the health write: its windows as the
     /// account's whole set, or as a partial set where a turn read them, then the read's time and
-    /// what it reported of the account on its row, then publishes each of the account's windows as
-    /// it now reads. Fails when the windows cannot be recorded or read back, and with
+    /// what it reported of the account on its row. A whole set is published here. A partial
+    /// set goes out through the committed push. Fails on a window write or read, and with
     /// [`crate::account::errors::ProviderAccountRegistryError::NotFound`] for an account no longer
     /// registered.
     pub(super) async fn store_figures(
@@ -89,7 +92,45 @@ impl ObserverShared {
             }])
             .await
             .map_err(refusal_or_failure)?;
-        let account_id = account.account_id.clone();
+        if is_whole {
+            let _publication = self.registry.publication().await;
+            self.publish_windows(&account.account_id, None).await?;
+        }
+        Ok(())
+    }
+
+    /// Publish the committed projection under the same hold as sign-in and removal.
+    /// A push only moves the timers. It never asks the provider for another turn.
+    /// Fails on a registry or quota read or when scheduling has stopped.
+    pub(super) async fn publish_push(
+        self: &Arc<Self>,
+        updated: &UsageRateLimitUpdatedPayload,
+    ) -> Result<(), ProviderAccountObserverError> {
+        let publication = self.registry.publication().await;
+        let account = match publication.read(updated.provider_account_id.clone()).await {
+            Ok(account) => account,
+            Err(ProviderAccountRegistryError::NotFound) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if account.provider != updated.provider
+            || account.credential_generation != updated.credential_generation
+        {
+            return Ok(());
+        }
+        self.publish_windows(&account.account_id, Some(updated))
+            .await?;
+        let armed = self.arm_windows(&account).await;
+        drop(publication);
+        Arc::clone(self).spawn_wake_update();
+        armed.map(drop)
+    }
+
+    async fn publish_windows(
+        &self,
+        id: &ProviderAccountId,
+        pushed: Option<&UsageRateLimitUpdatedPayload>,
+    ) -> Result<(), ProviderAccountRegistryError> {
+        let account_id = id.clone();
         let windows = self
             .database_reads
             .read(ReadLength::Short, move |reader| {
@@ -98,6 +139,9 @@ impl ObserverShared {
             })
             .await?;
         for window in windows {
+            if pushed.is_some_and(|updated| !matches_push(&window, updated)) {
+                continue;
+            }
             self.publisher
                 .publish(ProviderAccountNotification::UsageWindowUpdated {
                     account_id: window.account_id.clone(),
@@ -106,4 +150,20 @@ impl ObserverShared {
         }
         Ok(())
     }
+}
+
+// The projection's key is the length, or the label when no length was supplied.
+fn matches_push(
+    window: &ProviderAccountUsageWindow,
+    updated: &UsageRateLimitUpdatedPayload,
+) -> bool {
+    let limit = updated
+        .limit_id
+        .as_ref()
+        .map_or(PROVIDER_QUOTA_DEFAULT_LIMIT_ID, |id| id.as_str());
+    window.observed_credential_generation == updated.credential_generation
+        && window.limit_id.as_str() == limit
+        && window.window_mins.map(|mins| mins.get().cast_signed())
+            == updated.window_mins.map(SafeSignedInt::get)
+        && (updated.window_mins.is_some() || window.label == updated.label)
 }
