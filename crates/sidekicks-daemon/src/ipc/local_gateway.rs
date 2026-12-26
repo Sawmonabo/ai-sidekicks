@@ -11,13 +11,17 @@ use std::time::Duration;
 
 use interprocess::local_socket::tokio::{Listener, Stream};
 use interprocess::local_socket::traits::tokio::Listener as _;
+use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_ipc::presence::PresenceRegister;
-use sidekicks_ipc::protocol_negotiation::ProtocolNegotiator;
+use sidekicks_ipc::protocol_negotiation::{GuestAdmission, ProtocolNegotiator};
 use sidekicks_ipc::registry::{Dispatch, MethodRegistry, TransportId};
 use sidekicks_ipc::stream::subscriptions::Subscriptions;
+use sidekicks_platforms::wsl::WslStream;
 use sidekicks_platforms::{PinnedProcess, bind_socket_listener};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -94,8 +98,76 @@ pub(crate) struct GatewayServices {
 
 /// The local socket's listener, serving each connection on its own task until the stop.
 pub(crate) struct LocalGateway {
+    /// The same connection tasks and shutdown drain serve accepted guest sockets.
+    pub(crate) guests: GuestGateway,
     stop: CancellationToken,
     accepting: JoinHandle<()>,
+}
+
+/// Delivers a caller checked by a distribution to the local listener's connection set.
+#[derive(Clone)]
+pub(crate) struct GuestGateway(mpsc::Sender<GuestConnection>);
+
+struct GuestConnection {
+    stream: WslStream,
+    place: WslPlace,
+    caller: GuestAdmission,
+    // Hold the distribution's capacity slot until connection cleanup ends.
+    done: oneshot::Sender<()>,
+}
+
+impl GuestGateway {
+    /// Keep the caller's admission on its private stream, separate from all client frames.
+    pub(crate) async fn serve(&self, mut stream: WslStream, place: WslPlace) -> io::Result<()> {
+        let caller = tokio::time::timeout(HANDSHAKE_DEADLINE, stream.read_reply()).await??;
+        let (done, ended) = oneshot::channel();
+        self.0
+            .send(GuestConnection {
+                stream,
+                place,
+                caller,
+                done,
+            })
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        ended.await.map_err(io::Error::other)
+    }
+}
+
+impl GuestConnection {
+    async fn serve(self, services: Arc<GatewayServices>, stop: CancellationToken) {
+        let Self {
+            stream,
+            place,
+            caller,
+            done,
+        } = self;
+        if done.is_closed() {
+            return;
+        }
+        let transport = next_transport_id();
+        let negotiator = Arc::clone(&services.negotiator);
+        negotiator.register_guest(transport, place, caller);
+        let serving = connection::serve_connection(
+            stream,
+            Outbox::new(),
+            transport,
+            None,
+            false,
+            services,
+            stop,
+        );
+        tokio::pin!(serving);
+        // Partial frames and latched refusals cannot keep all the distribution's slots.
+        if tokio::time::timeout(HANDSHAKE_DEADLINE, &mut serving)
+            .await
+            .is_err()
+            && negotiator.handshake_completed(transport)
+        {
+            serving.await;
+        }
+        let _ended = done.send(());
+    }
 }
 
 impl LocalGateway {
@@ -109,13 +181,19 @@ impl LocalGateway {
     ) -> io::Result<Self> {
         let listener = bind_socket_listener(secure_defaults.local_ipc_path())?;
         let stop = CancellationToken::new();
+        let (guests, guest_calls) = mpsc::channel(1);
         let accepting = tokio::spawn(accept_connections(
             listener,
+            guest_calls,
             Arc::new(services),
             caller_process_reader,
             stop.clone(),
         ));
-        Ok(Self { stop, accepting })
+        Ok(Self {
+            guests: GuestGateway(guests),
+            stop,
+            accepting,
+        })
     }
 
     /// Closes the listener, then each connection, each of which reports `ServerClose` and sends
@@ -131,6 +209,7 @@ impl LocalGateway {
 /// Accepts connections until the stop, then closes the listener before it closes them.
 async fn accept_connections(
     listener: Listener,
+    mut guests: mpsc::Receiver<GuestConnection>,
     services: Arc<GatewayServices>,
     caller_process_reader: Arc<dyn CallerProcessReader>,
     stop: CancellationToken,
@@ -145,6 +224,9 @@ async fn accept_connections(
                 if let Err(error) = joined {
                     report_task_end(&error);
                 }
+            }
+            Some(guest) = guests.recv() => {
+                connections.spawn(guest.serve(Arc::clone(&services), connections_stop.clone()));
             }
             accepted = listener.accept() => match accepted {
                 Ok(stream) => {
@@ -188,6 +270,7 @@ async fn accept_connections(
         }
     }
     drop(listener);
+    drop(guests);
     connections_stop.cancel();
     while let Some(joined) = connections.join_next().await {
         if let Err(error) = joined {

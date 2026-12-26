@@ -43,9 +43,11 @@ pub(crate) trait CodexPauseRunControl: Send + Sync {
     /// Reports a message when a live hook takes its answer.
     fn on_messages_taken(&self, messages: &HelperMessages);
 
-    /// Whether `run_id` is still live; a pause outliving its run holds nothing.
-    fn is_run_live(&self, run_id: &RunId) -> bool;
+    /// A hook can take a pause or its waiting words only for the run it belongs to.
+    fn owns_run(&self, owner: &Conversation, run_id: RunId, turn_id: Option<&str>) -> bool;
 }
+
+type Conversation = (SessionId, String);
 
 /// A held pre-tool call: answered through it, or let go when it is dropped.
 type HeldCall = oneshot::Sender<HeldAnswer>;
@@ -59,12 +61,12 @@ enum HeldAnswer {
 }
 
 /// The pauses in force, the paused leads whose turn's interrupt was sent, and the words waiting,
-/// keyed by thread id.
+/// keyed by the session and thread together.
 #[derive(Default)]
 pub(crate) struct PauseState {
-    pauses: HookPauses<String, CodexHookPause, HeldCall>,
-    interrupt_sent_threads: HashSet<String>,
-    words_by_thread_id: HashMap<String, HelperMessages>,
+    pauses: HookPauses<Conversation, CodexHookPause, HeldCall>,
+    interrupt_sent_threads: HashSet<Conversation>,
+    words: HashMap<Conversation, HelperMessages>,
 }
 
 /// What a continue answers of the pause it ended: whether it had taken effect, and whether it lost
@@ -103,13 +105,36 @@ impl CodexRunPauses {
         }
     }
 
-    /// Pauses the conversation `thread_id`, the lead's or a helper's as `role` says, from its next
-    /// tool call on; a pause already there stays as it is.
-    pub(crate) fn pause(&self, thread_id: &str, role: PausedRole, pause: CodexHookPause) {
-        let session_id = pause.session_id;
-        self.lock()
+    /// Pauses a live conversation at its next tool call. A helper interrupted
+    /// individually is already held and needs no second transition report.
+    pub(crate) fn pause(
+        &self,
+        thread_id: &str,
+        role: PausedRole,
+        pause: CodexHookPause,
+        is_interrupted: bool,
+    ) -> Result<(), SteerTurnEndedError> {
+        let owner = (pause.session_id, thread_id.to_owned());
+        let mut state = self.lock();
+        if !self.run_control.owns_run(&owner, pause.run_id, None) {
+            return Err(SteerTurnEndedError {
+                run_id: pause.run_id,
+            });
+        }
+        if state
             .pauses
-            .pause(thread_id.to_owned(), session_id, role, pause);
+            .get(&owner)
+            .is_some_and(|old| old.detail() != &pause)
+        {
+            state.retire_pause(&owner);
+        }
+        state
+            .pauses
+            .pause(owner.clone(), pause.session_id, role, pause);
+        if is_interrupted {
+            state.pauses.mark_taken_effect(&owner);
+        }
+        Ok(())
     }
 
     /// The conversation `run_id`'s pause is on, or `None` when none is.
@@ -117,41 +142,32 @@ impl CodexRunPauses {
         self.lock()
             .pauses
             .find(|pause| pause.detail().run_id == *run_id)
-            .cloned()
+            .map(|(_, thread)| thread.clone())
     }
 
     /// A turn interrupt has been sent. Deny parked calls so they cannot run past the stop.
-    pub(crate) fn interrupt_sent(&self, thread_id: &str) {
-        let thread_id = thread_id.to_owned();
+    pub(crate) fn interrupt_sent(&self, session: SessionId, thread_id: &str, run_id: RunId) {
+        let owner = (session, thread_id.to_owned());
         let parked = {
             let mut state = self.lock();
-            if state.pauses.get(&thread_id).is_none() {
+            if state
+                .pauses
+                .get(&owner)
+                .is_none_or(|pause| pause.detail().run_id != run_id)
+            {
                 return;
             }
-            state.pauses.mark_taken_effect(&thread_id);
-            state.interrupt_sent_threads.insert(thread_id.clone());
-            state.pauses.take_held(&thread_id)
+            state.pauses.mark_taken_effect(&owner);
+            state.interrupt_sent_threads.insert(owner.clone());
+            state.pauses.take_held(&owner)
         };
-        deny_parked(&thread_id, parked);
-    }
-
-    /// Holds an interrupted helper without reporting another transition when the call arrives.
-    pub(crate) fn hold_interrupted(&self, thread_id: &str, pause: CodexHookPause) {
-        let mut state = self.lock();
-        let thread_id = thread_id.to_owned();
-        state.pauses.pause(
-            thread_id.clone(),
-            pause.session_id,
-            PausedRole::Helper,
-            pause,
-        );
-        state.pauses.mark_taken_effect(&thread_id);
+        deny_parked(thread_id, parked);
     }
 
     /// Takes a message back until the helper asks for its words.
     pub(crate) fn withdraw(&self, run_id: RunId, id: &QueueItemId) -> bool {
         self.lock()
-            .words_by_thread_id
+            .words
             .values_mut()
             .any(|waiting| waiting.run_id == run_id && waiting.withdraw(id))
     }
@@ -168,24 +184,35 @@ impl CodexRunPauses {
         let mut state = self.lock();
         // Retirement removes the route before clearing the hold. Check it under the same lock
         // so a slow attachment read can never leave words behind on a later run of the helper.
-        if !self.run_control.is_run_live(&run.run_id) {
+        let owner = (run.session_id, thread_id.to_owned());
+        if !self.run_control.owns_run(&owner, run.run_id, None) {
             return Err(SteerTurnEndedError { run_id: run.run_id });
+        }
+        if state
+            .pauses
+            .get(&owner)
+            .is_some_and(|old| old.detail() != run)
+        {
+            state.retire_pause(&owner);
+        }
+        if state
+            .words
+            .get(&owner)
+            .is_some_and(|old| old.run_id != run.run_id)
+        {
+            state.words.remove(&owner);
         }
         let has_words = !messages.is_empty();
         if has_words {
             let waiting = state
-                .words_by_thread_id
-                .entry(thread_id.to_owned())
+                .words
+                .entry(owner.clone())
                 .or_insert_with(|| HelperMessages::new(run.session_id, run.run_id));
             for message in messages {
                 waiting.push(message, rank);
             }
         }
-        if let Some(session_id) = state
-            .pauses
-            .get(&thread_id.to_owned())
-            .map(|pause| *pause.session_id())
-        {
+        if let Some(session_id) = state.pauses.get(&owner).map(|pause| *pause.session_id()) {
             state
                 .pauses
                 .withdraw_held(&session_id, oneshot::Sender::is_closed);
@@ -195,14 +222,14 @@ impl CodexRunPauses {
             had_taken_effect,
             mut had_lost_hold,
             ..
-        }) = state.end_pause(thread_id)
+        }) = state.end_pause(&owner)
         else {
             return Ok(CodexEndedPause::default());
         };
         // Dropping a sender lets the call go on to the next answerer, including the policy checks.
         if has_words
             && !held.is_empty()
-            && let Some(messages) = state.words_by_thread_id.remove(thread_id)
+            && let Some(messages) = state.words.remove(&owner)
             && let Some(reason) = messages.words()
         {
             // Parallel tools all receive the denial. Only the first live callback settles the ids.
@@ -225,38 +252,40 @@ impl CodexRunPauses {
         })
     }
 
-    // Answers a pre-tool call: held while its conversation is paused, denied at once on a lead
-    // whose interrupt was sent. `None` lets the next answerer answer.
+    // Controls may target a helper before its first turn starts. A hook taking
+    // its hold or queued messages must already belong to that exact turn.
+    fn owns_call(&self, owner: &Conversation, run_id: RunId, input: &CodexHookInput) -> bool {
+        input.turn_id.as_deref().is_some_and(|turn| {
+            !turn.trim().is_empty() && self.run_control.owns_run(owner, run_id, Some(turn))
+        })
+    }
+
+    // Hold the call while paused, or deny it after the interrupt was sent.
     async fn hold_call(
         &self,
-        thread_id: &str,
+        input: &CodexHookInput,
         token: &CancellationToken,
     ) -> Option<CodexHookAnswer> {
-        let thread_id = &thread_id.to_owned();
-        let run_id = self.lock().pauses.get(thread_id)?.detail().run_id;
-        // A service that crashed or a session let go leaves its pause behind with no run to stop.
-        if !self.run_control.is_run_live(&run_id) {
-            self.lock().end_pause(thread_id);
-            return None;
-        }
+        let owner = (input.owner.session_id, input.thread_id.clone());
         let (held_call, answered) = oneshot::channel();
         let took_effect = {
             let mut state = self.lock();
-            let pause = state.pauses.get(thread_id)?;
+            let pause = state.pauses.get(&owner)?;
+            let run_id = pause.detail().run_id;
+            if !self.owns_call(&owner, run_id, input) {
+                return None;
+            }
             let session_id = *pause.session_id();
-            if state.interrupt_sent_threads.contains(thread_id) {
+            if state.interrupt_sent_threads.contains(&owner) {
                 return Some(paused_denial());
             }
             // Calls that stopped waiting leave the hold, so a long pause keeps only live ones.
             state
                 .pauses
                 .withdraw_held(&session_id, oneshot::Sender::is_closed);
-            let is_taking_effect = state.pauses.hold(thread_id, held_call)?;
+            let is_taking_effect = state.pauses.hold(&owner, held_call)?;
             if is_taking_effect {
-                state
-                    .pauses
-                    .get(thread_id)
-                    .map(|pause| pause.detail().clone())
+                state.pauses.get(&owner).map(|pause| pause.detail().clone())
             } else {
                 None
             }
@@ -283,17 +312,16 @@ impl CodexRunPauses {
     }
 
     // Answers a post-tool call with the words waiting for its conversation, once.
-    fn take_words(&self, thread_id: &str) -> Option<CodexHookAnswer> {
+    fn take_words(&self, input: &CodexHookInput) -> Option<CodexHookAnswer> {
+        let owner = (input.owner.session_id, input.thread_id.clone());
         let waiting = {
             let mut state = self.lock();
-            if state.pauses.get(&thread_id.to_owned()).is_some() {
+            let run_id = state.words.get(&owner)?.run_id;
+            if state.pauses.get(&owner).is_some() || !self.owns_call(&owner, run_id, input) {
                 return None;
             }
-            state.words_by_thread_id.remove(thread_id)?
+            state.words.remove(&owner)?
         };
-        if !self.run_control.is_run_live(&waiting.run_id) {
-            return None;
-        }
         let additional_context = waiting.words()?;
         self.run_control.on_messages_taken(&waiting);
         Some(CodexHookAnswer::Context { additional_context })
@@ -307,35 +335,37 @@ impl CodexRunPauses {
 impl PauseState {
     /// A helper's queued messages and held calls end with its own run.
     pub(crate) fn forget_thread(&mut self, session: SessionId, thread_id: &str, run: RunId) {
-        if self.pauses.get(&thread_id.to_owned()).is_some_and(|pause| {
-            pause.detail().session_id == session && pause.detail().run_id == run
-        }) && let Some(pause) = self.end_pause(thread_id)
+        let owner = (session, thread_id.to_owned());
+        if self
+            .pauses
+            .get(&owner)
+            .is_some_and(|pause| pause.detail().run_id == run)
         {
-            deny_parked(thread_id, pause.held);
+            self.retire_pause(&owner);
         }
         if self
-            .words_by_thread_id
-            .get(thread_id)
-            .is_some_and(|words| words.session_id == session && words.run_id == run)
+            .words
+            .get(&owner)
+            .is_some_and(|words| words.run_id == run)
         {
-            self.words_by_thread_id.remove(thread_id);
+            self.words.remove(&owner);
         }
     }
 
     /// Lets go of the session's holds and waiting words once the service drops its routes.
     pub(crate) fn forget_session(&mut self, session_id: &SessionId) {
-        for (thread_id, pause) in self.pauses.forget_session(session_id) {
-            self.interrupt_sent_threads.remove(&thread_id);
-            deny_parked(&thread_id, pause.held);
+        for (owner, pause) in self.pauses.forget_session(session_id) {
+            self.interrupt_sent_threads.remove(&owner);
+            deny_parked(&owner.1, pause.held);
         }
-        self.words_by_thread_id
+        self.words
             .retain(|_, waiting| waiting.session_id != *session_id);
     }
 }
 
 impl CodexHookAnswerer for CodexRunPauses {
-    /// A pre-tool call aimed at a held helper is denied, and any other is held or denied by its
-    /// conversation's pause; a post-tool call takes the words waiting for it. Never fails.
+    /// Check the target even for a copy. Only the conversation running a turn can take
+    /// its own pause or waiting words. Never fails.
     fn answer<'a>(
         &'a self,
         input: &'a CodexHookInput,
@@ -343,14 +373,18 @@ impl CodexHookAnswerer for CodexRunPauses {
     ) -> BoxFuture<'a, Result<Option<CodexHookAnswer>, CodexError>> {
         match input.event {
             CodexHookEvent::PreToolUse => async move {
-                if let Some(denial) = self.answer_aimed_call(input).await {
-                    return Ok(Some(denial));
+                let denial = self.answer_aimed_call(input).await;
+                if denial.is_some() || input.owner.is_side_question {
+                    return Ok(denial);
                 }
-                Ok(self.hold_call(&input.thread_id, token).await)
+                Ok(self.hold_call(input, token).await)
             }
             .boxed(),
+            CodexHookEvent::PostToolUse if input.owner.is_side_question => {
+                std::future::ready(Ok(None)).boxed()
+            }
             CodexHookEvent::PostToolUse => {
-                let words = self.take_words(&input.thread_id);
+                let words = self.take_words(input);
                 async move { Ok(words) }.boxed()
             }
         }
@@ -358,10 +392,21 @@ impl CodexHookAnswerer for CodexRunPauses {
 }
 
 impl PauseState {
+    // Retirement can reach the hook before the turn interrupt reply. Letting
+    // a parked call proceed past that point would release a stopped tool.
+    fn retire_pause(&mut self, owner: &Conversation) {
+        if let Some(pause) = self.end_pause(owner) {
+            deny_parked(&owner.1, pause.held);
+        }
+    }
+
     // Ends `thread_id`'s pause, the interrupt sent for it forgotten with it.
-    fn end_pause(&mut self, thread_id: &str) -> Option<EndedHookPause<CodexHookPause, HeldCall>> {
-        self.interrupt_sent_threads.remove(thread_id);
-        self.pauses.resume(&thread_id.to_owned())
+    fn end_pause(
+        &mut self,
+        owner: &Conversation,
+    ) -> Option<EndedHookPause<CodexHookPause, HeldCall>> {
+        self.interrupt_sent_threads.remove(owner);
+        self.pauses.resume(owner)
     }
 }
 
@@ -374,7 +419,7 @@ fn deny_parked(thread_id: &str, parked: Vec<HeldCall>) {
     }
 }
 
-// The answer a paused lead's call gets; the model reads the reason.
+// The answer a paused call gets; the model reads the reason.
 fn paused_denial() -> CodexHookAnswer {
     CodexHookAnswer::Deny {
         reason: PAUSED_REASON.to_owned(),
@@ -422,7 +467,7 @@ pub(super) mod tests {
             self.took_effect.fetch_add(1, Ordering::SeqCst);
         }
 
-        fn is_run_live(&self, _run_id: &RunId) -> bool {
+        fn owns_run(&self, _: &super::Conversation, _: RunId, _: Option<&str>) -> bool {
             !self.is_run_ended.load(Ordering::SeqCst)
         }
     }
@@ -476,6 +521,7 @@ pub(super) mod tests {
             arguments: Map::from_iter([
                 ("hook_event_name".to_owned(), Value::from(event_name)),
                 ("session_id".to_owned(), Value::from(LEAD)),
+                ("turn_id".to_owned(), Value::from("turn-1")),
             ]),
             meta: Map::from_iter([("threadId".to_owned(), Value::from(thread_id))]),
         };
@@ -500,13 +546,15 @@ pub(super) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_parked_lead_call_is_denied_once_the_interrupt_is_sent() {
         let (pauses, run_control) = pauses();
-        pauses.pause(LEAD, PausedRole::Lead, pause());
+        pauses
+            .pause(LEAD, PausedRole::Lead, pause(), false)
+            .expect("the lead is live");
 
         let mut parked = call(&pauses, CodexHookEvent::PreToolUse, LEAD);
         assert!(is_still_held(&mut parked).await);
         assert_eq!(run_control.took_effect.load(Ordering::SeqCst), 1);
 
-        pauses.interrupt_sent(LEAD);
+        pauses.interrupt_sent(fixed_session_id(), LEAD, run_id());
         assert_eq!(settled(parked).await, Some(paused_denial()));
         let after_the_interrupt = call(&pauses, CodexHookEvent::PreToolUse, LEAD);
         assert_eq!(settled(after_the_interrupt).await, Some(paused_denial()));
@@ -524,7 +572,9 @@ pub(super) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_held_call_ends_when_its_token_cancels_and_on_nothing_else() {
         let (pauses, _run_control) = pauses();
-        pauses.pause(HELPER, PausedRole::Helper, pause());
+        pauses
+            .pause(HELPER, PausedRole::Helper, pause(), false)
+            .expect("the helper is live");
         let token = CancellationToken::new();
         let mut held = tokio::spawn({
             let pauses = Arc::clone(&pauses);
@@ -538,7 +588,7 @@ pub(super) mod tests {
                     event: CodexHookEvent::PreToolUse,
                     thread_id: HELPER.to_owned(),
                     root_thread_id: None,
-                    turn_id: None,
+                    turn_id: Some("turn-1".to_owned()),
                     tool_name: None,
                     tool_use_id: None,
                     tool_input: None,

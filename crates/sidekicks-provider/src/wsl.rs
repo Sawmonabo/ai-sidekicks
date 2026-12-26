@@ -458,7 +458,7 @@ pub async fn serve(
                     PinnedUnixDomainStream::connect(&socket).await?
                 };
                 guest_services()
-                    .hold_serving(provider.id, service, dial)
+                    .hold_serving(provider.provider_id(), service, dial)
                     .await
                     .map_err(io::Error::other)
             };

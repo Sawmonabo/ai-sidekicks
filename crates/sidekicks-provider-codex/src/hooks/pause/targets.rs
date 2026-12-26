@@ -109,15 +109,15 @@ impl CodexRunPauses {
     }
 
     // Whether a pause holds the helper conversation `thread_id`; a pause outliving its run, which
-    // the helper's own next call lets go, holds nothing. Run control is asked outside the lock.
+    // the helper's retirement lets go, holds nothing.
     fn is_helper_held(&self, session_id: SessionId, thread_id: &str) -> bool {
-        let run_id = self
-            .lock()
-            .pauses
-            .get(&thread_id.to_owned())
-            .filter(|pause| *pause.session_id() == session_id && pause.role() == PausedRole::Helper)
-            .map(|pause| pause.detail().run_id);
-        run_id.is_some_and(|run_id| self.run_control.is_run_live(&run_id))
+        let owner = (session_id, thread_id.to_owned());
+        self.lock().pauses.get(&owner).is_some_and(|pause| {
+            pause.role() == PausedRole::Helper
+                && self
+                    .run_control
+                    .owns_run(&owner, pause.detail().run_id, None)
+        })
     }
 
     // Whether a pause holds any helper of `session_id`.
@@ -315,7 +315,9 @@ mod tests {
             .register(Arc::new(Tree))
             .expect("the first registration");
         let (pauses, _run_control) = pauses_over(agent_tree);
-        pauses.pause(HELD_CHILD, PausedRole::Helper, pause());
+        pauses
+            .pause(HELD_CHILD, PausedRole::Helper, pause(), false)
+            .expect("live helper");
 
         let answer = pauses
             .answer(&aimed_call(tool_name, target), &CancellationToken::new())
@@ -340,7 +342,9 @@ mod tests {
             .register(Arc::new(Tree))
             .expect("the first registration");
         let (pauses, _run_control) = pauses_over(agent_tree);
-        pauses.pause(HELD_CHILD, PausedRole::Helper, pause());
+        pauses
+            .pause(HELD_CHILD, PausedRole::Helper, pause(), false)
+            .expect("live helper");
         let mut copys_message = aimed_call(CODEX_SEND_MESSAGE_TOOL, "/root/caller/worker");
         copys_message.thread_id = COPY.to_owned();
         copys_message.owner.is_side_question = true;

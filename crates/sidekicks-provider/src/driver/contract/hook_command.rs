@@ -2,11 +2,13 @@
 //! starts and which dials the daemon's `provider.hook.call`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::caller_process::provider_services::ProviderHookOrigin;
 use tokio_util::sync::CancellationToken;
 
 use super::error::DriverError;
@@ -56,7 +58,8 @@ pub trait HookCommandAnswering {
         request: HookModelRequest,
     ) -> BoxFuture<'_, Result<String, DriverError>>;
 
-    /// Answers one call with the text the hook prints, empty for no decision: `event` as the
+    /// Matches `origin` to a live connection before acting on the call. Answers with the text
+    /// the hook prints, empty for no decision. The driver reads `event` as the
     /// hook's command line names it and `input` the object the provider wrote on the hook's
     /// standard input, in its own shape, read tolerant. `token` cancels once the mode stopped
     /// waiting. The default prints nothing.
@@ -66,6 +69,7 @@ pub trait HookCommandAnswering {
     )]
     fn answer_hook_command(
         &self,
+        origin: Arc<ProviderHookOrigin>,
         event: String,
         input: Map<String, Value>,
         token: CancellationToken,

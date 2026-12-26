@@ -60,7 +60,7 @@ pub fn context(transport: u64) -> HandlerContext {
         transport_id: TransportId(transport),
         device_id: Some(DeviceId::new("device".to_owned()).expect("the id is well formed")),
         caller_process: None,
-        hook_provider: None,
+        hook_origin: None,
         cancellation: CancellationToken::new(),
         recorded_call: None,
         after_reply: AfterReply::default(),

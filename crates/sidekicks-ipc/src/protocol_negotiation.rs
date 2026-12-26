@@ -24,6 +24,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sidekicks_contracts::daemon::lifecycle::DaemonPing;
 use sidekicks_contracts::daemon::recovery::{DaemonRepairProgress, DaemonRepairingDetails};
@@ -34,6 +35,7 @@ use sidekicks_contracts::jsonrpc::negotiation::{
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::hook::ProviderHookCall;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -42,6 +44,7 @@ use sidekicks_std::mutex_lock::lock;
 use subtle::ConstantTimeEq as _;
 use tracing::Instrument as _;
 
+use crate::caller_process::provider_services::ProviderHookOrigin;
 use crate::domain_error::DomainError;
 use crate::registry::{
     Dispatch, DispatchError, HandlerContext, HandlerError, MethodRegistry, MethodRegistryBuilder,
@@ -90,7 +93,7 @@ const REPAIRING_MESSAGE: &str =
     "The service is repairing its database file and answers once the repair has ended";
 
 /// How a handshake's caller is admitted, read once per connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallerAdmission {
     /// The caller is an agent's, or nothing vouches for it: refused whatever the handshake carries.
     Refused,
@@ -101,7 +104,19 @@ pub enum CallerAdmission {
     TokenRequired,
     /// The caller is the daemon's own program run by a provider's hook: admitted with no token,
     /// any token its handshake carries ignored, for the hook method alone.
-    ProviderHook(&'static str),
+    ProviderHook(Arc<ProviderHookOrigin>),
+}
+
+/// The guest's process check on the private distribution stream, before any client bytes.
+/// A token here comes from that server's run folder, never from the client's handshake.
+#[derive(Serialize, Deserialize)]
+pub enum GuestAdmission {
+    /// The guest could not verify the caller.
+    Refused,
+    /// An ordinary CLI must present this distribution's current token.
+    Client(String),
+    /// The pinned service chain authorizes only the hook and ping.
+    Hook(ProviderHookOrigin),
 }
 
 /// Answers how a handshake from this pinned process is admitted; the flag says whether the
@@ -145,14 +160,16 @@ enum LatchedHandshake {
 }
 
 /// How a connection's first handshake was admitted.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum Admission {
     /// By the caller's signature, without a token.
     Signature,
     /// By this start's session token.
     Token,
+    /// By this one guest's session token. A guest cannot claim the desktop role.
+    GuestToken(Arc<str>),
     /// By the caller's chain as a provider's hook, for the hook method alone.
-    ProviderHook(&'static str),
+    ProviderHook(Arc<ProviderHookOrigin>),
 }
 
 /// What a connection's first handshake carried, read when its caller read starts, so the outcome
@@ -169,6 +186,8 @@ struct FirstHandshake {
 
 /// One connection's negotiation; a connection with no entry is before its handshake.
 enum ConnectionNegotiation {
+    /// The private distribution stream identified this caller. Still waiting for a hello.
+    Guest(Admission),
     /// The first handshake is reading its caller; nothing is latched yet.
     ReadingCaller(CallerRead, FirstHandshake),
     /// Nothing is served on the connection.
@@ -220,7 +239,7 @@ impl FirstHandshake {
         let admission = match caller_admission {
             CallerAdmission::Refused => return Err(ConnectionRefusal::CallerRefused),
             // Even a token holder cannot use a provider hook connection for other calls.
-            CallerAdmission::ProviderHook(provider) => Admission::ProviderHook(provider),
+            CallerAdmission::ProviderHook(origin) => Admission::ProviderHook(origin),
             // A handshake that carries a token is admitted by that token alone.
             CallerAdmission::Signature if self.is_tokenless => Admission::Signature,
             CallerAdmission::Signature | CallerAdmission::TokenRequired => {
@@ -241,10 +260,12 @@ fn require_admission(
     match connection {
         Some(ConnectionNegotiation::Latched(handshake, admission)) => Ok((handshake, admission)),
         Some(ConnectionNegotiation::Refused(refusal)) => Err(refusal.error()),
-        None | Some(ConnectionNegotiation::ReadingCaller(..)) => Err(DomainError::new(
-            HANDSHAKE_REQUIRED_MESSAGE,
-            RefusalCode::ConnectionHandshakeRequired,
-        )),
+        None | Some(ConnectionNegotiation::Guest(_) | ConnectionNegotiation::ReadingCaller(..)) => {
+            Err(DomainError::new(
+                HANDSHAKE_REQUIRED_MESSAGE,
+                RefusalCode::ConnectionHandshakeRequired,
+            ))
+        }
     }
 }
 
@@ -323,6 +344,33 @@ impl ProtocolNegotiator {
         }
     }
 
+    /// Bind a fresh transport to the caller checked by the guest on that stream.
+    /// Only the host knows which distribution it opened the stream on.
+    pub fn register_guest(&self, transport: TransportId, place: WslPlace, caller: GuestAdmission) {
+        let pending = match caller {
+            GuestAdmission::Hook(mut origin) => {
+                origin.place = Some(place);
+                ConnectionNegotiation::Guest(Admission::ProviderHook(Arc::new(origin)))
+            }
+            GuestAdmission::Client(token) if !token.is_empty() => {
+                ConnectionNegotiation::Guest(Admission::GuestToken(token.into()))
+            }
+            GuestAdmission::Refused | GuestAdmission::Client(_) => {
+                ConnectionNegotiation::Refused(ConnectionRefusal::CallerRefused)
+            }
+        };
+        let previous = self.connections().insert(transport, pending);
+        assert!(previous.is_none(), "a guest starts on a fresh transport");
+    }
+
+    /// Only a completed handshake can keep a guest connection past its opening deadline.
+    pub fn handshake_completed(&self, transport: TransportId) -> bool {
+        matches!(
+            self.connections().get(&transport),
+            Some(ConnectionNegotiation::Latched(..))
+        )
+    }
+
     /// Page ownership requires a compatible handshake. Only an unsigned build
     /// accepts token admission. Fails with the connection's refusal, or a refusal
     /// to hold this role when the connection can only make ordinary reads.
@@ -360,7 +408,9 @@ impl ProtocolNegotiator {
         if method == CONNECTION_INITIALIZE_METHOD
             && matches!(
                 connection,
-                None | Some(ConnectionNegotiation::ReadingCaller(..))
+                None | Some(
+                    ConnectionNegotiation::Guest(_) | ConnectionNegotiation::ReadingCaller(..)
+                )
             )
         {
             return None;
@@ -369,9 +419,9 @@ impl ProtocolNegotiator {
             Ok(admitted) => admitted,
             Err(refusal) => return Some(refusal),
         };
-        if let Admission::ProviderHook(provider) = admission {
+        if let Admission::ProviderHook(origin) = admission {
             if method == ProviderHookCall::DESCRIPTOR.method {
-                context.hook_provider = Some(*provider);
+                context.hook_origin = Some(Arc::clone(origin));
                 return None;
             }
             if method != DaemonPing::DESCRIPTOR.method {
@@ -426,10 +476,14 @@ impl ProtocolNegotiator {
         context: &HandlerContext,
     ) -> Result<HandshakeTurn, HandlerError> {
         let turn = self.latch_handshake(request, context).await?;
-        if let HandshakeTurn::Repeat(_, admission) = turn {
-            let is_tokenless_signature =
-                request.session_token.is_none() && admission == Admission::Signature;
-            if !is_tokenless_signature && !self.is_session_token(request.session_token.as_ref()) {
+        if let HandshakeTurn::Repeat(_, admission) = &turn {
+            let expected = match admission {
+                Admission::ProviderHook(_) => return Err(hook_only().into()),
+                Admission::Signature if request.session_token.is_none() => return Ok(turn),
+                Admission::GuestToken(token) => token.as_ref(),
+                Admission::Token | Admission::Signature => &self.session_token,
+            };
+            if !token_matches(expected, request.session_token.as_ref()) {
                 return Err(ConnectionRefusal::TokenInvalid.error().into());
             }
         }
@@ -455,10 +509,29 @@ impl ProtocolNegotiator {
                     return Err(refusal.error().into());
                 }
                 Some(ConnectionNegotiation::Latched(handshake, admission)) => {
-                    return Ok(HandshakeTurn::Repeat(handshake.clone(), *admission));
+                    return Ok(HandshakeTurn::Repeat(handshake.clone(), admission.clone()));
                 }
                 Some(ConnectionNegotiation::ReadingCaller(caller_read, first)) => {
                     (caller_read.clone(), first.clone(), false)
+                }
+                Some(ConnectionNegotiation::Guest(admission)) => {
+                    if context.cancellation.is_cancelled() {
+                        return Err(HandlerError::Canceled);
+                    }
+                    if let Admission::GuestToken(expected) = admission
+                        && !token_matches(expected, request.session_token.as_ref())
+                    {
+                        let refusal = ConnectionRefusal::TokenInvalid;
+                        connections.insert(transport, ConnectionNegotiation::Refused(refusal));
+                        return Err(refusal.error().into());
+                    }
+                    let admission = admission.clone();
+                    let handshake = negotiate(request);
+                    connections.insert(
+                        transport,
+                        ConnectionNegotiation::Latched(handshake.clone(), admission),
+                    );
+                    return Ok(HandshakeTurn::First(handshake));
                 }
                 None => {
                     if context.cancellation.is_cancelled() {
@@ -471,7 +544,10 @@ impl ProtocolNegotiator {
                     };
                     let first = FirstHandshake {
                         handshake: negotiate(request),
-                        has_session_token: self.is_session_token(request.session_token.as_ref()),
+                        has_session_token: token_matches(
+                            &self.session_token,
+                            request.session_token.as_ref(),
+                        ),
                         is_tokenless: request.session_token.is_none(),
                     };
                     // The connection's id rides on every line the caller check logs.
@@ -502,22 +578,22 @@ impl ProtocolNegotiator {
         };
         let mut connections = self.connections();
         match connections.get(&transport) {
-            // An ordinary disconnect: nothing can be sent, and no fault is logged.
-            None => {
+            // A disconnected transport cannot latch a late result from a local caller read.
+            None | Some(ConnectionNegotiation::Guest(_)) => {
                 tracing::debug!("A connection closed while its caller process was read");
                 Err(HandlerError::Canceled)
             }
             Some(ConnectionNegotiation::Refused(refusal)) => Err(refusal.error().into()),
             // Latched by a handshake that woke first, from the same first handshake.
             Some(ConnectionNegotiation::Latched(handshake, admission)) => {
-                Ok(turn(handshake.clone(), *admission))
+                Ok(turn(handshake.clone(), admission.clone()))
             }
             Some(ConnectionNegotiation::ReadingCaller(..)) => {
                 match first.outcome(caller_admission) {
                     Ok((handshake, admission)) => {
                         connections.insert(
                             transport,
-                            ConnectionNegotiation::Latched(handshake.clone(), admission),
+                            ConnectionNegotiation::Latched(handshake.clone(), admission.clone()),
                         );
                         Ok(turn(handshake, admission))
                     }
@@ -530,21 +606,13 @@ impl ProtocolNegotiator {
         }
     }
 
-    /// Whether `presented` is this start's token, compared in constant time.
-    fn is_session_token(&self, presented: Option<&NegotiationText>) -> bool {
-        presented.is_some_and(|presented| {
-            bool::from(
-                presented
-                    .as_str()
-                    .as_bytes()
-                    .ct_eq(self.session_token.as_bytes()),
-            )
-        })
-    }
-
     fn connections(&self) -> MutexGuard<'_, HashMap<TransportId, ConnectionNegotiation>> {
         lock(&self.connections)
     }
+}
+
+fn token_matches(expected: &str, presented: Option<&NegotiationText>) -> bool {
+    presented.is_some_and(|token| bool::from(token.as_str().as_bytes().ct_eq(expected.as_bytes())))
 }
 
 impl Dispatch for NegotiationGate {

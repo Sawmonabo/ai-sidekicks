@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::RunFailureCategory;
@@ -18,6 +19,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
@@ -157,13 +159,28 @@ impl CodexRunControl {
 
     /// Pauses the run at its live turn's next step end, where its turn is interrupted; the run is
     /// reported paused once that turn ended. Fails with `CodexError::Transport` for a run with no
-    /// live turn on the session. A native helper pauses at its next tool call.
-    pub(crate) async fn pause_run(&self, params: PauseRunParams) -> Result<(), CodexError> {
+    /// live turn on the session. A native helper pauses at its next tool call
+    /// or refuses the request when its runtime has no hooks.
+    pub(crate) async fn pause_run(&self, params: PauseRunParams) -> Result<(), DriverError> {
         let inbound = self.dependencies.slots.require_live(params.session_id)?;
         if let Some(route) = self.dependencies.run_routes.helper_route(params.run_id) {
+            if route.session_id != params.session_id
+                || !self
+                    .dependencies
+                    .run_routes
+                    .controls_helper(params.run_id, &route)
+            {
+                return Err(SteerTurnEndedError {
+                    run_id: params.run_id,
+                }
+                .into());
+            }
             if !route.has_hooks {
-                self.interrupt_helper_run(params.run_id).await?;
-                return Ok(());
+                return Err(DomainError::new(
+                    "This helper cannot pause without a tool hook",
+                    RefusalCode::ProviderCapabilityUnsupported,
+                )
+                .into());
             }
             self.dependencies.helper_pauses.pause(
                 &route.thread_id,
@@ -172,7 +189,8 @@ impl CodexRunControl {
                     session_id: params.session_id,
                     run_id: params.run_id,
                 },
-            );
+                false,
+            )?;
             return Ok(());
         }
         call_codex_session(&inbound, |reply| {
@@ -181,7 +199,8 @@ impl CodexRunControl {
                 reply,
             })
         })
-        .await?
+        .await??;
+        Ok(())
     }
 
     /// Continues a run with the messages that waited for it, files and all: a pause not yet taken
@@ -196,6 +215,12 @@ impl CodexRunControl {
     ) -> Result<ResumeRunOutcome, DriverError> {
         let session_id = params.session_id;
         if let Some(route) = self.dependencies.run_routes.helper_route(params.run_id) {
+            if route.session_id != session_id {
+                return Err(SteerTurnEndedError {
+                    run_id: params.run_id,
+                }
+                .into());
+            }
             return self
                 .send_helper_messages(
                     params.run_id,

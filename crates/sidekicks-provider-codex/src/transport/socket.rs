@@ -168,7 +168,7 @@ pub(crate) async fn dial_service(
             })?;
             let (stream, hold) = dependencies
                 .provider_services
-                .hold_serving(crate::DESCRIPTOR.id, connection, target)
+                .hold_serving(crate::DESCRIPTOR.provider_id(), connection, target)
                 .await
                 .map_err(|error| {
                     transport_failure(

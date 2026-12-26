@@ -10,6 +10,7 @@ use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::hook_pauses::PausedRole;
 use sidekicks_provider::driver::native_helpers::{
     HelperMessage, NativeHelpers, compose_helper_followup,
 };
@@ -88,6 +89,9 @@ impl CodexRunControl {
             HelperMessage::resolve(&*self.dependencies.attachments, &session_id, message)
         }))
         .await?;
+        if !self.dependencies.run_routes.controls_helper(run_id, &route) {
+            return Err(SteerTurnEndedError { run_id }.into());
+        }
         let ended = self.dependencies.helper_pauses.resume(
             &route.thread_id,
             &CodexHookPause { session_id, run_id },
@@ -134,19 +138,37 @@ impl CodexRunControl {
         else {
             return Err(SteerTurnEndedError { run_id }.into());
         };
-        let Some(previous) = self.dependencies.run_routes.begin_helper_interrupt(run_id) else {
+        let routes = &self.dependencies.run_routes;
+        if !routes.controls_helper(run_id, route) {
+            return Err(SteerTurnEndedError { run_id }.into());
+        }
+        let Some(previous) = routes.begin_helper_interrupt(run_id) else {
             return Err(SteerTurnEndedError { run_id }.into());
         };
         if previous.is_interrupted_by_daemon {
-            return Ok(());
+            return if self
+                .dependencies
+                .helper_pauses
+                .thread_paused_for(&run_id)
+                .is_some()
+            {
+                Ok(())
+            } else {
+                Err(SteerTurnEndedError { run_id }.into())
+            };
         }
-        self.dependencies.helper_pauses.hold_interrupted(
+        if let Err(ended) = self.dependencies.helper_pauses.pause(
             &route.thread_id,
+            PausedRole::Helper,
             CodexHookPause {
                 session_id: route.session_id,
                 run_id,
             },
-        );
+            true,
+        ) {
+            routes.end_helper_interrupt(run_id);
+            return Err(ended.into());
+        }
         end_codex_running_commands(&connection, &route.thread_id, false).await;
         if let Some(hook) = hook_target {
             hook.notify("Interrupt", serde_json::json!({"reason":"user"}));
@@ -345,8 +367,12 @@ impl CodexRunControl {
         stopped: &Result<HelperStopOutcome, CodexError>,
     ) {
         if matches!(stopped, Ok(HelperStopOutcome::Interrupted)) {
-            if let Some(thread_id) = self.dependencies.helper_pauses.thread_paused_for(&run_id) {
-                self.dependencies.helper_pauses.interrupt_sent(&thread_id);
+            if let Some(route) = self.dependencies.run_routes.helper_route(run_id) {
+                self.dependencies.helper_pauses.interrupt_sent(
+                    route.session_id,
+                    &route.thread_id,
+                    run_id,
+                );
             }
         } else {
             self.dependencies.run_routes.end_helper_interrupt(run_id);

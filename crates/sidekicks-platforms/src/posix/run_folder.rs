@@ -47,13 +47,32 @@ pub const RUN_FOLDER_FILE_MODE: u32 = 0o600;
 /// `NotFound` when no home folder is known.
 pub fn daemon_run_folder() -> io::Result<DaemonRunFolder> {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WSL_DISTRO_NAME").is_some()
-        && let Some(folder) = crate::wsl::runtime_data(&std::env::current_exe()?)
-            .and_then(crate::wsl::guest_run_folder)
-    {
-        let folder = PathBuf::from(folder);
-        let socket = folder.join(SOCKET_FILE_NAME);
-        return Ok(DaemonRunFolder::with_socket(folder, socket));
+    if let Some(data) = crate::wsl::runtime_data(&std::env::current_exe()?) {
+        // Hooks can have a stripped environment. Take the profile from the installed
+        // program even if the login shell did not pass on the distribution name.
+        let profile = data
+            .parent()
+            .ok_or_else(|| io::Error::other("no WSL service home"))?;
+        check_private_run_folder(data).map_err(io::Error::other)?;
+        if crate::HeldFolder::open(data)?
+            .open_isolated_file(data, Path::new(".windows-owner"))?
+            .is_none()
+        {
+            return Err(io::Error::other("the WSL service has no Windows owner"));
+        }
+        if crate::wsl::is_isolated_home(profile) {
+            return crate::DaemonInstance::isolated(profile)?.run_folder();
+        }
+        if let Some(folder) = crate::wsl::guest_run_folder(data) {
+            let folder = PathBuf::from(folder);
+            let socket = folder.join(SOCKET_FILE_NAME);
+            return Ok(DaemonRunFolder::with_socket(folder, socket));
+        }
+        // Windows can already own the login root. Keep its normal socket location.
+        return Ok(resolve_daemon_run_folder(
+            |name| std::env::var_os(name),
+            profile,
+        ));
     }
     let home = std::env::home_dir().ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "this account has no home folder")

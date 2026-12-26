@@ -614,15 +614,47 @@ impl CodexSessionRouting {
         record: &mut CodexSessionRecord,
         frame: &CodexRoutableFrame,
     ) {
-        if frame.method != TURN_COMPLETED_METHOD || !is_terminal_turn(&frame.params) {
+        if frame.method != TURN_COMPLETED_METHOD {
             return;
         }
         let Some(thread_id) = &frame.thread_id else {
             return;
         };
-        // Params that do not read as an object name no turn, which ends nothing held.
-        let turn_members: Map<String, Value> =
-            serde_json::from_str(frame.params.get()).unwrap_or_default();
+        let Some(turn_members) = read_codex_object::<Map<String, Value>>(frame.params.get()) else {
+            return;
+        };
+        let Some(turn) = turn_members.get("turn") else {
+            return;
+        };
+        if !turn
+            .get("status")
+            .and_then(Value::as_str)
+            .and_then(CodexTurnStatus::read)
+            .is_some_and(CodexTurnStatus::is_terminal)
+        {
+            return;
+        }
+        // A reconnect can deliver an older terminal frame after a new run
+        // has taken the same helper thread. Keep that run and its holds.
+        let expected = if let Some(child) = record.delivery.child_run_by_thread_id.get(thread_id) {
+            child.hook_turn_id.as_deref()
+        } else if let Some(resting) = record.delivery.resting_helper_by_thread_id.get(thread_id) {
+            // A turn can finish before the message that identifies its parent.
+            // Only that terminal frame may clear the pending start.
+            if !record
+                .delivery
+                .waiting_helper_thread_ids
+                .contains(thread_id)
+            {
+                return;
+            }
+            resting.hook_turn_id.as_deref()
+        } else {
+            None
+        };
+        if expected.is_some() && turn.get("id").and_then(Value::as_str) != expected {
+            return;
+        }
         if delivery
             .end_held_helper_turn(record, thread_id, &turn_members)
             .await
@@ -757,26 +789,6 @@ fn read_context_window(
         breakdown,
         is_conversation_start: usage.cumulative.total == Some(window_used_tokens),
     })
-}
-
-/// The members of `turn/completed` the terminal check reads.
-#[derive(Deserialize)]
-struct CompletedTurnFrame {
-    turn: Option<CompletedTurnStatus>,
-}
-
-#[derive(Deserialize)]
-struct CompletedTurnStatus {
-    status: Option<String>,
-}
-
-// Whether a `turn/completed` carries a status that ends its turn; a word Codex does not send does
-// not.
-fn is_terminal_turn(params: &RawValue) -> bool {
-    read_codex_object::<CompletedTurnFrame>(params.get())
-        .and_then(|frame| frame.turn?.status)
-        .and_then(|status| CodexTurnStatus::read(&status))
-        .is_some_and(CodexTurnStatus::is_terminal)
 }
 
 // Reports one routing diagnostic about the session.

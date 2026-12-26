@@ -24,7 +24,7 @@ use sidekicks_platforms::{ParentProcess, PinnedProcess, ResponsibleProcess, Sign
 use tokio::sync::Semaphore;
 
 use crate::caller_process::contract::CallerProcessReader;
-use crate::caller_process::provider_hook::caller_hook_provider;
+use crate::caller_process::provider_hook::caller_hook_origin;
 use crate::caller_process::provider_services::ProviderServiceProcesses;
 use crate::protocol_negotiation::{CallerAdmission, CallerAdmissionCheck};
 
@@ -113,11 +113,11 @@ impl CallerCheck {
                 if let ParentProcess::Pinned(ancestor) = &second
                     && let Some(service) = self.provider_services.hook_service(ancestor)
                 {
-                    let provider =
-                        caller_hook_provider(self.reader.as_ref(), caller, parent.clone(), service)
+                    let origin =
+                        caller_hook_origin(self.reader.as_ref(), caller, parent.clone(), service)
                             .await?;
-                    return Ok(match provider {
-                        Some(provider) => CallerAdmission::ProviderHook(provider),
+                    return Ok(match origin {
+                        Some(origin) => CallerAdmission::ProviderHook(Arc::new(origin)),
                         None => CallerAdmission::Refused,
                     });
                 }
@@ -227,6 +227,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use rstest::rstest;
+    use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_platforms::{
         ParentProcess, PinnedProcess, ResponsibleProcess, RunningProgramPath, pin_child_process,
         read_running_program_path, this_process,
@@ -389,20 +390,14 @@ pub(crate) mod tests {
     // chain unchecked: the caller's program, the parent's against either program, the service's
     // hold, or a link that ended taken as pinned; each departing chain would then be admitted.
     #[rstest]
-    #[case::a_hook(HookChain::Hook, CallerAdmission::ProviderHook("test"))]
-    #[case::the_command_wrapper(HookChain::ParentRunsTheDaemonProgram, CallerAdmission::Refused)]
-    #[case::the_services_executable(
-        HookChain::ParentRunsTheServiceProgram,
-        CallerAdmission::Refused
-    )]
-    #[case::another_program(HookChain::CallerRunsAnotherProgram, CallerAdmission::Refused)]
-    #[case::a_link_that_ended(HookChain::ServiceLinkEnded, CallerAdmission::Refused)]
-    #[case::a_service_not_held(HookChain::ServiceNotHeld, CallerAdmission::Refused)]
+    #[case::a_hook(HookChain::Hook)]
+    #[case::the_command_wrapper(HookChain::ParentRunsTheDaemonProgram)]
+    #[case::the_services_executable(HookChain::ParentRunsTheServiceProgram)]
+    #[case::another_program(HookChain::CallerRunsAnotherProgram)]
+    #[case::a_link_that_ended(HookChain::ServiceLinkEnded)]
+    #[case::a_service_not_held(HookChain::ServiceNotHeld)]
     #[tokio::test]
-    async fn a_hook_caller_is_admitted_only_by_its_whole_pinned_chain(
-        #[case] chain: HookChain,
-        #[case] expected: CallerAdmission,
-    ) {
+    async fn a_hook_caller_is_admitted_only_by_its_whole_pinned_chain(#[case] chain: HookChain) {
         let RunningProgramPath::OnDisk(daemon_program) =
             read_running_program_path().expect("this program's path reads")
         else {
@@ -439,9 +434,10 @@ pub(crate) mod tests {
             | HookChain::ServiceNotHeld => PathBuf::from("/bin/zsh"),
         };
         let provider_services = Arc::new(ProviderServiceProcesses::default());
+        let provider = ProviderId::new("test".to_owned()).expect("a provider id");
         let peer = ServicePeer::read(serving).expect("the pinned test service");
-        let _hold = provider_services
-            .hold("test", peer, None)
+        let hold = provider_services
+            .hold(provider.clone(), peer, None)
             .expect("one provider holds this service");
         let reader = ScriptedReader {
             // As for a service the daemon started: every check after the chain's refuses.
@@ -468,7 +464,15 @@ pub(crate) mod tests {
         let admission = check.admission_check()(caller, false)
             .await
             .expect("the check answers");
-        assert_eq!(admission, expected);
+        if chain == HookChain::Hook {
+            let CallerAdmission::ProviderHook(origin) = admission else {
+                panic!("the hook is admitted");
+            };
+            assert_eq!(origin.provider(), &provider);
+            assert!(origin.contains(None, hold.id()));
+        } else {
+            assert_eq!(admission, CallerAdmission::Refused);
+        }
         for child in [&mut caller_child, &mut shell_child, &mut other_child] {
             child.wait().expect("the child is reaped");
         }

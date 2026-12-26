@@ -86,8 +86,17 @@ impl CodexFrameDelivery {
         helper_thread_id: &str,
         turn_id: &str,
     ) {
+        if turn_id.trim().is_empty() {
+            return;
+        }
         let delivery = &mut record.delivery;
-        if let Some(child) = delivery.child_run_by_thread_id.get(helper_thread_id) {
+        if let Some(child) = delivery.child_run_by_thread_id.get_mut(helper_thread_id) {
+            // The resume reply or the first start owns this run. A replayed
+            // start cannot move a later turn's holds onto a different turn.
+            if child.hook_turn_id.is_some() {
+                return;
+            }
+            child.hook_turn_id = Some(turn_id.to_owned());
             if let Some(bound) = &child.bound {
                 self.dependencies
                     .run_routes
@@ -101,6 +110,13 @@ impl CodexFrameDelivery {
         else {
             return;
         };
+        if resting.hook_turn_id.as_deref() == Some(turn_id)
+            || delivery
+                .waiting_helper_thread_ids
+                .contains(helper_thread_id)
+        {
+            return;
+        }
         if self
             .dependencies
             .stopped_helpers

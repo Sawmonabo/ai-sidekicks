@@ -6,12 +6,15 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
+use sidekicks_ipc::caller_process::provider_services::ProviderHookOrigin;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::hook_command::{HookCommandAnswering, HookModelRequest};
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::sync::CancellationToken;
 
+use self::pause::targets::AIMED_TOOLS;
+use self::server::{CodexHookEvent, HOOK_INPUT_UNREADABLE_REASON, failure_answer};
 use crate::lifecycle::CodexDriver;
 
 pub(super) mod agents;
@@ -31,16 +34,59 @@ impl HookCommandAnswering for CodexDriver {
 
     fn answer_hook_command(
         &self,
+        origin: Arc<ProviderHookOrigin>,
         event: String,
         input: Map<String, Value>,
         token: CancellationToken,
     ) -> BoxFuture<'_, String> {
         async move {
-            record_hook_input(&self.ports.raw_provider_messages, &input).await;
-            let services = self.registry.services();
-            (self.sessions.hook_tools)
-                .answer_command(&services, &event, input, &token)
-                .await
+            let Some(event) = CodexHookEvent::ALL
+                .into_iter()
+                .find(|kind| kind.config_name() == event)
+            else {
+                return String::new();
+            };
+            let unavailable = || {
+                failure_answer(event, HOOK_INPUT_UNREADABLE_REASON.to_owned()).to_hook_output(event)
+            };
+            // Copies without inherited commands install only this pre-tool gate.
+            let copy_thread = input
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|_| !input.contains_key("agent_id"));
+            let copy_gate = event == CodexHookEvent::PreToolUse
+                && input
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| AIMED_TOOLS.contains(&name));
+            let Some(hook) = self.registry.hook_service(&origin, copy_thread, copy_gate) else {
+                return unavailable();
+            };
+            let scope = token.child_token();
+            let _end = scope.clone().drop_guard();
+            let answer = async {
+                record_hook_input(&self.ports.raw_provider_messages, &input).await;
+                if !hook.is_current() {
+                    return unavailable();
+                }
+                self.sessions
+                    .hook_tools
+                    .answer_command(
+                        &hook.service,
+                        &hook.connection,
+                        hook.copy.as_deref(),
+                        event,
+                        input,
+                        &scope,
+                    )
+                    .await
+            };
+            tokio::select! {
+                biased;
+                () = token.cancelled() => String::new(),
+                () = hook.revoked() => unavailable(),
+                output = answer => if hook.is_current() { output } else { unavailable() },
+            }
         }
         .boxed()
     }

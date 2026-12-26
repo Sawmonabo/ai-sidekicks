@@ -12,6 +12,7 @@ use sidekicks_contracts::jsonrpc::negotiation::{
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::{Method, MethodDescriptor, ProcedureType};
 use sidekicks_contracts::provider::hook::ProviderHookCall;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::schema::received_check;
 use sidekicks_contracts::typescript::TypeName;
 use sidekicks_contracts::wire::attachment::check_received;
@@ -20,6 +21,7 @@ use tokio::sync::{Notify, mpsc};
 
 use super::{CallerAdmission, CallerAdmissionCheck, NegotiationGate, ProtocolNegotiator};
 use crate::call_fixtures::{Nothing, context, request};
+use crate::caller_process::provider_services::ProviderHookOrigin;
 use crate::registry::{
     Dispatch, DispatchError, HandlerContext, MethodRegistryBuilder, Reply, Request,
 };
@@ -74,7 +76,9 @@ const WRONG_TOKEN: Option<&str> = Some("a-wrong-token");
 // A provider's hook is admitted whatever token its client reads, and served its hook method and
 // the ping alone: killed by a gate that lets another call through, or that refuses the hook method
 // or the ping.
-#[case::provider_hook_with_the_token(true, CallerAdmission::ProviderHook("test"), &[
+#[case::provider_hook_with_the_token(true, CallerAdmission::ProviderHook(Arc::new(
+    ProviderHookOrigin::native(ProviderId::new("test".to_owned()).expect("valid provider"), vec![])
+)), &[
     (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
     (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
     (Call::Write, Answer::Refused(RefusalCode::AuthCallerRefused)),
@@ -83,7 +87,9 @@ const WRONG_TOKEN: Option<&str> = Some("a-wrong-token");
     (Call::Hook, Answer::Served),
     (Call::Ping, Answer::Served),
 ])]
-#[case::provider_hook_without_a_token(true, CallerAdmission::ProviderHook("test"), &[
+#[case::provider_hook_without_a_token(true, CallerAdmission::ProviderHook(Arc::new(
+    ProviderHookOrigin::native(ProviderId::new("test".to_owned()).expect("valid provider"), vec![])
+)), &[
     (Call::Handshake(None, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
     (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
     (Call::Hook, Answer::Served),
@@ -326,7 +332,7 @@ fn request_of(call: Call) -> Request {
 /// A caller check that answers `admission` for every caller.
 fn admitting(admission: CallerAdmission) -> CallerAdmissionCheck {
     Arc::new(move |_process: PinnedProcess, _is_tokenless: bool| {
-        futures::future::ready(Ok::<_, Arc<dyn Error + Send + Sync>>(admission)).boxed()
+        futures::future::ready(Ok::<_, Arc<dyn Error + Send + Sync>>(admission.clone())).boxed()
     })
 }
 
@@ -357,7 +363,8 @@ fn gate_over(admit_caller: CallerAdmissionCheck, is_repairing: bool) -> Negotiat
     builder
         .register::<HookProbe, _>(|nothing, context| {
             async move {
-                assert_eq!(context.hook_provider, Some("test"));
+                let origin = context.hook_origin.expect("the call has a verified origin");
+                assert_eq!(origin.provider().as_str(), "test");
                 Ok(nothing)
             }
             .boxed()

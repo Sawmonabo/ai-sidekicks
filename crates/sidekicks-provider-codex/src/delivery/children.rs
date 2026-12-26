@@ -354,7 +354,9 @@ impl CodexFrameDelivery {
             return;
         };
         record.delivery.helper_waits.forget_helper(child_thread_id);
-        child.hook_turn_id = None;
+        // A replay of this start cannot open the helper's next run, even if
+        // the only frame we observed before it rested was the completion.
+        child.hook_turn_id = turn_id.map(str::to_owned);
         let completion = child.bound.take().map(|bound| {
             let row = subagent_row(
                 record,

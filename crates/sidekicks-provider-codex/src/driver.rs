@@ -279,7 +279,7 @@ impl ProviderDriver for CodexDriver {
     fn pause_run(&self, params: PauseRunParams) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
             let parts = self.run_parts(params.run_id)?;
-            Ok(parts.run_control.pause_run(params).await?)
+            parts.run_control.pause_run(params).await
         }
         .boxed()
     }

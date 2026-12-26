@@ -8,17 +8,16 @@ use std::io;
 use sidekicks_platforms::{PinnedProcess, RunningProgramPath, read_running_program_path};
 
 use crate::caller_process::contract::CallerProcessReader;
-use crate::caller_process::provider_services::HookService;
+use crate::caller_process::provider_services::{HookService, ProviderHookOrigin};
 
-/// Returns the driver if the pinned chain runs the installed daemon program under a shell
-/// of a verified service. An ended link or replaced program fails the match, and read errors
-/// propagate.
-pub(super) async fn caller_hook_provider(
+/// Returns verified connections for the installed daemon program under a held
+/// service's shell. An ended link or replaced program fails the match. Errors propagate.
+pub(super) async fn caller_hook_origin(
     reader: &dyn CallerProcessReader,
     caller: PinnedProcess,
     parent: PinnedProcess,
     service: HookService<'_>,
-) -> io::Result<Option<&'static str>> {
+) -> io::Result<Option<ProviderHookOrigin>> {
     if caller.id() == parent.id()
         || caller.id() == service.ancestor.id()
         || parent.id() == service.ancestor.id()
@@ -45,5 +44,5 @@ pub(super) async fn caller_hook_provider(
     if parent_program == daemon_program || parent_program == service_program {
         return Ok(None);
     }
-    service.verified_provider().await
+    service.verified_origin().await
 }

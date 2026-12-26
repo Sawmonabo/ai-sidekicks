@@ -25,6 +25,7 @@ use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 mod overview;
@@ -54,6 +55,9 @@ pub(crate) struct ToolSources {
 
 /// Reads and tools shared between the local and distribution endpoints.
 pub(crate) struct Bridge {
+    /// RPC has a recovery gate. Direct HTTP tool calls wait for the startup pass here.
+    pub(crate) http_ready: watch::Sender<bool>,
+    spawner: Spawner,
     overview: Arc<overview::Overview>,
     tools: tools::Tools,
 }
@@ -79,6 +83,8 @@ impl Bridge {
         wsl::register_start(registry, spawner)?;
         let overview = overview::Overview::register(registry, Arc::clone(&reads), list, followers)?;
         Ok(Arc::new(Self {
+            http_ready: watch::Sender::new(false),
+            spawner: spawner.clone(),
             overview,
             tools: tools::Tools::new(reads, tools.providers, tools.host, tools.offered),
         }))
@@ -91,13 +97,20 @@ impl Bridge {
         token: Arc<BearerToken>,
     ) {
         // Each request opens a fresh connection, with its own pinned process and deadline.
+        let mut ready = self.http_ready.subscribe();
         let router: Router = Router::new().fallback(move |request: Request| {
             Arc::clone(&self).answer(request, caller.clone(), Arc::clone(&token))
         });
         let connection = http1::Builder::new()
             .keep_alive(false)
             .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router));
-        match timeout(CONNECTION_DEADLINE, connection).await {
+        let serve = async {
+            if ready.wait_for(|ready| *ready).await.is_err() {
+                return Ok(());
+            }
+            connection.await
+        };
+        match timeout(CONNECTION_DEADLINE, serve).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::debug!(%error, "the terminal connection closed"),
             Err(elapsed) => tracing::warn!(%elapsed, "a terminal request timed out"),

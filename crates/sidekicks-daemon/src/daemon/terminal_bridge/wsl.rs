@@ -1,13 +1,15 @@
 //! The host opens one waiting stream per running distribution. Only an accepted local client
-//! counts as work. Each HTTP connection uses that stream alone, including the caller's identity.
+//! counts as work. HTTP and RPC share the guest's caller check and private run folder.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
 use sidekicks_contracts::daemon::lifecycle::DaemonDistributionStart;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::place::WslPlace;
@@ -15,21 +17,28 @@ use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_ipc::caller_process::descent::CallerCheck;
 use sidekicks_ipc::caller_process::provider_services::guest_services;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
+use sidekicks_ipc::protocol_negotiation::{CallerAdmission, GuestAdmission};
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
-use sidekicks_platforms::{DaemonInstance, ProcessRecord, RUN_FOLDER_FILE_MODE, Spawner};
+use sidekicks_platforms::{
+    DaemonInstance, DaemonRunFolder, LocalSocketListener, LocalSocketListenerExt as _,
+    LocalSocketStream, ProcessRecord, RUN_FOLDER_FILE_MODE, Spawner,
+};
 use sidekicks_provider::bearer_token::BearerToken;
 use sidekicks_std::file::atomic_write::write_file_atomically;
-use tokio::sync::OnceCell;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::{Mutex, Notify, OnceCell};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::socket::{Socket, accept_with_capacity};
+use super::socket::{Callers, Socket, accept_with_capacity};
 use super::{Bridge, CONNECTION_DEADLINE, Caller};
 use crate::daemon::run_folder::prepare_run_folder;
+use crate::ipc::local_gateway::{CONNECTION_CLOSE_WAIT, GuestGateway};
 
 /// Requests on the private host-to-guest channel.
 #[derive(Serialize, Deserialize)]
@@ -52,8 +61,23 @@ pub(crate) struct GuestBridge {
 }
 
 struct Endpoint {
-    socket: Socket,
+    callers: Callers,
+    socket: OnceCell<Socket>,
+    listening: Notify,
+    gateway: Mutex<LocalSocketListener>,
     token: BearerToken,
+}
+
+// The server writes this envelope before it starts copying the local client's bytes.
+#[derive(Serialize, Deserialize)]
+enum Accepted {
+    Http(Option<ProcessRecord>, String),
+    Rpc,
+}
+
+enum Client {
+    Http(LocalSocketStream),
+    Rpc(LocalSocketStream),
 }
 
 impl GuestBridge {
@@ -68,26 +92,25 @@ impl GuestBridge {
     /// Checks the process locally before forwarding a single connection to the daemon.
     pub(crate) async fn serve(&self, arguments: Value, mut stream: WslStream) -> io::Result<()> {
         let request = serde_json::from_value(arguments)?;
-        let endpoint = self.endpoint.get_or_try_init(|| self.bind()).await?;
+        let endpoint = self
+            .endpoint
+            .get_or_try_init(|| self.bind(&request))
+            .await?;
         match request {
-            Request::Ensure => stream.reply(&()).await,
-            Request::Accept => {
-                let (mut client, caller) = endpoint.socket.accept().await?;
-                let _hold = wsl::hold_guest_request();
-                stream
-                    .reply(&(caller, endpoint.token.text().as_str()))
+            Request::Ensure => {
+                // A terminal start retries HTTP and wakes an accept waiting on RPC alone.
+                endpoint
+                    .socket
+                    .get_or_try_init(|| async { Socket::bind(&self.instance.run_folder()?).await })
                     .await?;
-                timeout(
-                    CONNECTION_DEADLINE,
-                    tokio::io::copy_bidirectional(&mut client, &mut stream),
-                )
-                .await??;
-                Ok(())
+                endpoint.listening.notify_one();
+                stream.reply(&()).await
             }
+            Request::Accept => endpoint.relay(stream).await,
         }
     }
 
-    async fn bind(&self) -> io::Result<Endpoint> {
+    async fn bind(&self, request: &Request) -> io::Result<Endpoint> {
         let folder = self.instance.run_folder()?;
         prepare_run_folder(&folder)
             .await
@@ -100,7 +123,7 @@ impl GuestBridge {
             Arc::clone(guest_services()),
         );
         let token = BearerToken::mint().map_err(io::Error::other)?;
-        let socket = Socket::bind(&folder, reader, &check).await?;
+        let gateway = Mutex::new(DaemonRunFolder::bind_bridge(&folder.socket_path)?);
         write_file_atomically(
             &folder.token_path,
             token.text().to_string(),
@@ -108,7 +131,97 @@ impl GuestBridge {
         )
         .await
         .map_err(io::Error::other)?;
-        Ok(Endpoint { socket, token })
+        let socket = OnceCell::new();
+        // Bind the optional HTTP socket once. A failure here leaves RPC available.
+        if matches!(request, Request::Accept)
+            && let Err(error) = socket.get_or_try_init(|| Socket::bind(&folder)).await
+        {
+            tracing::warn!(%error, "the distribution's terminal bridge could not bind");
+        }
+        Ok(Endpoint {
+            callers: Callers::new(reader, &check),
+            socket,
+            listening: Notify::new(),
+            gateway,
+            token,
+        })
+    }
+}
+
+impl Endpoint {
+    async fn accept_http(&self) -> io::Result<LocalSocketStream> {
+        loop {
+            if let Some(socket) = self.socket.get() {
+                return socket.accept().await;
+            }
+            self.listening.notified().await;
+        }
+    }
+
+    async fn relay(&self, mut stream: WslStream) -> io::Result<()> {
+        let gateway = self.gateway.lock().await;
+        let client = tokio::select! {
+            connected = gateway.accept() => Client::Rpc(connected?),
+            connected = self.accept_http() => Client::Http(connected?),
+        };
+        drop(gateway);
+        let _hold = wsl::hold_guest_request();
+        match client {
+            Client::Rpc(client) => self.relay_rpc(client, stream).await,
+            Client::Http(client) => {
+                let (mut client, caller) =
+                    timeout(HANDSHAKE_DEADLINE, self.callers.identify(client)).await??;
+                stream
+                    .reply(&Accepted::Http(caller, self.token.text().to_string()))
+                    .await?;
+                timeout(
+                    CONNECTION_DEADLINE,
+                    tokio::io::copy_bidirectional(&mut client, &mut stream),
+                )
+                .await??;
+                Ok(())
+            }
+        }
+    }
+
+    async fn relay_rpc(&self, client: LocalSocketStream, mut stream: WslStream) -> io::Result<()> {
+        // Release the host to accept another connection before waiting on this client's hello.
+        stream.reply(&Accepted::Rpc).await?;
+        let mut client = timeout(HANDSHAKE_DEADLINE, async {
+            let (mut client, process) = self.callers.pin(client).await?;
+            // Wait for the client to start its handshake before walking the pinned chain.
+            // No bytes from the socket may enter the stream before our own admission frame.
+            let first = client.read_u8().await?;
+            let admission = match self.callers.admission(process.as_ref()).await {
+                CallerAdmission::TokenRequired => {
+                    GuestAdmission::Client(self.token.text().to_string())
+                }
+                CallerAdmission::ProviderHook(origin) => {
+                    Arc::into_inner(origin).map_or(GuestAdmission::Refused, GuestAdmission::Hook)
+                }
+                CallerAdmission::Refused | CallerAdmission::Signature => GuestAdmission::Refused,
+            };
+            stream.reply(&admission).await?;
+            stream.write_u8(first).await?;
+            Ok::<_, io::Error>(client)
+        })
+        .await??;
+
+        // A subscription or a held tool call can outlive the HTTP connection deadline.
+        // EOF from the host ends the relay even if the local writer stays open.
+        let (mut requests, mut replies) = tokio::io::split(&mut client);
+        let (mut input, mut output) = stream.split();
+        let returning = tokio::io::copy(&mut input, &mut replies);
+        tokio::pin!(returning);
+        tokio::select! {
+            sent = &mut returning => { sent?; }
+            received = tokio::io::copy(&mut requests, &mut output) => {
+                received?;
+                output.shutdown().await?;
+                timeout(CONNECTION_CLOSE_WAIT, returning).await??;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -131,21 +244,21 @@ pub(super) fn register_start(
 }
 
 /// Opening a pane should never start other distributions or keep an idle one running.
-pub(super) async fn follow(bridge: Arc<Bridge>, spawner: Spawner) {
-    let mut running = wsl::running_distributions(&spawner);
-    let mut listeners = HashMap::new();
+pub(super) async fn follow(bridge: Arc<Bridge>, gateway: GuestGateway) {
+    let mut running = wsl::running_distributions(&bridge.spawner);
+    let mut listeners: HashMap<WslPlace, (CancellationToken, AbortOnDropHandle<()>)> =
+        HashMap::new();
     loop {
         {
             let places = running.borrow_and_update();
-            listeners.retain(|place, _| places.contains(place));
+            listeners.retain(|place, (ended, _)| places.contains(place) && !ended.is_cancelled());
             for place in places.iter() {
-                listeners.entry(place.clone()).or_insert_with(|| {
-                    AbortOnDropHandle::new(tokio::spawn(listen(
-                        Arc::clone(&bridge),
-                        spawner.clone(),
-                        place.clone(),
-                    )))
-                });
+                if let Entry::Vacant(entry) = listeners.entry(place.clone())
+                    && let Some(ended) = wsl::server_disconnect(&bridge.spawner, place)
+                {
+                    let listener = listen(Arc::clone(&bridge), gateway.clone(), place.clone());
+                    entry.insert((ended, AbortOnDropHandle::new(tokio::spawn(listener))));
+                }
             }
         }
         if running.changed().await.is_err() {
@@ -154,17 +267,30 @@ pub(super) async fn follow(bridge: Arc<Bridge>, spawner: Spawner) {
     }
 }
 
-async fn listen(bridge: Arc<Bridge>, spawner: Spawner, place: WslPlace) {
+async fn listen(bridge: Arc<Bridge>, gateway: GuestGateway, place: WslPlace) {
     let mut calls = JoinSet::new();
     loop {
-        let accepted = accept_with_capacity(&mut calls, accept(&spawner, &place)).await;
+        let accepted = accept_with_capacity(&mut calls, accept(&bridge.spawner, &place)).await;
         match accepted {
-            Ok(Some((stream, process, token))) => {
-                let caller = process.map(|process| Caller {
-                    process,
-                    place: Some(place.clone()),
+            Ok(Some((stream, Accepted::Http(process, token)))) => {
+                if let Some(token) = BearerToken::kept(&token) {
+                    let caller = process.map(|process| Caller {
+                        process,
+                        place: Some(place.clone()),
+                    });
+                    calls.spawn(Arc::clone(&bridge).connection(stream, caller, Arc::new(token)));
+                } else {
+                    tracing::warn!("invalid guest token");
+                }
+            }
+            Ok(Some((stream, Accepted::Rpc))) => {
+                let gateway = gateway.clone();
+                let place = place.clone();
+                calls.spawn(async move {
+                    if let Err(error) = gateway.serve(stream, place).await {
+                        tracing::debug!(%error, "a distribution's local connection closed");
+                    }
                 });
-                calls.spawn(Arc::clone(&bridge).connection(stream, caller, token));
             }
             Ok(None) => return,
             Err(error) => {
@@ -175,14 +301,10 @@ async fn listen(bridge: Arc<Bridge>, spawner: Spawner, place: WslPlace) {
     }
 }
 
-async fn accept(
-    spawner: &Spawner,
-    place: &WslPlace,
-) -> io::Result<Option<(WslStream, Option<ProcessRecord>, Arc<BearerToken>)>> {
+async fn accept(spawner: &Spawner, place: &WslPlace) -> io::Result<Option<(WslStream, Accepted)>> {
     let Some(mut stream) = wsl::observe(spawner, place, &Request::Accept).await? else {
         return Ok(None);
     };
-    let (process, token): (Option<ProcessRecord>, String) = stream.read_reply().await?;
-    let token = BearerToken::kept(&token).ok_or_else(|| io::Error::other("invalid guest token"))?;
-    Ok(Some((stream, process, Arc::new(token))))
+    let accepted = stream.read_reply().await?;
+    Ok(Some((stream, accepted)))
 }

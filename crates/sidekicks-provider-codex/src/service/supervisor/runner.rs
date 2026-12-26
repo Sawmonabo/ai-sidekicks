@@ -143,6 +143,26 @@ pub(super) fn stop_grace_by(deadline: tokio::time::Instant) -> Duration {
         .saturating_sub(KILL_REAP_SHARE)
 }
 
+impl super::LiveService {
+    // Invalidate outstanding hooks under the same lock that withdraws the
+    // connection. The closing handshake can finish much later.
+    fn withdraw_connection(
+        &mut self,
+        forget_process: bool,
+    ) -> Option<Arc<CodexAppServerConnection>> {
+        if let Some(connection) = &self.connection {
+            connection.revoke_hooks();
+        }
+        if forget_process {
+            self.process = None;
+            self.version = None;
+        }
+        self.hook_commands = None;
+        self.terminal_messages = None;
+        self.connection.take()
+    }
+}
+
 impl ServiceRunner {
     /// A runner for `service`, reading `inputs`, which reports the frames its thread index held
     /// past their timeout when `held_frame_expiry` falls due.
@@ -572,16 +592,7 @@ impl ServiceRunner {
     }
 
     async fn disconnect(&mut self, service: &Arc<CodexService>, is_process_gone: bool) {
-        let connection = {
-            let mut live = service.lock_live();
-            if is_process_gone {
-                live.process = None;
-                live.version = None;
-            }
-            live.hook_commands = None;
-            live.terminal_messages = None;
-            live.connection.take()
-        };
+        let connection = service.lock_live().withdraw_connection(is_process_gone);
         if is_process_gone {
             service.lock_routing().settle_closed(None);
             service.release_record_stop();

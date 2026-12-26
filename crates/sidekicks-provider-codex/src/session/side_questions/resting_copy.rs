@@ -51,6 +51,8 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(crate) struct CodexRestingCopy {
     /// The service routing this copy's hook calls until its detached connection goes.
     service: Arc<CodexService>,
+    /// Unique to this registration, canceled if the detached dial goes away.
+    registration: Arc<CancellationToken>,
     /// The source project's plugin exclusions, re-read at the copy's actual turn.
     pub(crate) skill_pack: Arc<sidekicks_provider::driver::session_pack::SkillPack>,
     /// The connection of its own the copy runs on.
@@ -148,7 +150,8 @@ pub(super) fn changed_payer() -> CodexError {
 
 impl Drop for CodexRestingCopy {
     fn drop(&mut self) {
-        self.service.release_thread(&self.thread_id);
+        self.service
+            .release_thread(&self.thread_id, Some(&self.registration));
     }
 }
 
@@ -327,7 +330,7 @@ pub(crate) async fn fork_resting_copy(
     .await?;
     let thread_id = read_copy_thread_id(&service, &resume.resume_handle, &reply)?;
     claim.mark_own(thread_id.clone());
-    if let Some(hook) = hook {
+    if let Some(hook) = &hook {
         hook.confirm(&connection, &thread_id, &reply).await?;
     }
     let read_only_profile =
@@ -345,11 +348,16 @@ pub(crate) async fn fork_resting_copy(
     .await?;
     // Frames stay on the detached connection. The hook command still needs its owner.
     payment.check(&service)?;
-    service.register_side_question_thread(thread_id.clone(), resume.session_id)?;
+    let registration = Arc::new(connection.disconnected());
+    service.register_side_question_thread(thread_id.clone(), resume.session_id, &registration)?;
+    if hook.is_some() {
+        service.confirm_copy_hook(&thread_id, &registration, &primary);
+    }
     Ok((
         Arc::clone(&service),
         CodexRestingCopy {
             service,
+            registration,
             connection,
             frames,
             thread_id,

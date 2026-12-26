@@ -2,6 +2,8 @@
 //! given its folder by a `thread/read` of its own, which a stop's confirmation and an update's wait
 //! count, and answered from what the last listing saw while the service is away.
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::join_all;
@@ -10,17 +12,109 @@ use sidekicks_contracts::session::controls::methods::{
     TerminalProviderSession, TerminalProviderSessionState,
 };
 use sidekicks_contracts::wire::text::ComposedText;
+use sidekicks_ipc::caller_process::provider_services::ProviderHookOrigin;
+use tokio_util::sync::CancellationToken;
 
 use super::CodexServiceRegistry;
 use crate::DESCRIPTOR;
+use crate::service::home::CodexServiceKind;
+use crate::service::supervisor::CodexService;
+use crate::service::threads::CodexServiceThreads;
 use crate::session::errors::CodexError;
 use crate::terminal_session::conversations::read_terminal_session_state;
-use crate::thread::view::{CodexThreadReading, request_thread_reading};
+use crate::thread::view::{CodexThreadReading, CodexThreadStatus, request_thread_reading};
+use crate::transport::connection::CodexAppServerConnection;
 
 // How long a confirmation waits on one session's read before it shows the session as unreachable.
 const TERMINAL_SESSION_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// A hook stays on the connection that authenticated it, even during a service move.
+pub(crate) struct CodexHookService {
+    /// The only supervisor whose published connection matched the caller.
+    pub(crate) service: Arc<CodexService>,
+    /// The original primary, including for a copy using a second connection.
+    pub(crate) connection: Arc<CodexAppServerConnection>,
+    /// Canceled on disconnect or withdrawal of this primary.
+    retired: CancellationToken,
+    /// A copy's hook also ends when its exact registration does.
+    pub(crate) copy: Option<Arc<CancellationToken>>,
+}
+
+impl CodexHookService {
+    /// Stop waiting for the hook when its service or confirmed copy goes away.
+    pub(crate) async fn revoked(&self) {
+        if let Some(copy) = &self.copy {
+            tokio::select! {
+                () = self.retired.cancelled() => {}
+                () = copy.cancelled() => {}
+            }
+        } else {
+            self.retired.cancelled().await;
+        }
+    }
+
+    /// A hook check can be withdrawn while the caller waits for an answer.
+    pub(crate) fn is_current(&self) -> bool {
+        self.service
+            .connection_with_hooks()
+            .is_ok_and(|(connection, commands)| {
+                Arc::ptr_eq(&connection, &self.connection)
+                    && commands.is_some() == (self.service.kind() == CodexServiceKind::Terminal)
+                    && self.copy.as_ref().is_none_or(|copy| !copy.is_cancelled())
+            })
+    }
+}
+
 impl CodexServiceRegistry {
+    /// Match the caller before consulting any thread named by the request.
+    /// An original still draining may answer. An unpublished replacement may not.
+    pub(crate) fn hook_service(
+        &self,
+        origin: &ProviderHookOrigin,
+        copy_thread: Option<&str>,
+        copy_gate: bool,
+    ) -> Option<CodexHookService> {
+        let services = self.lock();
+        if services.is_shutting_down {
+            return None;
+        }
+        let mut matches = services
+            .by_home
+            .values()
+            .chain(&services.replaced)
+            .filter_map(|service| {
+                let (connection, commands) = service.connection_with_hooks().ok()?;
+                let place = service
+                    .dependencies()
+                    .guest
+                    .as_ref()
+                    .map(|guest| &guest.place);
+                let retired = connection.hook_access(origin, place)?;
+                Some((service, connection, commands, retired))
+            });
+        let (service, connection, commands, retired) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let threads = service.lock_threads();
+        let copy = match copy_thread.filter(|id| threads.is_side_question(id)) {
+            Some(id) => Some(threads.copy_hook(id, &connection)?),
+            None => None,
+        };
+        match (service.kind(), commands) {
+            (CodexServiceKind::Terminal, Some(_)) => {}
+            (CodexServiceKind::Account | CodexServiceKind::Joined, None)
+                if copy_gate && copy.is_some() => {}
+            _ => return None,
+        }
+        Some(CodexHookService {
+            service: Arc::clone(service),
+            connection,
+            retired,
+            copy,
+        })
+    }
+
     /// The sessions a person typed in a terminal that the terminal service holds and no session of
     /// the app does, in the service's own order; empty while terminal reach is off. A session
     /// whose read fails or names no thread is listed as unreachable, named by its thread id and
@@ -41,8 +135,61 @@ impl CodexServiceRegistry {
     }
 }
 
+impl CodexService {
+    /// The command hooks installed on the personal service also run for the person's own
+    /// turns. Only exempt a live thread whose source on this dial leads to the named terminal.
+    /// Read without turns, so the hook never waits for its own turn to finish.
+    pub(crate) async fn owns_terminal_hook(
+        &self,
+        connection: &Arc<CodexAppServerConnection>,
+        thread_id: &str,
+        root: &str,
+    ) -> bool {
+        let unclaimed = |threads: &CodexServiceThreads, id: &str| {
+            threads.session_for(id).is_none() && threads.former_session_for(id).is_none()
+        };
+        if self.kind() != CodexServiceKind::Terminal || !unclaimed(&self.lock_threads(), root) {
+            return false;
+        }
+        let verify = async {
+            let mut seen = HashSet::new();
+            let mut current = thread_id.to_owned();
+            while seen.insert(current.clone()) {
+                if !unclaimed(&self.lock_threads(), &current) {
+                    return false;
+                }
+                let Ok(Some(reading)) =
+                    request_thread_reading(connection, &current, TERMINAL_SESSION_READ_TIMEOUT)
+                        .await
+                else {
+                    return false;
+                };
+                if reading.id.as_deref() != Some(current.as_str())
+                    || (current == thread_id && reading.status != Some(CodexThreadStatus::Active))
+                {
+                    return false;
+                }
+                if current == root {
+                    let threads = self.lock_threads();
+                    return reading.is_typed_in_terminal
+                        && seen.iter().all(|id| unclaimed(&threads, id))
+                        && !connection.is_closed();
+                }
+                let Some(parent) = reading.spawned_by else {
+                    return false;
+                };
+                current = parent;
+            }
+            false
+        };
+        tokio::time::timeout(TERMINAL_SESSION_READ_TIMEOUT, verify)
+            .await
+            .unwrap_or(false)
+    }
+}
+
 async fn list_on_service(
-    service: std::sync::Arc<crate::service::supervisor::CodexService>,
+    service: Arc<CodexService>,
 ) -> Result<Vec<TerminalProviderSession>, CodexError> {
     let conversations = service.terminal_conversations();
     if let Some(away) = service.away_for() {
@@ -94,6 +241,13 @@ fn compose_terminal_session(
     let Ok(Some(reading)) = reading else {
         return Some(unreachable);
     };
+    if reading
+        .id
+        .as_deref()
+        .is_some_and(|id| id != thread_id.as_str())
+    {
+        return Some(unreachable);
+    }
     if !reading.is_typed_in_terminal {
         return None;
     }

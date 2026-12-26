@@ -164,6 +164,20 @@ impl Routes {
         }
     }
 
+    // The first turn can arrive while a control resolves attachments. Keep
+    // the original admission and any turn already known to the caller.
+    fn controls_helper(&self, run_id: RunId, target: &CodexHelperRoute) -> bool {
+        let HelperLookup::Admitted(id, route) =
+            self.helper_on(target.session_id, &target.thread_id)
+        else {
+            return false;
+        };
+        id == run_id
+            && route.binding_id == target.binding_id
+            && route.admission == target.admission
+            && (target.turn_id.is_none() || route.turn_id == target.turn_id)
+    }
+
     // Check the whole conversation before looking at the turn. A second run or a
     // refused run retained to absorb frames must never grant access to this thread.
     fn helper_on(&self, session_id: SessionId, thread_id: &str) -> HelperLookup<'_> {
@@ -610,6 +624,11 @@ impl CodexRunRoutes {
     /// The native helper reached by the run, until its turn ends.
     pub(crate) fn helper_route(&self, run_id: RunId) -> Option<CodexHelperRoute> {
         self.lock().helpers.get(&run_id).cloned()
+    }
+
+    /// Revalidates a previously captured helper target after an asynchronous operation.
+    pub(crate) fn controls_helper(&self, run_id: RunId, target: &CodexHelperRoute) -> bool {
+        self.lock().controls_helper(run_id, target)
     }
 
     /// Marks a helper's child run interrupted by the daemon and answers its previous route, in one step so

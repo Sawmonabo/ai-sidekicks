@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use sidekicks_contracts::session::id::SessionId;
+use tokio_util::sync::CancellationToken;
 
 use crate::hooks::tools::CodexHookTools;
 use crate::service::registry::PurgeSelection;
@@ -101,6 +102,7 @@ impl CodexService {
         &self,
         thread_id: String,
         session_id: SessionId,
+        owner: &Arc<CancellationToken>,
     ) -> Result<(), CodexError> {
         let mut routing = self.lock_routing();
         if routing.dormant.contains(&thread_id)
@@ -111,9 +113,27 @@ impl CodexService {
                 cause: None,
             });
         }
-        self.lock_threads().mark_side_question(thread_id.clone());
+        self.lock_threads()
+            .mark_side_question(thread_id.clone(), Arc::clone(owner));
         self.register_routed_thread(&mut routing, thread_id, session_id);
         Ok(())
+    }
+
+    /// Allow a verified copy to check messages only on its original primary connection.
+    pub(crate) fn confirm_copy_hook(
+        &self,
+        thread: &str,
+        owner: &Arc<CancellationToken>,
+        primary: &Arc<CodexAppServerConnection>,
+    ) {
+        if !owner.is_cancelled()
+            && self
+                .connection_with_hooks()
+                .is_ok_and(|(current, _)| Arc::ptr_eq(&current, primary))
+        {
+            self.lock_threads()
+                .confirm_copy_hook(thread, owner, primary);
+        }
     }
 
     /// Claim a root and its loaded helpers together, before a request can
@@ -253,10 +273,14 @@ impl CodexService {
 
     /// Forgets one conversation, remembering the session it was bound to until it is registered
     /// again; a side question's copy's session is told, since the copy's turn now never ends.
-    pub(crate) fn release_thread(&self, thread_id: &str) {
+    pub(crate) fn release_thread(&self, thread_id: &str, copy: Option<&Arc<CancellationToken>>) {
         let (ended_agent, side_question) = {
             let mut routing = self.lock_routing();
-            let side = self.lock_threads().release(thread_id);
+            let mut threads = self.lock_threads();
+            if !threads.is_copy_owner(thread_id, copy) {
+                return;
+            }
+            let side = threads.release(thread_id);
             if side.is_some() {
                 routing.running_turns.end(Some(thread_id));
             }

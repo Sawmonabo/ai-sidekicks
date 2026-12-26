@@ -11,7 +11,7 @@ use sidekicks_ipc::caller_process::descent::CallerCheck;
 use sidekicks_ipc::protocol_negotiation::{CallerAdmission, CallerAdmissionCheck};
 use sidekicks_platforms::{
     DaemonRunFolder, LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream,
-    ProcessRecord, RUN_FOLDER_FILE_MODE, Spawner, read_socket_path_entry,
+    PinnedProcess, ProcessRecord, RUN_FOLDER_FILE_MODE, read_socket_path_entry,
 };
 use sidekicks_provider::bearer_token::BearerToken;
 use sidekicks_std::file::atomic_write::write_file_atomically;
@@ -24,14 +24,19 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::{Bridge, Caller, wsl};
 use crate::daemon::run_folder::clear_left_socket;
+use crate::ipc::local_gateway::GuestGateway;
 
-/// The caller check and the socket it guards. The same admission runs on both sides of WSL.
+/// The HTTP listener owns its published address.
 pub(super) struct Socket {
     listener: Mutex<LocalSocketListener>,
-    reader: Arc<dyn CallerProcessReader>,
-    admit: CallerAdmissionCheck,
     address_file: PathBuf,
     _short_folder: Option<TempDir>,
+}
+
+/// The same caller check guards HTTP and RPC in a distribution.
+pub(super) struct Callers {
+    reader: Arc<dyn CallerProcessReader>,
+    admit: CallerAdmissionCheck,
 }
 
 /// Serves the native socket and the guest streams until the daemon ends its work.
@@ -41,16 +46,17 @@ pub(crate) async fn serve(
     reader: Arc<dyn CallerProcessReader>,
     check: &Arc<CallerCheck>,
     token: &str,
-    spawner: Spawner,
+    gateway: GuestGateway,
     stop: CancellationToken,
 ) -> AbortOnDropHandle<()> {
     let token = Arc::new(BearerToken::kept(token).expect("the start minted a session token"));
-    let socket = Socket::bind(folder, reader, check).await;
+    let callers = Callers::new(reader, check);
+    let socket = Socket::bind(folder).await;
     AbortOnDropHandle::new(tokio::spawn(async move {
-        let guests = wsl::follow(Arc::clone(&bridge), spawner);
+        let guests = wsl::follow(Arc::clone(&bridge), gateway);
         let native = async {
             match socket {
-                Ok(socket) => socket.serve_native(bridge, token).await,
+                Ok(socket) => callers.serve_native(socket, bridge, token).await,
                 Err(error) => {
                     tracing::error!(%error, "the terminal bridge could not bind");
                     std::future::pending::<()>().await;
@@ -67,11 +73,7 @@ pub(crate) async fn serve(
 
 impl Socket {
     /// Publishes the address only after the listener owns it.
-    pub(super) async fn bind(
-        folder: &DaemonRunFolder,
-        reader: Arc<dyn CallerProcessReader>,
-        check: &Arc<CallerCheck>,
-    ) -> io::Result<Self> {
+    pub(super) async fn bind(folder: &DaemonRunFolder) -> io::Result<Self> {
         let (address, short_folder) = folder.bridge_address()?;
         let entry = read_socket_path_entry(&address)?;
         clear_left_socket(&address, entry)
@@ -96,42 +98,79 @@ impl Socket {
             .map_err(io::Error::other)?;
         Ok(Self {
             listener: Mutex::new(listener),
-            reader,
-            admit: check.admission_check(),
             address_file,
             _short_folder: short_folder,
         })
     }
 
-    /// A refused connection has no identity, so HTTP can answer a refusal without dispatching.
-    pub(super) async fn accept(&self) -> io::Result<(LocalSocketStream, Option<ProcessRecord>)> {
-        let stream = self.listener.lock().await.accept().await?;
-        timeout(Duration::from_secs(5), self.identify(stream)).await?
+    /// Race only the accepts. Once a socket is taken, its caller check must finish.
+    pub(super) async fn accept(&self) -> io::Result<LocalSocketStream> {
+        self.listener.lock().await.accept().await
+    }
+}
+
+impl Callers {
+    /// Use the same reader for the pinned peer and its ancestry.
+    pub(super) fn new(reader: Arc<dyn CallerProcessReader>, check: &Arc<CallerCheck>) -> Self {
+        Self {
+            reader,
+            admit: check.admission_check(),
+        }
     }
 
-    async fn identify(
+    /// Pin the local caller before accepting any bytes. A missing peer can only be refused.
+    pub(super) async fn pin(
+        &self,
+        stream: LocalSocketStream,
+    ) -> io::Result<(LocalSocketStream, Option<PinnedProcess>)> {
+        let (stream, peer) = self.reader.read_peer_process(stream).await?;
+        match peer {
+            Ok(process) => Ok((stream, process)),
+            Err(error) => {
+                tracing::warn!(%error, "the local caller could not be pinned");
+                Ok((stream, None))
+            }
+        }
+    }
+
+    /// Neither HTTP nor a guest socket can claim the signed desktop exception.
+    pub(super) async fn admission(&self, process: Option<&PinnedProcess>) -> CallerAdmission {
+        let Some(process) = process else {
+            return CallerAdmission::Refused;
+        };
+        (self.admit)(process.clone(), false)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the local caller could not be verified");
+                CallerAdmission::Refused
+            })
+    }
+
+    /// A refused connection has no identity, so HTTP can answer without dispatching.
+    pub(super) async fn identify(
         &self,
         stream: LocalSocketStream,
     ) -> io::Result<(LocalSocketStream, Option<ProcessRecord>)> {
-        let (stream, peer) = self.reader.read_peer_process(stream).await?;
-        let Some(process) = peer? else {
+        let (stream, process) = self.pin(stream).await?;
+        let Some(process) = process else {
             return Ok((stream, None));
         };
-        let admission = (self.admit)(process.clone(), false)
-            .await
-            .map_err(io::Error::other)?;
         // A provider hook's exceptional admission is only for its dedicated IPC methods.
-        if admission != CallerAdmission::TokenRequired {
+        if self.admission(Some(&process)).await != CallerAdmission::TokenRequired {
             return Ok((stream, None));
         }
         let record = tokio::task::spawn_blocking(move || process.record()).await??;
         Ok((stream, record))
     }
 
-    async fn serve_native(self, bridge: Arc<Bridge>, token: Arc<BearerToken>) {
+    async fn serve_native(self, socket: Socket, bridge: Arc<Bridge>, token: Arc<BearerToken>) {
         let mut calls = JoinSet::new();
         loop {
-            match accept_with_capacity(&mut calls, self.accept()).await {
+            let accept = async {
+                let stream = socket.accept().await?;
+                timeout(Duration::from_secs(5), self.identify(stream)).await?
+            };
+            match accept_with_capacity(&mut calls, accept).await {
                 Ok((stream, record)) => {
                     let caller = record.map(|process| Caller {
                         process,

@@ -85,7 +85,9 @@ impl CodexPauseRunControl for PauseReports {
         }
     }
 
-    fn is_run_live(&self, run_id: &RunId) -> bool {
-        self.routes.has_helper_route(*run_id)
+    fn owns_run(&self, owner: &super::Conversation, run_id: RunId, turn: Option<&str>) -> bool {
+        self.routes
+            .hook_run(owner.0, &owner.1, turn)
+            .is_some_and(|run| run.run_id == run_id)
     }
 }

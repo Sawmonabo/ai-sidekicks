@@ -151,6 +151,8 @@ struct ThreadReadingMembers {
 pub(crate) struct CodexThreadReading {
     /// The conversation the reply describes.
     pub(crate) id: Option<String>,
+    /// The spawning conversation for a sub-agent, from the reported thread source.
+    pub(crate) spawned_by: Option<String>,
     /// The name the thread was given, `None` where it has none or a blank one.
     pub(crate) name: Option<String>,
     /// The thread's preview, `None` where it has none or a blank one.
@@ -212,6 +214,12 @@ pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading
         .and_then(|ephemeral| serde_json::from_str::<bool>(ephemeral.get()).ok());
     Some(CodexThreadReading {
         id: thread.id.and_then(|id| read_codex_given_text(&id)),
+        spawned_by: source
+            .as_ref()
+            .and_then(|source| source.pointer("/subAgent/thread_spawn/parent_thread_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned),
         name: thread.name.and_then(|name| read_codex_given_text(&name)),
         preview: thread
             .preview

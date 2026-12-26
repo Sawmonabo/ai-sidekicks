@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::caller_process::provider_services::ProviderHookOrigin;
 use crate::domain_error::DomainError;
 use crate::in_flight_mutations::RecordedCallId;
 use crate::stream::feed::{Feed, SendGate};
@@ -44,8 +45,8 @@ pub struct HandlerContext {
     /// The process the system names at the client's end of the connection, pinned at the
     /// connect; `None` where the system could not name it.
     pub caller_process: Option<PinnedProcess>,
-    /// The provider identified by the pinned caller chain for a hook-only connection.
-    pub hook_provider: Option<&'static str>,
+    /// The provider connections identified by the pinned caller chain for a hook-only call.
+    pub hook_origin: Option<Arc<ProviderHookOrigin>>,
     /// Canceled when the client sends `$/cancelRequest` for this call, or when its connection
     /// closes.
     pub cancellation: CancellationToken,

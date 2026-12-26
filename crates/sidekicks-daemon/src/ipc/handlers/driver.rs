@@ -62,7 +62,6 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
-use tokio_util::sync::CancellationToken;
 
 use crate::orchestration::session_directory::SessionDirectory;
 
@@ -134,17 +133,7 @@ pub(crate) fn register_driver_methods(
     registry.register::<ProviderHookCall, _>(
         move |request: ProviderHookCallParams, context: HandlerContext| {
             let providers = Arc::clone(&hook_providers);
-            async move {
-                if context.hook_provider != Some(request.provider.as_str()) {
-                    return Err(DomainError::new(
-                        "The caller does not belong to the provider whose hook it named.",
-                        RefusalCode::AuthCallerRefused,
-                    )
-                    .into());
-                }
-                answer_hook_call(&providers, request, context.cancellation).await
-            }
-            .boxed()
+            async move { answer_hook_call(&providers, request, context).await }.boxed()
         },
     )?;
     let directory = Arc::clone(&sources.directory);
@@ -164,11 +153,26 @@ pub(crate) fn register_driver_methods(
 async fn answer_hook_call(
     providers: &ProviderRegistry,
     request: ProviderHookCallParams,
-    cancellation: CancellationToken,
+    context: HandlerContext,
 ) -> Result<ProviderHookCallResult, HandlerError> {
-    let driver = providers.lookup(&request.provider)?;
+    let Some(origin) = context
+        .hook_origin
+        .filter(|origin| origin.provider() == &request.provider)
+    else {
+        return Err(DomainError::new(
+            "The caller does not belong to the provider whose hook it named.",
+            RefusalCode::AuthCallerRefused,
+        )
+        .into());
+    };
+    let driver = providers.lookup(origin.provider())?;
     let output = driver
-        .answer_hook_command(request.event.into_string(), request.input, cancellation)
+        .answer_hook_command(
+            origin,
+            request.event.into_string(),
+            request.input,
+            context.cancellation,
+        )
         .await;
     Ok(ProviderHookCallResult {
         output: NulFreeText::new(output)

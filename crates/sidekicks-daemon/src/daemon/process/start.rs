@@ -683,19 +683,30 @@ impl DaemonProcess {
             }),
             page_host,
         };
-        self.gateway = Some(
-            bind_socket(
-                || {
-                    LocalGateway::start(
-                        services,
-                        Arc::clone(&caller_process_reader),
-                        &secure_defaults,
-                    )
-                },
+        let gateway = bind_socket(
+            || {
+                LocalGateway::start(
+                    services,
+                    Arc::clone(&caller_process_reader),
+                    &secure_defaults,
+                )
+            },
+            run_folder,
+            session_token.clone(),
+        )
+        .await?;
+        let gateway = self.gateway.insert(gateway);
+        self.terminal_bridge = Some(
+            terminal_bridge::serve(
+                Arc::clone(&bridge),
                 run_folder,
-                session_token.clone(),
+                caller_process_reader,
+                &caller_check,
+                &session_token,
+                gateway.guests.clone(),
+                self.work_stop.clone(),
             )
-            .await?,
+            .await,
         );
         remove_service_status(run_folder)
             .await
@@ -869,18 +880,7 @@ impl DaemonProcess {
             .expect("workflows start before recovery")
             .triggers
             .start();
-        self.terminal_bridge = Some(
-            terminal_bridge::serve(
-                bridge,
-                run_folder,
-                caller_process_reader,
-                &caller_check,
-                &session_token,
-                self.spawner.clone(),
-                self.work_stop.clone(),
-            )
-            .await,
-        );
+        bridge.http_ready.send_replace(true);
         self.process_state.mark_ready();
         tracing::info!(
             process_id = std::process::id(),

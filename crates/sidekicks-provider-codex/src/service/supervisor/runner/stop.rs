@@ -277,7 +277,7 @@ impl ServiceRunner {
     ) {
         let dialing = self.tickets();
         self.track(launch);
-        let connection = std::mem::take(&mut *service.lock_live()).connection;
+        let connection = service.lock_live().withdraw_connection(true);
         service.lock_routing().settle_closed(None);
         let stop = Stop {
             ticket: launch,

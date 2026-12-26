@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::value::RawValue;
@@ -18,10 +18,12 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::{
     THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
 };
+use crate::transport::connection::CodexAppServerConnection;
 
 /// Lifecycle broadcasts every connection sees for every conversation on the service, the person's
 /// own, a throwaway title conversation and one a stopped daemon left loaded on a joined service
@@ -62,6 +64,13 @@ struct CodexReleasedThread {
     session: SessionId,
 }
 
+// Routing starts at registration. The command gate opens only after Codex
+// confirms the hook on the copy, and expires with this particular registration.
+struct SideQuestionThread {
+    owner: Arc<CancellationToken>,
+    primary: Weak<CodexAppServerConnection>,
+}
+
 /// Where a frame naming a thread goes, settled under one lock of the index.
 pub(crate) enum CodexThreadFrameRoute {
     /// The thread is registered: the frame goes to this session.
@@ -84,7 +93,7 @@ pub(crate) struct CodexServiceThreads {
     held_frame_timeout: Duration,
     report_unclaimed: UnclaimedThreadFrameReport,
     session_by_thread: BTreeMap<String, SessionId>,
-    side_question_threads: BTreeSet<String>,
+    side_question_threads: BTreeMap<String, SideQuestionThread>,
     /// The threads this service released, oldest first, each once.
     released: VecDeque<CodexReleasedThread>,
     /// The driver's own throwaway conversations not yet closed, oldest first, each once.
@@ -143,7 +152,7 @@ impl CodexServiceThreads {
             held_frame_timeout,
             report_unclaimed,
             session_by_thread: BTreeMap::new(),
-            side_question_threads: BTreeSet::new(),
+            side_question_threads: BTreeMap::new(),
             released: VecDeque::new(),
             own_threads: VecDeque::new(),
             held_frames: VecDeque::new(),
@@ -220,12 +229,56 @@ impl CodexServiceThreads {
 
     /// Whether `thread_id` is a side question's read-only copy, which asks the person nothing.
     pub(crate) fn is_side_question(&self, thread_id: &str) -> bool {
-        self.side_question_threads.contains(thread_id)
+        self.side_question_threads.contains_key(thread_id)
     }
 
     /// Marks the registered `thread_id` as a side question's copy until it is released.
-    pub(crate) fn mark_side_question(&mut self, thread_id: String) {
-        self.side_question_threads.insert(thread_id);
+    pub(super) fn mark_side_question(&mut self, thread_id: String, owner: Arc<CancellationToken>) {
+        self.side_question_threads.insert(
+            thread_id,
+            SideQuestionThread {
+                owner,
+                primary: Weak::new(),
+            },
+        );
+    }
+
+    /// Publish the confirmed copy gate only on the original registration.
+    pub(super) fn confirm_copy_hook(
+        &mut self,
+        thread: &str,
+        owner: &Arc<CancellationToken>,
+        primary: &Arc<CodexAppServerConnection>,
+    ) {
+        if let Some(copy) = self.side_question_threads.get_mut(thread)
+            && Arc::ptr_eq(&copy.owner, owner)
+        {
+            copy.primary = Arc::downgrade(primary);
+        }
+    }
+
+    /// Only the service connection the copy started on can answer its command hook.
+    pub(super) fn copy_hook(
+        &self,
+        thread: &str,
+        primary: &Arc<CodexAppServerConnection>,
+    ) -> Option<Arc<CancellationToken>> {
+        let copy = self.side_question_threads.get(thread)?;
+        (std::ptr::eq(copy.primary.as_ptr(), Arc::as_ptr(primary)) && !copy.owner.is_cancelled())
+            .then(|| Arc::clone(&copy.owner))
+    }
+
+    /// A delayed release cannot withdraw a later copy or an ordinary conversation.
+    pub(super) fn is_copy_owner(
+        &self,
+        thread: &str,
+        owner: Option<&Arc<CancellationToken>>,
+    ) -> bool {
+        match (self.side_question_threads.get(thread), owner) {
+            (Some(copy), Some(owner)) => Arc::ptr_eq(&copy.owner, owner),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Every session holding a conversation on this service, each once.
@@ -299,7 +352,10 @@ impl CodexServiceThreads {
     /// past the bound the oldest is forgotten and logged. Answers that session where the thread
     /// was a side question's copy.
     pub(crate) fn release(&mut self, thread_id: &str) -> Option<SessionId> {
-        let was_side_question = self.side_question_threads.remove(thread_id);
+        let copy = self.side_question_threads.remove(thread_id);
+        if let Some(copy) = &copy {
+            copy.owner.cancel();
+        }
         let session_id = self.session_by_thread.remove(thread_id)?;
         self.released.retain(|former| former.thread != thread_id);
         if self.released.len() >= RELEASED_THREADS_KEPT
@@ -314,7 +370,7 @@ impl CodexServiceThreads {
             thread: thread_id.to_owned(),
             session: session_id,
         });
-        was_side_question.then_some(session_id)
+        copy.map(|_| session_id)
     }
 
     /// The session `thread_id` was bound to when this service released it, `None` for a thread

@@ -8,6 +8,8 @@ use std::io;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_platforms::{PinnedProcess, PinnedUnixDomainStream, ProcessRecord, UnixDomainStream};
 use sidekicks_std::mutex_lock::lock;
@@ -16,7 +18,7 @@ use sidekicks_std::mutex_lock::lock;
 type HeldServices = Arc<Mutex<HashMap<u32, Serving>>>;
 
 struct Serving {
-    provider: &'static str,
+    provider: ProviderId,
     connections: Vec<Arc<ServicePeer>>,
 }
 
@@ -55,6 +57,40 @@ impl<Owner> ServiceDial<Owner> {
             Self::Additional(id) => ServiceDial::Additional(id),
             Self::Personal => ServiceDial::Personal,
         })
+    }
+}
+
+/// The connections verified against the pinned caller's service. A driver must match a live
+/// connection in this set before handling a command. Only the host supplies a guest's place.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHookOrigin {
+    provider: ProviderId,
+    connections: Vec<ProviderServiceConnectionId>,
+    #[serde(skip)]
+    pub(crate) place: Option<WslPlace>,
+}
+
+impl ProviderHookOrigin {
+    /// The local process table identified these connections.
+    pub(crate) fn native(
+        provider: ProviderId,
+        connections: Vec<ProviderServiceConnectionId>,
+    ) -> Self {
+        Self {
+            provider,
+            connections,
+            place: None,
+        }
+    }
+
+    /// The driver whose service spawned the hook.
+    pub fn provider(&self) -> &ProviderId {
+        &self.provider
+    }
+
+    /// Whether the command came from this service connection in its own place.
+    pub fn contains(&self, place: Option<&WslPlace>, id: ProviderServiceConnectionId) -> bool {
+        self.place.as_ref() == place && self.connections.contains(&id)
     }
 }
 
@@ -130,7 +166,7 @@ impl ProviderServiceProcesses {
     /// on the blocking pool. Refuses a dial whose peer ended before it could be pinned.
     pub async fn hold_serving(
         &self,
-        provider: &'static str,
+        provider: ProviderId,
         connection: Option<PinnedUnixDomainStream>,
         dial: ServiceDial<PinnedProcess>,
     ) -> Result<(UnixDomainStream, ProviderServiceHold), HoldServingError> {
@@ -168,7 +204,7 @@ impl ProviderServiceProcesses {
     /// providers or a second dial whose original registration has expired.
     pub(super) fn hold(
         &self,
-        provider: &'static str,
+        provider: ProviderId,
         peer: ServicePeer,
         previous: Option<&Arc<ServicePeer>>,
     ) -> Result<ProviderServiceHold, HoldServingError> {
@@ -188,7 +224,7 @@ impl ProviderServiceProcesses {
             }
         }
         let serving = holds.entry(peer.process.id()).or_insert(Serving {
-            provider,
+            provider: provider.clone(),
             connections: Vec::new(),
         });
         if serving.provider != provider {
@@ -225,9 +261,9 @@ impl ProviderServiceProcesses {
 }
 
 impl HookService<'_> {
-    /// Returns the driver only if an open connection's original pin and the pinned ancestor
+    /// Includes a connection only if its original pin and the pinned ancestor
     /// both still report its full record. A failed identity read cannot grant access.
-    pub(super) async fn verified_provider(self) -> io::Result<Option<&'static str>> {
+    pub(super) async fn verified_origin(self) -> io::Result<Option<ProviderHookOrigin>> {
         let Self {
             services,
             peers,
@@ -252,11 +288,14 @@ impl HookService<'_> {
         let Some(serving) = holds.get(&id) else {
             return Ok(None);
         };
-        let still_held = serving
+        let connections: Vec<_> = serving
             .connections
             .iter()
-            .any(|held| verified.iter().any(|peer| Arc::ptr_eq(peer, held)));
-        Ok(still_held.then_some(serving.provider))
+            .filter(|held| verified.iter().any(|peer| Arc::ptr_eq(peer, held)))
+            .map(|held| held.id)
+            .collect();
+        Ok((!connections.is_empty())
+            .then(|| ProviderHookOrigin::native(serving.provider.clone(), connections)))
     }
 }
 
