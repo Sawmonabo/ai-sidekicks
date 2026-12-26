@@ -534,7 +534,8 @@ class ClientHelper {
       const { reply, error, unsentRefusal } = await outcome;
       if (channel.calls.get(callId) !== held) return undefined;
       delete held.addon;
-      if ((held.canAbandon && link !== this.#linkOutcome) || !channel.admits(method, params)) {
+      // A dispatched write still owes this call its receipt if the stream has ended.
+      if (held.canAbandon && (link !== this.#linkOutcome || !channel.admits(method, params))) {
         answer = failed;
       } else if (unsentRefusal !== undefined) {
         this.#logUnsent(method, describeRefusal(wireErrorOf(unsentRefusal)));
@@ -554,7 +555,7 @@ class ClientHelper {
     } finally {
       this.#activeAddonCallIds.delete(addonCallId);
     }
-    if (!channel.admits(method, params)) answer = failed;
+    if (held.canAbandon && !channel.admits(method, params)) answer = failed;
     channel.settleCall(callId, held, answer);
     return answer;
   }

@@ -5,7 +5,12 @@ use std::path::Path;
 
 use anyhow::ensure;
 use sidekicks_client::error::ClientError;
+use sidekicks_contracts::agent::definition::pages::AgentDefinitionUpdateCall;
+use sidekicks_contracts::agent::definition::requests::{
+    AgentDefinitionUpdateRequest, AgentDefinitionUpdateResponse,
+};
 use sidekicks_contracts::agent::methods::AgentDefinitionUpdate;
+use sidekicks_contracts::wire::attachment::parse_received;
 
 use super::{CommandClient, read_request};
 use crate::commands::{one_line, service_path};
@@ -14,7 +19,10 @@ use crate::exit_codes::CommandFailure;
 /// Apply one patch and report the verified reply. Fail if the request or
 /// reattachment path cannot be read, the service refuses or the ID changes.
 pub(super) async fn edit(client: &CommandClient<'_>, file: &Path) -> anyhow::Result<String> {
-    let mut patch = read_request::<AgentDefinitionUpdate>(file, client.cancel).await?;
+    let mut patch = read_request(file, client.cancel, |bytes| {
+        parse_received::<AgentDefinitionUpdateRequest>(bytes, Vec::new())
+    })
+    .await?;
     if let Some(path) = &patch.reattach_file_path {
         patch.reattach_file_path = Some(
             service_path(Path::new(path.as_str()), client.guest, client.cancel)
@@ -32,9 +40,17 @@ pub(super) async fn edit(client: &CommandClient<'_>, file: &Path) -> anyhow::Res
                 })?,
         );
     }
-    let saved = client.call::<AgentDefinitionUpdate>(&patch).await?;
+    let selected = patch.definition_id;
+    let definition = super::delivery::save::<AgentDefinitionUpdate>(client, |subscription_id| {
+        AgentDefinitionUpdateCall {
+            subscription_id,
+            request: patch,
+        }
+    })
+    .await?;
+    let saved = AgentDefinitionUpdateResponse { definition };
     ensure!(
-        saved.definition.definition_id == patch.definition_id,
+        saved.definition.definition_id == selected,
         "The service returned a different saved agent"
     );
     client.render(&saved, |reply| {

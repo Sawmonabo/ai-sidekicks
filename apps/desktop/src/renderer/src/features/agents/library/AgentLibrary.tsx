@@ -15,6 +15,7 @@ import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 import { pickFolder } from "#renderer/services/daemon/folder.js";
+import { importDefinitions } from "#renderer/services/daemon/definitions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -157,7 +158,12 @@ export function AgentLibrary(props: {
       const folder = choice.value.ref;
       let title: string;
       if (ids === undefined) {
-        const reply = await callDaemon(bridge, "agent.definition.import", { folder });
+        const reply = await importDefinitions(bridge, { folder });
+        if (reply.status === "committedWithoutDetails") {
+          setSkips([]);
+          setFailure("Couldn't load import details · Check the library before importing again");
+          return;
+        }
         if (reply.status === "refused") {
           setFailure(refusedActWords("import sidekicks", reply.refusal));
           return;

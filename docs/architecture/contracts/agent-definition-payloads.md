@@ -4,7 +4,43 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 
 ## Plan-024 — Agent Definitions And Peer Invocation
 
-Governed by [Spec-026](../../specs/026-agent-definitions-and-peer-invocation.md) and, for plugins, [Spec-029](../../specs/029-skills.md). Saved agents are managed through six `agent.definition.*` verbs — `agent.definition.list`, `agent.definition.create`, `agent.definition.update`, `agent.definition.delete`, `agent.definition.export` and `agent.definition.import` — plus the live `agent.definition.subscribe`, and the tool allowlist's catalog read `agent.callbackTool.list`; these eight verbs register against the Plan-005 `MethodRegistry` when Plan-024 lands, inside the `agent` root Plan-013 registers — the CP-005-2 late-registration pattern. The person's own edits to definitions, export and import included, pass no policy check and no ownership refusal; the definition verbs carry no `sessionId`. A peer-invocation call is an ordinary tool call on the bridge, so it rides the existing `toolExecution` approval category through the approval pipeline at the session's own permission level. No `ApprovalCategory` value is added. Refusals: [error-contracts.md §Agent Definitions](./error-contracts.md#agent-definitions). **No event type is minted**: definition mutation is machine-local configuration rather than session history, and every session-visible consequence of a peer invocation is already carried by the existing tool-activity and run-lifecycle events. A definition reaches the person's linked devices like every other screen, and otherwise leaves the machine only in the export files the person writes, with every binding's account left out.
+Governed by [Spec-026](../../specs/026-agent-definitions-and-peer-invocation.md) and, for plugins, [Spec-029](../../specs/029-skills.md). The library uses `agent.definition.list`, `agent.definition.create`, `agent.definition.update`, `agent.definition.delete`, `agent.definition.export` and `agent.definition.import`. The editor reads the tool catalog through `agent.callbackTool.list`. The definition verbs carry no `sessionId`. A peer-invocation call is an ordinary tool call on the bridge, so it rides the existing `toolExecution` approval category through the approval pipeline at the session's own permission level. No `ApprovalCategory` value is added. Refusals: [error-contracts.md §Agent Definitions](./error-contracts.md#agent-definitions). **No event type is minted**: definition mutation is machine-local configuration rather than session history, and every session-visible consequence of a peer invocation is already carried by the existing tool-activity and run-lifecycle events. A definition reaches the person's linked devices like every other screen, and otherwise leaves the machine only in the export files the person writes, with every binding's account left out.
+
+### Delivering saved definitions
+
+`agent.definition.subscribe` acknowledges a subscription on the current connection. The desktop helper also checks the original window port. Closing the subscription releases its selected result. A caller chooses one mode.
+
+- `watch` sends a receipt for the initial registry and another for the latest revision after changes. The reader drains one complete snapshot at a time. A streamed revision supersedes the pending list read. Reopening takes a fresh snapshot.
+- `delivery` holds the result of one call. List takes `{ subscriptionId }`. Create, update and import take `{ subscriptionId, request }`, where `request` is the logical input below. Each call claims its subscription before doing work. The control reply is a receipt for the exact selected or committed result. Losing that reply never authorizes replay of a write. If the caller receives the write receipt but loses a later page, it reports the completed operation and the missing details separately. Delete and export return their small replies directly.
+
+For a nonempty receipt, call `agent.definition.page` with its subscription ID and sequence. Begin at byte offset zero and advance by the received attachment length while `more` is true. The server accepts each position once. A stale, reused or foreign selection fails with `agent.definition.unreadable`. Each attachment contains at most `PAGE_MAX_BYTES` bytes. It can end within a UTF-8 character or JSON record. Each record ends with LF. Apply the logical response only when all records have arrived in order and their count matches the receipt. An available usage reading with no records is an empty object. An unavailable reading is omitted.
+
+```ts
+type AgentDefinitionSubscribeRequest = { mode: "watch" } | { mode: "delivery" };
+interface AgentDefinitionReceipt {
+  subscriptionId: SubscriptionId;
+  sequence: number;
+  itemCount: number;
+  workflowUsage: boolean;
+  lastUsedAt: boolean;
+}
+interface AgentDefinitionPageRequest {
+  subscriptionId: SubscriptionId;
+  sequence: number;
+  offset: number;
+}
+interface AgentDefinitionPageResponse {
+  data: Uint8Array;
+  more: boolean;
+}
+type AgentDefinitionItem =
+  | { kind: "definition"; definition: AgentDefinitionListEntry }
+  | { kind: "skipped"; file: AgentDefinitionImportResponse["skipped"][number] }
+  | { kind: "workflowUsage"; definitionId: AgentDefinitionId; count: number }
+  | { kind: "lastUsedAt"; definitionId: AgentDefinitionId; at: string };
+```
+
+### Logical inputs and results
 
 ```ts
 // A daemon-minted opaque immutable identifier. NEVER the definition's name: the name is a mutable
@@ -181,7 +217,7 @@ type AgentResolvedConfiguration = {
 // (`.ai-sidekicks/agents/`, global or in a project), each installed provider's own agent files, and a
 // plugin's, which is read-only — one list serving the library, the composer's Sidekicks group, a
 // workflow node's chooser and every label that names an agent. The daemon parses every file itself
-// rather than trusting a provider's own load. The request carries no members: `EmptyPayload`.
+// rather than trusting a provider's own load. The list is frozen when selected.
 // One definition as the list serves it: the record, where it lives, and two provider facts, each its
 // own field and neither excluding another.
 type AgentDefinitionListEntry = Omit<AgentDefinition, "bindings"> & {
@@ -339,12 +375,8 @@ interface AgentDefinitionImportResponse {
   skipped: Array<{ fileName: string; reason: "notAnAgentDefinition" }>; // drawn `README.md · not an agent definition`
 }
 
-// agent.definition.subscribe — the whole agent.definition.list reply again each time a definition
-// changes: a save, delete or import from any window; a provider's file added, changed or removed on
-// disk as the daemon's watch sees it; a plugin landing or leaving. Every open window's library,
-// composer group and workflow chooser stay current without re-reading. The request is
-// `EmptyPayload`.
-type AgentDefinitionSubscribeStream = AsyncIterable<AgentDefinitionListResponse>;
+// A watch announces a complete revision after edits, imports, file changes or plugin changes.
+type AgentDefinitionSubscribeStream = AsyncIterable<AgentDefinitionReceipt>;
 
 // agent.callbackTool.list — the daemon's callback tools, one of the allowlist picker's three
 // sources beside the MCP catalog (`mcp.server.list`, mcp-governance-payloads.md §Plan-022) and each

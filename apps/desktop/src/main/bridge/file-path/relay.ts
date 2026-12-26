@@ -104,11 +104,14 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
     PLUGIN_METHOD_DESCRIPTORS["plugin.marketplace.add"].method,
     [{ location: ["source", "folderPath"], purpose: "folder" }],
   ],
-  [AGENT_METHOD_DESCRIPTORS["agent.definition.import"].method, DEFINITION_FOLDER],
+  [
+    AGENT_METHOD_DESCRIPTORS["agent.definition.import"].method,
+    [{ location: ["request", "folder"], purpose: "folder" }],
+  ],
   [AGENT_METHOD_DESCRIPTORS["agent.definition.export"].method, DEFINITION_FOLDER],
   [
     AGENT_METHOD_DESCRIPTORS["agent.definition.update"].method,
-    [{ location: ["reattachFilePath"], purpose: "import" }],
+    [{ location: ["request", "reattachFilePath"], purpose: "import" }],
   ],
   [CLONE_PREVIEW, [{ location: ["parentFolder"], purpose: "folder" }]],
   [CLONE_START, [{ location: ["parentFolder"], purpose: "clone" }]],

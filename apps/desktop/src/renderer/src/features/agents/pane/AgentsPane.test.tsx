@@ -51,7 +51,7 @@ describe("the Sidekicks pane's list view", () => {
     expect(screen.getByText("worker").getAttribute(HOVER_LABEL_TEXT_ATTRIBUTE)).toBe("Euler");
     fireEvent.click(screen.getByText("worker"));
     expect(requests).toEqual([
-      { method: "agent.definition.list", params: {} },
+      { method: "agent.definition.list", params: { subscriptionId: expect.any(String) } },
       { method: "transcript.childRun.expand", params: { runId: WORKER_HELPER.childRunId } },
     ]);
   });
@@ -83,7 +83,14 @@ async function renderPane(calls: AgentsPaneCalls) {
   const clock = new ManualClock(0);
   const sessionStore = initializedStore("session-sidekicks-pane");
   const { bridge, calls: requests } = bridgeAnswering((call, passThrough) => {
-    if (call.method === "agent.definition.list") return Promise.resolve({ definitions: [] });
+    if (call.method === "agent.definition.list")
+      return Promise.resolve({
+        ...(call.params as { subscriptionId: string }),
+        sequence: 0,
+        itemCount: 0,
+        workflowUsage: false,
+        lastUsedAt: false,
+      });
     return call.method === "transcript.childRun.expand"
       ? Promise.resolve({
           runId: WORKER_HELPER.childRunId,

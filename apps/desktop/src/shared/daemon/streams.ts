@@ -149,7 +149,7 @@ export const SESSION_CONTEXT_STREAM: Subscription<"session.context.subscribe"> =
 /** The session's cloud tasks as a whole, on opening and on every change. */
 export const CLOUD_TASK_STREAM: Subscription<"cloud.task.subscribe"> = "cloud.task.subscribe";
 
-/** Every saved agent, resent when the machine's registry changes. */
+/** A live registry watch or the one-shot owner of a saved agent result. */
 export const AGENT_DEFINITION_STREAM: Subscription<"agent.definition.subscribe"> =
   "agent.definition.subscribe";
 

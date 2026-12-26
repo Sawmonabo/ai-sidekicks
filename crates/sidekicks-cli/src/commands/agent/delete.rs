@@ -7,8 +7,7 @@ use sidekicks_contracts::agent::definition::requests::AgentDefinitionDeleteReque
 use sidekicks_contracts::agent::definition::{
     AgentDefinitionId, AgentDefinitionListEntry, AgentDefinitionOrigin, AgentDefinitionScope,
 };
-use sidekicks_contracts::agent::methods::{AgentDefinitionDelete, AgentDefinitionList};
-use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::agent::methods::AgentDefinitionDelete;
 
 use super::CommandClient;
 use crate::commands::one_line;
@@ -23,7 +22,7 @@ pub(super) async fn delete(
     confirmation: &ConfirmationArgs,
     prompt: &mut impl Write,
 ) -> anyhow::Result<Option<String>> {
-    let library = client.call::<AgentDefinitionList>(&EmptyPayload {}).await?;
+    let library = super::delivery::list(client).await?;
     let agent = library
         .definitions
         .into_iter()

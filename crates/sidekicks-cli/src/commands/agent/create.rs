@@ -2,7 +2,12 @@
 
 use std::path::Path;
 
+use sidekicks_contracts::agent::definition::pages::AgentDefinitionCreateCall;
+use sidekicks_contracts::agent::definition::requests::{
+    AgentDefinitionCreateRequest, AgentDefinitionCreateResponse,
+};
 use sidekicks_contracts::agent::methods::AgentDefinitionCreate;
+use sidekicks_contracts::wire::attachment::parse_received;
 
 use super::{CommandClient, read_request};
 use crate::commands::one_line;
@@ -10,8 +15,18 @@ use crate::commands::one_line;
 /// Create once and print the saved name and ID or the entire reply.
 /// Return any input or service failure without writing output.
 pub(super) async fn create(client: &CommandClient<'_>, file: &Path) -> anyhow::Result<String> {
-    let request = read_request::<AgentDefinitionCreate>(file, client.cancel).await?;
-    let saved = client.call::<AgentDefinitionCreate>(&request).await?;
+    let request = read_request(file, client.cancel, |bytes| {
+        parse_received::<AgentDefinitionCreateRequest>(bytes, Vec::new())
+    })
+    .await?;
+    let definition = super::delivery::save::<AgentDefinitionCreate>(client, |subscription_id| {
+        AgentDefinitionCreateCall {
+            subscription_id,
+            request,
+        }
+    })
+    .await?;
+    let saved = AgentDefinitionCreateResponse { definition };
     client.render(&saved, |reply| {
         Ok(format!(
             "Created {} · {}",

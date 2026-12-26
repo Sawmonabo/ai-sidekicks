@@ -6,13 +6,11 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_agent::definition::registry::DefinitionRegistry;
-use sidekicks_contracts::agent::definition::requests::AgentDefinitionListResponse;
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentDefinitionListEntry};
 use sidekicks_contracts::agent::methods::{
     AgentDefinitionCreate, AgentDefinitionDelete, AgentDefinitionExport, AgentDefinitionImport,
-    AgentDefinitionList, AgentDefinitionSubscribe, AgentDefinitionUpdate,
+    AgentDefinitionList, AgentDefinitionUpdate,
 };
-use sidekicks_contracts::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use sidekicks_contracts::session::controls::methods::{
     SessionAcknowledgment, SessionDefinitionReload,
 };
@@ -21,11 +19,12 @@ use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
-use sidekicks_ipc::stream::latest_value::watch_changes;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_workflow::definitions::usage::agent_usage;
+
+mod pages;
 
 /// The saved agents and the sources for their usage readings.
 pub(crate) struct DefinitionMethods {
@@ -43,31 +42,38 @@ pub(crate) fn register_definitions(
     methods: DefinitionMethods,
 ) -> Result<(), RegistrationError> {
     let methods = Arc::new(methods);
+    let subscriptions = pages::Subscriptions::register(builder, &methods)?;
     let list = Arc::clone(&methods);
-    builder.register::<AgentDefinitionList, _>(move |_, _| {
+    let selections = Arc::clone(&subscriptions);
+    builder.register::<AgentDefinitionList, _>(move |request, context| {
         let methods = Arc::clone(&list);
+        let delivery = selections.reserve(&context, request.subscription_id);
         async move {
+            let delivery = delivery?;
             let entries = methods.registry.subscribe().borrow().clone();
-            methods.list(entries).await
+            Ok(delivery.complete(methods.list(entries).await?))
         }
         .boxed()
     })?;
-    let subscriptions = Arc::clone(&methods);
-    builder.register_subscription::<AgentDefinitionSubscribe, _>(
-        move |_, _, subscription_id| {
-            let methods = Arc::clone(&subscriptions);
-            async move {
-                let mut entries = methods.registry.subscribe();
-                entries.mark_changed();
-                let feed = watch_changes(entries, move |entries| {
-                    let methods = Arc::clone(&methods);
-                    async move { methods.list(entries).await.map(Some) }
-                });
-                Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
-            }
-            .boxed()
-        },
-    )?;
+    macro_rules! deliver {
+        ($method:ty,$verb:ident) => {
+            let registry = Arc::clone(&methods.registry);
+            let subscriptions = Arc::clone(&subscriptions);
+            builder.register::<$method, _>(move |call, context| {
+                let registry = Arc::clone(&registry);
+                let delivery = subscriptions.reserve(&context, call.subscription_id);
+                async move {
+                    let delivery = delivery?;
+                    let saved = registry.$verb(call.request, &context.cancellation).await?;
+                    Ok(delivery.complete(saved))
+                }
+                .boxed()
+            })?;
+        };
+    }
+    deliver!(AgentDefinitionCreate, create);
+    deliver!(AgentDefinitionUpdate, update);
+    deliver!(AgentDefinitionImport, import);
     macro_rules! write {
         ($method:ty,$verb:ident) => {
             let registry = Arc::clone(&methods.registry);
@@ -77,10 +83,7 @@ pub(crate) fn register_definitions(
             })?;
         };
     }
-    write!(AgentDefinitionCreate, create);
-    write!(AgentDefinitionUpdate, update);
     write!(AgentDefinitionDelete, delete);
-    write!(AgentDefinitionImport, import);
     write!(AgentDefinitionExport, export);
     builder.register::<SessionDefinitionReload, _>(move |request, _| {
         let methods = Arc::clone(&methods);
@@ -110,28 +113,37 @@ impl DefinitionMethods {
     async fn list(
         self: &Arc<Self>,
         entries: Arc<Vec<AgentDefinitionListEntry>>,
-    ) -> Result<AgentDefinitionListResponse, HandlerError> {
+    ) -> Result<pages::Snapshot, HandlerError> {
         let methods = Arc::clone(self);
         self.reads
             .read(ReadLength::Long, move |reader| {
-                let workflow_usage = match agent_usage(reader, &methods.kinds) {
-                    Ok(usage) => Some(usage),
+                let transaction = reader.unchecked_transaction()?;
+                let usage = match agent_usage(&transaction, &methods.kinds) {
+                    Ok(usage) => Some(usage.into_map()),
                     Err(error) => {
-                        tracing::warn!(%error,"Workflow usage is unreadable");
+                        tracing::warn!(
+                            error = error.as_ref() as &(dyn std::error::Error + 'static),
+                            "Workflow usage is unreadable"
+                        );
                         None
                     }
                 };
-                let last_used_at = match last_used(reader) {
-                    Ok(usage) => Some(usage),
+                let last = match last_used(&transaction) {
+                    Ok(usage) => Some(usage.into_map()),
                     Err(error) => {
-                        tracing::warn!(%error,"Agent run history is unreadable");
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "Agent run history is unreadable"
+                        );
                         None
                     }
                 };
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(AgentDefinitionListResponse {
-                    definitions: Arc::unwrap_or_clone(entries),
-                    workflow_usage,
-                    last_used_at,
+                transaction.commit()?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(pages::Snapshot {
+                    entries,
+                    usage,
+                    last,
+                    ..Default::default()
                 })
             })
             .await

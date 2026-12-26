@@ -5,7 +5,7 @@ import {
   type SubscribeAcknowledgmentResponse,
 } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 
-import { DIFF_STREAM } from "#shared/daemon/streams.js";
+import { AGENT_DEFINITION_STREAM, DIFF_STREAM } from "#shared/daemon/streams.js";
 import type { ClientHelperAnswer } from "#shared/daemon/port-message.js";
 import type { ClientHelperDaemonClient } from "./addon.js";
 import type { ClientHelperChannelKind } from "./method-allowlist.js";
@@ -23,7 +23,7 @@ export class HeldStream {
   public readonly lifetime: AbortController = new AbortController();
   public addon?: { readonly client: ClientHelperDaemonClient; readonly streamId: number };
   public isOpened = false;
-  #comparison?: SubscribeAcknowledgmentResponse;
+  #owner?: SubscribeAcknowledgmentResponse;
   public hasOverflowed = false;
   public current: StreamEvent | undefined;
   readonly #behind: { readonly event: StreamEvent; readonly bytes: number }[] = [];
@@ -34,15 +34,18 @@ export class HeldStream {
     public readonly params: unknown,
   ) {}
 
-  /** Bind comparison pages to the actual acknowledgment on this port. */
+  /** Bind paged results to the actual acknowledgment on this port. */
   public acknowledge(json: string): void {
-    if (this.method === DIFF_STREAM)
-      this.#comparison = JSON.parse(json) as SubscribeAcknowledgmentResponse;
+    if (this.method === DIFF_STREAM || this.method === AGENT_DEFINITION_STREAM)
+      this.#owner = JSON.parse(json) as SubscribeAcknowledgmentResponse;
   }
 
-  public ownsComparison(id: unknown): boolean {
+  public owns(method: string, id: unknown): boolean {
     return (
-      this.isOpened && this.#comparison !== undefined && this.#comparison.subscriptionId === id
+      this.method === method &&
+      this.isOpened &&
+      this.#owner !== undefined &&
+      this.#owner.subscriptionId === id
     );
   }
 
@@ -105,12 +108,26 @@ export class Channel {
     return this.windowId === undefined ? "main" : "window";
   }
 
-  /** A window must not borrow a different port's comparison on the shared daemon link. */
+  /** Bind a page or write to the actual subscription acknowledged on this port. */
   public admits(method: string, params: unknown): boolean {
-    if (method !== "git.diff.page") return true;
+    let owner: string;
+    switch (method) {
+      case "git.diff.page":
+        owner = DIFF_STREAM;
+        break;
+      case "agent.definition.page":
+      case "agent.definition.list":
+      case "agent.definition.create":
+      case "agent.definition.update":
+      case "agent.definition.import":
+        owner = AGENT_DEFINITION_STREAM;
+        break;
+      default:
+        return true;
+    }
     if (!params || typeof params !== "object" || !("subscriptionId" in params)) return false;
     for (const stream of this.streams.values()) {
-      if (stream.ownsComparison(params.subscriptionId)) return true;
+      if (stream.owns(owner, params.subscriptionId)) return true;
     }
     return false;
   }

@@ -7,7 +7,7 @@ import { ProjectVisibility } from "#renderer/registries/screens/ProjectVisibilit
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { formatCompactCount, formatRelativeTime, quantity } from "#renderer/lib/wire/figures.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { saveDefinition } from "#renderer/services/daemon/definitions.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
@@ -54,11 +54,15 @@ export function AgentCard(props: {
     try {
       const file = (await bridge.native.showOpenDialog({ purpose: "importFile" })).refs[0];
       if (file === undefined) return;
-      const result = await callDaemon(bridge, "agent.definition.update", {
-        ...selected,
-        reattachFilePath: file.ref,
+      const result = await saveDefinition(bridge, {
+        update: {
+          ...selected,
+          reattachFilePath: file.ref,
+        },
       });
-      if (result.status === "refused")
+      if (result.status === "committedWithoutDetails")
+        setFailure("Couldn't load the reattached Sidekick · Check the library");
+      else if (result.status === "refused")
         setFailure(refusedActWords("reattach " + entry.name, result.refusal));
     } catch (error) {
       setFailure(refusedActWords("choose a file", normalizeWireRejection("file-chooser", error)));

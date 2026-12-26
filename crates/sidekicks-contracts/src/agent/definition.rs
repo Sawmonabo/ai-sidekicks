@@ -27,6 +27,7 @@ use crate::wire::text::{FreeFormText, NonEmptyText};
 use binding::{AgentDefinitionBindings, AgentListedBindings, AgentProviderBinding};
 
 pub mod binding;
+pub mod pages;
 pub mod refusal;
 pub mod requests;
 
@@ -533,6 +534,15 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProjectProviderVisibility>(),
         Definition::read::<AgentDefinitionListEntry>(),
         Definition::read::<AgentResolvedConfiguration>(),
+        Definition::read::<pages::AgentDefinitionSubscribeRequest>(),
+        Definition::read::<pages::AgentDefinitionListRequest>(),
+        Definition::read::<pages::AgentDefinitionCreateCall>(),
+        Definition::read::<pages::AgentDefinitionUpdateCall>(),
+        Definition::read::<pages::AgentDefinitionImportCall>(),
+        Definition::read::<pages::AgentDefinitionReceipt>(),
+        Definition::read::<pages::AgentDefinitionPageRequest>(),
+        Definition::read::<pages::AgentDefinitionPageResponse>(),
+        Definition::read::<pages::AgentDefinitionItem>(),
         Definition::read::<requests::AgentDefinitionListResponse>(),
         Definition::read::<requests::AgentDefinitionCreateRequest>(),
         Definition::read::<requests::AgentDefinitionCreateResponse>(),

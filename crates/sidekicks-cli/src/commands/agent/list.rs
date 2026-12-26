@@ -2,8 +2,6 @@
 
 use sidekicks_contracts::agent::definition::binding::AgentListedProviderBinding;
 use sidekicks_contracts::agent::definition::{AgentDefinitionListEntry, AgentDefinitionOrigin};
-use sidekicks_contracts::agent::methods::AgentDefinitionList;
-use sidekicks_contracts::method_descriptor::EmptyPayload;
 
 use super::CommandClient;
 use crate::commands::one_line;
@@ -11,7 +9,7 @@ use crate::commands::one_line;
 /// List every agent with its stable ID, or return the whole registry as JSON.
 /// Propagate a refused or unreadable reply.
 pub(super) async fn list(client: &CommandClient<'_>) -> anyhow::Result<String> {
-    let result = client.call::<AgentDefinitionList>(&EmptyPayload {}).await?;
+    let result = super::delivery::list(client).await?;
     client.render(&result, |library| {
         if library.definitions.is_empty() {
             return Ok("No saved agents".to_owned());

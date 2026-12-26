@@ -4,6 +4,7 @@ import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/def
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
+import { readDefinitions } from "#renderer/services/daemon/definitions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -29,10 +30,7 @@ export function DeleteQuestion(props: {
   const confirm = useInlineConfirm(() => {
     if (!busy) props.onCancel();
   }, "last-button");
-  const read = useCallback(
-    (signal: AbortSignal) => callDaemon(bridge, "agent.definition.list", {}, { signal }),
-    [bridge],
-  );
+  const read = useCallback((signal: AbortSignal) => readDefinitions(bridge, signal), [bridge]);
   const { reply, retry } = useDaemonRead(entry.orphaned ? undefined : read);
   const usage =
     reply?.status === "served" ? reply.value.workflowUsage?.[entry.definitionId] : undefined;

@@ -35,7 +35,12 @@ impl CommandClient<'_> {
         if self.cancel.is_cancelled() {
             return Err(ClientError::Canceled.into());
         }
-        match self.client.call_until::<M>(params, self.cancel).await {
+        Self::received(self.client.call_until::<M>(params, self.cancel).await)
+    }
+
+    // Opening a subscription and making a call share the same refusal display.
+    fn received<T>(reply: Result<T, ClientError>) -> anyhow::Result<T> {
+        match reply {
             Ok(response) => Ok(response),
             Err(ClientError::Remote(mut remote)) => {
                 remote.message = one_line(&remote.message);

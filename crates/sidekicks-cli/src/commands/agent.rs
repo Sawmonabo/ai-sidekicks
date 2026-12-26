@@ -23,6 +23,7 @@ use crate::exit_codes::ExitCode;
 
 mod create;
 mod delete;
+mod delivery;
 mod edit;
 mod input;
 mod list;

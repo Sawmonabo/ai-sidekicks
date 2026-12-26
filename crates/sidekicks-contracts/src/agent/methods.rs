@@ -7,11 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::definition::binding::ProviderToken;
+use crate::agent::definition::pages::{
+    AgentDefinitionCreateCall, AgentDefinitionImportCall, AgentDefinitionListRequest,
+    AgentDefinitionPageRequest, AgentDefinitionPageResponse, AgentDefinitionReceipt,
+    AgentDefinitionSubscribeRequest, AgentDefinitionUpdateCall,
+};
 use crate::agent::definition::requests::{
-    AgentDefinitionCreateRequest, AgentDefinitionCreateResponse, AgentDefinitionDeleteRequest,
-    AgentDefinitionDeleteResponse, AgentDefinitionExportRequest, AgentDefinitionExportResponse,
-    AgentDefinitionImportRequest, AgentDefinitionImportResponse, AgentDefinitionListResponse,
-    AgentDefinitionUpdateRequest, AgentDefinitionUpdateResponse,
+    AgentDefinitionDeleteRequest, AgentDefinitionDeleteResponse, AgentDefinitionExportRequest,
+    AgentDefinitionExportResponse,
 };
 use crate::agent::definition::{AgentId, AgentResolvedConfiguration};
 use crate::agent::provider_binding::{
@@ -19,7 +22,6 @@ use crate::agent::provider_binding::{
 };
 use crate::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use crate::method::methods;
-use crate::method_descriptor::EmptyPayload;
 use crate::provider::declaration::ProviderOptionSettings;
 use crate::provider::id::ProviderId;
 use crate::run::queue::FirstSendDestination;
@@ -249,8 +251,8 @@ fn add_moves_a_member_rule(schema: &mut Schema) {
 }
 
 methods! {
-    /// The live agents' methods and the definition verbs. `agent.definition.subscribe` resends
-    /// the whole `agent.definition.list` reply on each change to the registry.
+    /// The live agents' methods and the definition verbs. `agent.definition.subscribe` pins
+    /// a complete snapshot per revision or a single call result.
     pub const AGENT_METHOD_DESCRIPTORS = [
         /// Streams the session's agents.
         AgentSubscribe = subscription "agent.subscribe" {
@@ -276,30 +278,37 @@ methods! {
         /// Reads the definition registry.
         AgentDefinitionList = query "agent.definition.list" {
             mutating: false,
-            params: EmptyPayload,
-            result: AgentDefinitionListResponse,
+            params: AgentDefinitionListRequest,
+            result: AgentDefinitionReceipt,
             refusals: [AgentDefinitionUnreadable],
         },
         /// Streams the definition registry.
         AgentDefinitionSubscribe = subscription "agent.definition.subscribe" {
             mutating: false,
-            params: EmptyPayload,
+            params: AgentDefinitionSubscribeRequest,
             result: SubscribeAcknowledgmentResponse,
-            emission: AgentDefinitionListResponse,
+            emission: AgentDefinitionReceipt,
+            refusals: [AgentDefinitionUnreadable],
+        },
+        /// Pulls the next bytes of a selected definition result.
+        AgentDefinitionPage = query "agent.definition.page" {
+            mutating: false,
+            params: AgentDefinitionPageRequest,
+            result: AgentDefinitionPageResponse,
             refusals: [AgentDefinitionUnreadable],
         },
         /// Creates a definition.
         AgentDefinitionCreate = mutation "agent.definition.create" {
             mutating: true,
-            params: AgentDefinitionCreateRequest,
-            result: AgentDefinitionCreateResponse,
+            params: AgentDefinitionCreateCall,
+            result: AgentDefinitionReceipt,
             refusals: [AgentDefinitionNameConflict, AgentDefinitionUnreadable, ProjectNotFound],
         },
         /// Patches a definition.
         AgentDefinitionUpdate = mutation "agent.definition.update" {
             mutating: true,
-            params: AgentDefinitionUpdateRequest,
-            result: AgentDefinitionUpdateResponse,
+            params: AgentDefinitionUpdateCall,
+            result: AgentDefinitionReceipt,
             refusals: [
                 AgentDefinitionNotFound,
                 AgentDefinitionNameConflict,
@@ -332,8 +341,8 @@ methods! {
         /// Creates the definitions a folder holds.
         AgentDefinitionImport = mutation "agent.definition.import" {
             mutating: true,
-            params: AgentDefinitionImportRequest,
-            result: AgentDefinitionImportResponse,
+            params: AgentDefinitionImportCall,
+            result: AgentDefinitionReceipt,
             refusals: [AgentDefinitionUnreadable],
         },
     ];

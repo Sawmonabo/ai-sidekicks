@@ -1,4 +1,6 @@
 import type { AGENT_DEFINITION_STREAM, SKILL_LIST_STREAM } from "#shared/daemon/streams.js";
+import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
+import type { Unsubscribe } from "#shared/preload-api.js";
 import { RealClock } from "#renderer/lib/clock.js";
 import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
@@ -10,6 +12,11 @@ import type { DaemonReply } from "./reply.js";
 export function followCatalog<List>(
   bridge: PlatformBridge,
   stream: typeof AGENT_DEFINITION_STREAM | typeof SKILL_LIST_STREAM,
+  open: (
+    send: (list: List) => void,
+    end: (end: DaemonSubscriptionEnd) => void,
+    supersede: () => void,
+  ) => Unsubscribe,
   read: (signal: AbortSignal) => Promise<DaemonReply<List>>,
   deliver: (list: List) => void,
   lost: (refusal: Refusal, retryStanding: RetryStanding) => void,
@@ -18,10 +25,20 @@ export function followCatalog<List>(
   const retries = new ReadRetries(clock);
   const listRetries = new ReadRetries(clock);
   let pending: AbortController | undefined;
-  let refused = false;
-  function refresh(): void {
+  let streamSelected = false;
+  function supersede(): void {
     listRetries.cancel();
     pending?.abort();
+    pending = undefined;
+  }
+  function selectStream(): void {
+    streamSelected = true;
+    supersede();
+  }
+  function refresh(): void {
+    // A bridge may deliver a receipt synchronously while opening.
+    if (streamSelected) return;
+    supersede();
     const request = new AbortController();
     pending = request;
     void read(request.signal).then((reply) => {
@@ -33,33 +50,32 @@ export function followCatalog<List>(
       } else lost(reply.refusal, listRetries.noteFailed(refresh));
     });
   }
-  const release = openReopeningSubscription({
+  const release = openReopeningSubscription<List>({
     signal: bridge.transportReconnect,
     subject: stream,
     clock,
     retries,
     firstOpenFailure: "refuseAndRetry",
-    open: (send, end) => bridge.daemon.subscribe(stream, {}, send, end),
+    open: (send, end) => {
+      streamSelected = false;
+      return open(send, end, selectStream);
+    },
     onFrame: (payload) => {
+      supersede();
       listRetries.noteRead();
-      pending?.abort();
-      pending = undefined;
-      deliver(payload as List);
+      deliver(payload);
     },
     onReopened: refresh,
     onReopenRefusal: (refusal) => {
       if (refusal !== undefined) {
-        refused = true;
-        pending?.abort();
-        listRetries.cancel();
+        selectStream();
         lost(refusal, retries.standing!);
       }
     },
   });
-  if (!refused) refresh();
+  refresh();
   return () => {
-    pending?.abort();
-    listRetries.cancel();
+    supersede();
     release();
   };
 }

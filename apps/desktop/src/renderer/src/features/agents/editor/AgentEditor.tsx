@@ -11,7 +11,7 @@ import { ProjectVisibility } from "#renderer/registries/screens/ProjectVisibilit
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { saveDefinition } from "#renderer/services/daemon/definitions.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { AgentDefinitionReading } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
@@ -133,11 +133,13 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
     }
     setBusy(true);
     setFailure(undefined);
-    const result =
-      "create" in request
-        ? await callDaemon(bridge, "agent.definition.create", request.create)
-        : await callDaemon(bridge, "agent.definition.update", request.update);
+    const result = await saveDefinition(bridge, request);
     setBusy(false);
+    if (result.status === "committedWithoutDetails") {
+      answer(false);
+      setFailure("Couldn't load the saved Sidekick · Check the library before saving again");
+      return;
+    }
     if (result.status === "refused") {
       answer(false);
       setFailure(refusedActWords("save " + draft.name, result.refusal));

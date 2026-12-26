@@ -9,8 +9,7 @@ use std::path::{self, Path};
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
-use sidekicks_contracts::method::Method;
-use sidekicks_contracts::wire::attachment;
+use sidekicks_contracts::wire::attachment::ReceivedError;
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use tokio_util::sync::CancellationToken;
 
@@ -19,13 +18,11 @@ use crate::input::read_stdin;
 
 /// Read a bounded request, refusing duplicate keys before the contract
 /// reader builds an object. Propagate cancellation and safe input errors.
-pub(super) async fn read_request<M: Method>(
+pub(super) async fn read_request<T>(
     file: &Path,
     cancel: &CancellationToken,
-) -> anyhow::Result<M::Params>
-where
-    M::Params: 'static,
-{
+    parse: impl FnOnce(&[u8]) -> Result<T, ReceivedError>,
+) -> anyhow::Result<T> {
     let read = async {
         if file == Path::new("-") {
             read_stdin(|input| {
@@ -72,7 +69,7 @@ where
     })?;
     // Check the original shape. Deserializing directly into the request would
     // also allow a positional array wherever an object is required.
-    attachment::parse_received::<M::Params>(&bytes, Vec::new()).map_err(|_invalid| {
+    parse(&bytes).map_err(|_invalid| {
         CommandFailure::AgentInputInvalid(
             "Check the fields against the saved agent request format.".into(),
         )
