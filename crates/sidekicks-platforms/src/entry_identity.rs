@@ -71,6 +71,21 @@ impl IdentifiedEntry {
     /// Returns `NotADirectory` for other entries. On disks with no creation time,
     /// obtaining a persistent handle can block and return a file-system error.
     pub fn directory_identity(&self, path: &Path) -> io::Result<DirectoryIdentity> {
+        self.identify_directory(|| {
+            #[cfg(target_os = "linux")]
+            return crate::linux::directory_handle::directory_handle(path, self.identity);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = path;
+                Ok(None)
+            }
+        })
+    }
+
+    fn identify_directory(
+        &self,
+        persistent_handle: impl FnOnce() -> io::Result<Option<[u8; 32]>>,
+    ) -> io::Result<DirectoryIdentity> {
         if !self.is_folder {
             return Err(io::ErrorKind::NotADirectory.into());
         }
@@ -82,15 +97,9 @@ impl IdentifiedEntry {
             Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
             Err(error) => return Err(error),
         };
-        #[cfg(target_os = "linux")]
         let handle = if created.is_none() {
-            crate::linux::directory_handle::directory_handle(path, self.identity)?
+            persistent_handle()?
         } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        let handle = {
-            let _ = path;
             None
         };
         Ok(DirectoryIdentity {
@@ -106,6 +115,24 @@ impl DirectoryIdentity {
     /// Returns `NotADirectory` for other entries or the system error on a failed read.
     pub fn read(path: &Path) -> io::Result<Self> {
         crate::entry_identity(path)?.directory_identity(path)
+    }
+
+    /// Read the generation without resolving the directory's path again.
+    /// Refuse a non-directory and propagate metadata and handle errors.
+    #[cfg(unix)]
+    pub(crate) fn from_open_directory(folder: &File) -> io::Result<Self> {
+        let metadata = folder.metadata()?;
+        let entry = IdentifiedEntry {
+            is_folder: metadata.is_dir(),
+            identity: crate::posix::entry_identity::identity_of(&metadata),
+            metadata,
+        };
+        entry.identify_directory(|| {
+            #[cfg(target_os = "linux")]
+            return crate::linux::directory_handle::open_directory_handle(folder);
+            #[cfg(not(target_os = "linux"))]
+            Ok(None)
+        })
     }
 
     /// Whether a bare match might be a reused directory number. In that case

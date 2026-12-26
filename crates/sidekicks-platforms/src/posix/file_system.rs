@@ -9,13 +9,13 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat, renameat};
 use nix::sys::stat::{Mode, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
+use rustix::fs::Dir;
 
 use crate::ConditionalWrite::ReplacePreservingAccess;
 use crate::held_folder::{FolderRemoval, check_child_name};
@@ -27,6 +27,7 @@ use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
 
 pub(crate) mod links;
 pub(crate) mod private_stage;
+mod removal;
 mod temporary;
 
 /// Whether a path inside a folder [`make_unreadable`] made unreadable still opens, to name what is
@@ -180,8 +181,7 @@ fn open_directory_beneath(folder: File, relative: &Path, mounts: MountPolicy) ->
 pub(crate) fn entry_names(
     folder: File,
 ) -> io::Result<impl Iterator<Item = io::Result<OsString>> + Send> {
-    let entries = Dir::from_fd(folder.into())?;
-    Ok(entries.into_iter().filter_map(|entry| {
+    Ok(Dir::new(folder)?.filter_map(|entry| {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => return Some(Err(error.into())),
@@ -355,70 +355,10 @@ pub(crate) fn remove_held_folder(
     verify_parent(Some(selected), path, &root)?;
     let staging = StagingFolder::create(&parent, staging_name()?)?;
     selected.require_named_entry(path)?;
-    empty_tree(&root, removal)?;
+    removal::empty_tree(&root, removal)?;
     // Keep contents at the recoverable name until only the empty directory remains.
     selected.require_named_entry(path)?;
     staging.retire(name, &root, None)
-}
-
-// Walk one entry at a time without recursing on the process stack. Directory streams
-// own a second descriptor so every child operation can use the same open directory.
-fn empty_tree(root: &File, removal: FolderRemoval<'_>) -> io::Result<()> {
-    let entries = Dir::from_fd(root.try_clone()?.into())?;
-    let mut stack = vec![(None::<PathBuf>, root.try_clone()?, entries.into_iter())];
-    while let Some((directory, folder, entries)) = stack.last_mut() {
-        let Some(entry) = entries.next().transpose()? else {
-            let (name, finished, _) = stack.pop().expect("the open directory");
-            if let Some(name) = name {
-                let (_, parent, _) = stack.last().expect("a child has a parent");
-                unlink_entry(parent, &name, &finished, UnlinkatFlags::RemoveDir)?;
-            }
-            continue;
-        };
-        let bytes = entry.file_name().to_bytes();
-        if matches!(bytes, b"." | b"..") {
-            continue;
-        }
-        let reserved_child = match removal {
-            FolderRemoval::EmptyOnly => return Err(io::ErrorKind::DirectoryNotEmpty.into()),
-            FolderRemoval::Tree(reserved) => reserved,
-            FolderRemoval::CopyStage => {
-                // Only change a directory we opened beneath the claimed
-                // unpublished stage. A file may have outside hard links.
-                let mut mode = folder.metadata()?.permissions();
-                if mode.mode() & 0o300 != 0o300 {
-                    mode.set_mode(mode.mode() | 0o300);
-                    folder.set_permissions(mode)?;
-                }
-                None
-            }
-        };
-        let name = Path::new(OsStr::from_bytes(bytes));
-        check_child_name(name.as_os_str())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if directory.is_none()
-            && let Some(reserved) = reserved_child
-        {
-            // Also ask the file system about aliases, including on case-folding volumes.
-            if name.as_os_str().eq_ignore_ascii_case(reserved) {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            match fstatat(&*folder, reserved, AtFlags::AT_SYMLINK_NOFOLLOW) {
-                Err(Errno::ENOENT) => {}
-                Err(error) => return Err(error.into()),
-                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-            }
-        }
-        let stat = fstatat(&*folder, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-        if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            let child = open_tree_folder(folder, name)?;
-            let entries = Dir::from_fd(child.try_clone()?.into())?;
-            stack.push((Some(name.to_owned()), child, entries.into_iter()));
-        } else {
-            unlinkat(&*folder, name, UnlinkatFlags::NoRemoveDir)?;
-        }
-    }
-    Ok(())
 }
 
 fn open_tree_folder(parent: &File, name: &Path) -> io::Result<File> {

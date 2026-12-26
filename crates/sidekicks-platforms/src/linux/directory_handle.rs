@@ -1,7 +1,7 @@
 //! Some file systems report no birth time but export a persistent handle
 //! that distinguishes reused directory numbers. Read it for comparison only.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -36,6 +36,12 @@ pub(crate) fn directory_handle(
             "the directory changed while reading its handle",
         ));
     }
+    open_directory_handle(&directory)
+}
+
+/// Read the same fingerprint from an already selected directory. Unsupported
+/// handles return none. Other kernel failures propagate.
+pub(crate) fn open_directory_handle(directory: &File) -> io::Result<Option<[u8; 32]>> {
     let mut handle = Handle {
         header: libc::file_handle {
             handle_bytes: libc::MAX_HANDLE_SZ as libc::c_uint,

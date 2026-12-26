@@ -132,7 +132,8 @@ windows-sys.features = [
 
 [target."cfg(unix)".dependencies]
 libc.workspace = true
-nix = { workspace = true, features = ["dir"] }
+nix.workspace = true
+rustix.workspace = true
 rustix-openpty.workspace = true
 signal-hook.workspace = true
 
