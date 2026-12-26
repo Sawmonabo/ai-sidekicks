@@ -37,7 +37,9 @@ use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::log_service::EventLogService;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
@@ -261,6 +263,7 @@ impl WorkflowResultsPoster {
         &self,
         mut source: RunResults,
         session_id: SessionId,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<(), WorkflowResultsPostError> {
         let workflow_run_id = source.run_id;
         let at = source
@@ -279,6 +282,7 @@ impl WorkflowResultsPoster {
             expected_row_count: Some(1),
         };
         let linkage = SessionEventLinkage {
+            cancel_before_queue,
             transactional_prelude: vec![
                 run_check(RUN_ROW_SQL),
                 run_check(FINISHED_RUN_SQL.as_str()),
@@ -308,6 +312,9 @@ impl From<WorkflowResultsPostError> for HandlerError {
     /// daemon.
     fn from(error: WorkflowResultsPostError) -> Self {
         match error {
+            WorkflowResultsPostError::Append(SessionEventAppendError::Append(
+                EventAppendError::Canceled,
+            )) => Self::Refused(crate::agent_tools::expired()),
             WorkflowResultsPostError::NotFound(not_found) => Self::Refused(not_found.into()),
             unfinished @ WorkflowResultsPostError::Unfinished { .. } => {
                 Self::Refused(DomainError::new(
@@ -334,7 +341,10 @@ pub(super) fn register(
         async move {
             let workflow_run_id = request.workflow_run_id;
             let results = engine.poster.finished(workflow_run_id).await?;
-            engine.poster.post(results, request.session_id).await?;
+            engine
+                .poster
+                .post(results, request.session_id, None)
+                .await?;
             Ok(WorkflowResultsPostResponse {
                 workflow_run_id,
                 posted: True::default(),
@@ -462,7 +472,7 @@ mod tests {
             .await
             .expect("the run has results");
         poster
-            .post(results, asking_session_id())
+            .post(results, asking_session_id(), None)
             .await
             .expect("a finished run's results post");
 

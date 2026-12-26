@@ -14,6 +14,7 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::{WorkflowRunControlError, WorkflowRunControls};
 use crate::runs::record::{finished_run_condition, parked_run_condition};
@@ -50,9 +51,10 @@ impl WorkflowRunControls {
     pub(crate) async fn cancel_family(
         &self,
         request: WorkflowRunCancelRequest,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<WorkflowRunCancelResponse, HandlerError> {
         let run = request.workflow_run_id;
-        let response = self.cancel(run, request.reason.clone()).await?;
+        let response = self.cancel(run, request.reason.clone(), cancel).await?;
         loop {
             let children = self.descendants(run, false).await?;
             if children.is_empty() {
@@ -74,11 +76,16 @@ impl WorkflowRunControls {
         &self,
         run: WorkflowRunId,
         repin: Option<WorkflowRunResumeVersionRepin>,
+        mut cancel: Option<&AppendCancellation>,
     ) -> Result<Option<WorkflowVersionId>, WorkflowRunControlError> {
         let children = self.descendants(run, true).await?;
         let has_repin = repin.is_some();
-        let previous = match self.resume(run, repin).await {
-            Ok(version) => version,
+        let previous = match self.resume(run, repin, cancel).await {
+            Ok(version) => {
+                // Once one resume is accepted, finish the entire family.
+                cancel = None;
+                version
+            }
             Err(WorkflowRunControlError::Refused(refusal))
                 if !has_repin
                     && !children.is_empty()
@@ -89,8 +96,8 @@ impl WorkflowRunControls {
             Err(error) => return Err(error),
         };
         for child in children {
-            match self.resume(child, None).await {
-                Ok(_) => {}
+            match self.resume(child, None, cancel).await {
+                Ok(_) => cancel = None,
                 Err(WorkflowRunControlError::Refused(refusal))
                     if matches!(
                         refusal.code,

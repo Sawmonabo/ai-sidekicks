@@ -20,7 +20,7 @@ use sidekicks_contracts::workflow::run::tool::{
 };
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::callback_tool::{
-    CallbackToolInvocation, CallbackToolResult, CallbackToolStanding,
+    CallbackExecution, CallbackToolInvocation, CallbackToolResult,
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -32,8 +32,12 @@ use sidekicks_workflow::agent_tools::inputs::{
     WorkflowValidateToolInput,
 };
 
-/// Answers one call after its received check and run-level approval.
-pub(super) type Answer = for<'call> fn(
+use super::{AgentToolError, settle_action};
+
+/// The handler and whether it must settle an admitted action.
+pub(super) type Answer = (Handler, CallbackExecution);
+
+type Handler = for<'call> fn(
     &'call WorkflowTools,
     &'call WorkflowCaller,
     Map<String, Value>,
@@ -44,6 +48,11 @@ macro_rules! tool {
         (
             AgentTool {
                 loading: ToolGroupLoading::Deferred,
+                withdrawal: if matches!(CallbackToolGate::$gate, CallbackToolGate::Level) {
+                    CallbackExecution::Settle
+                } else {
+                    CallbackExecution::Cancelable
+                },
                 ..AgentTool::of::<$input>(
                     ToolDescription {
                         name: $name,
@@ -65,7 +74,7 @@ macro_rules! tool {
     };
 }
 
-const TOOLS: [(AgentTool, Answer); 16] = [
+const TOOLS: [(AgentTool, Handler); 16] = [
     tool!(
         "workflow_kinds",
         "List every node kind a workflow can use: each kind's id, display name, inputs, outputs and parameters with their types. Read it before writing a workflow with workflow_create or workflow_update, so each node names a kind and parameters that exist.",
@@ -205,9 +214,9 @@ pub(crate) fn tools() -> impl Iterator<Item = AgentTool> {
 
 /// The handler if this name is a workflow tool.
 pub(super) fn handler_of(name: &str) -> Option<Answer> {
-    TOOLS
-        .iter()
-        .find_map(|(tool, answer)| (tool.description.name == name).then_some(*answer))
+    TOOLS.iter().find_map(|(tool, answer)| {
+        (tool.description.name == name).then_some((*answer, tool.withdrawal))
+    })
 }
 
 /// The workflow services for calls from the shared agent tool server.
@@ -225,8 +234,8 @@ impl WorkflowExecutor {
     pub(super) async fn execute(
         &self,
         pool: &DatabaseReadPool,
-        invocation: CallbackToolInvocation,
-        answer: Answer,
+        mut invocation: CallbackToolInvocation,
+        (answer, withdrawal): Answer,
     ) -> Result<CallbackToolResult, CallbackToolPortError> {
         let session_id = invocation.session_id;
         let run_id = invocation.run_id;
@@ -237,47 +246,75 @@ impl WorkflowExecutor {
                 )
             })
             .await?;
+        let Some(standing) = invocation
+            .standing
+            .as_ref()
+            .filter(|held| held.is_current())
+        else {
+            return Ok(CallbackToolResult::expired());
+        };
         let approvals = Arc::clone(&self.approvals);
-        let caller = WorkflowCaller {
+        let mut caller = WorkflowCaller {
+            cancel_before_queue: None,
             session_id,
             agent_id,
             device_id: self.device_id.clone(),
             authorize: Box::new(move |action| {
                 let approvals = Arc::clone(&approvals);
-                let standing = invocation.standing.clone();
-                async move {
-                    let denial = approvals.check_workflow_action(action, run_id).await?;
-                    if denial.is_none() && standing.as_ref().is_some_and(|held| !held.is_current())
-                    {
-                        return Ok(Some(CallbackToolStanding::REFUSAL));
-                    }
-                    Ok(denial)
-                }
-                .boxed()
+                async move { approvals.check_workflow_action(action, run_id).await }.boxed()
             }),
         };
-        Ok(
-            match answer(&self.tools, &caller, invocation.arguments).await {
-                Ok(words) => CallbackToolResult::Completed {
-                    output: Some(Value::String(words)),
-                    session_links: Vec::new(),
-                },
-                Err(WorkflowToolError::Denied(reason)) => CallbackToolResult::Denied {
-                    error: Some(reason),
-                },
-                Err(WorkflowToolError::Refused(reason)) => CallbackToolResult::Failed {
-                    error: Some(reason),
-                },
-                Err(WorkflowToolError::Fault(error)) => {
-                    tracing::error!(%session_id,tool=invocation.tool_name.as_str(),error=error.as_ref() as &(dyn std::error::Error+'static),"a workflow tool failed");
-                    CallbackToolResult::Failed {
-                        error: Some(
-                            "The background service couldn't complete the workflow call."
-                                .to_owned(),
-                        ),
-                    }
-                }
+        let arguments = std::mem::take(&mut invocation.arguments);
+        let result = if withdrawal == CallbackExecution::Settle {
+            let tools = self.tools.clone();
+            settle_action(&invocation, move |cancel| async move {
+                caller.cancel_before_queue = Some(cancel);
+                answer(&tools, &caller, arguments)
+                    .await
+                    .map_err(AgentToolError::from)
+            })
+            .await
+        } else {
+            let words = answer(&self.tools, &caller, arguments).await;
+            if !standing.is_current() {
+                return Ok(CallbackToolResult::expired());
+            }
+            words.map_err(AgentToolError::from)
+        };
+        Ok(match result {
+            Ok(words) => CallbackToolResult::Completed {
+                output: Some(Value::String(words)),
+                session_links: Vec::new(),
             },
-        )
+            Err(AgentToolError::Denied(reason)) => CallbackToolResult::Denied {
+                error: Some(reason),
+            },
+            Err(AgentToolError::Refused(reason)) => CallbackToolResult::Failed {
+                error: Some(reason),
+            },
+            Err(AgentToolError::Failed(error)) => {
+                tracing::error!(
+                    %session_id,
+                    tool = invocation.tool_name.as_str(),
+                    error = error.as_ref() as &(dyn std::error::Error + 'static),
+                    "a workflow tool failed"
+                );
+                CallbackToolResult::Failed {
+                    error: Some(
+                        "The background service couldn't complete the workflow call.".to_owned(),
+                    ),
+                }
+            }
+        })
+    }
+}
+
+impl From<WorkflowToolError> for AgentToolError {
+    fn from(error: WorkflowToolError) -> Self {
+        match error {
+            WorkflowToolError::Denied(reason) => Self::Denied(reason),
+            WorkflowToolError::Refused(reason) => Self::Refused(reason),
+            WorkflowToolError::Fault(error) => Self::Failed(error),
+        }
     }
 }

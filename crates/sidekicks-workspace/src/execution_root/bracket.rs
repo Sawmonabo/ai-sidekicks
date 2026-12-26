@@ -9,8 +9,10 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use notify::Watcher;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::mount::WorkspaceState;
 use sidekicks_contracts::worktree::lifecycle::BranchContextId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -67,7 +69,7 @@ static UNADOPTED_SQL: LazyLock<String> = LazyLock::new(|| {
 pub(super) enum BracketGate {
     /// A prepare: the workspace must take writes, or, inside a bracket already open, its mount
     /// must still be reachable and hold its repository.
-    Gated,
+    Gated(Option<AppendCancellation>),
     /// A move, which is how a `rootLost` workspace leaves a folder that went away.
     Ungated(Option<AppendCancellation>),
 }
@@ -101,13 +103,22 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         // still records its own checkout before reading a branch or root.
         let preparing = workspace.state == WorkspaceState::Preparing;
         let cancel_before_queue = match gate {
-            BracketGate::Gated => {
+            BracketGate::Gated(cancel) => {
                 if preparing {
                     self.workspaces.assert_mount_healthy(workspace_id).await?;
                 } else {
                     self.workspaces.assert_writable(workspace_id).await?;
                 }
-                None
+                // A first worktree reservation follows immediately in materialize.
+                // A refusal here leaves the original preparation untouched.
+                if preparing && cancel.as_ref().is_some_and(AppendCancellation::is_canceled) {
+                    return Err(DomainError::new(
+                        "The caller no longer has permission to prepare a worktree.",
+                        RefusalCode::AuthCallerRefused,
+                    )
+                    .into());
+                }
+                cancel
             }
             BracketGate::Ungated(cancel) => cancel,
         };

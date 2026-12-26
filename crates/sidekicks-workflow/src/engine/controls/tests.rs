@@ -120,7 +120,7 @@ async fn stop_them_all_cancels_every_going_run_of_the_chain() {
 
     let refusal = test
         .run_controls
-        .resume(run_id(RUN_ID), None)
+        .resume(run_id(RUN_ID), None, None)
         .await
         .expect_err("the canceled run cannot resume");
     assert!(matches!(

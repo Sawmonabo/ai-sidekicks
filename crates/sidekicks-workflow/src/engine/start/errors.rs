@@ -10,6 +10,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::writer::WriteError;
+use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::session::appender::{SessionEventAppendError, SessionEventDraftError};
 use sidekicks_store::machine::registry::MachineRegistryReadError;
 use sidekicks_workspace::run_setup_gates::RunSetupGateError;
@@ -172,6 +173,9 @@ impl From<WorkflowRunStartError> for HandlerError {
     /// binding's refusal answer their refusals; any other failure is a fault in the daemon.
     fn from(error: WorkflowRunStartError) -> Self {
         match error {
+            WorkflowRunStartError::Append(SessionEventAppendError::Append(
+                EventAppendError::Canceled,
+            )) => Self::Refused(crate::agent_tools::expired()),
             WorkflowRunStartError::Refused(refusal)
             | WorkflowRunStartError::Session(WorkingFolderReadError::Refused(refusal))
             | WorkflowRunStartError::Binding(RunSetupGateError::Refused(refusal)) => {

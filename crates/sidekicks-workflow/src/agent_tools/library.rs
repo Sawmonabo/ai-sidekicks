@@ -24,6 +24,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::callback::{
     Version, WorkflowCaller, WorkflowToolError as Error, WorkflowTools, read_version,
@@ -366,10 +367,13 @@ impl WorkflowTools {
             .await
             .map_err(save_error)?;
         self.triggers
-            .enable(WorkflowEnabledUpdateRequest {
-                definition_id,
-                enabled: !off,
-            })
+            .enable(
+                WorkflowEnabledUpdateRequest {
+                    definition_id,
+                    enabled: !off,
+                },
+                author.cancel_before_queue.as_ref(),
+            )
             .await
             .map_err(|error| match error {
                 HandlerError::Refused(error) => Error::Refused(format!(
@@ -441,7 +445,13 @@ impl WorkflowTools {
         caller
             .require(WorkflowAction::Author(definition_id))
             .await?;
-        let (name, count) = self.switch(definition_id, input.enabled).await?;
+        let (name, count) = self
+            .switch(
+                definition_id,
+                input.enabled,
+                caller.cancel_before_queue.as_ref(),
+            )
+            .await?;
         Ok(if input.enabled {
             format!("Enabled {name} · {count} trigger on.")
         } else {
@@ -453,6 +463,7 @@ impl WorkflowTools {
         &self,
         definition_id: WorkflowDefinitionId,
         enabled: bool,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<(String, u64), Error> {
         let name = self
             .engine
@@ -466,10 +477,13 @@ impl WorkflowTools {
             .name;
         let answer = self
             .triggers
-            .enable(WorkflowEnabledUpdateRequest {
-                definition_id,
-                enabled,
-            })
+            .enable(
+                WorkflowEnabledUpdateRequest {
+                    definition_id,
+                    enabled,
+                },
+                cancel,
+            )
             .await?;
         Ok((name.as_str().to_owned(), answer.armed_trigger_count.get()))
     }
@@ -485,7 +499,7 @@ impl WorkflowTools {
                 definition_id,
                 enabled,
             } => {
-                let (name, _) = self.switch(definition_id, enabled).await?;
+                let (name, _) = self.switch(definition_id, enabled, None).await?;
                 Ok(if enabled {
                     format!("Enabled {name}")
                 } else {
@@ -499,6 +513,7 @@ impl WorkflowTools {
             } => {
                 self.apply_schedule(
                     &WorkflowSaveAuthor {
+                        cancel_before_queue: None,
                         device_id,
                         agent_id: None,
                     },
@@ -513,19 +528,25 @@ impl WorkflowTools {
             }
             WorkflowCommand::Cancel { workflow_run_id } => {
                 self.engine
-                    .cancel(WorkflowRunCancelRequest {
-                        workflow_run_id,
-                        reason: None,
-                    })
+                    .cancel(
+                        WorkflowRunCancelRequest {
+                            workflow_run_id,
+                            reason: None,
+                        },
+                        None,
+                    )
                     .await?;
                 Ok(format!("Canceled {workflow_run_id}"))
             }
             WorkflowCommand::Resume { workflow_run_id } => {
                 self.engine
-                    .resume(WorkflowRunResumeRequest {
-                        workflow_run_id,
-                        version_repin: None,
-                    })
+                    .resume(
+                        WorkflowRunResumeRequest {
+                            workflow_run_id,
+                            version_repin: None,
+                        },
+                        None,
+                    )
                     .await?;
                 Ok(format!("Resumed {workflow_run_id}"))
             }

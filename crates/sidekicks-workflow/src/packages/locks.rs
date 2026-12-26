@@ -16,6 +16,7 @@ use sidekicks_contracts::workflow::definition::versions::WorkflowCodePackageWarn
 use sidekicks_contracts::workflow::run::control::WorkflowCodePackagesNotLockedDetails;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::error_description::describe_error;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
 
 use super::CodePackages;
@@ -148,6 +149,7 @@ impl CodePackages {
         &self,
         nodes: &[WorkflowNode],
         mut previous: CodeLocks,
+        cancel: &mut Option<AppendCancellation>,
     ) -> Result<CodeLocks, DefinitionRefusal> {
         let mut locks = BTreeMap::new();
         let mut findings = Vec::new();
@@ -163,6 +165,11 @@ impl CodePackages {
                 );
                 continue;
             }
+            // The first new resolution starts staging and may install a runtime.
+            // Once admitted, finish this save. Reused locks leave admission to the writer.
+            let _guard = self.cache_lock(program.runtime).lock().await;
+            crate::agent_tools::admit(cancel.take().as_ref())
+                .map_err(DefinitionRefusal::Expired)?;
             let entry = match self.lock_program(program).await {
                 Ok(packages) => PackageLock::Locked {
                     fingerprint: program.fingerprint(),
@@ -194,7 +201,6 @@ impl CodePackages {
     }
 
     async fn lock_program(&self, program: Program<'_>) -> Result<LockedPackages, PortError> {
-        let _guard = self.cache_lock(program.runtime).lock().await;
         let cancel = CancellationToken::new();
         let staging = tempfile::tempdir_in(self.data_folder.path())?;
         let folder = staging.path();

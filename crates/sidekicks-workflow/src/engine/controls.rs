@@ -31,6 +31,8 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
@@ -139,6 +141,7 @@ impl WorkflowRunControls {
         &self,
         workflow_run_id: WorkflowRunId,
         reason: Option<WorkflowCancelReason>,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<WorkflowRunCancelResponse, WorkflowRunControlError> {
         let error = reason
             .as_ref()
@@ -151,7 +154,7 @@ impl WorkflowRunControls {
             reply,
         };
         match self
-            .ask_tick(EngineTickInput::Cancel(intake), replied)
+            .ask_tick(EngineTickInput::Cancel(intake), replied, cancel)
             .await?
         {
             Ok(event_id) => Ok(canceled(workflow_run_id, event_id.into(), false)),
@@ -159,12 +162,15 @@ impl WorkflowRunControls {
                 Err(not_cancelable(workflow_run_id, "its ending is under way").into())
             }
             Err(RunCancelRefusal::NotHeld) => {
-                self.cancel_unheld(WorkflowRunCancellation {
-                    workflow_run_id,
-                    finished_at: WireInstant::now(),
-                    reason,
-                    error,
-                })
+                self.cancel_unheld(
+                    WorkflowRunCancellation {
+                        workflow_run_id,
+                        finished_at: WireInstant::now(),
+                        reason,
+                        error,
+                    },
+                    cancel,
+                )
                 .await
             }
         }
@@ -181,6 +187,7 @@ impl WorkflowRunControls {
         &self,
         workflow_run_id: WorkflowRunId,
         version_repin: Option<WorkflowRunResumeVersionRepin>,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<Option<WorkflowVersionId>, WorkflowRunControlError> {
         let (reply, replied) = oneshot::channel();
         let intake = RunResumeIntake {
@@ -189,7 +196,7 @@ impl WorkflowRunControls {
             reply,
         };
         let refusal = match self
-            .ask_tick(EngineTickInput::Resume(intake), replied)
+            .ask_tick(EngineTickInput::Resume(intake), replied, cancel)
             .await?
         {
             Ok(left_version) => return Ok(left_version),
@@ -296,7 +303,7 @@ impl WorkflowRunControls {
     ) -> Result<Vec<WorkflowRunCancelResponse>, WorkflowRunControlError> {
         let mut canceled = Vec::with_capacity(runs.len());
         for workflow_run_id in runs {
-            match self.cancel(workflow_run_id, reason.clone()).await {
+            match self.cancel(workflow_run_id, reason.clone(), None).await {
                 Ok(response) => canceled.push(response),
                 // The run ended, or was deleted, between the read and its cancel.
                 Err(WorkflowRunControlError::Refused(refusal))
@@ -315,11 +322,15 @@ impl WorkflowRunControls {
         &self,
         input: EngineTickInput,
         replied: oneshot::Receiver<Answer>,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<Answer, WorkflowRunControlError> {
-        self.inbox
-            .send(input)
+        let permit = self
+            .inbox
+            .reserve()
             .await
             .map_err(|_closed| WorkflowRunControlError::EngineGone)?;
+        crate::agent_tools::admit(cancel)?;
+        permit.send(input);
         replied
             .await
             .map_err(|_dropped| WorkflowRunControlError::EngineGone)
@@ -333,6 +344,7 @@ impl WorkflowRunControls {
     async fn cancel_unheld(
         &self,
         cancellation: WorkflowRunCancellation,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<WorkflowRunCancelResponse, WorkflowRunControlError> {
         let workflow_run_id = cancellation.workflow_run_id;
         loop {
@@ -387,6 +399,8 @@ impl WorkflowRunControls {
                 );
             }
             let linkage = SessionEventLinkage {
+                // The tick declined the request, so the stored run still needs admission.
+                cancel_before_queue: cancel.cloned(),
                 transactional_prelude,
                 preceding_events,
                 ..SessionEventLinkage::default()
@@ -418,6 +432,9 @@ impl WorkflowRunControls {
                         .next()
                         .unwrap_or(receipt.id);
                     return Ok(canceled(workflow_run_id, event_id.into(), false));
+                }
+                Err(SessionEventAppendError::Append(EventAppendError::Canceled)) => {
+                    return Err(crate::agent_tools::expired().into());
                 }
                 // The run ended between the read and the write; its rows now say how.
                 Err(append)

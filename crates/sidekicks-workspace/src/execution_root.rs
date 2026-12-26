@@ -284,6 +284,7 @@ struct WorktreeNameChoice {
 
 /// What a prepare asks for beside its workspace.
 struct RootRequest {
+    cancel: Option<AppendCancellation>,
     name: Option<WorktreeNameChoice>,
     base_ref: Option<GitRefName>,
     run_id: Option<RunId>,
@@ -347,6 +348,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .prepare(
                 hold,
                 RootRequest {
+                    cancel: None,
                     name,
                     base_ref: request.base_ref.clone(),
                     run_id: None,
@@ -372,6 +374,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         hold: &WorkspacePreparationHold<'_>,
         agent_run_id: Option<RunId>,
         tail: Option<String>,
+        cancel: Option<AppendCancellation>,
     ) -> Result<PreparedExecutionRoot, ExecutionRootError> {
         let name = tail
             .as_deref()
@@ -384,6 +387,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         self.prepare(
             hold,
             RootRequest {
+                cancel,
                 name,
                 base_ref: None,
                 run_id: agent_run_id,
@@ -567,8 +571,13 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .workspaces
             .require_attached_mount(workspace.repo_mount_id)
             .await?;
-        self.run_bracket(&workspace, &mount, BracketGate::Gated, materialization)
-            .await
+        self.run_bracket(
+            &workspace,
+            &mount,
+            BracketGate::Gated(root.cancel),
+            materialization,
+        )
+        .await
     }
 
     // The tree's top level, each link resolved, which the workspace then roots at.

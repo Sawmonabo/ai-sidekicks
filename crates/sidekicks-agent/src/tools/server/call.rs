@@ -14,7 +14,9 @@ use rmcp::{ErrorData as McpError, RoleServer};
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::agent_tools::AgentToolRoute;
-use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
+use sidekicks_provider::driver::callback_tool::{
+    CallbackExecution, CallbackToolInvocation, CallbackToolResult,
+};
 use sidekicks_provider::port::hook_tool_server::{HookToolAnswer, HookToolCall};
 use sidekicks_provider::port::in_process_tool_servers::InProcessOpening;
 use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
@@ -39,11 +41,11 @@ const NO_WORDS: &str = "The call was not run.";
 struct Caller {
     withdrawal: CancellationToken,
     disconnected: CancellationToken,
-    cancelable: bool,
+    execution: CallbackExecution,
 }
 
 impl Caller {
-    fn new(context: &RequestContext<RoleServer>, cancelable: bool) -> Self {
+    fn new(context: &RequestContext<RoleServer>, execution: CallbackExecution) -> Self {
         let (withdrawal, disconnected) = match context.extensions.get::<InProcessOpening>() {
             Some(opening) => (
                 opening.withdrawal.child_token(),
@@ -54,7 +56,7 @@ impl Caller {
         Self {
             withdrawal,
             disconnected,
-            cancelable,
+            execution,
         }
     }
 }
@@ -69,27 +71,25 @@ impl AgentToolServer {
         let route = self.admitted(&context.extensions)?;
         if route.path.server_name == DAEMON_HOOKS_TOOL_SERVER_NAME {
             // A held hook call, such as a pause's, ends only by its answer or its caller's end.
-            let lifetime = Caller::new(&context, true);
+            let lifetime = Caller::new(&context, CallbackExecution::Cancelable);
             let answer = Self::answer_hook_call(&route, request, &context);
             return Self::hold_call(&route, &context, &lifetime, answer).await;
         }
         if route.external.is_some() {
-            let lifetime = Caller::new(&context, true);
+            let lifetime = Caller::new(&context, CallbackExecution::Cancelable);
             let answer = self.answer_call(&route, None, request, &context, &lifetime);
             return Self::hold_call(&route, &context, &lifetime, answer).await;
         }
         let groups = self.listed_groups(&route);
-        let (tool, is_cancelable) = groups
+        let tool = groups
             .iter()
-            .find_map(|group| {
-                let tool = group
-                    .tools
-                    .iter()
-                    .find(|tool| tool.description.name == request.name)?;
-                Some((Some(*tool), group.can_cancel(tool.description.name)))
-            })
-            .unwrap_or((None, true));
-        let lifetime = Caller::new(&context, is_cancelable);
+            .flat_map(|group| &group.tools)
+            .find(|tool| tool.description.name == request.name)
+            .copied();
+        let lifetime = Caller::new(
+            &context,
+            tool.map_or(CallbackExecution::Cancelable, |tool| tool.execution()),
+        );
         let answer = self.answer_call(&route, tool, request, &context, &lifetime);
         Self::hold_call(&route, &context, &lifetime, answer).await
     }
@@ -224,7 +224,7 @@ impl AgentToolServer {
                     .with_caller(
                         lifetime.withdrawal.clone(),
                         lifetime.disconnected.clone(),
-                        lifetime.cancelable,
+                        lifetime.execution,
                     )
                     .requiring(move || {
                         entry
@@ -299,20 +299,21 @@ impl AgentToolServer {
         let mut beats = 0_u32;
         let hosted =
             route.external.is_none() && route.path.server_name != DAEMON_HOOKS_TOOL_SERVER_NAME;
+        let cancelable = lifetime.execution != CallbackExecution::Complete;
         let withdrawing = || hosted && lifetime.withdrawal.is_cancelled();
         loop {
             tokio::select! {
                 biased;
-                () = route.entry.ended(), if lifetime.cancelable => {
+                () = route.entry.ended(), if cancelable => {
                     if withdrawing() {
                         answer.await?;
                     }
                     return Err(McpError::internal_error("the caller's process is gone", None));
                 }
-                () = lifetime.withdrawal.cancelled(), if lifetime.cancelable && !hosted => {
+                () = lifetime.withdrawal.cancelled(), if cancelable && !hosted => {
                     return Err(canceled());
                 }
-                () = lifetime.disconnected.cancelled(), if lifetime.cancelable => {
+                () = lifetime.disconnected.cancelled(), if cancelable => {
                     // Transport loss drops the waiter for recovery. A native
                     // withdrawal reaches the original card even during teardown.
                     if withdrawing() {

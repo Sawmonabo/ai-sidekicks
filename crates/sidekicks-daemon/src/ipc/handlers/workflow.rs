@@ -191,11 +191,11 @@ pub(crate) fn register_workflow_methods(
     let cancel = Arc::clone(&engine);
     builder.register::<WorkflowRunCancel, _>(move |request, _| {
         let engine = Arc::clone(&cancel);
-        async move { engine.cancel(request).await }.boxed()
+        async move { engine.cancel(request, None).await }.boxed()
     })?;
     builder.register::<WorkflowRunResume, _>(move |request, _| {
         let engine = Arc::clone(&engine);
-        async move { engine.resume(request).await }.boxed()
+        async move { engine.resume(request, None).await }.boxed()
     })
 }
 

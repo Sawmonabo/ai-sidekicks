@@ -15,6 +15,7 @@ use sidekicks_contracts::workflow::run::trigger::WorkflowRunChainPlace;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_workspace::project::records::AttachedProjectRoot;
 use sidekicks_workspace::run_setup_gates::RunSetupGateError;
 use sidekicks_workspace::run_setup_gates::execution_root::context::{
@@ -120,11 +121,12 @@ impl SessionRunBinder for TestBinder {
         session_id: SessionId,
         run_id: &'a str,
         opening_words: &'a str,
+        cancel: &'a mut Option<AppendCancellation>,
     ) -> BoxFuture<'a, Result<RunContextBinding, RunSetupGateError>> {
         Box::pin(async move {
             let binding = self
                 .gate
-                .bind_session_run(session_id, run_id, opening_words)
+                .bind_session_run(session_id, run_id, opening_words, cancel)
                 .await?;
             if self.archives_after_binding.load(Ordering::SeqCst) {
                 self.writer

@@ -29,6 +29,7 @@ use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle, Scheduler};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEventDraft};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::machine::registry::MachineRegistry;
@@ -208,15 +209,19 @@ impl WorkflowTriggers {
     }
 
     /// Applies an explicit enabled switch through the same serialized path as the socket.
-    pub async fn enable(
+    pub(crate) async fn enable(
         &self,
         request: WorkflowEnabledUpdateRequest,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<WorkflowEnabledUpdateResponse, HandlerError> {
         let (send, answer) = oneshot::channel();
-        self.commands
-            .send(Command::Enable(request, send))
+        let permit = self
+            .commands
+            .reserve()
             .await
             .map_err(|_stopped| HandlerError::Canceled)?;
+        crate::agent_tools::admit(cancel)?;
+        permit.send(Command::Enable(request, send));
         answer.await.map_err(|_stopped| HandlerError::Canceled)?
     }
 
@@ -230,7 +235,7 @@ impl WorkflowTriggers {
         let triggers = self.clone();
         builder.register::<WorkflowEnabledUpdate, _>(move |request, _| {
             let triggers = triggers.clone();
-            async move { triggers.enable(request).await }.boxed()
+            async move { triggers.enable(request, None).await }.boxed()
         })?;
         let commands = self.commands.clone();
         builder.register::<WorkflowWebhookTokenRotate, _>(move |request, _| {

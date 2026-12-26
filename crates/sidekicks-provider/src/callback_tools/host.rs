@@ -28,7 +28,6 @@ use crate::driver::callback_tool::{
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use crate::driver::native_helpers::BRIDGE_TOOLS;
 use crate::run::posture::{PendingToolAccess, SharedShellAccess};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -604,12 +603,8 @@ impl CallbackToolHost {
             // A withdrawal during adjudication must reach the card owner. Only
             // after that wait is over may a cancelable executor be dropped.
             let cancel = invocation.standing.as_mut().and_then(|held| held.accept());
-            // Bridge actions, including a wait that claims a steer, observe
-            // withdrawal themselves up to their write. Keep the actual receipt
-            // when a caller withdraws after that point.
-            let bridge = BRIDGE_TOOLS.contains(&invocation.tool_name.as_str());
             let execution = self.executor.execute(invocation, access);
-            let executed = match cancel.filter(|_| !bridge) {
+            let executed = match cancel {
                 Some(cancel) => cancel.run_until_cancelled(execution).await,
                 None => Some(execution.await),
             };

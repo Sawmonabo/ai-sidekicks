@@ -18,6 +18,9 @@ use super::store::WorkflowDefinitionStoreError;
 /// Why a save was refused; nothing was saved for either. Each answers its own code.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DefinitionRefusal {
+    /// The original grant ended before a save reached the writer or package resolver.
+    #[error(transparent)]
+    Expired(DomainError),
     /// The document breaks one or more rules (`workflow.definition.refused`), every finding
     /// listed in the order the check raised them; a refusal is raised only with a finding.
     #[error("The workflow was refused with {} finding(s).", .findings.len())]
@@ -53,6 +56,7 @@ impl From<DefinitionRefusal> for DomainError {
     fn from(refusal: DefinitionRefusal) -> Self {
         let message = refusal.to_string();
         match refusal {
+            DefinitionRefusal::Expired(reason) => reason,
             DefinitionRefusal::Refused { findings } => {
                 let details = WorkflowDefinitionRefusedDetails {
                     findings: BoundedVec::new(findings)

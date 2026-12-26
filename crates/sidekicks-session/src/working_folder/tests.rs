@@ -243,7 +243,7 @@ impl Fixture {
     async fn bind_workflow_run(&self) {
         let binding = self
             .gate
-            .bind_session_run(session_id(), WORKFLOW_RUN_ID, "Nightly")
+            .bind_session_run(session_id(), WORKFLOW_RUN_ID, "Nightly", &mut None)
             .await
             .expect("the workflow run binds");
         self.roots

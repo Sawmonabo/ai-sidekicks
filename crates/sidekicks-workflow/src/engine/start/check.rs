@@ -63,7 +63,7 @@ impl WorkflowRunStarter {
         // Only a trigger's fire is judged here, as this machine's owner.
         let judged_owner = match start.arrival {
             WorkflowStartArrival::Trigger => Some(self.machines.read_owner().await?),
-            WorkflowStartArrival::Person | WorkflowStartArrival::Agent => None,
+            WorkflowStartArrival::Person | WorkflowStartArrival::Agent(_) => None,
         };
         let workflow_version_id = start.workflow_version_id;
         let session_id = start.session_id;
@@ -109,7 +109,7 @@ impl WorkflowRunStarter {
             }
         }
         let mut session = session?;
-        if (start.arrival == WorkflowStartArrival::Trigger
+        if (matches!(start.arrival, WorkflowStartArrival::Trigger)
             && start.receipt.is_none()
             && start.parent_step.is_none())
             || start

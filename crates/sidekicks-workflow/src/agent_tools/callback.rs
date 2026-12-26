@@ -29,6 +29,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::inputs::{
     WorkflowCancelToolInput, WorkflowNodeExecuteToolInput, WorkflowResumeToolInput,
@@ -42,6 +43,7 @@ use crate::engine::{DefaultProvider, WorkflowEngine, submit};
 use crate::triggers::WorkflowTriggers;
 
 /// The services shared by workflow tools for the life of the daemon.
+#[derive(Clone)]
 pub struct WorkflowTools {
     /// The same engine that answers the socket's requests.
     pub engine: Arc<WorkflowEngine>,
@@ -66,16 +68,28 @@ pub struct WorkflowCaller {
     pub agent_id: AgentId,
     /// The local device, for the authorship of a saved version.
     pub device_id: DeviceId,
+    /// The original acting grant through each independent write. Reads have none.
+    pub cancel_before_queue: Option<AppendCancellation>,
     /// Applies the permission service's policy under the invoking run's posture.
     pub authorize: WorkflowPermissionCheck,
 }
 
 impl WorkflowCaller {
-    pub(super) async fn require(&self, action: WorkflowAction) -> Result<(), WorkflowToolError> {
-        if let Some(reason) = (self.authorize)(action)
+    pub(super) async fn require(
+        &self,
+        action: WorkflowAction,
+    ) -> Result<&AppendCancellation, WorkflowToolError> {
+        let cancel = self
+            .cancel_before_queue
+            .as_ref()
+            .ok_or_else(|| HandlerError::from(super::expired()))?;
+        let decision = cancel
+            .prepare((self.authorize)(action))
             .await
-            .map_err(WorkflowToolError::Fault)?
-        {
+            .ok_or_else(|| HandlerError::from(super::expired()))?
+            .map_err(WorkflowToolError::Fault)?;
+        super::admit(Some(cancel)).map_err(HandlerError::from)?;
+        if let Some(reason) = decision {
             let message = match action {
                 WorkflowAction::Start(_) => format!("Workflow start denied: {reason}"),
                 WorkflowAction::Author(_)
@@ -84,13 +98,14 @@ impl WorkflowCaller {
             };
             return Err(WorkflowToolError::Denied(message));
         }
-        Ok(())
+        Ok(cancel)
     }
 
     pub(super) fn author(&self) -> WorkflowSaveAuthor {
         WorkflowSaveAuthor {
             device_id: self.device_id.clone(),
             agent_id: Some(self.agent_id),
+            cancel_before_queue: self.cancel_before_queue.clone(),
         }
     }
 }
@@ -114,6 +129,9 @@ impl From<HandlerError> for WorkflowToolError {
         match error {
             HandlerError::Internal(error) => Self::Fault(error),
             HandlerError::Canceled => Self::Refused("Canceled.".to_owned()),
+            HandlerError::Refused(error) if error.code == RefusalCode::AuthCallerRefused => {
+                Self::Denied(error.message.clone())
+            }
             HandlerError::Refused(error) => {
                 let mut message = error.message.clone();
                 if let Some(detail) = error.detail {
@@ -251,7 +269,7 @@ impl WorkflowTools {
                 Ok::<_, WorkflowToolError>((definition_id, selected, project_id))
             })
             .await?;
-        caller.require(WorkflowAction::Start(definition_id)).await?;
+        let cancel = caller.require(WorkflowAction::Start(definition_id)).await?;
         let trigger_kind = closed_word(selected.document.trigger.kind.0.as_str().to_owned())
             .map_err(|_unknown_trigger| {
                 WorkflowToolError::Refused("Not run: the saved trigger is unavailable.".into())
@@ -264,20 +282,28 @@ impl WorkflowTools {
             project_id,
             trigger_kind,
             mode: WorkflowRunMode::Agent,
-            arrival: WorkflowStartArrival::Agent,
+            arrival: WorkflowStartArrival::Agent(cancel.clone()),
             started_by: WorkflowStartedBy::Agent {
                 agent_id: caller.agent_id,
             },
             chain: WorkflowRunChainPlace::Starts {},
             input: None,
         };
-        let _turn = self
-            .engine
-            .starts
-            .enter()
+        // Leaving the paused-start line withdraws only this position. Once
+        // preparation starts the starter must finish it or clean up.
+        let (_turn, permit) = cancel
+            .prepare(async {
+                let turn = self
+                    .engine
+                    .starts
+                    .enter()
+                    .await
+                    .map_err(HandlerError::from)?;
+                let permit = self.engine.reserve().await?;
+                Ok::<_, HandlerError>((turn, permit))
+            })
             .await
-            .map_err(HandlerError::from)?;
-        let permit = self.engine.reserve().await?;
+            .ok_or_else(|| HandlerError::from(super::expired()))??;
         if let Some(node) = node {
             let started = self
                 .engine
@@ -367,10 +393,13 @@ impl WorkflowTools {
             .await?;
         let answer = self
             .engine
-            .cancel(WorkflowRunCancelRequest {
-                workflow_run_id,
-                reason: input.reason,
-            })
+            .cancel(
+                WorkflowRunCancelRequest {
+                    workflow_run_id,
+                    reason: input.reason,
+                },
+                caller.cancel_before_queue.as_ref(),
+            )
             .await
             .map_err(|error| match error {
                 HandlerError::Refused(error)
@@ -408,10 +437,13 @@ impl WorkflowTools {
             });
         let resumed = self
             .engine
-            .resume(WorkflowRunResumeRequest {
-                workflow_run_id,
-                version_repin,
-            })
+            .resume(
+                WorkflowRunResumeRequest {
+                    workflow_run_id,
+                    version_repin,
+                },
+                caller.cancel_before_queue.as_ref(),
+            )
             .await
             .map_err(|error| match error {
                 HandlerError::Refused(error)
@@ -421,7 +453,12 @@ impl WorkflowTools {
                         "Not resumed: {workflow_run_id} is not waiting."
                     ))
                 }
-                HandlerError::Refused(error) if error.code != RefusalCode::WorkflowRunNotFound => {
+                HandlerError::Refused(error)
+                    if !matches!(
+                        error.code,
+                        RefusalCode::WorkflowRunNotFound | RefusalCode::AuthCallerRefused
+                    ) =>
+                {
                     WorkflowToolError::Refused(format!("Not resumed: {}", error.message))
                 }
                 other @ (HandlerError::Refused(_)
@@ -461,7 +498,11 @@ impl WorkflowTools {
             .await?;
         self.engine
             .poster
-            .post(results, caller.session_id)
+            .post(
+                results,
+                caller.session_id,
+                caller.cancel_before_queue.clone(),
+            )
             .await
             .map_err(HandlerError::from)?;
         Ok(format!("Posted {run}'s results into this session."))

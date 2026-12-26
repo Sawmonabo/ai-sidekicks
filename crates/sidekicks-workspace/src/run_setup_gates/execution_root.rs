@@ -63,6 +63,7 @@ use sidekicks_std::pause_point::PausePoint;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use self::context::{
     RunContextBinding, context_statement, release_run_context_statement, run_context_binding,
@@ -285,6 +286,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         &self,
         run: &RunToBind<'_>,
         before: &RunWorkspace,
+        cancel: &mut Option<AppendCancellation>,
     ) -> Result<(Option<RunContextBinding>, WorkspacePreparationHold<'_>), RunSetupGateError> {
         // Before the hold: a sweep takes each swept workspace's own hold, one at a time. A run's
         // setup holds no session.
@@ -307,7 +309,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 .await
                 .map_err(RunSetupGateError::Failed)?;
         }
-        let binding = self.bind_held(run, &hold).await?;
+        let binding = self.bind_held(run, &hold, cancel).await?;
         Ok((binding, hold))
     }
 
@@ -317,6 +319,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         &self,
         run: &RunToBind<'_>,
         hold: &WorkspacePreparationHold<'_>,
+        cancel: &mut Option<AppendCancellation>,
     ) -> Result<Option<RunContextBinding>, RunSetupGateError> {
         let mut workspace = self.require_workspace(run).await?;
         // A project workflow may enter here directly, or a move may have
@@ -341,8 +344,9 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 ExecutionMode::ProvisionedWorktree => Some(self.derive_tail(run).await?),
                 ExecutionMode::BoundRoot => None,
             };
+            let reservation = tail.as_ref().and_then(|_| cancel.take());
             self.execution_roots
-                .prepare_for_run_held(hold, run.agent_run_id, tail)
+                .prepare_for_run_held(hold, run.agent_run_id, tail, reservation)
                 .await
                 .map_err(cause_of_root)?;
         } else if let RootCheck::Unreached(unreached) = self
@@ -792,7 +796,7 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
                         Err(cause) => Err(cause),
                     }
                 }
-                None => match self.bind_run(&run, &before).await {
+                None => match self.bind_run(&run, &before, &mut None).await {
                     // Written under the preparation hold the binding took.
                     Ok((Some(binding), _hold)) => self.write_context_row(&binding).await,
                     Ok((None, _hold)) => Ok(()),

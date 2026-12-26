@@ -16,10 +16,8 @@ use sidekicks_contracts::wire::attachment::check_received;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::agent_tools::{AgentToolChanges, AgentToolLongCall};
-use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
-use sidekicks_provider::driver::native_helpers::{
-    AGENT_CLOSE, AGENT_MESSAGE, AGENT_RUN, AGENT_STOP, AGENT_WAIT,
-};
+use sidekicks_provider::driver::callback_tool::{CallbackExecution, CallbackToolStanding};
+use sidekicks_provider::driver::native_helpers::{AGENT_LIST, BRIDGE_TOOLS};
 
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{ToolDescription, ask, remind, send, start, stop, wait};
@@ -34,11 +32,6 @@ const CANCELABLE_SESSION_TOOLS: &[&str] = &[
     super::shell::RUN,
     super::shell::WAIT,
     super::tasks::OUTPUT,
-    AGENT_RUN,
-    AGENT_MESSAGE,
-    AGENT_WAIT,
-    AGENT_STOP,
-    AGENT_CLOSE,
     super::bridge::ATTACHED_TOOL.description.name,
 ];
 
@@ -52,6 +45,8 @@ pub struct AgentTool {
     pub loading: ToolGroupLoading,
     /// How a call to it is gated.
     pub gate: CallbackToolGate,
+    /// How the executor handles withdrawal after approval.
+    pub withdrawal: CallbackExecution,
     /// Its arguments' schema as its listing carries it.
     pub listed_schema: fn() -> Result<Value, ListedSchemaError>,
     /// The first fault the received check finds in a call's arguments, `None` when it takes them;
@@ -101,8 +96,6 @@ pub struct AgentToolGroup {
     pub tools: Vec<AgentTool>,
     /// When the provider loads them.
     pub loading: ToolGroupLoading,
-    /// The names of the tools whose calls a cancel can stop.
-    cancelable: &'static [&'static str],
 }
 
 impl AgentTool {
@@ -115,8 +108,21 @@ impl AgentTool {
             description,
             loading: ToolGroupLoading::UpFront,
             gate,
+            withdrawal: CallbackExecution::Complete,
             listed_schema: listed_schema_for::<T>,
             received_fault: received_fault::<T>,
+        }
+    }
+
+    /// Withdrawal belongs to just one owner after approval.
+    pub(super) fn execution(&self) -> CallbackExecution {
+        let name = self.description.name;
+        if name != AGENT_LIST && BRIDGE_TOOLS.contains(&name) {
+            CallbackExecution::Settle
+        } else if CANCELABLE_SESSION_TOOLS.contains(&name) {
+            CallbackExecution::Cancelable
+        } else {
+            self.withdrawal
         }
     }
 
@@ -154,7 +160,6 @@ impl AgentToolGroup {
         Self {
             tools,
             loading: ToolGroupLoading::UpFront,
-            cancelable: CANCELABLE_SESSION_TOOLS,
         }
     }
 
@@ -168,14 +173,8 @@ impl AgentToolGroup {
         let deferred = Self {
             tools: deferred,
             loading: ToolGroupLoading::Deferred,
-            cancelable: self.cancelable,
         };
         [self, deferred]
-    }
-
-    /// Whether a cancel can stop a call to `tool_name`.
-    pub fn can_cancel(&self, tool_name: &str) -> bool {
-        self.cancelable.contains(&tool_name)
     }
 }
 

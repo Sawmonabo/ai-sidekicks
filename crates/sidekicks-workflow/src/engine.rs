@@ -47,6 +47,7 @@ use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_store::machine::registry::MachineRegistry;
@@ -371,8 +372,9 @@ impl WorkflowEngine {
     pub async fn cancel(
         &self,
         request: WorkflowRunCancelRequest,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<WorkflowRunCancelResponse, HandlerError> {
-        self.controls.cancel_family(request).await
+        self.controls.cancel_family(request, cancel).await
     }
 
     /// Stops all runs still going in a chain when a person declines its approval card.
@@ -388,6 +390,7 @@ impl WorkflowEngine {
     pub async fn resume(
         &self,
         request: WorkflowRunResumeRequest,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<WorkflowRunResumeResponse, HandlerError> {
         let workflow_run_id = request.workflow_run_id;
         let target = request
@@ -396,7 +399,7 @@ impl WorkflowEngine {
             .map(|repin| repin.target_workflow_version_id);
         let previous = self
             .controls
-            .resume_family(workflow_run_id, request.version_repin)
+            .resume_family(workflow_run_id, request.version_repin, cancel)
             .await?;
         Ok(WorkflowRunResumeResponse {
             workflow_run_id,

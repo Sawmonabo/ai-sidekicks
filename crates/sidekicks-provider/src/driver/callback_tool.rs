@@ -23,6 +23,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::run::posture::PendingToolAccess;
 
+/// Who handles explicit caller withdrawal after an approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallbackExecution {
+    /// The host finishes the approved call.
+    Complete,
+    /// The host can drop the pending operation.
+    Cancelable,
+    /// The executor observes withdrawal through admission and settles accepted effects.
+    Settle,
+}
+
 /// The original provider route and, after approval, its acting run's revocable grant.
 #[derive(Clone)]
 pub struct CallbackToolStanding {
@@ -35,7 +46,7 @@ pub struct CallbackToolStanding {
     request_lost: CancellationToken,
     service_lost: CancellationToken,
     revoked: Shared<BoxFuture<'static, ()>>,
-    cancel_execution: bool,
+    execution: CallbackExecution,
     pub(crate) access: Option<PendingToolAccess>,
 }
 
@@ -56,7 +67,7 @@ impl CallbackToolStanding {
             request_lost: CancellationToken::new(),
             service_lost: CancellationToken::new(),
             revoked: std::future::pending().boxed().shared(),
-            cancel_execution: false,
+            execution: CallbackExecution::Complete,
             access: None,
         }
     }
@@ -74,11 +85,11 @@ impl CallbackToolStanding {
         mut self,
         withdrawal: CancellationToken,
         disconnected: CancellationToken,
-        cancel_execution: bool,
+        execution: CallbackExecution,
     ) -> Self {
         self.withdrawal = withdrawal;
         self.request_lost = disconnected;
-        self.cancel_execution = cancel_execution;
+        self.execution = execution;
         self
     }
 
@@ -134,15 +145,17 @@ impl CallbackToolStanding {
         self.is_withdrawn()
     }
 
-    /// A noncancelable operation keeps its receipt once admitted. The caller
-    /// can no longer abandon it, but its route and run remain authoritative.
+    /// Only a host-cancelable operation can be dropped on withdrawal. An
+    /// executor that handles its own admission still needs both caller signals.
     pub(crate) fn accept(&mut self) -> Option<CancellationToken> {
-        if self.cancel_execution {
-            Some(self.withdrawal.clone())
-        } else {
-            self.withdrawal = CancellationToken::new();
-            self.request_lost = CancellationToken::new();
-            None
+        match self.execution {
+            CallbackExecution::Cancelable => Some(self.withdrawal.clone()),
+            CallbackExecution::Settle => None,
+            CallbackExecution::Complete => {
+                self.withdrawal = CancellationToken::new();
+                self.request_lost = CancellationToken::new();
+                None
+            }
         }
     }
 

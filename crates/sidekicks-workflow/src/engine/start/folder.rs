@@ -10,6 +10,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::data_folder::workflow_run_folder;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_workspace::run_setup_gates::execution_root::context::RunContextBinding;
 
 use super::{CheckedStart, WorkflowRunStartError, WorkflowRunStarter};
@@ -33,6 +34,8 @@ pub(super) struct PreparedStart {
     pub(super) folder: RunFolder,
     /// Its binding in a workspace, where it works in a project's repository.
     pub(super) binding: Option<RunContextBinding>,
+    /// Still needed unless a new session worktree was reserved for this start.
+    pub(super) cancel_before_queue: Option<AppendCancellation>,
 }
 
 impl RunFolder {
@@ -53,6 +56,7 @@ impl WorkflowRunStarter {
         session_id: SessionId,
         workflow_run_id: WorkflowRunId,
         checked: &CheckedStart,
+        mut cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<PreparedStart, WorkflowRunStartError> {
         let started_at = WireInstant::now();
         let binding = match (&checked.project_root, checked.session.shape) {
@@ -69,6 +73,7 @@ impl WorkflowRunStarter {
                         session_id,
                         workflow_run_id.text().as_str(),
                         checked.workflow_name.as_str(),
+                        &mut cancel_before_queue,
                     )
                     .await
                     .map_err(WorkflowRunStartError::Binding)?,
@@ -97,6 +102,7 @@ impl WorkflowRunStarter {
             started_at,
             folder,
             binding,
+            cancel_before_queue,
         })
     }
 }

@@ -8,6 +8,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_workspace::project::records::AttachedProjectRoot;
 use sidekicks_workspace::run_setup_gates::RunSetupGateError;
 use sidekicks_workspace::run_setup_gates::execution_root::context::{
@@ -33,6 +34,7 @@ impl SessionRunBinder for NoticedSessions {
         _session_id: SessionId,
         _run_id: &'a str,
         _opening_words: &'a str,
+        _cancel: &'a mut Option<AppendCancellation>,
     ) -> BoxFuture<'a, Result<RunContextBinding, RunSetupGateError>> {
         Box::pin(async { Err(RunSetupGateError::Failed(REFUSED_PORT_CALL.into())) })
     }

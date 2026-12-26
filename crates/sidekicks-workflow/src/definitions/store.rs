@@ -39,6 +39,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::safe_int_column;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio::sync::watch;
 use tokio::task::JoinError;
 
@@ -145,12 +146,14 @@ const SAVED_VERSION_INDEX: usize = 5;
 const DUPLICATE_NAME_READS: usize = 2;
 
 /// Who saved a version: the device the save came from, and the agent that saved it, if one did.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct WorkflowSaveAuthor {
     /// The device the save came from.
     pub(crate) device_id: DeviceId,
     /// The agent that saved it; `None` when the person did.
     pub(crate) agent_id: Option<AgentId>,
+    /// Only an agent save needs live authority at the library write.
+    pub(crate) cancel_before_queue: Option<AppendCancellation>,
 }
 
 /// Why a write to the library was not kept; a refused write leaves nothing behind, and a delete
@@ -300,6 +303,7 @@ impl WorkflowDefinitionStore {
         provider: Option<&ProviderId>,
         imported: CodeLocks,
     ) -> Result<WorkflowDefinitionCreateResponse, WorkflowDefinitionStoreError> {
+        let mut author = author.clone();
         let document = &request.document;
         let WorkflowCreateOrigin::Duplicate { copied_version_id } = request.origin else {
             let references = self
@@ -316,14 +320,17 @@ impl WorkflowDefinitionStore {
             let first_version = FirstVersion {
                 name: &document.name,
                 hash: &hash,
-                locks: &self.packages.lock(&document.nodes, imported).await?,
+                locks: &self
+                    .packages
+                    .lock(&document.nodes, imported, &mut author.cancel_before_queue)
+                    .await?,
             };
             return self
                 .insert_workflow(
                     definition_id,
                     document,
                     &first_version,
-                    author,
+                    &author,
                     request.origin,
                     provider,
                 )
@@ -354,7 +361,10 @@ impl WorkflowDefinitionStore {
             .ok_or(WorkflowNotFound::Version(WorkflowVersionAddress::Id {
                 workflow_version_id: copied_version_id,
             }))?;
-        let locks = self.packages.lock(&document.nodes, previous).await?;
+        let locks = self
+            .packages
+            .lock(&document.nodes, previous, &mut author.cancel_before_queue)
+            .await?;
         for _ in 0..DUPLICATE_NAME_READS {
             let source_name = document.name.as_str().to_owned();
             let copy_name = self
@@ -376,7 +386,7 @@ impl WorkflowDefinitionStore {
                     definition_id,
                     document,
                     &first_version,
-                    author,
+                    &author,
                     request.origin,
                     source_provider.as_ref(),
                 )
@@ -431,6 +441,7 @@ impl WorkflowDefinitionStore {
         } = hash_workflow_body(&references.bind(document))?;
         let retry_packages = request.builder_save == Some(WorkflowBuilderSave::RetryPackages);
         let restored = request.restored_version_number.filter(|_| !retry_packages);
+        let mut cancel = author.cancel_before_queue.clone();
         let locks = if retry_packages
             || restored.is_some()
             || document
@@ -460,7 +471,9 @@ impl WorkflowDefinitionStore {
                 }
                 return Err(self.refusal_for_missed_version(definition_id, source).await);
             };
-            self.packages.lock(&document.nodes, previous).await?
+            self.packages
+                .lock(&document.nodes, previous, &mut cancel)
+                .await?
         } else {
             CodeLocks::default()
         };
@@ -553,6 +566,7 @@ impl WorkflowDefinitionStore {
         if author.agent_id.is_none() && request.builder_save == Some(WorkflowBuilderSave::Draft) {
             statements.push(clear_workflow_draft_statement(Some(definition_id)));
         }
+        crate::agent_tools::admit(cancel.as_ref()).map_err(DefinitionRefusal::Expired)?;
         let results = match self.writer.write(statements).await {
             Ok(results) => results,
             Err(WriteError::Refused {
@@ -681,6 +695,8 @@ impl WorkflowDefinitionStore {
         {
             statements.push(clear_workflow_draft_statement(None));
         }
+        crate::agent_tools::admit(author.cancel_before_queue.as_ref())
+            .map_err(DefinitionRefusal::Expired)?;
         match (self.writer.write(statements).await, copied_version_id) {
             (Ok(_), _) => {
                 self.changes_for_clients.definition(definition_id);

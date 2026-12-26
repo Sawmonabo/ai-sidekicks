@@ -41,6 +41,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::stored_column::optional_text_column;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
@@ -111,19 +112,19 @@ static SESSION_PROJECT_SQL: LazyLock<String> =
     LazyLock::new(|| format!("SELECT {}", session_project_sql("?1")));
 
 /// How a start reached the engine, which decides whether the workflow start rule judges it here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum WorkflowStartArrival {
     /// The person's own start, from any of their devices, which no rule judges.
     Person,
     /// An agent's start, which the rule judged when its tool asked.
-    Agent,
+    Agent(AppendCancellation),
     /// A trigger's fire, which the rule judges here, when it fires.
     Trigger,
 }
 
 /// One start: the version it pins, the session it lives in, the project it names, how and by whom
 /// it was started, its place in its chain and the items it was given.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct WorkflowRunStart {
     /// The command the start answers, absent on a start made without a client.
     pub(crate) receipt: Option<RunReceipt>,
@@ -402,10 +403,15 @@ impl WorkflowRunStarter {
                 return Ok(WorkflowStartOutcome::HeldOnChain { chain_root_run_id });
             }
         }
+        let cancel = match &start.arrival {
+            WorkflowStartArrival::Agent(cancel) => Some(cancel.clone()),
+            WorkflowStartArrival::Person | WorkflowStartArrival::Trigger => None,
+        };
+        crate::agent_tools::admit(cancel.as_ref())?;
         // What a start that makes no run cannot clean up, each on the one sequence of its run.
         let mut faults = self.recorder.ended_run_faults();
         let prepared = match self
-            .prepare(start.session_id, workflow_run_id, &checked)
+            .prepare(start.session_id, workflow_run_id, &checked, cancel)
             .await
         {
             Ok(prepared) => prepared,
@@ -660,6 +666,7 @@ impl WorkflowRunStarter {
             transactional_prelude.push(receipt.statement(workflow_run_id, session_id));
         }
         let mut linkage = SessionEventLinkage {
+            cancel_before_queue: prepared.cancel_before_queue.clone(),
             occurred_at: Some(prepared.started_at.clone()),
             transactional_prelude,
             ..SessionEventLinkage::default()

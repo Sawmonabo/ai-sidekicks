@@ -608,7 +608,7 @@ fn start(
                 device_id: DeviceId::new("device-1".to_owned()).expect("a device id"),
             },
         ),
-        WorkflowStartArrival::Agent => (
+        WorkflowStartArrival::Agent(_) => (
             WorkflowRunMode::Agent,
             WorkflowTriggerKind::Manual,
             WorkflowStartedBy::Agent {

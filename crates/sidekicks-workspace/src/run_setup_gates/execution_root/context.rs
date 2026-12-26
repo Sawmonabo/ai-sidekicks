@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
 use notify::Watcher;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{
     ExecutionMode, RepoMountId, RepoMountState, WorkspaceId, WorkspaceState,
@@ -23,6 +24,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::run_workspace::RunWorkspace;
 use super::{
@@ -126,12 +128,14 @@ pub trait SessionRunBinder: Send + Sync {
     /// facts, writing nothing of the row. Refuses `workspace.executionRoot.unresolved` wrapping why
     /// the workspace could not be bound, the cause `workspace.notFound` naming the session's newest
     /// workspace when it holds none live; fails when the session never held a workspace or works
-    /// in a chat's own folder, which takes no context.
+    /// in a chat's own folder, which takes no context. A new worktree consumes the
+    /// caller check at reservation. Otherwise the run's own write still needs it.
     fn bind_session_run<'a>(
         &'a self,
         session_id: SessionId,
         run_id: &'a str,
         opening_words: &'a str,
+        cancel: &'a mut Option<AppendCancellation>,
     ) -> BoxFuture<'a, Result<RunContextBinding, RunSetupGateError>>;
 
     /// Binds workflow run `workflow_run_id` of `session_id`, started on the project whose folder
@@ -478,6 +482,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionRunBinder for ExecutionRootSetup
         session_id: SessionId,
         run_id: &'a str,
         opening_words: &'a str,
+        cancel: &'a mut Option<AppendCancellation>,
     ) -> BoxFuture<'a, Result<RunContextBinding, RunSetupGateError>> {
         Box::pin(async move {
             let run = RunToBind {
@@ -491,12 +496,21 @@ impl<W: Watcher + Send + Sync + 'static> SessionRunBinder for ExecutionRootSetup
             let Some(before) = self.read_workspace(&run).await? else {
                 return Err(self.refuse_no_live_workspace(session_id).await);
             };
-            self.bind_run(&run, &before)
+            self.bind_run(&run, &before, cancel)
                 .await
                 .and_then(|(binding, _hold)| {
                     binding.ok_or_else(|| failed(RunWorkspaceAbsence::Managed(session_id)))
                 })
-                .map_err(|cause| unresolved(before.id, cause))
+                .map_err(|cause| match &cause {
+                    RunSetupGateError::Refused(error)
+                        if error.code == RefusalCode::AuthCallerRefused =>
+                    {
+                        cause
+                    }
+                    RunSetupGateError::Refused(_) | RunSetupGateError::Failed(_) => {
+                        unresolved(before.id, cause)
+                    }
+                })
         })
     }
 
@@ -528,7 +542,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionRunBinder for ExecutionRootSetup
             };
             // The workspace is the run's alone, so no sweep and no move of the session's touch it.
             let hold = self.execution_roots.hold_preparation(workspace_id).await;
-            self.bind_held(&run, &hold)
+            self.bind_held(&run, &hold, &mut None)
                 .await
                 .and_then(|binding| {
                     binding.ok_or_else(|| failed(RunWorkspaceAbsence::Managed(session_id)))
