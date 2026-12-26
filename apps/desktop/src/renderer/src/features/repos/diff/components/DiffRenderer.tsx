@@ -46,8 +46,8 @@ export interface DiffRendererProps {
   readonly visit?: ReviewVisit;
   readonly jump?: ReviewJump | undefined;
   readonly selectFile?: (path: string) => void;
-  /** The scroller's accessible name. Its host knows what this diff is of. */
   readonly reload?: (() => void) | undefined;
+  /** The scroller's accessible name. Its host knows what this diff is of. */
   readonly label: string;
 }
 
@@ -105,6 +105,8 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   );
   const {
     destination,
+    headerHeight,
+    measureRow,
     landing,
     within,
     onContextReady,
@@ -112,7 +114,19 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
     screen,
     windowStart,
     jumpToEnd,
+    prepareFold,
   } = useDiffPosition(index, scrollerRef, props.visit, props.jump, expand);
+  function revealFocusedControl(event: React.FocusEvent<HTMLDivElement>): void {
+    const header = event.currentTarget.previousElementSibling;
+    const scroller = scrollerRef.current;
+    if (!header || !scroller) return;
+    // The browser may consider a gutter control hidden behind a sticky header visible.
+    const covered =
+      scroller.getBoundingClientRect().top +
+      header.getBoundingClientRect().height -
+      event.target.getBoundingClientRect().top;
+    if (covered > 0) virtualizer.scrollToOffset(scroller.scrollTop - covered);
+  }
   const nextFile = useLocalKeybinding("review.nextFile");
   const previousFile = useLocalKeybinding("review.previousFile");
   function moveFile(event: React.KeyboardEvent<HTMLDivElement>): void {
@@ -150,28 +164,40 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   }
 
   const virtualRows = virtualizer.getVirtualItems();
-  // Give even the last file room to reach the top when explicitly selected.
+  // Leave room to place a selected header at the top, or a line just below it.
+  // Extra room beyond that would let End hide the final line under the header.
   const start = landing === undefined ? 0 : (virtualizer.measurementsCache[landing]?.start ?? 0);
   const blockSize = Math.max(
     virtualizer.getTotalSize(),
-    start +
+    start -
+      headerHeight +
       Math.min(
         within,
         landing === undefined ? 0 : (virtualizer.measurementsCache[landing]?.size ?? 0),
       ) +
       (virtualizer.scrollRect?.height ?? 0),
   );
-  // Gather only the rows in view. A single boundary per file protects its neighbors even
-  // when the visible window starts partway through that file.
+  // A contiguous window can omit only its first file's header. Keep the same keyed
+  // row even when it precedes the entire measured band, without mounting the gap.
+  const first = virtualRows[0];
+  const firstRow = first && index.rowAt(windowStart + first.index);
+  const continuation = firstRow && firstRow.kind !== "file-header" ? firstRow.fileIndex : undefined;
+  const header = continuation === undefined ? undefined : index.rowIndexOfFile(continuation);
+  const { toggleFile } = props;
   const files = new Map<number, React.JSX.Element[]>();
   const announced = new Set<string>();
-  for (const virtualRow of virtualRows) {
+  const rowsInView =
+    header === undefined
+      ? virtualRows
+      : [{ index: header - windowStart, key: index.measurementKey(header) }, ...virtualRows];
+  for (const virtualRow of rowsInView) {
     const rowIndex = windowStart + virtualRow.index;
     const row = index.rowAt(rowIndex);
     if (row === undefined) {
       continue;
     }
     const { fileIndex } = row;
+    const measure = measureRow(rowIndex);
     const rows = files.get(fileIndex) ?? [];
     files.set(fileIndex, rows);
     if (failedFiles.has(fileIndex)) {
@@ -181,7 +207,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
           role="row"
           aria-rowindex={rowIndex + 1}
           data-index={virtualRow.index}
-          ref={virtualizer.measureElement}
+          ref={measure}
         >
           <div role="cell">
             <RenderFailureCard regionName="change" onRetry={undefined} />
@@ -222,7 +248,14 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         }
         highlighted={destination === rowIndex}
         folded={props.folded?.has(index.model.files[row.fileIndex]?.path ?? "")}
-        toggleFile={props.toggleFile}
+        toggleFile={
+          toggleFile && row.kind === "file-header"
+            ? (path) => {
+                prepareFold(fileIndex);
+                toggleFile(path);
+              }
+            : undefined
+        }
         reload={props.reload}
         onExpandGap={(gap, direction, step) => {
           scrollerRef.current?.focus({ preventScroll: true });
@@ -236,12 +269,16 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
           gutterDigitCounts[row.fileIndex] ?? 0,
           diffGutterDigitCount(widest),
         )}
-        rowElementRef={virtualizer.measureElement}
+        {...(measure && { rowElementRef: measure })}
       />,
     );
   }
 
   const className = `meridian-diff meridian-diff--${props.viewMode} meridian-focus-inset`;
+  const windowOffset = {
+    className: "meridian-diff__window",
+    style: { paddingBlockStart: first?.start ?? 0 },
+  };
 
   return (
     <div
@@ -264,10 +301,8 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         } as React.CSSProperties
       }
     >
-      {/* The content box holds the full height so the scrollbar spans the whole diff, and the
-          leading spacer puts the window at its offset. Rows stay in flow rather than absolutely
-          positioned, so a screen reader can walk them. A table must carry a name, so it takes
-          the scroller's rather than a second copy. */}
+      {/* Use a real leading spacer so sticky positions resolve against the scroller.
+          Each file's row group ends at the next header, which pushes this one away. */}
       <div
         className="meridian-diff__content"
         role="table"
@@ -275,10 +310,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         aria-rowcount={index.rowCount}
         style={{ blockSize }}
       >
-        <div
-          className="meridian-diff__window"
-          style={{ transform: `translateY(${String(virtualRows[0]?.start ?? 0)}px)` }}
-        >
+        <div {...(continuation === undefined && windowOffset)}>
           {Array.from(files, ([fileIndex, rows]) =>
             failedFiles.has(fileIndex) ? (
               <Fragment key={props.model.files[fileIndex]?.path ?? fileIndex}>{rows}</Fragment>
@@ -292,7 +324,19 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
                   setFailedFiles((previous) => new Set(previous).add(fileIndex));
                 }}
               >
-                {rows}
+                <div
+                  role="rowgroup"
+                  className="meridian-diff__file"
+                  data-continuation={fileIndex === continuation || undefined}
+                >
+                  {rows[0]}
+                  <div
+                    {...(fileIndex === continuation && windowOffset)}
+                    onFocus={revealFocusedControl}
+                  >
+                    {rows.slice(1)}
+                  </div>
+                </div>
               </ErrorBoundary>
             ),
           )}

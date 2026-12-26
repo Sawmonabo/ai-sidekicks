@@ -50,10 +50,10 @@ export function useLineNotes(
           diff.files.find((file) => file.path === draft.path),
           draft,
         ));
-    const replace = (next: Draft | undefined): void => {
+    const replace = (next: Draft | undefined): ReviewNoteId | undefined => {
       if (owner.controller.snapshot.status === "sending" || owner.snapshot() !== draft) return;
       act.clear();
-      owner.replace(draft, next);
+      return owner.replace(draft, next);
     };
     return {
       draft,
@@ -74,7 +74,7 @@ export function useLineNotes(
         if (draft || !diff || !review || !checkout || !comparisonTag) return;
         const anchor = noteAnchor(diff, review.comparison, file);
         if (!anchor) return;
-        replace({
+        return replace({
           sessionId: review.session.sessionId,
           checkout,
           noteId: heldIdAsWireId<ReviewNoteId>(crypto.randomUUID()),
@@ -114,7 +114,9 @@ export function useLineNotes(
             }
             return reply;
           },
-          () => owner.replace(draft, undefined),
+          () => {
+            owner.replace(draft, undefined);
+          },
         );
       },
     };
@@ -134,10 +136,11 @@ class LineDraft {
   public readonly snapshot = (): Draft | undefined => this.#draft;
   public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);
 
-  public replace(expected: Draft | undefined, next: Draft | undefined): void {
+  public replace(expected: Draft | undefined, next: Draft | undefined): ReviewNoteId | undefined {
     if (this.#draft !== expected) return;
     this.#draft = next;
     this.#changes.emit();
+    return next?.noteId;
   }
 }
 
@@ -147,6 +150,6 @@ interface LineEditor {
   readonly write: (body: string | undefined) => void;
   readonly act: ReturnType<typeof useHeldReviewAction>;
   readonly canAdd: (file: DiffFile) => boolean;
-  readonly begin: (file: DiffFile, line: ReviewLine) => void;
+  readonly begin: (file: DiffFile, line: ReviewLine) => ReviewNoteId | undefined;
   readonly save: () => void;
 }

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -39,12 +39,20 @@ export function LineNotes({
     );
   }
   const editing = !editor.detached && draft && matches(draft) ? draft : undefined;
-  const hasDraft = editing !== undefined;
+  const editingId = editing?.noteId;
+  const input = useRef<HTMLTextAreaElement>(null);
+  const starting = useRef<typeof editingId>(undefined);
   useLayoutEffect(() => {
-    if (!hasDraft || !onDraftVisible) return;
+    // Only the row whose gutter was pressed may take focus. Remounted drafts keep
+    // their text without taking focus back from the file header or the scroller.
+    if (editingId && starting.current === editingId) {
+      starting.current = undefined;
+      input.current?.focus();
+    }
+    if (!editingId || !onDraftVisible) return;
     onDraftVisible(true);
     return () => onDraftVisible(false);
-  }, [hasDraft, onDraftVisible]);
+  }, [editingId, onDraftVisible]);
   const notes = review.notes.filter((note) => !note.stranded && matches(note));
   const threads = hosted?.request.threads.filter((thread) => matches(threadLine(thread)));
   const canAdd = (!split || added) && editor.canAdd(file) && number !== undefined;
@@ -57,13 +65,13 @@ export function LineNotes({
             className="meridian-clickable-word"
             aria-label={`Add note on ${file.path} line ${number}`}
             disabled={draft !== undefined}
-            onClick={() =>
-              editor.begin(file, {
+            onClick={() => {
+              starting.current = editor.begin(file, {
                 path: file.path,
                 line: number,
                 side: added ? "added" : "removed",
-              })
-            }
+              });
+            }}
           >
             +
           </button>
@@ -84,9 +92,7 @@ export function LineNotes({
                 value={editing.body}
                 disabled={act.pending}
                 className="meridian-form__input"
-                ref={(element) => {
-                  if (element && !editing.body) element.focus();
-                }}
+                ref={input}
                 onChange={(event) => editor.write(event.currentTarget.value)}
               />
               <div className="meridian-review__line">

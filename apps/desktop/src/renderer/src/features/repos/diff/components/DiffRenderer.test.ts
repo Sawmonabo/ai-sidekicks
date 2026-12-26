@@ -105,13 +105,14 @@ describe("diff renderer — the view controls it is handed", () => {
 
 /** The offset the rendered window is placed at, in CSS pixels. */
 function windowOffsetPx(container: HTMLElement): number {
-  const transform = container.querySelector<HTMLElement>(".meridian-diff__window")?.style.transform;
-  return Number(/translateY\((?<offset>-?[\d.]+)px\)/u.exec(transform ?? "")?.groups?.["offset"]);
+  const spacer = container.querySelector<HTMLElement>(".meridian-diff__window");
+  return Number.parseFloat(spacer?.style.paddingBlockStart ?? "");
 }
 
-/** The index of the first row the window rendered. */
+/** The first row at the window offset, skipping a header pinned from above. */
 function firstRenderedRowIndex(container: HTMLElement): number {
-  return Number(container.querySelector(".meridian-diff__row")?.getAttribute("data-index"));
+  const row = container.querySelector(".meridian-diff__window .meridian-diff__row");
+  return Number(row?.getAttribute("data-index"));
 }
 
 describe("diff renderer — a wrapped row and the offsets under it", () => {

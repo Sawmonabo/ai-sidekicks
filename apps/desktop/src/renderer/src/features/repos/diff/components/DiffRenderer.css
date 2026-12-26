@@ -43,6 +43,19 @@
 
 .meridian-diff__content {
   position: relative;
+  overflow-anchor: none;
+}
+
+/* A header above the window already occupies space in the virtual offsets. Let
+   it share the body's track so wrapping never displaces the measured rows. */
+.meridian-diff__file[data-continuation] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.meridian-diff__file[data-continuation] > * {
+  grid-area: 1 / 1;
+  align-self: start;
 }
 
 .meridian-diff__row {
@@ -80,10 +93,29 @@
   font-family: var(--meridian-font-mono);
 }
 
+.meridian-diff .meridian-diff__file-path {
+  position: relative;
+  flex-wrap: wrap;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.meridian-diff__fold {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
 .meridian-diff__file-change {
+  min-inline-size: 0;
+  overflow: hidden;
   color: var(--meridian-text-faint);
   font-family: var(--meridian-font-sans);
   font-style: italic;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Why a file's contents are not drawn, standing on its own where its lines would be. */

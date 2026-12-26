@@ -1,5 +1,6 @@
-import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useRowBand } from "./useRowBand.js";
+import { observeElementResize } from "#renderer/lib/element-resize.js";
 import { DIFF_VIEWPORT_FALLBACK_HEIGHT_PX } from "../measures.js";
 import { wideHashOf } from "#renderer/lib/text/hash.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
@@ -20,6 +21,7 @@ export function useDiffPosition(
   const previous = useRef<{ index: DiffRowIndex; jump: ReviewJump | undefined }>(undefined);
   const position = useRef<ReviewLayout>({});
   const pending = useRef<Placement>(undefined);
+  const foldedHeader = useRef<number | string | undefined>(undefined);
   const opening = useMemo<ReviewLayout>(() => {
     if (!jump) {
       const { anchor, line, hunk, within, piece, gapStart } = visit?.layout ?? {};
@@ -43,10 +45,10 @@ export function useDiffPosition(
     () => restore(index, opening) ?? (jump ? 0 : undefined),
     [index, opening, jump],
   );
-  const destination =
-    jump?.target && landing !== undefined && index.rowAt(landing)?.kind !== "file-header"
-      ? landing
-      : undefined;
+  const targetRow = jump?.target && landing !== undefined ? index.rowAt(landing) : undefined;
+  const body = targetRow?.kind === "file-header" ? undefined : targetRow;
+  const destination = body && landing;
+  const targetHeader = body && index.rowIndexOfFile(body.fileIndex);
   const within = typeof opening["within"] === "number" ? opening["within"] : 0;
 
   const identify = useCallback((position: number) => index.measurementKey(position), [index]);
@@ -59,6 +61,29 @@ export function useDiffPosition(
     advance,
     jump: jumpToEnd,
   } = useRowBand(index, index.rowCount, landing ?? 0, scroller, identify);
+  // The virtualizer owns every in-band measurement. Only the retained header of
+  // a deep line jump can sit outside that band and still affect the scroll limit.
+  const [retainedHeight, setRetainedHeight] = useState(0);
+  const measureRetained = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return;
+    const measure = (): void => setRetainedHeight(element.getBoundingClientRect().height);
+    measure();
+    const release = observeElementResize(element, measure);
+    return () => {
+      release();
+      setRetainedHeight(0);
+    };
+  }, []);
+  const headerHeight =
+    targetHeader === undefined
+      ? 0
+      : targetHeader < start
+        ? retainedHeight
+        : (virtualizer.itemSizeCache.get(index.measurementKey(targetHeader)) ?? height);
+  function measureRow(row: number) {
+    if (row >= start) return virtualizer.measureElement;
+    return row === targetHeader ? measureRetained : undefined;
+  }
   const screen = Math.max(
     1,
     Math.floor((virtualizer.scrollRect?.height || DIFF_VIEWPORT_FALLBACK_HEIGHT_PX) / height),
@@ -70,6 +95,22 @@ export function useDiffPosition(
     const item = virtualizer.getVirtualItemForOffset(top);
     if (item) position.current = positionOf(index, start + item.index, top - item.start);
   }, [index, moving, virtualizer, start]);
+
+  function prepareFold(fileIndex: number): void {
+    const element = scroller.current;
+    if (!element) return;
+    const top = virtualizer.getVirtualItemForOffset(element.scrollTop);
+    const header = index.rowIndexOfFile(fileIndex);
+    if (!top || header === undefined) return;
+    if (start + top.index === header && element.scrollTop <= top.start) return;
+    if (index.rowAt(start + top.index)?.fileIndex !== fileIndex) return;
+    // Folding a pinned file can remove even the band that holds keyboard focus.
+    // Return to its header instead of restoring a line or gap that just disappeared.
+    pending.current = undefined;
+    position.current = positionOf(index, header, 0);
+    foldedHeader.current = index.measurementKey(header);
+    element.focus({ preventScroll: true });
+  }
 
   useLayoutEffect(() => {
     const element = virtualizer.scrollElement;
@@ -95,15 +136,24 @@ export function useDiffPosition(
         (target?.kind === "context" && typeof piece === "number" && piece > target.piece);
       position.current = point;
       const current = virtualizer.getVirtualItemForOffset(element.scrollTop);
-      if (waiting || (typeof offset === "number" && offset > 0))
-        pending.current = { index, row, point };
-      if (openingJump || !current || start + current.index !== row) move({ row, within: 0 });
+      const belowHeader =
+        point === opening && Boolean(jump?.target) && target?.kind !== "file-header";
+      if (waiting || belowHeader || (typeof offset === "number" && offset > 0))
+        pending.current = { index, row, point, belowHeader };
+      if (
+        openingJump ||
+        foldedHeader.current !== undefined ||
+        !current ||
+        start + current.index !== row
+      )
+        move({ row, within: 0 });
       if (reveal !== undefined && target?.kind === "gap") expand(target, reveal, screen);
     }
     const save = (): void => visit?.rememberPosition(position.current);
     const withdraw = pendingSaves.register(save);
     const interrupt = (): void => {
       pending.current = undefined;
+      foldedHeader.current = undefined;
       remember();
     };
     element.addEventListener("scroll", remember);
@@ -121,7 +171,22 @@ export function useDiffPosition(
     };
   }, [index, virtualizer, move, start, remember, visit, jump, landing, opening, expand, screen]);
 
-  useLayoutEffect(() => advance(remember));
+  useLayoutEffect(() => {
+    advance(remember);
+    const header = foldedHeader.current;
+    const element = scroller.current;
+    if (header === undefined || moving() || !element) return;
+    if (element.ownerDocument.activeElement !== element) {
+      foldedHeader.current = undefined;
+      return;
+    }
+    const row = virtualizer.elementsCache.get(header);
+    const fold = row?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    if (fold?.isConnected) {
+      foldedHeader.current = undefined;
+      fold.focus({ preventScroll: true });
+    }
+  });
 
   const settle = useCallback(
     (rendered?: number, parts?: number) => {
@@ -135,22 +200,27 @@ export function useDiffPosition(
         return;
       const row = index.rowAt(held.row);
       const { within: offset, piece } = held.point;
-      if (
+      const measurement = virtualizer.measurementsCache[held.row - start];
+      const element = measurement && virtualizer.elementsCache.get(measurement.key);
+      if (!measurement || !element?.isConnected) return;
+      const waiting =
         row?.kind === "probe" ||
         (row?.kind === "gap" && typeof held.point["line"] === "number") ||
         (row?.kind === "context" &&
-          typeof piece === "number" &&
-          Math.min(piece, (parts ?? Infinity) - 1) > row.piece)
-      )
+          (!element.classList.contains("meridian-diff__row--line") ||
+            (typeof piece === "number" && Math.min(piece, (parts ?? Infinity) - 1) > row.piece)));
+      if (held.belowHeader) {
+        // Explicit jumps keep the target (including a pending read or retry) clear of
+        // the wrapped header. Saved offsets already describe the scroller itself.
+        const header = element.closest('[role="rowgroup"]')?.firstElementChild;
+        const top = Math.max(0, measurement.start - (header?.getBoundingClientRect().height ?? 0));
+        if (Math.abs((virtualizer.scrollElement?.scrollTop ?? 0) - top) > 1)
+          virtualizer.scrollToOffset(top);
+        if (!waiting) pending.current = undefined;
+        remember();
         return;
-      const measurement = virtualizer.measurementsCache[held.row - start];
-      const element = measurement && virtualizer.elementsCache.get(measurement.key);
-      if (
-        !measurement ||
-        !element?.isConnected ||
-        (row?.kind === "context" && !element.classList.contains("meridian-diff__row--line"))
-      )
-        return;
+      }
+      if (waiting) return;
       const height = element.getBoundingClientRect().height;
       if (!height) return;
       pending.current = undefined;
@@ -158,12 +228,14 @@ export function useDiffPosition(
       virtualizer.scrollToOffset(measurement.start + clamped);
       position.current = positionOf(index, held.row, clamped);
     },
-    [index, virtualizer, start, moving],
+    [index, virtualizer, start, moving, remember],
   );
   useLayoutEffect(() => settle());
   useLayoutEffect(() => () => visit?.rememberPosition(position.current), [visit]);
   return {
     destination,
+    headerHeight,
+    measureRow,
     landing: landing === undefined ? undefined : landing - start,
     within,
     onContextReady: settle,
@@ -171,6 +243,7 @@ export function useDiffPosition(
     screen,
     windowStart: start,
     jumpToEnd,
+    prepareFold,
   };
 }
 
@@ -207,6 +280,7 @@ function restore(index: DiffRowIndex, saved: ReviewLayout): number | undefined {
 }
 
 interface Placement {
+  readonly belowHeader: boolean;
   readonly point: ReviewLayout;
   readonly row: number;
   readonly index: DiffRowIndex;

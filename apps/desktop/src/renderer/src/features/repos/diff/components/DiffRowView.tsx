@@ -1,4 +1,5 @@
 import { memo, useEffect, useLayoutEffect } from "react";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -102,7 +103,9 @@ export const DiffRowView: React.MemoExoticComponent<
     // keep the counts beside each name to distinguish them from the call's totals.
     const counts = props.look === "flow" && file ? flowFileCounts(file) : undefined;
     const changeNotes =
-      file === undefined || props.look === "flow" ? [] : diffFileChangeNotes(file, "header");
+      file === undefined || props.look === "flow"
+        ? ""
+        : diffFileChangeNotes(file, "header").join(", ");
     return (
       <div {...rowProps} className="meridian-diff__row meridian-diff__row--file">
         <span className="meridian-diff__file-path" role="cell">
@@ -131,8 +134,10 @@ export const DiffRowView: React.MemoExoticComponent<
             </>
           )}
           {file?.stepName === undefined ? null : <DiffStepMark stepName={file.stepName} />}
-          {changeNotes.length === 0 ? null : (
-            <span className="meridian-diff__file-change">{changeNotes.join(", ")}</span>
+          {changeNotes && (
+            <HoverLabel text={changeNotes} textRole="visible-text">
+              <span className="meridian-diff__file-change">{changeNotes}</span>
+            </HoverLabel>
           )}
         </span>
       </div>

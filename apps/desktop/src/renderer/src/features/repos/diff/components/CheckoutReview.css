@@ -91,7 +91,6 @@
 .meridian-review__removed {
   color: var(--meridian-diff-delete-sign);
 }
-.meridian-review .meridian-diff__file-path,
 .meridian-review .meridian-diff__row--line {
   flex-wrap: wrap;
   position: relative;
