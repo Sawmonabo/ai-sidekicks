@@ -75,7 +75,8 @@ impl GitRunner {
                 &executable,
                 prepared.arguments,
                 prepared.environment,
-                None,
+                Vec::new(),
+                false,
                 Stdio::piped(),
             )
             .await?;

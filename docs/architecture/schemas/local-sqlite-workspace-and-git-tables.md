@@ -127,6 +127,10 @@ CREATE TABLE workspaces (
   -- omit this key. Historical branch contexts cannot grant checkout ownership.
   -- preparingWorktreeId identifies the selected or newly requested provisioned
   -- tree across a stopped preparation. lastError retains a failure detail.
+  -- pendingCarry records the applied stash commit, mount, tree, checkout
+  -- target, registration and unique release id when the tree is bound. A
+  -- ready workspace retains this receipt until release. claimed marks the
+  -- single restart attempt or a refused release for diagnosis only.
   metadata        TEXT NOT NULL DEFAULT '{}',
   workflow_run_id TEXT,                       -- the workflow run a run-owned workspace serves: a run started on a named project works in a 'boundRoot' workspace of its own at that project's root, which its session's working-folder read and every read of which workspace a session works in or which sessions a mount holds leave out; archived in the write that ends the run and deleted, with its branch contexts, with the run's record. NULL for a session's own workspace. Run ids are event-sourced, so no FK
   created_at      TEXT NOT NULL,

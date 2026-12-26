@@ -34,8 +34,8 @@ use crate::repo::mount::service::detach::{MOUNT_CAN_TRANSFER, SELECT_NEWEST_RUN_
 use crate::repo::root_resolver::vcs_type_of;
 use crate::row_guards::{
     BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH,
-    COMMON_DIR_METADATA_PATH, LAST_ERROR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
-    ROOT_COMMIT_METADATA_PATH,
+    COMMON_DIR_METADATA_PATH, LAST_ERROR_METADATA_PATH, PENDING_CARRY_METADATA_PATH,
+    PREPARING_WORKTREE_METADATA_PATH, ROOT_COMMIT_METADATA_PATH,
 };
 
 /// The position of the write's running check, whose refusal names the run that holds the project.
@@ -134,7 +134,8 @@ static INSERT_NEW_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
 static MOVE_WORKSPACES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE workspaces
-    SET repo_mount_id = @new_repo_mount_id, updated_at = @now
+    SET repo_mount_id = @new_repo_mount_id, updated_at = @now,
+        metadata = json_remove(metadata, '{PENDING_CARRY_METADATA_PATH}')
   WHERE repo_mount_id = @repo_mount_id AND state <> '{}'",
         <&'static str>::from(WorkspaceState::Archived)
     )

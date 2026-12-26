@@ -17,6 +17,7 @@ use nix::fcntl::{AtFlags, OFlag, openat, renameat};
 use nix::sys::stat::{Mode, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
+use crate::ConditionalWrite::ReplacePreservingAccess;
 use crate::held_folder::{FolderRemoval, check_child_name};
 use crate::posix::c_string::c_string;
 use crate::posix::private_folder::{verify_private_file, verify_private_parent};
@@ -24,10 +25,61 @@ use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_ben
 use crate::regular_write::{WritePermissions, finish_regular_write, staging_name, verify_parent};
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
 
+/// Whether a path inside a folder [`make_unreadable`] made unreadable still opens, to name what is
+/// or is not there: a mode-000 folder lets no path through it.
+#[cfg(any(test, feature = "test-support"))]
+pub const CAN_OPEN_INSIDE_UNREADABLE_FOLDER: bool = false;
+
+/// Whether a folder holding a file another handle keeps open, as [`create_held_file`] holds one,
+/// refuses a rename until the file is closed: never on macOS and Linux, which rename a folder
+/// whatever is open inside it.
+///
+/// [`create_held_file`]: crate::create_held_file
+#[cfg(any(test, feature = "test-support"))]
+pub const DOES_HELD_FILE_REFUSE_RENAME: bool = false;
+
 #[derive(Clone, Copy)]
 enum MountPolicy {
     Allow,
     StayOnMount,
+}
+
+// Keep the staged file behind a private directory descriptor. A writer to the destination
+// directory can change the directory's name but cannot redirect our source or cleanup.
+struct StagingFolder<'a> {
+    parent: &'a File,
+    name: String,
+    folder: File,
+}
+
+/// A file whose removal, and so its folder's, the system refuses until this is dropped: its folder
+/// is made read-only (mode `0o555`) and given its mode back on drop. A process running as root
+/// removes it anyway.
+#[cfg(any(test, feature = "test-support"))]
+pub struct UnremovableFile {
+    path: std::path::PathBuf,
+    folder_permissions: fs::Permissions,
+}
+
+/// A file or folder no one but root may read, or list, until this is dropped, when it gets its
+/// mode back.
+#[cfg(any(test, feature = "test-support"))]
+pub struct UnreadableEntry {
+    _mode: ChangedMode,
+}
+
+/// A file no one but root may write, or a folder no one but root may make or remove entries in,
+/// until this is dropped, when it gets its mode back.
+#[cfg(any(test, feature = "test-support"))]
+pub struct UnwritableEntry {
+    _mode: ChangedMode,
+}
+
+// An entry's mode changed until this drops, when the mode it had is given back.
+#[cfg(any(test, feature = "test-support"))]
+struct ChangedMode {
+    path: std::path::PathBuf,
+    permissions: fs::Permissions,
 }
 
 /// Makes a new file at `path`, open for writing, with `mode` less the process's umask. Fails with
@@ -190,14 +242,6 @@ fn open_parent<'path>(
         folder = File::from(descriptor);
     }
     Ok((folder, Path::new(name)))
-}
-
-// Keep the staged file behind a private directory descriptor. A writer to the destination
-// directory can change the directory's name but cannot redirect our source or cleanup.
-struct StagingFolder<'a> {
-    parent: &'a File,
-    name: String,
-    folder: File,
 }
 
 impl<'a> StagingFolder<'a> {
@@ -408,6 +452,14 @@ pub(crate) fn write_regular_file(
     let destination = root.join(relative);
     let parent = destination.parent().expect("a file has a parent");
     verify_parent(selected, parent, &folder)?;
+    let mut preserve = None;
+    if let WritePermissions::Conditional(ReplacePreservingAccess(original), _) = permissions {
+        let parent = selected.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if !parent.has_no_default_acl()? {
+            return Ok(false);
+        }
+        preserve = Some((parent, original));
+    }
     let staging = StagingFolder::create(&folder)?;
     let temporary = "contents";
     let flags = OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_WRONLY;
@@ -447,6 +499,11 @@ pub(crate) fn write_regular_file(
             verify_private_file(&file)?;
         }
         require_entry(&staging.folder, temporary, &file)?;
+        if let Some((parent, original)) = preserve
+            && !parent.matches_replacement_access(original, &file)?
+        {
+            return Ok(false);
+        }
         if !permit(mode)? {
             return Ok(false);
         }
@@ -588,15 +645,6 @@ pub fn remove_link(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-/// A file whose removal, and so its folder's, the system refuses until this is dropped: its folder
-/// is made read-only (mode `0o555`) and given its mode back on drop. A process running as root
-/// removes it anyway.
-#[cfg(any(test, feature = "test-support"))]
-pub struct UnremovableFile {
-    path: std::path::PathBuf,
-    folder_permissions: fs::Permissions,
-}
-
 #[cfg(any(test, feature = "test-support"))]
 impl UnremovableFile {
     /// Makes the file `name` in `folder` and refuses its removal. Fails with the write's or the
@@ -653,26 +701,6 @@ pub fn make_file_link(target: &Path, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
-/// Whether a path inside a folder [`make_unreadable`] made unreadable still opens, to name what is
-/// or is not there: a mode-000 folder lets no path through it.
-#[cfg(any(test, feature = "test-support"))]
-pub const CAN_OPEN_INSIDE_UNREADABLE_FOLDER: bool = false;
-
-/// Whether a folder holding a file another handle keeps open, as [`create_held_file`] holds one,
-/// refuses a rename until the file is closed: never on macOS and Linux, which rename a folder
-/// whatever is open inside it.
-///
-/// [`create_held_file`]: crate::create_held_file
-#[cfg(any(test, feature = "test-support"))]
-pub const DOES_HELD_FILE_REFUSE_RENAME: bool = false;
-
-/// A file or folder no one but root may read, or list, until this is dropped, when it gets its
-/// mode back.
-#[cfg(any(test, feature = "test-support"))]
-pub struct UnreadableEntry {
-    _mode: ChangedMode,
-}
-
 /// Makes the file or folder at `path` unreadable (mode `0o000`) until the returned guard drops.
 /// Fails with the stat's or the mode change's error.
 #[cfg(any(test, feature = "test-support"))]
@@ -682,13 +710,6 @@ pub fn make_unreadable(path: &Path) -> io::Result<UnreadableEntry> {
     })
 }
 
-/// A file no one but root may write, or a folder no one but root may make or remove entries in,
-/// until this is dropped, when it gets its mode back.
-#[cfg(any(test, feature = "test-support"))]
-pub struct UnwritableEntry {
-    _mode: ChangedMode,
-}
-
 /// Makes the file or folder at `path` unwritable (its write bits cleared) until the returned guard
 /// drops. Fails with the stat's or the mode change's error.
 #[cfg(any(test, feature = "test-support"))]
@@ -696,13 +717,6 @@ pub fn make_unwritable(path: &Path) -> io::Result<UnwritableEntry> {
     Ok(UnwritableEntry {
         _mode: ChangedMode::change(path, |mode| mode & !0o222)?,
     })
-}
-
-// An entry's mode changed until this drops, when the mode it had is given back.
-#[cfg(any(test, feature = "test-support"))]
-struct ChangedMode {
-    path: std::path::PathBuf,
-    permissions: fs::Permissions,
 }
 
 #[cfg(any(test, feature = "test-support"))]

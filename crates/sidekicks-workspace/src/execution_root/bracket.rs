@@ -138,6 +138,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         };
         let completed = CompletedRootPreparation {
             mount,
+            applied: materialized.carried_stash.as_ref(),
             rebuild: match &materialized.provenance {
                 RootProvenance::Rebuilt(rebuilt) => Some((&rebuilt.publish, &rebuilt.branch)),
                 RootProvenance::Bound | RootProvenance::Created | RootProvenance::InCheckout(_) => {
@@ -174,14 +175,6 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 workspace_id,
                 failure: Box::new(with_cleanup_failures(failure, undo_failures)),
             });
-        }
-        // Only now does the adopted tree stand as the one copy of the carried work.
-        if let (Some(carried_stash), Some(worktree_id)) =
-            (&materialized.carried_stash, materialized.worktree_id)
-        {
-            self.creator
-                .drop_carried_stash(carried_stash, &worktree_id, workspace.place.as_ref())
-                .await;
         }
         Ok(PreparedExecutionRoot {
             workspace_id,

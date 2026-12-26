@@ -494,7 +494,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 source: None,
             }));
         };
-        run_context_binding(
+        let binding = run_context_binding(
             &self.git,
             &self.workspaces,
             run,
@@ -508,11 +508,37 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 checkout_root: checkout_root.clone(),
                 common_folder,
                 worktree_id,
-                registration,
+                registration: registration.clone(),
                 branch_context_id,
             },
         )
-        .await
+        .await?;
+        if let (Some(metadata), Some(tree), Some(owner)) = (
+            &workspace.carry_metadata,
+            worktree_id,
+            registration.as_ref(),
+        ) && workspace.state == WorkspaceState::Ready
+            && workspace.execution_mode == ExecutionMode::ProvisionedWorktree
+            && workspace.checkout_tree == Some(tree)
+            && workspace.preparing_worktree_id.is_none()
+            && let Some(carried) = crate::git::worktree::carry::CarriedStash::adopted(
+                metadata,
+                workspace.repo_mount_id,
+                tree,
+                checkout_root,
+                owner,
+            )
+        {
+            self.workspaces
+                .release_adopted_carry(
+                    workspace.id,
+                    workspace.place.as_ref(),
+                    &carried,
+                    Some(metadata),
+                )
+                .await;
+        }
+        Ok(binding)
     }
 
     // Binds a helper at its parent's root: no sweep, no held move and no preparation, since the

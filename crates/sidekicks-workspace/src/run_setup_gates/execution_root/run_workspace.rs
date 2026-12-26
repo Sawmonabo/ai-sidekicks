@@ -27,7 +27,7 @@ use crate::git::worktree::rows::{
 use crate::git::worktree::tree_records::ownership::TreeRegistration;
 use crate::row_guards::{
     BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH,
-    COMMON_DIR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
+    COMMON_DIR_METADATA_PATH, PENDING_CARRY_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
 };
 
 /// The session's live workspace the run names, else its newest, when a detach left an older one
@@ -47,7 +47,10 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
           WHERE id = workspace.session_id AND pending_working_folder_workspace_id = workspace.id),
         json_extract(workspace.metadata, '{BOUND_ROOT_METADATA_PATH}'),
         CASE WHEN home.id IS NOT NULL AND {made} AND selected.git_registration IS NOT NULL
-             THEN selected.fs_root END
+             THEN selected.fs_root END,
+        CASE WHEN json_type(workspace.metadata, '{PENDING_CARRY_METADATA_PATH}') = 'object'
+              AND json_type(workspace.metadata, '{PENDING_CARRY_METADATA_PATH}.claimed') IS NULL
+             THEN workspace.metadata END
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
    LEFT JOIN worktrees AS selected ON selected.id = {owner}
@@ -95,6 +98,8 @@ static SELECT_STANDING_TREE_ROOT_SQL: LazyLock<String> = LazyLock::new(|| {
 /// The run's workspace as the binding reads it.
 #[derive(Clone, Debug)]
 pub(crate) struct RunWorkspace {
+    /// The exact metadata when adoption may have stopped before stash release.
+    pub(crate) carry_metadata: Option<String>,
     /// The workspace.
     pub(crate) id: WorkspaceId,
     /// Its mount.
@@ -200,6 +205,7 @@ pub(crate) fn read_run_workspace(
                     optional_text_column(row, 9, |text| WorktreeId::new(&text))?;
                 let owner = optional_text_column(row, 12, |text| RepoMountId::new(&text))?;
                 Ok(RunWorkspace {
+                    carry_metadata: row.get(17)?,
                     id: text_column(row, 0, |text| WorkspaceId::new(&text))?,
                     repo_mount_id: text_column(row, 1, |text| RepoMountId::new(&text))?,
                     execution_mode: text_column(row, 2, closed_word)?,

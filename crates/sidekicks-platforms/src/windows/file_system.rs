@@ -1,8 +1,4 @@
-//! Making, opening, renaming and removing entries on Windows: `create_new_file` makes a file only
-//! where nothing stands, `open_regular_file` opens one without following a link,
-//! `rename_replacing` renames over a file at the destination and is on disk when it returns, the
-//! folder and file links are made, and `remove_tree` removes a path and everything under it, as
-//! `rm -rf` does.
+//! Windows file creation, no-follow opens, staged writes, renames, links and removal.
 
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
@@ -42,6 +38,54 @@ use crate::windows::real_path::verbatim_path;
 use crate::{AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileChange};
 
 pub(crate) mod children;
+
+// Deny everyone file reads and directory listings.
+#[cfg(any(test, feature = "test-support"))]
+const EVERYONE_READ_DENIAL: &str = "*S-1-1-0:(RD,R)";
+
+// Deny everyone file writes and child creation.
+#[cfg(any(test, feature = "test-support"))]
+const EVERYONE_WRITE_DENIAL: &str = "*S-1-1-0:(WD,AD)";
+
+/// Bypass-traverse rights allow opens inside a folder made unreadable by [`make_unreadable`].
+#[cfg(any(test, feature = "test-support"))]
+pub const CAN_OPEN_INSIDE_UNREADABLE_FOLDER: bool = true;
+
+/// A file held by [`crate::create_held_file`] prevents renaming its folder on Windows.
+#[cfg(any(test, feature = "test-support"))]
+pub const DOES_HELD_FILE_REFUSE_RENAME: bool = true;
+
+enum StageAccess<'a> {
+    Inherit,
+    Private,
+    RunFile,
+    Preserve(&'a File, FolderSecurity),
+}
+
+/// An exclusive open that prevents deleting this file or its folder until dropped.
+#[cfg(any(test, feature = "test-support"))]
+pub struct UnremovableFile {
+    path: std::path::PathBuf,
+    _handle: File,
+}
+
+/// Denies file reads or directory listings until dropped.
+#[cfg(any(test, feature = "test-support"))]
+pub struct UnreadableEntry {
+    _denial: EveryoneDenial,
+}
+
+/// Denies file writes or child creation until dropped.
+#[cfg(any(test, feature = "test-support"))]
+pub struct UnwritableEntry {
+    _denial: EveryoneDenial,
+}
+
+// A deny entry for everyone on an entry's access list until this drops, when it is removed.
+#[cfg(any(test, feature = "test-support"))]
+struct EveryoneDenial {
+    path: std::path::PathBuf,
+}
 
 /// Makes a new file at `path`, open for writing; `mode` is unused, since every mode a caller passes
 /// leaves the file writable. Fails with `AlreadyExists` when anything is at `path`, or with the
@@ -169,20 +213,14 @@ pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Re
     Ok(held)
 }
 
-enum StageAccess<'a> {
-    Inherit,
-    Private,
-    RunFile,
-    Preserve(&'a File, FolderSecurity),
-}
-
 impl<'a> StageAccess<'a> {
     fn select(permissions: WritePermissions<'a>) -> io::Result<Self> {
         match permissions {
             WritePermissions::RunFile(_) => Ok(Self::RunFile),
-            WritePermissions::Conditional(ConditionalWrite::Replace(file), _) => {
-                Ok(Self::Preserve(file, FolderSecurity::read(file)?))
-            }
+            WritePermissions::Conditional(
+                ConditionalWrite::Replace(file) | ConditionalWrite::ReplacePreservingAccess(file),
+                _,
+            ) => Ok(Self::Preserve(file, FolderSecurity::read(file)?)),
             WritePermissions::Conditional(ConditionalWrite::Create(bits), _)
                 if bits & 0o077 == 0 =>
             {
@@ -335,9 +373,20 @@ pub(crate) fn write_regular_file(
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let pin = if let WritePermissions::Conditional(
+            ConditionalWrite::ReplacePreservingAccess(original),
+            _,
+        ) = permissions
+        {
+            Some(pin_for_removal(&destination, original)?)
+        } else {
+            None
+        };
         if !access.verify(&file)? || !permit(mode)? {
             return Ok(false);
         }
+        // The destination must allow deletion again for our own rename.
+        drop(pin);
         let replace = change == RegularFileChange::Replace;
         match rename_open_file(&file, &destination, replace) {
             Err(error) if !replace && error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
@@ -486,20 +535,25 @@ pub(crate) fn remove_selected_file(
     let parents = hold_parents(root, name, false)?;
     let folder = parents.last().expect("the open includes the root folder");
     verify_parent(Some(selected), root, folder)?;
-    let target = OpenOptions::new()
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(root.join(name))?;
-    if crate::open_file_identity(&target)? != crate::open_file_identity(file)? {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
+    let target = pin_for_removal(&root.join(name), file)?;
     if !check()? {
         return Ok(false);
     }
     selected.require_named_entry(root)?;
     discard_open_file(&target, None, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS)?;
     Ok(true)
+}
+
+fn pin_for_removal(path: &Path, file: &File) -> io::Result<File> {
+    let target = OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if crate::open_file_identity(&target)? != crate::open_file_identity(file)? {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(target)
 }
 
 /// Removes a checked regular file beneath a real folder while holding its parents in place.
@@ -699,14 +753,6 @@ fn clear_read_only(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A file whose removal, and so its folder's, the system refuses until this is dropped: it is held
-/// open with no sharing, so no other handle may delete it.
-#[cfg(any(test, feature = "test-support"))]
-pub struct UnremovableFile {
-    path: std::path::PathBuf,
-    _handle: File,
-}
-
 #[cfg(any(test, feature = "test-support"))]
 impl UnremovableFile {
     /// Makes the file `name` in `folder` and refuses its removal. Fails with the open's error.
@@ -771,32 +817,6 @@ pub fn make_file_link(target: &Path, link: &Path) -> io::Result<()> {
     std::os::windows::fs::symlink_file(target, link)
 }
 
-/// The access-list entry that denies everyone (`S-1-1-0`) the reading of a file and the listing
-/// and reading of a folder.
-#[cfg(any(test, feature = "test-support"))]
-const EVERYONE_READ_DENIAL: &str = "*S-1-1-0:(RD,R)";
-
-/// Whether a path inside a folder [`make_unreadable`] made unreadable still opens, to name what is
-/// or is not there: every account holds the bypass-traverse right, so a deny of listing and reading
-/// stops no open through the folder.
-#[cfg(any(test, feature = "test-support"))]
-pub const CAN_OPEN_INSIDE_UNREADABLE_FOLDER: bool = true;
-
-/// Whether a folder holding a file another handle keeps open, as [`create_held_file`] holds one,
-/// refuses a rename until the file is closed: always on Windows, which keeps a folder in place
-/// while a file inside it is open.
-///
-/// [`create_held_file`]: crate::create_held_file
-#[cfg(any(test, feature = "test-support"))]
-pub const DOES_HELD_FILE_REFUSE_RENAME: bool = true;
-
-/// A file or folder no one may read, or list, until this is dropped, when its deny entry is
-/// removed.
-#[cfg(any(test, feature = "test-support"))]
-pub struct UnreadableEntry {
-    _denial: EveryoneDenial,
-}
-
 /// Makes the file or folder at `path` unreadable until the returned guard drops, through `icacls`,
 /// which adds a deny entry for everyone. Fails when `icacls` cannot start or refuses.
 #[cfg(any(test, feature = "test-support"))]
@@ -806,18 +826,6 @@ pub fn make_unreadable(path: &Path) -> io::Result<UnreadableEntry> {
     })
 }
 
-/// The access-list entry that denies everyone (`S-1-1-0`) the writing of a file and the making of
-/// a file or folder inside a folder.
-#[cfg(any(test, feature = "test-support"))]
-const EVERYONE_WRITE_DENIAL: &str = "*S-1-1-0:(WD,AD)";
-
-/// A file no one may write, or a folder no one may make entries in, until this is dropped, when
-/// its deny entry is removed.
-#[cfg(any(test, feature = "test-support"))]
-pub struct UnwritableEntry {
-    _denial: EveryoneDenial,
-}
-
 /// Makes the file or folder at `path` unwritable until the returned guard drops, through `icacls`,
 /// which adds a deny entry for everyone. Fails when `icacls` cannot start or refuses.
 #[cfg(any(test, feature = "test-support"))]
@@ -825,12 +833,6 @@ pub fn make_unwritable(path: &Path) -> io::Result<UnwritableEntry> {
     Ok(UnwritableEntry {
         _denial: EveryoneDenial::add(path, EVERYONE_WRITE_DENIAL)?,
     })
-}
-
-// A deny entry for everyone on an entry's access list until this drops, when it is removed.
-#[cfg(any(test, feature = "test-support"))]
-struct EveryoneDenial {
-    path: std::path::PathBuf,
 }
 
 #[cfg(any(test, feature = "test-support"))]

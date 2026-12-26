@@ -40,6 +40,9 @@ pub(crate) const LAST_ERROR_METADATA_PATH: &str = "$.lastError";
 /// A restart resumes that choice. Completion clears it.
 pub(crate) const PREPARING_WORKTREE_METADATA_PATH: &str = "$.preparingWorktreeId";
 
+/// Evidence of work applied to a new checkout. Survives adoption until stash release finishes.
+pub(crate) const PENDING_CARRY_METADATA_PATH: &str = "$.pendingCarry";
+
 /// The registered checkout, verified at admission. In a bound workspace this
 /// is only the enclosing checkout. The mode determines whether the workspace
 /// owns a provisioned branch context and may rebuild the tree.

@@ -41,7 +41,6 @@ use crate::git::turn_snapshot::retention::RunContextKey;
 use crate::git::turn_snapshot::uncommitted_work::{
     RestoreTarget, TreeRun, TreeRunCaptures, put_back_uncommitted_work,
 };
-use crate::git::worktree::carry::find_carried_stash;
 use crate::git::worktree::creation::rebuild::{
     PendingRebuild, Rebuild, find_listed_tree, is_rebuild_leftover, rebuild_tree, require_pending,
 };
@@ -381,41 +380,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                  again at its next read"
             );
         }
-        if !is_rebuilt
-            && let Some(owner) = tree.registration.as_ref()
-            && Some(owner) == current.as_ref()
-        {
-            self.drop_adopted_carry_stash(&workspace, tree.worktree_id, &rebuilt_root, owner)
-                .await;
-        }
         Ok(())
-    }
-
-    // Drops the stash a carry onto `worktree_id`'s tree left in its repository, now the
-    // tree holding its work is adopted; a stash that cannot be found or dropped only repeats that
-    // work, so the failure is logged.
-    async fn drop_adopted_carry_stash(
-        &self,
-        workspace: &WorkspaceRow,
-        worktree_id: WorktreeId,
-        target: &Path,
-        owner: &TreeRegistration,
-    ) {
-        let place = workspace.place.as_ref();
-        match find_carried_stash(&self.git, place, &worktree_id, target, owner).await {
-            Ok(Some(carried)) => {
-                self.creator
-                    .drop_carried_stash(&carried, &worktree_id, place)
-                    .await;
-            }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                %worktree_id,
-                "an adopted worktree's carried-work stash could not be looked for, so any stash \
-                 left stays in the repository"
-            ),
-        }
     }
 
     /// Makes `rebuilt`'s tree again in `mount`'s repository and puts back its uncommitted work, or

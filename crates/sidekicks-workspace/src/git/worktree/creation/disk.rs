@@ -15,6 +15,7 @@ use sidekicks_std::file::real_location::resolve_real_path;
 
 use super::undo;
 use crate::git::process::GitRunner;
+use crate::git::worktree::carry::CarriedStash;
 use crate::git::worktree::naming::worktrees_folder;
 use crate::git::worktree::reads::{RECORD_LOCK_FILE_NAME, read_pointer};
 use crate::git::worktree::rows::{AttachedMountRow, CreationBase};
@@ -35,6 +36,7 @@ pub(crate) enum Task {
     CheckRepository(PathBuf, Box<TreeRegistration>),
     Position(PathBuf, PathBuf, Box<TreeRegistration>),
     Settle(Box<InterruptedAdd>),
+    ReleaseCarry(Box<CarriedStash>),
 }
 
 /// Performs one operation. Only records that Git itself identifies as this tree's are removed.
@@ -75,6 +77,10 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
         Task::Settle(add) => {
             let present = add.settle_here(git).await?;
             stream.reply(&present).await
+        }
+        Task::ReleaseCarry(stash) => {
+            stash.release_here(git).await.map_err(io::Error::other)?;
+            stream.reply(&()).await
         }
         Task::Position(beside, folder, registration) => {
             require_absolute(&beside)?;
@@ -187,7 +193,7 @@ pub(super) async fn settle(
 }
 
 /// Runs a creation operation in the named distribution. Fails with the guest or transport.
-pub(super) async fn request<T: serde::de::DeserializeOwned>(
+pub(in crate::git::worktree) async fn request<T: serde::de::DeserializeOwned>(
     git: &GitRunner,
     place: &WslPlace,
     task: Task,

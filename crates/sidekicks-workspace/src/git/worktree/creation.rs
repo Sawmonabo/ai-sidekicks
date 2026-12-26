@@ -50,8 +50,8 @@ use self::ownership::{MadeTree, require_repository};
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::GitRunner;
 use crate::git::worktree::carry::{
-    CarriedStash, CarryTarget, KeptStash, carry_uncommitted_work, drop_carried_stash,
-    kept_stash_failure, require_carry_onto_current_branch,
+    CarriedStash, CarryTarget, KeptStash, carry_uncommitted_work, kept_stash_failure,
+    require_carry_onto_current_branch,
 };
 use crate::git::worktree::errors::{WorktreeCreateFailureReason, WorktreeRefusal};
 use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventEmitter};
@@ -192,7 +192,7 @@ pub struct CreatedWorktree {
     /// The base its branch was cut from, as given or resolved.
     pub base_ref: GitRefName,
     /// The stash still holding the carried work, `None` when nothing was carried; the caller
-    /// drops it with [`WorktreeCreator::drop_carried_stash`] once it has adopted the tree.
+    /// releases it once it has adopted the tree.
     pub carried_stash: Option<CarriedStash>,
 }
 
@@ -351,7 +351,10 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 }
             }
         };
-        if let Err(failure) = self.mark_ready(&input, &mount, &tree, worktree_id).await {
+        if let Err(failure) = self
+            .mark_ready(&input, &mount, &tree, carried.as_ref())
+            .await
+        {
             // The tree that took the work is undone, so the stash is the only copy left.
             let failure = keep_stash_named(carried.as_ref(), failure);
             // A recorded tree's failure stands on its card.
@@ -379,25 +382,6 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             base_ref,
             carried_stash: carried,
         })
-    }
-
-    /// Drops a carry's stash once the caller has adopted `worktree_id`'s tree, its repository at
-    /// `place`. The work then stands in the tree, so a stash that cannot be dropped only repeats
-    /// it: the failure is logged, where the person can find the leftover, and never fails the tree.
-    pub async fn drop_carried_stash(
-        &self,
-        carried: &CarriedStash,
-        worktree_id: &WorktreeId,
-        place: Option<&Place>,
-    ) {
-        if let Err(failure) = drop_carried_stash(&self.deps.git, place, carried).await {
-            tracing::warn!(
-                error = &failure as &(dyn Error + 'static),
-                %worktree_id,
-                stash_commit = %carried.commit,
-                "The carried work is in the new worktree, but its stash could not be dropped"
-            );
-        }
     }
 
     // The supplied base, else the mount's HEAD branch, else a refusal, never a guess. A leading
@@ -602,13 +586,22 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         input: &CreateWorktreeInput,
         mount: &AttachedMountRow,
         tree: &MadeTree,
-        worktree_id: WorktreeId,
+        carried: Option<&CarriedStash>,
     ) -> Result<(), WorktreeCreationError> {
+        let worktree_id = input.worktree_id;
         if let Err(error) = tree.require_current(&self.deps.git, mount).await {
             let failures = self.record_create_failure(mount, tree, &worktree_id).await;
             return Err(with_undo_failures(error, failures));
         }
         let now = WireInstant::now();
+        let mut transactional_prelude = vec![tree.write(CreationWrite::Bind, &worktree_id, mount)];
+        if let Some(carried) = carried {
+            transactional_prelude.push(carried.record_application(
+                input.session_id,
+                mount.id,
+                &now,
+            ));
+        }
         let emitted = self
             .deps
             .events
@@ -617,11 +610,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 SessionEventLinkage {
                     occurred_at: Some(now.clone()),
                     correlation_id: input.correlation_id.clone(),
-                    transactional_prelude: vec![tree.write(
-                        CreationWrite::Bind,
-                        &worktree_id,
-                        mount,
-                    )],
+                    transactional_prelude,
                     ..SessionEventLinkage::default()
                 },
             )

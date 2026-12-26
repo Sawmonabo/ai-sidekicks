@@ -31,6 +31,8 @@ pub(crate) enum GitFeature {
     /// `GIT_ATTR_SOURCE` from 2.41 pins the attributes read by check-attr and
     /// ls-files --format's eolattr field to the tree that Git checked out.
     AttributeSource,
+    /// `rev-parse --show-ref-format`, from the first release supporting reftable.
+    ShowRefFormat,
 }
 
 impl GitFeature {
@@ -42,6 +44,7 @@ impl GitFeature {
             Self::SparseCheckoutCheckRules => 41,
             Self::LsFilesSparse => 35,
             Self::AttributeSource => 41,
+            Self::ShowRefFormat => 44,
         };
         GitVersion {
             major: 2,

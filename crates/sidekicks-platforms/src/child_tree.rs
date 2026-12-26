@@ -196,6 +196,11 @@ impl ChildTree {
         Ok(stderr_bytes)
     }
 
+    /// Take the piped standard input once for a request and reply protocol.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.process().stdin().take()
+    }
+
     /// Takes the child's standard output, if the command piped it and it was not taken before, so
     /// the caller reads it as the child writes it.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {

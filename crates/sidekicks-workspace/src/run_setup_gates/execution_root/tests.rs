@@ -26,6 +26,7 @@ use crate::git::process::test_repository::{commit_empty, git_in, make_test_repos
 use crate::git::turn_snapshot::folder_work::CaptureHold;
 use crate::git::turn_snapshot::service::TurnSnapshotCaptureOutcome;
 use crate::git::turn_snapshot::service::test_support::{service_reading, turn_of};
+use crate::git::worktree::carry::{CarryTarget, carry_uncommitted_work};
 use crate::git::worktree::creation::rebuild::{PendingRebuild, RebuildClaim};
 use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 use crate::project::test_doubles::NoSessions;
@@ -804,40 +805,42 @@ async fn a_first_creation_a_stop_cut_short_is_adopted_not_made_again() {
     let worktree_id = fixture
         .text("SELECT id FROM worktrees")
         .expect("the tree's id");
-    let owner = read_registration(
-        &fixture.roots.git,
-        None,
-        Path::new(&tree),
-        RegistrationRead::Check,
-    )
-    .await
-    .expect("the tree reads")
-    .expect("the tree has a registration");
+    let git = &fixture.roots.git;
+    let folder = Path::new(&tree);
+    let owner = read_registration(git, None, folder, RegistrationRead::Check)
+        .await
+        .expect("the tree reads")
+        .expect("the tree has a registration");
     let id = sidekicks_contracts::worktree::lifecycle::WorktreeId::new(&worktree_id)
         .expect("the worktree id reads");
     let repository = &fixture.roots.repository;
-    for (file, message) in [
-        (
-            "carried.txt",
-            crate::git::worktree::carry::carry_stash_message(&id, &owner),
-        ),
-        ("mine.txt", "the person's own".to_owned()),
-    ] {
-        std::fs::write(repository.join(file), "work\n").expect("the work is written");
-        git_in(
-            &fixture.roots.git,
-            repository,
-            &[
-                "stash",
-                "push",
-                "--quiet",
-                "--include-untracked",
-                "--message",
-                &message,
-            ],
-        )
-        .await;
-    }
+    let branch = git_in(git, folder, &["branch", "--show-current"]).await;
+    let target = CarryTarget {
+        folder,
+        branch: &branch,
+        base: "main",
+        registration: &owner,
+    };
+    std::fs::write(repository.join("carried.txt"), "work\n").expect("the work is written");
+    let carried = carry_uncommitted_work(git, None, repository, target, &id)
+        .await
+        .expect("the work is carried")
+        .expect("there is a stash");
+    let mount = RepoMountId::new(MOUNT_ID).expect("the mount id reads");
+    let receipt = carried.record_application(session_id(), mount, &super::WireInstant::now());
+    fixture
+        .gate
+        .writer
+        .write(vec![receipt])
+        .await
+        .expect("the carry is recorded");
+    std::fs::write(repository.join("mine.txt"), "mine\n").expect("the work is written");
+    git_in(
+        git,
+        repository,
+        &["stash", "push", "-u", "-m", "the person's own"],
+    )
+    .await;
 
     let second_run = test_run_id();
     fixture
@@ -853,12 +856,7 @@ async fn a_first_creation_a_stop_cut_short_is_adopted_not_made_again() {
         Some(tree)
     );
     assert_eq!(
-        git_in(
-            &fixture.roots.git,
-            repository,
-            &["stash", "list", "--format=%gs"]
-        )
-        .await,
+        git_in(git, repository, &["stash", "list", "--format=%gs"]).await,
         "On main: the person's own"
     );
 }

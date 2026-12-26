@@ -32,6 +32,17 @@ pub(crate) enum WritePermissions<'a> {
     Conditional(ConditionalWrite<'a>, Option<u32>),
 }
 
+/// The result of checking the destination after the staged file is flushed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegularFileChange {
+    /// Publish only if the name is vacant. A competing creation is left untouched.
+    Create,
+    /// Publish over the existing name.
+    Replace,
+    /// Leave the destination untouched.
+    Skip,
+}
+
 impl WritePermissions<'_> {
     /// Only a live stop's progress can be lost on a system crash.
     pub(crate) fn should_flush(self) -> bool {
@@ -47,22 +58,12 @@ impl WritePermissions<'_> {
             Self::Conditional(ConditionalWrite::Create(bits), None) => {
                 Ok(ReplacementMode::Create(bits))
             }
-            Self::Conditional(ConditionalWrite::Replace(file), None) => {
-                crate::file_mode_of(file).map(ReplacementMode::Exact)
-            }
+            Self::Conditional(
+                ConditionalWrite::Replace(file) | ConditionalWrite::ReplacePreservingAccess(file),
+                None,
+            ) => crate::file_mode_of(file).map(ReplacementMode::Exact),
         }
     }
-}
-
-/// The result of checking the destination after the staged file is flushed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegularFileChange {
-    /// Publish only if the name is vacant. A competing creation is left untouched.
-    Create,
-    /// Publish over the existing name.
-    Replace,
-    /// Leave the destination untouched.
-    Skip,
 }
 
 impl From<io::Error> for AtomicWriteError {

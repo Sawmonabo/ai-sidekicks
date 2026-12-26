@@ -32,6 +32,7 @@ use environment::{GitLaunch, GitLookup, add_checkout_common_folder, git_environm
 mod entries;
 pub mod environment;
 pub mod hosting;
+pub(in crate::git) mod prepared;
 mod read;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_repository;
@@ -481,7 +482,8 @@ impl GitRunner {
             &executable,
             prepared.arguments,
             prepared.environment,
-            Some((cancel.clone(), shutdown.clone())),
+            vec![cancel.clone(), shutdown.clone()],
+            false,
             Stdio::null(),
         )
         .await
@@ -576,13 +578,14 @@ impl GitRunner {
 
     // Starts the git at `executable` with `arguments` in the login shell's environment from the
     // spawner's thread, leading a tree of its own, its standard error piped and standard input
-    // closed. A canceled or abandoned start cannot launch after waiting on the spawner.
+    // piped on request. Abandoned starts cannot launch after waiting on the spawner.
     async fn start_git(
         &self,
         executable: &GitLaunch,
         arguments: Vec<OsString>,
         environment: Vec<(OsString, OsString)>,
-        stops: Option<(CancellationToken, CancellationToken)>,
+        stops: Vec<CancellationToken>,
+        pipe_input: bool,
         stdout: Stdio,
     ) -> Result<ChildTree, GitError> {
         let command = Self::git_command(
@@ -590,7 +593,7 @@ impl GitRunner {
             &executable.login,
             arguments,
             environment,
-            false,
+            pipe_input,
             stdout,
         );
         let daemon_pid = std::process::id();
@@ -598,10 +601,7 @@ impl GitRunner {
         let _pending = abandoned.clone().drop_guard();
         self.spawner
             .run(move || {
-                if abandoned.is_cancelled()
-                    || stops
-                        .is_some_and(|(cancel, stop)| cancel.is_cancelled() || stop.is_cancelled())
-                {
+                if abandoned.is_cancelled() || stops.iter().any(CancellationToken::is_cancelled) {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 start_child_tree(command, daemon_pid)

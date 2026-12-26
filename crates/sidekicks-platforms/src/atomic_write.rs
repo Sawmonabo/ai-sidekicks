@@ -28,6 +28,7 @@ pub(crate) const TEMPORARY_SUFFIX: &str = ".tmp";
 // No lock on this set spans a filesystem call. Creation is already exclusive.
 static PUBLISHING: Mutex<Vec<EntryIdentity>> = Mutex::new(Vec::new());
 
+/// Holds the original file against competing app publications until the write ends.
 pub(crate) struct Publishing<'a> {
     file: &'a File,
     facts: crate::FileFacts,
@@ -42,6 +43,9 @@ pub enum ConditionalWrite<'file> {
     Create(u32),
     /// Replace this exact file, preserving its mode and, on Windows, its owner and DACL.
     Replace(&'file File),
+    /// Also require the staged owner and access to match. On Unix refuse a changed
+    /// group or mode, an extended ACL or inheritance that cannot be verified.
+    ReplacePreservingAccess(&'file File),
 }
 
 /// Why a crash-safe write failed; the target keeps its old contents, or stays absent.
@@ -295,7 +299,7 @@ pub fn write_file_atomically_while(
     parent.require_named_entry(folder)?;
     let original = match publication {
         ConditionalWrite::Create(_) => None,
-        ConditionalWrite::Replace(file) => {
+        ConditionalWrite::Replace(file) | ConditionalWrite::ReplacePreservingAccess(file) => {
             let Some(hold) = Publishing::take(file)? else {
                 return Ok(None);
             };
@@ -318,7 +322,9 @@ pub fn write_file_atomically_while(
             }
             Ok(match publication {
                 ConditionalWrite::Create(_) => RegularFileChange::Create,
-                ConditionalWrite::Replace(_) => RegularFileChange::Replace,
+                ConditionalWrite::Replace(_) | ConditionalWrite::ReplacePreservingAccess(_) => {
+                    RegularFileChange::Replace
+                }
             })
         },
         |mode| {
@@ -332,6 +338,28 @@ pub fn write_file_atomically_while(
         },
     )?;
     Ok(staged.filter(|_| written))
+}
+
+impl HeldFolder {
+    /// Stage an empty file to check replacement access without publishing it.
+    /// Staging and file cleanup errors propagate, but removal of an empty staging
+    /// directory is best effort.
+    pub fn can_replace_preserving_access(&self, file: &File) -> io::Result<bool> {
+        let mut permitted = false;
+        write_file_atomically_while(
+            &crate::read_descriptor_path(file)?,
+            &[],
+            self,
+            ConditionalWrite::ReplacePreservingAccess(file),
+            || Ok(true),
+            || {
+                permitted = true;
+                false
+            },
+        )
+        .map_err(io::Error::other)?;
+        Ok(permitted)
+    }
 }
 
 impl<'a> Publishing<'a> {

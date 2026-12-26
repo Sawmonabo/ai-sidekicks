@@ -5,10 +5,12 @@
 //! doc names.
 
 use std::borrow::Cow;
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{
     ExecutionMode, RepoMountState, WorkspaceId, WorkspaceState,
 };
@@ -25,6 +27,7 @@ use super::{
 };
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
 use crate::event_emitter::EmitWorkspaceEventInput;
+use crate::git::worktree::carry::{CarriedStash, ReceiptAction, drop_carried_stash};
 use crate::git::worktree::rows::{outside_reserved_trees, standing_worktree_state_predicate};
 use crate::git::worktree::tree_records::ownership::{
     RegistrationRead, TreeRegistration, read_registration,
@@ -32,8 +35,9 @@ use crate::git::worktree::tree_records::ownership::{
 use crate::last_error::normalize_workspace_last_error;
 use crate::row_guards::{
     BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH,
-    COMMON_DIR_METADATA_PATH, LAST_ERROR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
-    assert_absolute_execution_root, assert_mode_offered, expect_single_row_changed,
+    COMMON_DIR_METADATA_PATH, LAST_ERROR_METADATA_PATH, PENDING_CARRY_METADATA_PATH,
+    PREPARING_WORKTREE_METADATA_PATH, assert_absolute_execution_root, assert_mode_offered,
+    expect_single_row_changed,
 };
 use crate::trust_envelope::same_location;
 
@@ -45,15 +49,22 @@ static BEGIN_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE workspaces
       SET execution_mode = @execution_mode, fs_root = NULL, state = '{preparing}',
           metadata = CASE
+            WHEN @checkout_root IS NULL AND @execution_mode = '{provisioned}'
+              AND json_extract(metadata, '{PENDING_CARRY_METADATA_PATH}.tree')
+                  = json_extract(metadata, '{PREPARING_WORKTREE_METADATA_PATH}')
+              THEN json_remove(metadata, '{LAST_ERROR_METADATA_PATH}')
             WHEN @checkout_root IS NULL
               THEN json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
+                               '{PENDING_CARRY_METADATA_PATH}',
                                '{PREPARING_WORKTREE_METADATA_PATH}')
             WHEN @execution_mode = '{provisioned}'
-              THEN json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}'),
+              THEN json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
+                                        '{PENDING_CARRY_METADATA_PATH}'),
                             '{CHECKOUT_ROOT_METADATA_PATH}', @checkout_root,
                             '{CHECKOUT_TREE_METADATA_PATH}', @bound_tree,
                             '{PREPARING_WORKTREE_METADATA_PATH}', @bound_tree)
             ELSE json_patch(json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
+                                                 '{PENDING_CARRY_METADATA_PATH}',
                                                  '{PREPARING_WORKTREE_METADATA_PATH}'),
                                      '{BOUND_ROOT_METADATA_PATH}', @checkout_root,
                                      '{CHECKOUT_ROOT_METADATA_PATH}', @checkout_root),
@@ -82,7 +93,7 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
       SET fs_root = @fs_root,
           execution_mode = coalesce(@execution_mode, execution_mode),
           state = '{ready}',
-          metadata = json_patch(CASE
+          metadata = json_patch(json_patch(CASE
             WHEN @bound_root IS NULL
               THEN json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
                                         '{PREPARING_WORKTREE_METADATA_PATH}'),
@@ -92,6 +103,7 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
                           '{CHECKOUT_ROOT_METADATA_PATH}', @checkout_root,
                           '{BOUND_ROOT_METADATA_PATH}', @bound_root)
           END, json_object('{owner}', coalesce(@bound_tree, @worktree_id))),
+              CASE WHEN @keep_carry THEN '{{}}' ELSE json_object('{carry}', NULL) END),
           updated_at = @now
     WHERE id = @workspace_id AND state = '{preparing}'
       AND repo_mount_id = @repo_mount_id AND execution_mode = @mode
@@ -115,6 +127,7 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
         attached = <&'static str>::from(RepoMountState::Attached),
         provisioned = <&'static str>::from(ExecutionMode::ProvisionedWorktree),
         admitted = outside_reserved_trees("@fs_root"),
+        carry = PENDING_CARRY_METADATA_PATH.split_at(2).1,
         verified = BOUND_OWNER_GUARD.as_str(),
         owner = CHECKOUT_TREE_METADATA_PATH.split_at(2).1,
         standing = standing_worktree_state_predicate("tree"),
@@ -127,7 +140,8 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
 static RECORD_PREPARING_WORKTREE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE workspaces
-      SET metadata = json_set(json_remove(metadata, '{CHECKOUT_TREE_METADATA_PATH}'),
+      SET metadata = json_set(json_remove(metadata, '{CHECKOUT_TREE_METADATA_PATH}',
+                                          '{PENDING_CARRY_METADATA_PATH}'),
                               '{PREPARING_WORKTREE_METADATA_PATH}', @worktree_id),
           updated_at = @now
     WHERE id = @workspace_id AND state = '{preparing}'",
@@ -155,6 +169,8 @@ static MARK_ROOT_LOST_WITHOUT_DETAIL_SQL: LazyLock<String> =
 pub(crate) struct CompletedRootPreparation<'a> {
     /// The mount that admitted or provisioned this checkout.
     pub(crate) mount: &'a AttachedMount,
+    /// When this call applied a stash, match the adoption against the in-memory result too.
+    pub(crate) applied: Option<&'a CarriedStash>,
     /// Commits the renewed registration and its notice with this adoption.
     pub(crate) rebuild: Option<(&'a WriteStatement, &'a GitRefName)>,
     /// The registration admitted for creation, binding or transfer.
@@ -263,6 +279,7 @@ impl WorkspaceService {
 
     /// Finishes the preparation, `preparing` to `ready`, with `workspace.prepared`, keeping the
     /// root, checkout, mode and bound folder `completed` names and clearing any recorded failure.
+    /// Release an applied carry only once this checkout is durably adopted.
     /// Fails with a non-absolute-root invariant for a path that names no complete location, and
     /// with an illegal-transition invariant from any state but `preparing`; refuses
     /// `workspace.notFound`, a changed worktree or a folder that can no longer be admitted.
@@ -289,7 +306,7 @@ impl WorkspaceService {
         if row.repo_mount_id != mount.id || row.place != mount.place {
             return Err(root_mismatch().into());
         }
-        let _written = self
+        let admitted_folder = self
             .occupancy
             .hold_folder_for_write(
                 &self.resolver.git,
@@ -350,8 +367,23 @@ impl WorkspaceService {
             }
             _ => None,
         };
+        let carried = match completed.tree {
+            Some((id, owner))
+                if mode == ExecutionMode::ProvisionedWorktree
+                    && completed.rebuild.is_none()
+                    && completed.execution_mode.is_some() =>
+            {
+                CarriedStash::adopted(&row.metadata, mount.id, id, &completed.checkout_root, owner)
+                    .filter(|receipt| completed.applied.is_none_or(|applied| applied == receipt))
+            }
+            _ => None,
+        };
         let mut bindings = Vec::from(owner_bindings(bound.as_ref()));
         bindings.extend([
+            (
+                Cow::Borrowed("@keep_carry"),
+                i64::from(carried.is_some()).into(),
+            ),
             text_binding("@before", &row.metadata),
             nullable_text_binding(
                 "@previous",
@@ -420,7 +452,50 @@ impl WorkspaceService {
             .await
         };
         expect_single_row_changed(appended, workspace_id, "finish preparing", "it")?;
+        drop(admitted_folder);
+        if let Some(carried) = carried {
+            self.release_adopted_carry(workspace_id, place, &carried, None)
+                .await;
+        }
         Ok(())
+    }
+
+    /// The prepared workspace owns the edits. Keep the receipt across interruption,
+    /// but consume it on a confirmed refusal as well as success. A veto is final.
+    pub(crate) async fn release_adopted_carry(
+        &self,
+        workspace: WorkspaceId,
+        place: Option<&Place>,
+        carried: &CarriedStash,
+        recovery: Option<&str>,
+    ) {
+        let record = async |action| {
+            self.writer
+                .write(vec![carried.release_statement(workspace, action)])
+                .await
+        };
+        if let Some(before) = recovery
+            && let Err(error) = record(ReceiptAction::Claim(Some(before))).await
+        {
+            tracing::warn!(error = &error as &(dyn Error + 'static), %workspace, commit = %carried.commit,
+                "could not claim the applied stash for recovery, leaving the stash alone");
+            return;
+        }
+        let action = match drop_carried_stash(&self.resolver.git, place, carried).await {
+            Ok(()) => ReceiptAction::Finish,
+            Err(error) => {
+                tracing::warn!(error = &error as &(dyn Error + 'static), %workspace, commit = %carried.commit,
+                    "the worktree has the edits, but stash cleanup was not confirmed. Inspect the full commit with git stash show --include-untracked before removing any copy");
+                if recovery.is_some() {
+                    return;
+                }
+                ReceiptAction::Claim(None)
+            }
+        };
+        if let Err(error) = record(action).await {
+            tracing::warn!(error = &error as &(dyn Error + 'static), %workspace,
+                "could not settle the applied stash receipt after adoption");
+        }
     }
 
     /// Abandons the preparation, `preparing` to `rootLost`, with `workspace.rootLost`, keeping

@@ -13,6 +13,26 @@ use crate::posix::entry_identity::identity_of;
 // The bits of `st_mode` that are a file's permissions, its type left out.
 const PERMISSION_BITS: u32 = 0o7777;
 
+impl crate::HeldFolder {
+    /// Compare actual ownership and mode after chmod and refuse extended or inherited
+    /// access lists on either file. Fail on metadata or ACL read errors.
+    pub(crate) fn matches_replacement_access(
+        &self,
+        original: &File,
+        replacement: &File,
+    ) -> io::Result<bool> {
+        let before = original.metadata()?;
+        let after = replacement.metadata()?;
+        Ok(before.is_file()
+            && before.uid() == after.uid()
+            && before.gid() == after.gid()
+            && file_mode_from_metadata(&before) == file_mode_from_metadata(&after)
+            && self.has_no_default_acl()?
+            && Self::has_no_file_acl(original)?
+            && Self::has_no_file_acl(replacement)?)
+    }
+}
+
 /// The disk blocks allocated to a regular file, in bytes. Fails with the system's read error.
 pub fn allocated_file_bytes(path: &Path) -> io::Result<u64> {
     Ok(fs::symlink_metadata(path)?.blocks().saturating_mul(512))

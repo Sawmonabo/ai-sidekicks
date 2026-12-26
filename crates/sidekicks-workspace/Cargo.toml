@@ -18,6 +18,7 @@ futures.workspace = true
 getrandom.workspace = true
 # Read repository remotes without launching git when a person opens the session menu.
 gix-config.workspace = true
+gix-ref.workspace = true
 httparse.workspace = true
 httpdate.workspace = true
 icu_collator.workspace = true
