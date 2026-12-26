@@ -58,7 +58,7 @@ use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_fork_params,
     set_codex_project_config,
 };
-use crate::thread::view::{assert_active_permission_profile, read_thread, read_thread_paths};
+use crate::thread::view::{assert_active_permission_profile, read_thread};
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
@@ -137,7 +137,7 @@ impl CodexForkReply {
         let previous = record.install_thread_settings(self.settings);
         record.note_running_profile(fallback);
         record.declared_output_speed = read_codex_declared_tier(record.session_id, &self.reply);
-        record.thread_paths = read_thread_paths(&self.reply);
+        record.thread_paths = record.service.personal_thread_paths(&self.reply);
         record.turn_id_by_client_message_id.clear();
         record.cut_client_message_ids.clear();
         previous

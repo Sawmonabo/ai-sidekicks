@@ -26,12 +26,13 @@ use crate::config_read::{
     FeatureRequirements, read_codex_config, read_codex_requirements, read_feature_switch,
 };
 use crate::lifecycle::{CodexDriver, internal};
+use crate::plugins::accounts::files::FileHomes;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::thread::settings::memories::CODEX_MEMORIES_FEATURE;
-use crate::thread::view::CodexThreadPaths;
+use crate::thread::view::{CodexThreadPaths, read_thread_paths};
 use crate::transport::connection::CodexAppServerConnection;
 
 mod conversation_modes;
@@ -111,6 +112,25 @@ async fn feature_switch(
     match read_feature_switch(connection, thread_id, CODEX_MEMORIES_FEATURE).await {
         Err(error) if unsupported(&error) => Ok(None),
         result => result,
+    }
+}
+
+impl CodexService {
+    /// Record the original file at the time of the reply. An account change
+    /// after this thread closes cannot redirect its retained Memory entries.
+    pub(super) fn personal_thread_paths(
+        &self,
+        reply: &serde_json::value::RawValue,
+    ) -> CodexThreadPaths {
+        let mut paths = read_thread_paths(reply);
+        if let Some(homes) = FileHomes::selected(self) {
+            for path in &mut paths.instruction_sources {
+                if let Some(source) = homes.instruction_source(path) {
+                    *path = source;
+                }
+            }
+        }
+        paths
     }
 }
 

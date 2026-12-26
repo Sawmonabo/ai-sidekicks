@@ -50,7 +50,7 @@ use crate::thread::settings::{
     compose_codex_thread_resume_params, set_codex_project_config,
 };
 use crate::thread::view::{
-    CodexThreadPaths, CodexThreadStatus, read_thread, read_thread_paths, request_thread_reading,
+    CodexThreadPaths, CodexThreadStatus, read_thread, request_thread_reading,
 };
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
@@ -435,6 +435,7 @@ pub(super) async fn request_thread_resume(
 /// pages lack it, with `profile_fallback`, the profile a resume with the settings showed Codex fell
 /// back to. Fails as the turns' read does.
 pub(super) async fn read_resumed_thread(
+    service: &CodexService,
     record: &CodexSessionRecord,
     connection: &CodexAppServerConnection,
     accepted: super::ResumeReply,
@@ -459,7 +460,7 @@ pub(super) async fn read_resumed_thread(
         status: thread.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),
         reasoning_effort: record.thread_settings.restored_effort(reply),
-        thread_paths: read_thread_paths(reply),
+        thread_paths: service.personal_thread_paths(reply),
         profile_fallback: accepted.fallback,
     })
 }

@@ -3,21 +3,30 @@
 //! every edit passes; a file left with no rule is deleted. Both revokes, the settings page's and
 //! an approval's, edit files this way.
 
+use std::io;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
-use sidekicks_std::file::atomic_write::rewrite_file_in_place;
+use sidekicks_platforms::ConditionalWrite;
+use sidekicks_provider::installation::UpdateSource;
+use sidekicks_std::file::atomic_write::write_and_flush_while;
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
+use tokio_util::sync::CancellationToken;
 
 use super::evaluator::EvaluatedRuleFile;
 use super::file_holds::CodexRuleFileHold;
-use super::loading::{evaluate_rule_files, read_rule_file_texts};
-use super::{CODEX_RULE_FILE_MODE, CodexRuleSources, CodexRulesError, rule_lines};
+use super::loading::{RuleFileOrigin, evaluate_rule_files, read_rule_file_texts};
+use super::project::Directory;
+use super::{CodexRuleSources, CodexRulesError, rule_lines};
 
 /// One rule file's edit: the hold on the file, which names it, its text as read under that hold,
 /// and the places of the calls taken out of it.
 pub(super) struct RuleFileEdit {
     /// The hold on the rule file, kept until every file of the removal is written.
     pub(super) hold: CodexRuleFileHold,
+    /// The resolved original, for the personal layer.
+    pub(super) selected: Option<PathBuf>,
     /// Its text as read under its hold.
     pub(super) text: String,
     /// The places of the calls taken out.
@@ -34,31 +43,125 @@ pub(super) async fn remove_rule_calls(
     edits: Vec<RuleFileEdit>,
     still_makes_rule: impl Fn(&EvaluatedRuleFile, &str) -> bool,
 ) -> Result<(), CodexRulesError> {
-    let mut edited: Vec<(CodexRuleFileHold, String)> = edits
-        .into_iter()
-        .map(|edit| {
-            let kept = take_out_calls(edit.text, edit.spans);
-            (edit.hold, kept)
-        })
-        .collect();
-    check_edited_files(sources, &edited, still_makes_rule).await?;
-    // Each hold stays in `edited` until every file is written.
-    for (hold, kept) in &mut edited {
-        let path = hold.file();
-        if rule_lines(kept).next().is_none() {
-            tokio::fs::remove_file(path)
-                .await
+    let mut selected = Vec::new();
+    for edit in edits {
+        let path = edit.hold.file();
+        let limit = edit.text.len();
+        let project = sources.rule_folders.iter().any(|layer| {
+            layer.origin == RuleFileOrigin::Project
+                && path.parent().and_then(std::path::Path::parent) == Some(layer.folder.as_path())
+        });
+        let (parent, file) =
+            read_within_ceiling(edit.selected.as_deref().unwrap_or(path), move |path| {
+                let parent =
+                    Directory::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?, project)?;
+                let file = FileSnapshot::read_isolated(&parent.parent, path, limit)?
+                    .ok_or(io::ErrorKind::NotFound)?;
+                Ok((parent, file))
+            })
+            .await
+            .map_err(|failure| CodexRulesError::Read {
+                path: path.to_path_buf(),
+                failure,
+            })?;
+        if file.bytes != edit.text.as_bytes() {
+            return Err(changed(&edit.hold));
+        }
+        selected.push(SelectedEdit {
+            hold: edit.hold,
+            selected: edit.selected,
+            directory: parent,
+            file,
+            kept: take_out_calls(edit.text, edit.spans),
+        });
+    }
+    check_edited_files(sources, &selected, still_makes_rule).await?;
+    let login = sources
+        .rule_folders
+        .iter()
+        .find_map(|layer| layer.login.clone());
+    let cancelled = CancellationToken::new();
+    let _withdraw = cancelled.clone().drop_guard();
+    tokio::task::spawn_blocking(move || {
+        // Keep every hold until publication has finished.
+        for edit in &selected {
+            edit.apply(&cancelled, login.as_ref())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(CodexRulesError::EvaluationStopped)?
+}
+
+struct SelectedEdit {
+    selected: Option<PathBuf>,
+    hold: CodexRuleFileHold,
+    directory: Directory,
+    file: FileSnapshot,
+    kept: String,
+}
+
+fn changed(hold: &CodexRuleFileHold) -> CodexRulesError {
+    CodexRulesError::RevokeRefused {
+        path: hold.file().to_path_buf(),
+        reason: "The rule file changed.".to_owned(),
+    }
+}
+
+impl SelectedEdit {
+    // Reopen the login's original spelling only to check that it still
+    // selects this root. All reads and changes below it use the held entry.
+    fn original_selected(&self) -> bool {
+        let Some(selected) = &self.selected else {
+            return true;
+        };
+        let home = |path: &Path| path.parent()?.parent().map(Path::to_owned);
+        home(self.hold.file())
+            .zip(home(selected))
+            .is_some_and(|(logical, root)| {
+                UpdateSource::profile_location(&logical).is_ok_and(|actual| actual == root)
+            })
+    }
+
+    fn apply(
+        &self,
+        cancelled: &CancellationToken,
+        login: Option<&super::RuleLogin>,
+    ) -> Result<(), CodexRulesError> {
+        let path = self.selected.as_deref().unwrap_or_else(|| self.hold.file());
+        let directory = path.parent().ok_or_else(|| changed(&self.hold))?;
+        let admitted = || {
+            self.original_selected()
+                && self.directory.verify(directory).is_ok()
+                && login.is_none_or(|login| login.verify().is_ok())
+                && !cancelled.is_cancelled()
+        };
+        let parent = &self.directory.parent;
+        let current = || self.file.matches_isolated(parent, path);
+        let applied = if rule_lines(&self.kept).next().is_none() {
+            let name = path.file_name().ok_or_else(|| changed(&self.hold))?;
+            parent
+                .remove_regular_file_while(directory, name.as_ref(), self.file.file(), || {
+                    Ok(current()? && admitted())
+                })
                 .map_err(|failure| CodexRulesError::Delete {
                     path: path.to_path_buf(),
                     failure,
-                })?;
+                })?
         } else {
-            rewrite_file_in_place(path, std::mem::take(kept), CODEX_RULE_FILE_MODE)
-                .await
-                .map_err(CodexRulesError::Write)?;
-        }
+            write_and_flush_while(
+                path,
+                self.kept.as_bytes(),
+                parent,
+                ConditionalWrite::ReplacePreservingAccess(self.file.file()),
+                current,
+                admitted,
+            )
+            .map_err(CodexRulesError::Write)?
+            .is_some()
+        };
+        applied.then_some(()).ok_or_else(|| changed(&self.hold))
     }
-    Ok(())
 }
 
 // `text` with the calls at `spans` taken out, each with its whole lines where nothing else is on
@@ -78,17 +181,23 @@ fn take_out_calls(mut text: String, mut spans: Vec<Range<usize>>) -> String {
 // file does not load.
 async fn check_edited_files(
     sources: &CodexRuleSources<'_>,
-    edited: &[(CodexRuleFileHold, String)],
+    edited: &[SelectedEdit],
     still_makes_rule: impl Fn(&EvaluatedRuleFile, &str) -> bool,
 ) -> Result<(), CodexRulesError> {
     let mut files = read_rule_file_texts(sources).await?;
-    for file in &mut files {
-        if let Some((_, kept)) = edited.iter().find(|(hold, _)| hold.file() == file.path) {
-            kept.clone_into(&mut file.text);
-        }
+    for edit in edited {
+        let file = files
+            .iter_mut()
+            .find(|file| {
+                edit.hold.file() == file.path
+                    && edit.selected == file.selected
+                    && file.text.as_bytes() == edit.file.bytes
+            })
+            .ok_or_else(|| changed(&edit.hold))?;
+        edit.kept.clone_into(&mut file.text);
     }
     for (file, evaluated) in evaluate_rule_files(files, sources).await? {
-        let is_edited = edited.iter().any(|(hold, _)| hold.file() == file.path);
+        let is_edited = edited.iter().any(|edit| edit.hold.file() == file.path);
         let evaluated = match evaluated {
             Ok(evaluated) => evaluated,
             Err(reason) if is_edited => {

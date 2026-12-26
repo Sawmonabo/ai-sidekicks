@@ -15,7 +15,7 @@ use sidekicks_contracts::provider::settings::rules::{
     ProviderIgnoredSettings, ProviderProtectedPath, ProviderRuleEffect, ProviderStandingRule,
     ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome,
 };
-use sidekicks_platforms::wsl::{guest_environment, guest_folders, process_path};
+use sidekicks_platforms::wsl::{guest_folders, process_path};
 use sidekicks_platforms::{DirectoryIdentity, HeldFolder, PathRules, distribution_of};
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::account::credential_home::{check_managed_home, home_path};
@@ -24,7 +24,7 @@ use sidekicks_provider::driver::contract::rules::{
     GuestFileServices, ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal,
     RuleRevoke, RuleSources,
 };
-use sidekicks_provider::wsl::{GuestHome, GuestTarget, user_home};
+use sidekicks_provider::wsl::{GuestHome, GuestTarget};
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::listing::{
@@ -32,6 +32,7 @@ use super::listing::{
     revoke_listed_rule,
 };
 use super::loading::{CodexRuleFolder, codex_rule_folders};
+use super::login::{GuestFolders, RuleLogin, guest_personal_home};
 use super::protected_paths::list_home_rows;
 use super::{CodexProjectRuleFiles, CodexRulesError, RULE_EVALUATION_TIME_LIMIT};
 use crate::DESCRIPTOR;
@@ -42,8 +43,9 @@ use crate::delivery::asks::{CodexProjectRules, save_project_rule};
 use crate::lifecycle::{CodexDriver, internal};
 use crate::mcp::config::distribution::{ProjectReply, ProjectRequest};
 use crate::plugins::accounts;
+use crate::plugins::accounts::files::FileHomes;
 use crate::privacy::LaunchSettings;
-use crate::service::home::{CodexHomeKind, CodexServiceKind, personal_home};
+use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::registry::personal_folder::read::{
     FolderReading, PersonalFolderRead, ReadFolderAction, check_guest_personal_folder,
 };
@@ -54,6 +56,13 @@ use crate::session::errors::{CodexError, read_codex_failure_words};
 pub(super) struct HomeReplies<Config> {
     pub(super) home: CodexConfigRead<Config>,
     pub(super) projects: Vec<Option<CodexConfigRead<Config>>>,
+}
+
+struct RuleHome<Config> {
+    replies: HomeReplies<Config>,
+    requirements: CodexPermissionRequirements,
+    selected: Option<FileHomes>,
+    login: RuleLogin,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,7 +78,7 @@ enum Request {
     LaunchSettings {
         selected: PathBuf,
         destination: Option<PluginHome>,
-        prepare: Option<LaunchSettings>,
+        prepare: Option<(LaunchSettings, accounts::Publication)>,
     },
     AgentRoles(RoleHome, PathBuf, PathBuf),
     PersonalSkills(PathBuf),
@@ -79,6 +88,7 @@ enum Request {
     List(Files),
     Revoke(Files, ProviderStandingRuleId),
     Project {
+        personal: PathBuf,
         home_folder: PathBuf,
         codex_home: PathBuf,
         edit: ProjectEdit,
@@ -213,7 +223,7 @@ impl LaunchSettings {
         service: &CodexService,
         personal: &Path,
         guest: &GuestHome,
-        prepare: Option<&Self>,
+        prepare: Option<(&Self, accounts::Publication)>,
     ) -> Result<Self, CodexError> {
         let selected = selected_folder(guest, personal)?;
         let destination = if accounts::managed(service, personal) {
@@ -243,7 +253,7 @@ impl LaunchSettings {
                 Request::LaunchSettings {
                     selected,
                     destination,
-                    prepare: prepare.cloned(),
+                    prepare: prepare.map(|(settings, scope)| (settings.clone(), scope)),
                 },
             ),
         );
@@ -384,18 +394,16 @@ impl ProjectEdit {
                     "the guest service has no distribution home",
                 ))
             })?;
+        service.check_personal_home()?;
         let request = Request::Project {
+            personal: selected_folder(guest, &service.launch_personal_home())?,
             home_folder: guest.user_home.clone(),
             codex_home: PathBuf::from(home.linux_path),
             edit: self,
         };
-        RuleFileRequest::send(
-            &service.dependencies().spawner,
-            guest,
-            DESCRIPTOR.provider_id(),
-            &request,
-        )
-        .await
+        running_guest(service.dependencies(), guest, request)
+            .await
+            .map_err(DriverError::from)
     }
 }
 
@@ -470,11 +478,11 @@ impl ProviderRules for CodexDriver {
                 evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
             };
             for account in sources.accounts.iter().map(Some).chain([None]) {
-                if let Some((replies, requirements)) = self
+                if let Some(ready) = self
                     .read_rule_home::<CodexPermissionConfig>(&sources, account, &mut ignored, true)
                     .await?
                 {
-                    list_home_rows(&mut rows, &listing, &replies, &requirements)
+                    list_home_rows(&mut rows, &listing, &ready.replies, &ready.requirements)
                         .map_err(internal)?;
                 }
             }
@@ -491,8 +499,17 @@ impl CodexDriver {
         let mut ignored = Vec::new();
         let mut homes = Vec::new();
         let mut folders = Vec::new();
+        let mut has_personal = false;
         for account in sources.accounts.iter().map(Some).chain([None]) {
-            let Some((replies, _)) = self
+            if account.is_none() && has_personal {
+                break;
+            }
+            let Some(RuleHome {
+                replies,
+                selected,
+                login,
+                ..
+            }) = self
                 .read_rule_home::<IgnoredAny>(sources, account, &mut ignored, false)
                 .await?
             else {
@@ -505,15 +522,17 @@ impl CodexDriver {
                     |guest| guest.user_home.clone(),
                 ),
             });
+            let home = codex_rule_folders(&replies.home, selected.as_ref(), &login)?;
+            has_personal |= home.iter().any(|layer| layer.personal.is_some());
             folders.push(HomeRuleFolders {
-                home: codex_rule_folders(&replies.home)?,
+                home,
                 projects: replies
                     .projects
                     .iter()
                     .map(|reply| {
                         reply
                             .as_ref()
-                            .map(codex_rule_folders)
+                            .map(|reply| codex_rule_folders(reply, selected.as_ref(), &login))
                             .transpose()
                             .map(Option::unwrap_or_default)
                     })
@@ -537,7 +556,7 @@ impl CodexDriver {
         account: Option<&ProviderAccountId>,
         ignored: &mut Vec<ProviderIgnoredSettings>,
         needs_requirements: bool,
-    ) -> Result<Option<(HomeReplies<Config>, CodexPermissionRequirements)>, DriverError> {
+    ) -> Result<Option<RuleHome<Config>>, DriverError> {
         let read = |service: Arc<CodexService>| async move {
             let connection = service.connection()?;
             let home = read_codex_config(&connection, None, true).await?;
@@ -554,7 +573,21 @@ impl CodexDriver {
                     read_codex_config(&connection, Some(&project.project_folder), true).await;
                 projects.push(read);
             }
-            Ok::<_, CodexError>((home, projects, requirements))
+            let selected = if needs_requirements {
+                None
+            } else {
+                FileHomes::selected(&service)
+            };
+            if selected.is_some() {
+                service.check_personal_home()?;
+            }
+            Ok::<_, CodexError>((
+                home,
+                projects,
+                requirements,
+                selected,
+                RuleLogin::selected(&service),
+            ))
         };
         let guest = match &sources.guest {
             Some(distribution) => Some(
@@ -589,7 +622,7 @@ impl CodexDriver {
             }
             Ok(())
         };
-        let (home, replies, requirements) = match result {
+        let (home, replies, requirements, selected, login) = match result {
             Ok(reading) => reading,
             Err(error) => {
                 skipped(error)?;
@@ -606,11 +639,27 @@ impl CodexDriver {
                 }
             }
         }
-        Ok(Some((HomeReplies { home, projects }, requirements)))
+        Ok(Some(RuleHome {
+            replies: HomeReplies { home, projects },
+            requirements,
+            selected,
+            login,
+        }))
     }
 }
 
 impl Files {
+    fn bind_login(&mut self, services: &GuestFileServices) -> io::Result<()> {
+        for layer in self.folders.iter_mut().flat_map(|home| {
+            home.home
+                .iter_mut()
+                .chain(home.projects.iter_mut().flatten())
+        }) {
+            layer.bind_login(&services.spawner)?;
+        }
+        Ok(())
+    }
+
     fn sources(&self) -> CodexRuleListingSources<'_> {
         CodexRuleListingSources {
             account_homes: &self.homes,
@@ -641,24 +690,6 @@ impl Files {
     }
 }
 
-/// Resolve the personal folder from the distribution's own login environment.
-struct GuestFolders {
-    home: PathBuf,
-    personal: PathBuf,
-    is_default: bool,
-}
-
-fn guest_personal_home(services: &GuestFileServices) -> io::Result<GuestFolders> {
-    let login = guest_environment(&services.spawner)?.snapshot();
-    let home = user_home(&login)?.to_owned();
-    let (personal, is_default) = personal_home(&login, &home, PathRules::Posix);
-    Ok(GuestFolders {
-        home,
-        personal,
-        is_default,
-    })
-}
-
 /// Read personal settings locally or manage the distribution's Codex rule files.
 pub fn serve_rule_files(
     services: GuestFileServices,
@@ -675,7 +706,7 @@ pub fn serve_rule_files(
                     home: user,
                     personal,
                     ..
-                } = guest_personal_home(&services)?;
+                } = guest_personal_home(&services.spawner)?;
                 if check_guest_personal_folder(&selected, &personal).is_err() {
                     return Ok(Ok(Value::Null));
                 }
@@ -712,7 +743,7 @@ pub fn serve_rule_files(
                     None
                 };
                 settings.destination = target.as_ref().map(|(_, _, id)| *id);
-                if let Some(expected) = prepare {
+                if let Some((expected, scope)) = prepare {
                     if settings != expected {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
@@ -724,13 +755,13 @@ pub fn serve_rule_files(
                     accounts::prepare_on_disk(
                         &home,
                         held,
-                        &settings,
+                        (&settings, scope),
                         &data,
                         &personal,
                         Some(&user),
                         move |held, home| {
                             runtime.verify()?;
-                            let current = guest_personal_home(&services)?;
+                            let current = guest_personal_home(&services.spawner)?;
                             if current.home != original_user {
                                 return Err(io::ErrorKind::InvalidData.into());
                             }
@@ -747,7 +778,7 @@ pub fn serve_rule_files(
                 let folders = guest_folders(&services.spawner)?;
                 let verify = || {
                     folders.verify()?;
-                    let current = guest_personal_home(&services)?;
+                    let current = guest_personal_home(&services.spawner)?;
                     check_guest_personal_folder(&user, &current.home)?;
                     check_guest_personal_folder(&selected, &current.personal)
                 };
@@ -763,7 +794,7 @@ pub fn serve_rule_files(
                 Ok(Ok(serde_json::to_value(roles)?))
             }
             Request::PluginRevision(selected) => {
-                let personal = guest_personal_home(&services)?.personal;
+                let personal = guest_personal_home(&services.spawner)?.personal;
                 check_guest_personal_folder(&selected, &personal)?;
                 let folders = guest_folders(&services.spawner)?;
                 if sidekicks_provider::installation::UpdateSource::is_managed_native_profile(
@@ -780,7 +811,7 @@ pub fn serve_rule_files(
                 Ok(Ok(serde_json::to_value(revision)?))
             }
             Request::PersonalSkills(selected) => {
-                let personal = guest_personal_home(&services)?.personal;
+                let personal = guest_personal_home(&services.spawner)?.personal;
                 if check_guest_personal_folder(&selected, &personal).is_err() {
                     return Ok(Ok(Value::Null));
                 }
@@ -790,23 +821,25 @@ pub fn serve_rule_files(
             }
             Request::Mcp(request) => {
                 let folders = guest_folders(&services.spawner)?;
-                let personal = guest_personal_home(&services)?.personal;
+                let personal = guest_personal_home(&services.spawner)?.personal;
                 let reply = request.on_disk(&folders.data, Some(&personal)).await;
                 Ok(Ok(serde_json::to_value(reply)?))
             }
             Request::Folder(action) => {
                 let folders = guest_folders(&services.spawner)?;
-                let user = guest_personal_home(&services)?;
+                let user = guest_personal_home(&services.spawner)?;
                 let selected = action
                     .on_disk(&folders.data, Some((user.personal, user.is_default)))
                     .await?;
                 Ok(Ok(serde_json::to_value(selected)?))
             }
             Request::Project {
+                personal,
                 home_folder,
                 codex_home,
                 edit,
             } => {
+                let login = RuleLogin::guest(personal, &services.spawner)?;
                 let port = Arc::new(PortRegistration::new("repository reader"));
                 port.register(services.repositories)
                     .map_err(io::Error::other)?;
@@ -820,15 +853,18 @@ pub fn serve_rule_files(
                         rule,
                     } => {
                         let rules: Arc<dyn CodexProjectRules> = Arc::new(files);
-                        save_project_rule(&rules, &codex_home, &project_folders, &rule)
+                        save_project_rule(&rules, &codex_home, login, &project_folders, &rule)
                             .await
                             .map_err(io::Error::other)?;
                     }
                     ProjectEdit::Revoke {
-                        rule_folders,
+                        mut rule_folders,
                         project_folder,
                         rule,
                     } => {
+                        for folder in &mut rule_folders {
+                            folder.bind_login(&services.spawner)?;
+                        }
                         files
                             .revoke(&rule_folders, &codex_home, &project_folder, &rule)
                             .await
@@ -837,13 +873,19 @@ pub fn serve_rule_files(
                 }
                 Ok(Ok(Value::Null))
             }
-            Request::List(files) => Ok(Ok(serde_json::to_value(
-                files.list().await.map_err(io::Error::other)?,
-            )?)),
-            Request::Revoke(files, id) => match files.revoke(&id).await {
-                Ok(outcome) => Ok(Ok(serde_json::to_value(outcome)?)),
-                Err(refusal) => Ok(Err(refusal)),
-            },
+            Request::List(mut files) => {
+                files.bind_login(&services)?;
+                Ok(Ok(serde_json::to_value(
+                    files.list().await.map_err(io::Error::other)?,
+                )?))
+            }
+            Request::Revoke(mut files, id) => {
+                files.bind_login(&services)?;
+                match files.revoke(&id).await {
+                    Ok(outcome) => Ok(Ok(serde_json::to_value(outcome)?)),
+                    Err(refusal) => Ok(Err(refusal)),
+                }
+            }
         }
     })
 }

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_platforms::{ConditionalWrite, HeldFolder};
 use sidekicks_provider::driver::plugin::inventory::{child, metadata};
@@ -39,6 +39,7 @@ use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexRequests, unreadable_reply};
 
+pub(crate) mod files;
 mod policy;
 mod preferences;
 
@@ -330,27 +331,85 @@ pub(crate) async fn has_native_config(service: &CodexService) -> Result<bool, Co
     .map_err(|error| CodexError::Driver(crate::lifecycle::internal(error)))
 }
 
+/// Live config edits belong to the running service. Its instruction and rule
+/// files still need the same original-folder checks as a fresh launch.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) enum Publication {
+    /// Stage config and the user's files before spawning the service.
+    Launch,
+    /// Refresh files only. The live service changes its own config.
+    Files,
+}
+
 /// Prepares shared choices on the disk of the original service selection. A guest
 /// publication uses only the running channel that supplied its settings.
 pub(crate) async fn prepare(
     service: &Arc<CodexService>,
     settings: &LaunchSettings,
 ) -> Result<(), CodexError> {
-    if !settings.preferences.is_selected() && settings.plugins.is_none() {
+    let owner = Arc::clone(service);
+    publish(service, settings, Publication::Launch, move || {
+        !owner.personal_home_changed()
+    })
+    .await
+}
+
+/// The settings lease covers all files as well as the later live config edit.
+pub(crate) async fn refresh_files(
+    service: &CodexService,
+    settings: &LaunchSettings,
+    login: &CancellationToken,
+    disconnected: CancellationToken,
+) -> Result<(), CodexError> {
+    let selected = service.launch_personal_home();
+    let homes = service.dependencies().personal_home.clone();
+    let active = login.clone();
+    let connected = disconnected.clone();
+    let admitted =
+        move || !active.is_cancelled() && !connected.is_cancelled() && homes.current() == selected;
+    tokio::select! {
+        biased;
+        () = login.cancelled() => Err(invalid_plugin_input()),
+        () = disconnected.cancelled() => Err(invalid_plugin_input()),
+        result = publish(service, settings, Publication::Files, admitted) => result,
+    }
+}
+
+/// Refresh only the instruction and rule files for a retained service. Its
+/// config has already been checked, and remains under that service's control.
+pub(crate) async fn rejoin(
+    service: &CodexService,
+    settings: &LaunchSettings,
+) -> Result<(), CodexError> {
+    let selected = service.launch_personal_home();
+    let homes = service.dependencies().personal_home.clone();
+    publish(service, settings, Publication::Files, move || {
+        homes.current() == selected
+    })
+    .await
+}
+
+async fn publish(
+    service: &CodexService,
+    settings: &LaunchSettings,
+    scope: Publication,
+    admitted: impl Fn() -> bool + Send + 'static,
+) -> Result<(), CodexError> {
+    let personal_home = service.launch_personal_home();
+    if !managed(service, &personal_home) {
         return Ok(());
     }
-    let personal_home = service.launch_personal_home();
+    let files = service.personal_files().ok_or_else(invalid_plugin_input)?;
     let check = service.launch_check().ok_or_else(invalid_plugin_input)?;
-    if !managed(service, &personal_home)
-        || check.is_withdrawn()
-        || service.selected_home_path(&check.folders).is_none()
-    {
+    if check.is_withdrawn() || service.selected_home_path(&check.folders).is_none() {
         return Err(invalid_plugin_input());
     }
+    let mut generation = files.begin().await?;
+    service.check_personal_home()?;
     if let Some(guest) = &service.dependencies().guest {
         service.verify_plugin_home().await?;
-        service.check_personal_home()?;
-        LaunchSettings::in_guest(service, &personal_home, guest, Some(settings)).await?;
+        LaunchSettings::in_guest(service, &personal_home, guest, Some((settings, scope))).await?;
+        *generation = true;
         return Ok(());
     }
     let home = &service.home().codex_home;
@@ -361,23 +420,24 @@ pub(crate) async fn prepare(
             detail: "Couldn't open this account's Codex folder.".to_owned(),
             cause: Some(Box::new(error)),
         })?;
-    let owner = Arc::clone(service);
     prepare_on_disk(
         home,
         parent,
-        settings,
+        (settings, scope),
         &service.dependencies().data_folder,
         &personal_home,
         service.dependencies().personal_home.native_home(),
         move |_, _| {
             check.folders.verify_entry()?;
-            if check.is_withdrawn() || owner.personal_home_changed() {
+            if check.is_withdrawn() || !admitted() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             Ok(())
         },
     )
-    .await
+    .await?;
+    *generation = true;
+    Ok(())
 }
 
 /// Update the selected entries, preserving private marketplace and hook state.
@@ -385,12 +445,21 @@ pub(crate) async fn prepare(
 pub(crate) async fn prepare_on_disk(
     home: &Path,
     parent: HeldFolder,
-    input: &LaunchSettings,
+    input: (&LaunchSettings, Publication),
     data: &Path,
     personal_home: &Path,
     user_home: Option<&Path>,
     verify: impl Fn(&HeldFolder, &Path) -> io::Result<()> + Send + 'static,
 ) -> Result<(), CodexError> {
+    let (parent, verify) = files::transfer(data, personal_home, home, parent, verify)
+        .await
+        .map_err(|error| CodexError::Driver(crate::lifecycle::internal(error)))?;
+    let (input, scope) = input;
+    if matches!(scope, Publication::Files)
+        || (!input.preferences.is_selected() && input.plugins.is_none())
+    {
+        return Ok(());
+    }
     let path = home.join(CODEX_CONFIG_FILE_NAME);
     let (parent, file) = read_account_config(&path, parent)
         .await

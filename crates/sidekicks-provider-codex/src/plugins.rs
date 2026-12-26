@@ -539,7 +539,9 @@ impl CodexDriver {
 impl ProviderPlugins for CodexDriver {
     fn watch_paths(&self, guest: Option<&GuestHome>) -> Vec<PathBuf> {
         let home = self.plugin_home(guest);
-        vec![home.join("config.toml"), home.join(MARKETPLACES)]
+        let mut paths = vec![home.join("config.toml"), home.join(MARKETPLACES)];
+        paths.extend(accounts::files::watch_paths(&home));
+        paths
     }
 
     fn revision(

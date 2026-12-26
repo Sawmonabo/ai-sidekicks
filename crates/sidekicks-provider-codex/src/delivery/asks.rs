@@ -84,6 +84,7 @@ pub(crate) struct CodexAskOwners {
 pub(crate) async fn save_project_rule(
     project_rules: &Arc<dyn CodexProjectRules>,
     codex_home: &Path,
+    login: crate::rules::RuleLogin,
     project_folders: &[std::path::PathBuf],
     rule: &ProviderAskRule,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -94,7 +95,9 @@ pub(crate) async fn save_project_rule(
         |project_folder, rule| {
             let project_rules = Arc::clone(project_rules);
             let codex_home = codex_home.to_owned();
-            let hold = holds.hold_project_rule_file(project_folder);
+            let hold = holds
+                .hold_project_rule_file(project_folder)
+                .for_login(&login);
             async move {
                 project_rules
                     .write(&codex_home, project_folder, rule, &hold)
@@ -364,6 +367,9 @@ impl CodexAskHandOff {
             let rule_not_kept = |source: Box<dyn Error + Send + Sync>| {
                 DriverError::RuleNotKept(ProviderRuleNotKeptError { source })
             };
+            service
+                .check_personal_home()
+                .map_err(|error| rule_not_kept(Box::new(error)))?;
             if let Some(guest) = &service.dependencies().guest {
                 crate::rules::settings::ProjectEdit::Grant {
                     project_folders: made_rule.project_folders.clone(),
@@ -376,6 +382,7 @@ impl CodexAskHandOff {
                 save_project_rule(
                     &self.dependencies.project_rules,
                     &service.home().codex_home,
+                    crate::rules::RuleLogin::selected(&service),
                     &made_rule.project_folders,
                     &made_rule.rule,
                 )

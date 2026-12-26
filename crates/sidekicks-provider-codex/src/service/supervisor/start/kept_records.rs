@@ -715,11 +715,7 @@ async fn settle_launch_blocking_drains(
     }
     if !CAN_LINK_A_SOCKET {
         for drain in drains {
-            wait_for_drain_end(drain.end, deadline).await?;
-            let retiring = locked
-                .sibling(drain.record_file)
-                .map_err(record_read_failed)?;
-            retire_drained_service(&Arc::new(retiring), &drain.process).await?;
+            drain.settle(locked, deadline).await?;
         }
         return Ok(KeptRecordsOutcome::LaunchOnHome);
     }
@@ -792,8 +788,22 @@ async fn restore_link_to_running(
     Ok(is_pointed.then_some((index, physical_socket)))
 }
 
-// Waits until `deadline` for the end of a drain on the socket the launch would meet, which the
-// service holds until it ends. Fails if its end is unconfirmed or the deadline expires.
+impl DrainedRecord {
+    /// Confirm the prior process has released its socket and account files
+    /// before reusing them. Retire only its own record under the startup lock.
+    pub(super) async fn settle(
+        self,
+        locked: &LockedServiceRecord,
+        deadline: Instant,
+    ) -> Result<(), StartFailure> {
+        wait_for_drain_end(self.end, deadline).await?;
+        let retiring = locked
+            .sibling(self.record_file)
+            .map_err(record_read_failed)?;
+        retire_drained_service(&Arc::new(retiring), &self.process).await
+    }
+}
+
 async fn wait_for_drain_end(
     mut end: LastingServiceDrainWatch,
     deadline: Instant,

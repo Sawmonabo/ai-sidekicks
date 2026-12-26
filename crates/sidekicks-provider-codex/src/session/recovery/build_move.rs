@@ -234,9 +234,11 @@ impl CodexServiceRecovery {
             // A transient service holds no conversation and ends with its last holder.
             (Transient, _) => Ok(()),
             (Account | Terminal, InPlace) => self.restart_in_place(service, None).await,
-            // Only a serving service is replaced. A stopped account has no turn to wait on,
-            // and a stopped terminal stays down until the person opens it again.
-            (Account, Beside(change)) if !service.is_serving() => {
+            // Codex rereads instructions during a turn. A different personal
+            // source must wait for the existing launch to finish using this home.
+            (Account, Beside(change))
+                if !service.is_serving() || service.personal_home_changed() =>
+            {
                 self.restart_in_place(service, change.as_ref()).await
             }
             (Terminal, Beside(_)) if !service.is_serving() => Ok(()),

@@ -23,7 +23,7 @@ use tokio::task::JoinError;
 
 use crate::keyed_lock::handles::{KeyHandle, KeyHandles};
 
-mod handles;
+pub mod handles;
 pub mod read_write;
 
 /// A per-key, first-come-first-served lock held across awaits; see the module doc.

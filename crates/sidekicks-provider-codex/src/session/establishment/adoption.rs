@@ -258,7 +258,8 @@ impl CodexSessionEstablishment {
             );
         }
         let adopted = async {
-            let mut resumed = read_resumed_thread(&record, &connection, accepted, false).await?;
+            let mut resumed =
+                read_resumed_thread(&record.service, &record, &connection, accepted, false).await?;
             record.thread_settings.applied_effort = resumed.reasoning_effort.take();
             read_helper_newest_turns(
                 &connection,

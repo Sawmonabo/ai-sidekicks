@@ -3,6 +3,7 @@
 //! so Codex's layer order and its trust decide which project folders count, and each folder's
 //! `rules/*.rules` is listed in name order and evaluated in turn.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -10,14 +11,20 @@ use std::time::{Duration, Instant};
 
 use serde::de::IgnoredAny;
 use sidekicks_std::bounded_wait::wait_within;
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::mutex_lock::lock;
 
 use super::evaluator::{EvaluatedRuleFile, RuleFileEvaluator};
+use super::project::Directory;
 use super::{CODEX_RULE_FILE_EXTENSION, CODEX_RULES_FOLDER, CodexRuleSources, CodexRulesError};
 use crate::config_read::{
     CodexConfigLayerSource, CodexConfigRead, read_codex_config, unreadable_config_reply,
 };
+use crate::plugins::accounts::files::{
+    CONTENT_LIMIT, FileHomes, OriginalRules, copied_rules, generation,
+};
+use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -26,12 +33,16 @@ use crate::transport::connection::CodexAppServerConnection;
 const RULE_EVALUATION_WAIT_MARGIN: Duration = Duration::from_secs(1);
 
 /// One folder whose `rules/` Codex reads rule files from, as one enabled config layer names it.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexRuleFolder {
     /// The layer's folder: a system or user layer's file's folder, a project layer's `.codex`.
     pub(super) folder: PathBuf,
     /// Which kind of layer names it.
     pub(super) origin: RuleFileOrigin,
+    /// The login's original rules, only for a managed user layer.
+    pub(super) personal: Option<OriginalRules>,
+    /// Login behind this response, rebound in the guest for local work.
+    pub(super) login: Option<super::RuleLogin>,
 }
 
 /// Which of Codex's config layers a rule folder is in: the system's, which Codex reads for every
@@ -42,6 +53,8 @@ pub(super) enum RuleFileOrigin {
     System,
     /// The user layer's, the Codex home.
     Home,
+    /// A person's shared rule evaluated in the position of a managed copy.
+    Personal,
     /// A project layer's `.codex` folder.
     Project,
 }
@@ -50,7 +63,11 @@ pub(super) enum RuleFileOrigin {
 pub(super) struct RuleFileText {
     /// The rule file.
     pub(super) path: PathBuf,
-    /// Its text.
+    /// Resolved original entry, when the user layer maps to a managed copy.
+    pub(super) selected: Option<PathBuf>,
+    /// Apply the one-time migration during evaluation only.
+    pub(super) legacy: bool,
+    /// Its original text.
     pub(super) text: String,
     /// The layer whose folder holds it.
     pub(super) origin: RuleFileOrigin,
@@ -60,11 +77,17 @@ pub(super) struct RuleFileText {
 /// `connection`'s service, low to high, as `codex_rule_folders` reads them from Codex's
 /// `config/read` reply. Fails as the read fails and as that reading fails.
 pub(crate) async fn read_codex_rule_folders(
+    service: &CodexService,
     connection: &CodexAppServerConnection,
     cwd: Option<&Path>,
 ) -> Result<Vec<CodexRuleFolder>, CodexError> {
     let read = read_codex_config::<IgnoredAny>(connection, cwd, true).await?;
-    codex_rule_folders(&read)
+    service.check_personal_home()?;
+    codex_rule_folders(
+        &read,
+        FileHomes::selected(service).as_ref(),
+        &super::RuleLogin::selected(service),
+    )
 }
 
 /// The rule folders a `config/read` reply's layers name, low to high: one per enabled layer, a
@@ -74,6 +97,8 @@ pub(crate) async fn read_codex_rule_folders(
 /// where it lists no layers, or a system, user or project layer names no file or folder.
 pub(super) fn codex_rule_folders<Config>(
     read: &CodexConfigRead<Config>,
+    homes: Option<&FileHomes>,
+    login: &super::RuleLogin,
 ) -> Result<Vec<CodexRuleFolder>, CodexError> {
     let layers = read.layers.as_deref().ok_or_else(unreadable_config_reply)?;
     let mut folders = Vec::new();
@@ -100,7 +125,27 @@ pub(super) fn codex_rule_folders<Config>(
             Some(folder.to_path_buf())
         };
         let folder = folder.ok_or_else(unreadable_config_reply)?;
-        folders.push(CodexRuleFolder { folder, origin });
+        if origin == RuleFileOrigin::Project
+            && homes.is_some_and(|homes| folder == homes.personal || folder == homes.account)
+        {
+            continue;
+        }
+        let personal = if origin == RuleFileOrigin::Home
+            && let Some(homes) = homes
+        {
+            if folder != homes.account {
+                return Err(unreadable_config_reply());
+            }
+            Some(homes.original_rules())
+        } else {
+            None
+        };
+        folders.push(CodexRuleFolder {
+            folder,
+            origin,
+            personal,
+            login: Some(login.clone()),
+        });
     }
     Ok(folders)
 }
@@ -113,14 +158,83 @@ pub(super) async fn read_rule_file_texts(
 ) -> Result<Vec<RuleFileText>, CodexRulesError> {
     let mut files = Vec::new();
     for rule_folder in sources.rule_folders {
-        for path in list_rule_files(&rule_folder.folder.join(CODEX_RULES_FOLDER)).await? {
-            let text = read_rule_file(&path).await?;
-            files.push(RuleFileText {
-                path,
-                text,
-                origin: rule_folder.origin,
-            });
+        let directory = rule_folder.folder.join(CODEX_RULES_FOLDER);
+        rule_folder.check_login()?;
+        let origin = rule_folder.origin;
+        let disk = if rule_folder.personal.is_some() {
+            Some(
+                generation::disk_access(generation::DISK.read(rule_folder.folder.clone()))
+                    .await
+                    .map_err(|failure| CodexRulesError::Read {
+                        path: directory.clone(),
+                        failure,
+                    })?,
+            )
+        } else {
+            None
+        };
+        let mut layer = read_within_ceiling(&rule_folder.folder, move |home| {
+            // Read account names, copy proofs and file contents under the same
+            // hold, including on the distribution responsible for publication.
+            let folder = home.join(CODEX_RULES_FOLDER);
+            let Some(dir) =
+                Directory::open(&folder, origin == RuleFileOrigin::Project).none_if_missing()?
+            else {
+                return Ok(Vec::new());
+            };
+            let copied = disk
+                .as_ref()
+                .map(|_| copied_rules(home))
+                .transpose()?
+                .unwrap_or_default();
+            let mut entries = Vec::new();
+            for path in list_rule_files(&folder, usize::MAX)? {
+                if !copied.contains(&path) {
+                    let text = read_rule_file(&dir, &path)?.ok_or(io::ErrorKind::NotFound)?;
+                    let name = PathBuf::from(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+                    entries.push((
+                        name,
+                        RuleFileText {
+                            path,
+                            text,
+                            origin,
+                            legacy: false,
+                            selected: None,
+                        },
+                    ));
+                }
+            }
+            dir.verify(&folder)?;
+            Ok(entries)
+        })
+        .await
+        .map_err(|failure| CodexRulesError::Read {
+            path: directory,
+            failure,
+        })?;
+        if let Some(personal) = &rule_folder.personal {
+            let entries = personal
+                .read()
+                .await
+                .map_err(|failure| CodexRulesError::Read {
+                    path: personal.home.join(CODEX_RULES_FOLDER),
+                    failure,
+                })?;
+            for entry in entries {
+                layer.push((
+                    entry.name,
+                    RuleFileText {
+                        path: entry.path,
+                        selected: Some(entry.selected),
+                        legacy: entry.legacy,
+                        text: entry.text,
+                        origin: RuleFileOrigin::Personal,
+                    },
+                ));
+            }
+            layer.sort_by(|left, right| left.0.cmp(&right.0));
         }
+        files.extend(layer.into_iter().map(|(_, file)| file));
     }
     Ok(files)
 }
@@ -149,7 +263,14 @@ pub(super) async fn evaluate_rule_files(
         let mut evaluated = Vec::with_capacity(files.len());
         for file in files {
             file.path.clone_into(&mut lock(&evaluator_running_file));
-            let outcome = evaluator.evaluate(&file.path.to_string_lossy(), &file.text, deadline);
+            let masked = file
+                .legacy
+                .then(|| crate::plugins::accounts::files::legacy::masked(&file.text));
+            let outcome = evaluator.evaluate(
+                &file.path.to_string_lossy(),
+                masked.as_deref().unwrap_or(&file.text),
+                deadline,
+            );
             let is_refused = outcome.is_err();
             evaluated.push((file, outcome));
             if is_refused {
@@ -174,27 +295,23 @@ pub(super) async fn evaluate_rule_files(
     finished.map_err(CodexRulesError::EvaluationStopped)
 }
 
-// The `.rules` files of one folder in name order, as Codex lists them; none where it is missing.
-async fn list_rule_files(folder: &Path) -> Result<Vec<PathBuf>, CodexRulesError> {
-    let read_failure = |failure| CodexRulesError::Read {
-        path: folder.to_path_buf(),
-        failure,
-    };
-    let Some(mut entries) = tokio::fs::read_dir(folder)
-        .await
-        .none_if_missing()
-        .map_err(read_failure)?
-    else {
+/// Codex reads regular files in name order, skipping links. Run on a disk worker.
+pub(crate) fn list_rule_files(folder: &Path, limit: usize) -> std::io::Result<Vec<PathBuf>> {
+    let Some(entries) = std::fs::read_dir(folder).none_if_missing()? else {
         return Ok(Vec::new());
     };
     let mut files = Vec::new();
-    while let Some(entry) = entries.next_entry().await.map_err(read_failure)? {
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
         if path
             .extension()
-            .is_some_and(|extension| extension == CODEX_RULE_FILE_EXTENSION)
-            && entry.file_type().await.map_err(read_failure)?.is_file()
+            .is_some_and(|ext| ext == CODEX_RULE_FILE_EXTENSION)
+            && entry.file_type()?.is_file()
         {
+            if files.len() == limit {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
             files.push(path);
         }
     }
@@ -202,11 +319,30 @@ async fn list_rule_files(folder: &Path) -> Result<Vec<PathBuf>, CodexRulesError>
     Ok(files)
 }
 
-async fn read_rule_file(file: &Path) -> Result<String, CodexRulesError> {
-    tokio::fs::read_to_string(file)
-        .await
-        .map_err(|failure| CodexRulesError::Read {
-            path: file.to_path_buf(),
-            failure,
-        })
+fn read_rule_file(dir: &Directory, path: &Path) -> io::Result<Option<String>> {
+    FileSnapshot::read_isolated(&dir.parent, path, CONTENT_LIMIT)?
+        .map(|file| String::from_utf8(file.bytes).map_err(|_| io::ErrorKind::InvalidData.into()))
+        .transpose()
+}
+
+/// Re-read a locked entry under the same layer restrictions as the listing.
+pub(super) async fn read_if_present(
+    file: &Path,
+    selected: Option<&Path>,
+    origin: RuleFileOrigin,
+) -> Result<Option<String>, CodexRulesError> {
+    read_within_ceiling(selected.unwrap_or(file), move |path| {
+        let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let Some(dir) =
+            Directory::open(folder, origin == RuleFileOrigin::Project).none_if_missing()?
+        else {
+            return Ok(None);
+        };
+        read_rule_file(&dir, path)
+    })
+    .await
+    .map_err(|failure| CodexRulesError::Read {
+        path: file.to_owned(),
+        failure,
+    })
 }

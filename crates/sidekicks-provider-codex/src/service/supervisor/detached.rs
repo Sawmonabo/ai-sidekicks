@@ -142,7 +142,7 @@ impl CodexService {
     ) -> Result<(CodexAppServerConnection, DriverCliVersionReport), CodexError> {
         let deadline = Instant::now() + bound;
         let (sender, receiver) = dial_service(socket, target, &self.dependencies, cancel).await?;
-        let (connection, report) = open_codex_connection(
+        let (mut connection, report) = open_codex_connection(
             sender,
             receiver,
             handlers()?,
@@ -150,6 +150,7 @@ impl CodexService {
             deadline.saturating_duration_since(Instant::now()),
         )
         .await?;
+        connection.files = self.personal_files().as_ref().map(Arc::downgrade);
         if connection.is_closed() {
             return Err(service_disconnected());
         }

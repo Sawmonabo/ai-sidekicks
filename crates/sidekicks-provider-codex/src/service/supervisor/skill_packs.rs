@@ -201,6 +201,8 @@ impl CodexService {
             }
         })?;
         self.check_settings_admission(connection, login)?;
+        accounts::refresh_files(self, &settings, login, connection.disconnected()).await?;
+        self.check_settings_admission(connection, login)?;
         let plugins_enabled =
             accounts::refresh(self, requests, &settings, reconcile, has_pack).await?;
         self.check_settings_admission(connection, login)?;

@@ -377,6 +377,8 @@ impl Places {
         .map(|(folder, origin)| CodexRuleFolder {
             folder: self.path(folder),
             origin,
+            personal: None,
+            login: None,
         })
         .collect()
     }

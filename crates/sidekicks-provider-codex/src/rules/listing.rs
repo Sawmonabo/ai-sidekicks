@@ -26,7 +26,7 @@ use sidekicks_platforms::PathRules;
 pub(super) use sidekicks_provider::driver::contract::rules::RuleProject as CodexRuleProject;
 use sidekicks_provider::standing_rule_id::mint_standing_rule_id;
 
-use super::file_holds::hold_codex_rule_file;
+use super::file_holds::hold_codex_rule_files;
 use super::loading::{CodexRuleFolder, RuleFileOrigin, evaluate_rule_files, read_rule_file_texts};
 use super::removal::{RuleFileEdit, remove_rule_calls};
 use super::{CodexRuleSources, CodexRulesError, ListingSource, read_if_present};
@@ -60,6 +60,7 @@ pub(crate) struct CodexRuleListingSources<'a> {
 struct ListedRule {
     rule: ProviderStandingRule,
     file: PathBuf,
+    selected: Option<PathBuf>,
     origin: RuleFileOrigin,
     file_text: Arc<str>,
     spans: Vec<Range<usize>>,
@@ -87,6 +88,7 @@ pub(super) struct HomeRuleFolders {
 struct RuleListing {
     rules: Vec<ListedRule>,
     positions: HashMap<ProviderStandingRuleId, usize>,
+    snapshots: HashMap<PathBuf, (Option<PathBuf>, Arc<str>)>,
 }
 
 // The revoke of `rule_id` over the rule folders each home's service reported.
@@ -101,21 +103,32 @@ pub(super) async fn revoke_listed_rule(
     if found.origin == RuleFileOrigin::System {
         return Err(CodexRulesError::RuleInUneditedFile { path: found.file });
     }
-    let hold = hold_codex_rule_file(&found.file).await?;
+    let hold = hold_codex_rule_files([(found.file.clone(), found.selected.clone())])
+        .await?
+        .hold(&found.file);
     // Only the one file is read again under the hold; the rules are listed again only where it
     // changed since the listing, so the places taken out are those of the file as it stands.
-    let current = read_if_present(&found.file).await?;
+    let current = read_if_present(&found.file, found.selected.as_deref(), found.origin).await?;
     let listed = if current.as_deref() == Some(&*found.file_text) {
         found
     } else {
         match find_rule(sources, folders, rule_id).await? {
-            Some(listed) => listed,
+            Some(listed) if listed.file == hold.file() && listed.selected == found.selected => {
+                listed
+            }
+            Some(listed) => {
+                return Err(CodexRulesError::RevokeRefused {
+                    path: listed.file,
+                    reason: "The rule file changed.".to_owned(),
+                });
+            }
             None => return Ok(ProviderStandingRuleRevokeOutcome::AlreadyAbsent),
         }
     };
     let revoked = listed.rule.text.as_str();
     let edit = RuleFileEdit {
         hold,
+        selected: listed.selected,
         text: listed.file_text.to_string(),
         spans: listed.spans.clone(),
     };
@@ -155,7 +168,19 @@ impl RuleListing {
             };
             let source_path = listable_path(&file.path)?;
             let read_from = ListingSource::File(file.path.clone());
-            let file_text: Arc<str> = Arc::from(file.text);
+            // An id does not include the call's byte offset. Even equal-length
+            // edits can move it onto a different call between account reads.
+            let (selected, file_text) = self
+                .snapshots
+                .entry(file.path.clone())
+                .or_insert_with(|| (file.selected.clone(), Arc::from(file.text.as_str())));
+            if *selected != file.selected || file_text.as_ref() != file.text {
+                return Err(CodexRulesError::RevokeRefused {
+                    path: file.path,
+                    reason: "the file changed between reads".to_owned(),
+                });
+            }
+            let file_text = Arc::clone(file_text);
             for call in evaluated.calls {
                 let text = file_text
                     .get(call.span.clone())
@@ -194,6 +219,7 @@ impl RuleListing {
                     rule,
                     file: file.path.clone(),
                     origin: file.origin,
+                    selected: file.selected.clone(),
                     file_text: Arc::clone(&file_text),
                     spans: vec![call.span],
                     reading,
@@ -224,6 +250,7 @@ async fn list_rules(
     folders: &[HomeRuleFolders],
 ) -> Result<Vec<ListedRule>, CodexRulesError> {
     let mut listing = RuleListing::default();
+    let personal = ProviderStandingRuleScope::PersonHome {};
     for (home_index, home) in sources.account_homes.iter().enumerate() {
         let home_scope = home
             .account_id
@@ -239,6 +266,7 @@ async fn list_rules(
             .collect(sources, folders, reading, |origin| match origin {
                 RuleFileOrigin::System => Some(None),
                 RuleFileOrigin::Home => Some(Some(&home_scope)),
+                RuleFileOrigin::Personal => Some(Some(&personal)),
                 RuleFileOrigin::Project => None,
             })
             .await?;
@@ -255,10 +283,18 @@ async fn list_rules(
             listing
                 .collect(sources, folders, reading, |origin| match origin {
                     RuleFileOrigin::Project => Some(Some(&project_scope)),
-                    RuleFileOrigin::System | RuleFileOrigin::Home => None,
+                    RuleFileOrigin::System | RuleFileOrigin::Home | RuleFileOrigin::Personal => {
+                        None
+                    }
                 })
                 .await?;
         }
+    }
+    for layer in folders
+        .iter()
+        .flat_map(|home| home.home.iter().chain(home.projects.iter().flatten()))
+    {
+        layer.check_login()?;
     }
     Ok(listing.rules)
 }

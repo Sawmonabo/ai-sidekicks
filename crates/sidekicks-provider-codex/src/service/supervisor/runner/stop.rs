@@ -456,6 +456,7 @@ impl PendingStop {
                 }
             }
         }
+        service.retire_personal_files();
         let prior = held
             .take()
             .expect("this stop held the launch lock through termination");

@@ -72,7 +72,12 @@ impl Machine {
             repo_mount_id: mount(TRUSTED_MOUNT),
             project_folder: root.join("trusted"),
         }];
-        let folder = |folder: PathBuf, origin| CodexRuleFolder { folder, origin };
+        let folder = |folder: PathBuf, origin| CodexRuleFolder {
+            folder,
+            origin,
+            personal: None,
+            login: None,
+        };
         let rule_folders = account_homes
             .iter()
             .map(|home| {

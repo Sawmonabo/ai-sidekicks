@@ -215,7 +215,10 @@ pub(in crate::service::supervisor) async fn connect(
         }),
         // The handshake owns its remaining deadline. Preserve whether a request
         // was sent and went unanswered, distinct from never reaching a listener.
-        opened = opening => opened.map(|(connection, report)| (Arc::new(connection), report)),
+        opened = opening => opened.map(|(mut connection, report)| {
+            connection.files = service.personal_files().as_ref().map(Arc::downgrade);
+            (Arc::new(connection), report)
+        }),
     }
 }
 

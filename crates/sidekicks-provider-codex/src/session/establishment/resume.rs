@@ -467,7 +467,7 @@ impl CodexSessionEstablishment {
         if moved {
             accepted.hooks.has_daemon = false;
         }
-        match read_resumed_thread(record, connection, accepted, was_held).await {
+        match read_resumed_thread(service, record, connection, accepted, was_held).await {
             Ok(resumed) => {
                 for listed in &resumed.listed_turns {
                     adoption.reconcile(&record.thread_id, listed);

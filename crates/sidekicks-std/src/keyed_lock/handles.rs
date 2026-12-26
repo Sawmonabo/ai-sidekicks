@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::mutex_lock::lock;
 
 /// Each key's lock, `Lock` made at a key's first caller and removed once no caller keeps it.
-pub(super) struct KeyHandles<Key, Lock> {
+pub struct KeyHandles<Key, Lock> {
     // Each key's lock, held by its holders and every waiter.
     locks: Mutex<HashMap<Key, Arc<Lock>>>,
     // Told each time a caller joins a key's line, so a test awaits a waiter instead of polling.
@@ -17,9 +17,15 @@ pub(super) struct KeyHandles<Key, Lock> {
     line_joined: tokio::sync::Notify,
 }
 
+impl<Key: Eq + Hash + Clone, Lock: Default> Default for KeyHandles<Key, Lock> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<Key: Eq + Hash + Clone, Lock: Default> KeyHandles<Key, Lock> {
     /// A map with no key held.
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             locks: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
@@ -28,7 +34,7 @@ impl<Key: Eq + Hash + Clone, Lock: Default> KeyHandles<Key, Lock> {
     }
 
     /// Takes a handle on `key`'s lock, made when no one holds or waits on it.
-    pub(super) fn join(&self, key: Key) -> KeyHandle<'_, Key, Lock> {
+    pub fn join(&self, key: Key) -> KeyHandle<'_, Key, Lock> {
         let handle = Arc::clone(self.lock_map().entry(key.clone()).or_default());
         #[cfg(any(test, feature = "test-support"))]
         self.line_joined.notify_waiters();
@@ -78,7 +84,7 @@ impl<Key: Eq + Hash + Clone, Lock: Default> KeyHandles<Key, Lock> {
 
 /// One caller's handle on a key's lock, from joining its line to the end of its hold; a hold
 /// declares its guard before it, so the guard drops first.
-pub(super) struct KeyHandle<'handles, Key: Eq + Hash + Clone, Lock> {
+pub struct KeyHandle<'handles, Key: Eq + Hash + Clone, Lock> {
     handles: &'handles KeyHandles<Key, Lock>,
     key: Key,
     // Taken only by the drop, which gives it back under the map's lock.
@@ -91,8 +97,16 @@ impl<Key: Eq + Hash + Clone, Lock> KeyHandle<'_, Key, Lock> {
         &self.key
     }
 
-    /// The key's lock.
-    pub(super) fn key_lock(&self) -> Arc<Lock> {
+    /// Borrow this key's lock for no longer than the handle itself.
+    pub fn lock_ref(&self) -> &Lock {
+        self.handle
+            .as_deref()
+            .expect("the handle is kept until its drop")
+    }
+
+    /// The key's lock. Keep this handle for at least as long as the returned
+    /// lock and all its guards so later callers join the same lock.
+    pub fn key_lock(&self) -> Arc<Lock> {
         Arc::clone(
             self.handle
                 .as_ref()

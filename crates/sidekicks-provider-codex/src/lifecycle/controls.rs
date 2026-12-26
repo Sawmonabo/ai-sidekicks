@@ -365,7 +365,8 @@ impl CodexDriver {
         let read = |service: Arc<CodexService>| async move {
             let connection = service.connection()?;
             let rule_folders =
-                read_codex_rule_folders(&connection, Some(project_folder.as_path())).await?;
+                read_codex_rule_folders(&service, &connection, Some(project_folder.as_path()))
+                    .await?;
             if let Some(guest) = &service.dependencies().guest {
                 return crate::rules::settings::ProjectEdit::Revoke {
                     rule_folders,

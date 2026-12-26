@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::CodexService;
 use super::runner::RunnerInput;
 use super::transition::event::SupervisorEvent;
+use crate::plugins::accounts::files::generation::FileGeneration;
 use crate::privacy::{LaunchRestrictions, LaunchSettings};
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::registry::personal_folder;
@@ -23,6 +24,7 @@ use crate::transport::connection::CodexAppServerConnection;
 #[derive(Default)]
 pub(super) struct PersonalSettings {
     folder: Option<PathBuf>,
+    files: Option<Arc<FileGeneration>>,
     restrictions: LaunchRestrictions,
     destination: Option<sidekicks_platforms::DirectoryIdentity>,
     launch: Option<u64>,
@@ -130,6 +132,7 @@ impl CodexService {
                 })?;
         }
         *lock(&self.launch_personal_home) = PersonalSettings {
+            files: FileGeneration::selected(self, &folder).map(Arc::new),
             folder: Some(folder),
             ..PersonalSettings::default()
         };
@@ -235,6 +238,16 @@ impl CodexService {
             drop(settings);
             self.request_change_on(launch, false);
         }
+    }
+
+    /// The same instruction and rule inputs on all sockets of this launch.
+    pub(crate) fn personal_files(&self) -> Option<Arc<FileGeneration>> {
+        lock(&self.launch_personal_home).files.clone()
+    }
+
+    /// Release the launch's authority only after the actual process has ended.
+    pub(super) fn retire_personal_files(&self) {
+        lock(&self.launch_personal_home).files = None;
     }
 
     /// Host path for the launch, or the current selection before the first start.

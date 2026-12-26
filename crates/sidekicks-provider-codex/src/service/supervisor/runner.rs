@@ -668,6 +668,7 @@ impl ServiceRunner {
     async fn disconnect(&mut self, service: &Arc<CodexService>, is_process_gone: bool) {
         let connection = service.lock_live().withdraw_connection(is_process_gone);
         if is_process_gone {
+            service.retire_personal_files();
             service.lock_routing().settle_closed(None);
             service.release_record_stop();
             self.process = None;

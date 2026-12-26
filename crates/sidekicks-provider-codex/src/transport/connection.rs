@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -22,7 +22,7 @@ use sidekicks_provider::port::raw_provider_messages::{
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -38,6 +38,7 @@ use crate::app_server_protocol::{
     THREAD_RESUME_METHOD, THREAD_START_METHOD,
 };
 use crate::event_normalizer::CODEX_OPT_OUT_NOTIFICATION_METHODS;
+use crate::plugins::accounts::files::generation::{FileGeneration, ThreadInputs};
 use crate::server_requests::{CodexAskKind, CodexServerRequestResponder, CodexTokenRefresher};
 use crate::service::process::LaunchFolders;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
@@ -49,6 +50,7 @@ use crate::transport::socket::{
 
 mod asks;
 mod origin;
+mod pending;
 mod receive;
 #[cfg(test)]
 pub(crate) mod scripted_service;
@@ -108,6 +110,8 @@ pub(crate) struct CodexConnectionHandlers {
 /// reader task owns the receiving half and ends when the socket closes; letting go of the
 /// connection closes it and ends that task.
 pub(crate) struct CodexAppServerConnection {
+    /// Managed files used by native thread loading on this socket.
+    pub(crate) files: Option<Weak<FileGeneration>>,
     /// How an additional socket can prove it belongs to the same service.
     peer: CodexDial,
     /// What the connection and its reader share.
@@ -126,6 +130,8 @@ struct ConnectionShared {
     raw_messages: Option<Arc<PortRegistration<Arc<dyn RawProviderMessages>>>>,
     /// The pending requests, the held asks and whether the connection closed.
     state: Mutex<ConnectionState>,
+    /// Reconsider the first abandoned thread load's absolute deadline.
+    abandoned_load: Notify,
     /// The socket's sending half; `None` once closed.
     writer: AsyncMutex<Option<Box<dyn ServiceMessageWriter>>>,
     /// The largest message the service takes, in UTF-8 bytes.
@@ -165,6 +171,7 @@ struct ConnectionState {
 struct PendingRequest {
     is_private: bool,
     loads_thread: bool,
+    inputs: Option<ThreadInputs>,
     answer_sender: oneshot::Sender<RequestAnswer>,
     sent_at: Option<(u64, Instant)>,
     on_answered: Option<CodexAnswerHook>,
@@ -317,6 +324,7 @@ impl CodexAppServerConnection {
         let shared = Arc::new(ConnectionShared {
             retired: CancellationToken::new(),
             requests: RequestCapacity::new(),
+            abandoned_load: Notify::new(),
             state: Mutex::new(ConnectionState {
                 next_request_id: 1,
                 written: 0,
@@ -337,34 +345,42 @@ impl CodexAppServerConnection {
         });
         let reader_shared = Arc::clone(&shared);
         let reader = tokio::spawn(async move {
-            loop {
-                let received = tokio::select! {
-                    biased;
-                    () = reader_shared.retired.cancelled() => return,
-                    result = reader.receive() => result,
-                };
-                match received {
-                    Ok(CodexSocketEvent::Message(bytes)) => {
-                        let written = reader_shared.lock_state().written;
-                        reader_shared.receive(&bytes, written).await;
-                    }
-                    Ok(CodexSocketEvent::Closed { reason }) => {
-                        reader_shared.handle_socket_closed(&reason);
-                        return;
-                    }
-                    Err(error) => {
-                        if reader_shared.events.is_private() {
-                            reader_shared
-                                .handle_socket_closed("The Codex sign-in connection failed.");
-                        } else {
-                            reader_shared.handle_socket_closed(&describe_error(&error));
+            let receive = async {
+                loop {
+                    let received = tokio::select! {
+                        biased;
+                        () = reader_shared.retired.cancelled() => return,
+                        result = reader.receive() => result,
+                    };
+                    match received {
+                        Ok(CodexSocketEvent::Message(bytes)) => {
+                            let written = reader_shared.lock_state().written;
+                            reader_shared.receive(&bytes, written).await;
                         }
-                        return;
+                        Ok(CodexSocketEvent::Closed { reason }) => {
+                            reader_shared.handle_socket_closed(&reason);
+                            return;
+                        }
+                        Err(error) => {
+                            if reader_shared.events.is_private() {
+                                reader_shared
+                                    .handle_socket_closed("The Codex sign-in connection failed.");
+                            } else {
+                                reader_shared.handle_socket_closed(&describe_error(&error));
+                            }
+                            return;
+                        }
                     }
                 }
+            };
+            tokio::select! {
+                biased;
+                () = reader_shared.close_on_lost_load() => {}
+                () = receive => {}
             }
         });
         Self {
+            files: None,
             peer,
             shared,
             reader,
@@ -536,9 +552,21 @@ impl CodexAppServerConnection {
     ) -> Result<Box<RawValue>, CodexError> {
         let deadline = Instant::now() + timeout;
         let (answer_sender, mut answer) = oneshot::channel();
-        let slot = self
-            .shared
-            .reserve_request(method, answer_sender, on_answered)?;
+        let loads_thread = matches!(
+            method,
+            THREAD_START_METHOD | THREAD_RESUME_METHOD | THREAD_FORK_METHOD
+        );
+        let inputs = match &self.files {
+            Some(files) if loads_thread => Some(FileGeneration::read(files, deadline).await?),
+            _ => None,
+        };
+        let slot = self.shared.reserve_request(
+            method,
+            answer_sender,
+            on_answered,
+            loads_thread,
+            inputs,
+        )?;
         let text = serde_json::to_string(&OutboundRequest {
             jsonrpc: JSON_RPC_VERSION,
             id: slot.request_id,
@@ -692,23 +720,6 @@ pub(crate) fn read_codex_given_text(member: &RawValue) -> Option<String> {
         .filter(|text| !text.trim().is_empty())
 }
 
-impl PendingRequestSlot<'_> {
-    // A reply already accepted by the reader owns its ordered callback.
-    fn withdraw(&self) -> bool {
-        self.shared
-            .lock_state()
-            .pending
-            .remove(&self.request_id)
-            .is_some()
-    }
-}
-
-impl Drop for PendingRequestSlot<'_> {
-    fn drop(&mut self) {
-        self.withdraw();
-    }
-}
-
 impl ConnectionShared {
     fn lock_state(&self) -> MutexGuard<'_, ConnectionState> {
         lock(&self.state)
@@ -726,44 +737,6 @@ impl ConnectionShared {
         if let Some(raw_messages) = &self.raw_messages {
             record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), bytes).await;
         }
-    }
-
-    // Takes the next request id with `answer_sender` waiting on it and `on_answered` run at its
-    // answer; fails once closed.
-    fn reserve_request(
-        &self,
-        method: &str,
-        answer_sender: oneshot::Sender<RequestAnswer>,
-        on_answered: Option<CodexAnswerHook>,
-    ) -> Result<PendingRequestSlot<'_>, CodexError> {
-        let mut state = self.lock_state();
-        if let Some(reason) = &state.close_reason {
-            return Err(CodexError::Transport {
-                detail: format!(
-                    "Cannot send \"{method}\": the Codex service connection is closed: {reason}"
-                ),
-                cause: None,
-            });
-        }
-        let request_id = state.next_request_id;
-        state.next_request_id += 1;
-        state.pending.insert(
-            request_id,
-            PendingRequest {
-                is_private: !permits_recording(method),
-                loads_thread: matches!(
-                    method,
-                    THREAD_START_METHOD | THREAD_RESUME_METHOD | THREAD_FORK_METHOD
-                ),
-                answer_sender,
-                sent_at: None,
-                on_answered,
-            },
-        );
-        Ok(PendingRequestSlot {
-            shared: self,
-            request_id,
-        })
     }
 
     // Marks the connection closed with `reason`: every waiting request's sender is dropped, which
@@ -794,34 +767,6 @@ impl ConnectionShared {
         if !dropped.is_empty() {
             self.events.held_requests_dropped(dropped);
         }
-        true
-    }
-
-    // A request went unanswered: reported on an open connection, once until the service next
-    // sends anything, with the time since the oldest request still unanswered was sent or the
-    // service last sent a frame, whichever came later.
-    fn withdraw_timed_out(&self, request_id: u64) -> bool {
-        let mut state = self.lock_state();
-        if !state.pending.contains_key(&request_id) {
-            return false;
-        }
-        if state.close_reason.is_none() && !state.is_awaiting_answer {
-            state.is_awaiting_answer = true;
-            let last_frame_at = state.last_frame_at;
-            let silent_for = state
-                .pending
-                .values()
-                .filter_map(|pending| pending.sent_at.map(|(_, at)| at))
-                .min()
-                .map_or_default(|oldest_sent_at| {
-                    let silent_since = last_frame_at.map_or(oldest_sent_at, |last_frame_at| {
-                        last_frame_at.max(oldest_sent_at)
-                    });
-                    Instant::now().saturating_duration_since(silent_since)
-                });
-            self.events.request_timed_out(silent_for);
-        }
-        state.pending.remove(&request_id);
         true
     }
 

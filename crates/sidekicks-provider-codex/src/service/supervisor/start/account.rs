@@ -249,7 +249,7 @@ async fn start_account_home_service(
                 start_failed("The Codex service's record could not be named.", error)
             })?;
         let locked = lock_record(record_file).await?;
-        let settled = settle_account_records(service, &locked, settings).await?;
+        let settled = settle_account_records(service, &locked, settings, deadline).await?;
         Ok((locked, settled))
     })
     .await?;
@@ -337,6 +337,7 @@ async fn settle_account_records(
     service: &CodexService,
     locked: &Arc<LockedServiceRecord>,
     settings: &LaunchSettings,
+    deadline: tokio::time::Instant,
 ) -> Result<KeptRecordsOutcome, StartFailure> {
     let kept = if service.socket.is_home_socket() && service.physical_socket().is_none() {
         read_kept_records(locked).await?
@@ -357,15 +358,28 @@ async fn settle_account_records(
         record.personal_home_key.as_ref() == Some(&personal)
             && record.restrictions == settings.restrictions
     });
-    let (join, drained) = join_one_drain_others(service, running, joined).await?;
-    let holds_own_socket = drained
+    // A retained service can still be capturing instructions for a turn
+    // after a daemon restart. Its socket need not be the one we will use.
+    let previous: Vec<_> = running
         .iter()
-        .any(|drained| drained.record_file == *locked.file());
+        .filter(|prior| prior.record.personal_home_key.as_ref() != Some(&personal))
+        .map(|prior| prior.record.process.clone())
+        .collect();
+    let (join, drained) = join_one_drain_others(service, running, joined).await?;
+    let mut holds_own_socket = false;
+    for prior in drained {
+        if previous.contains(&prior.process) {
+            prior.settle(locked, deadline).await?;
+        } else if prior.record_file == *locked.file() {
+            holds_own_socket = true;
+        }
+    }
     Ok(match join {
         Some(join) => {
             // A drain can outlast the settings decision. Check the selected
             // account and its config file before initializing this connection.
             settings.verify(service).await?;
+            crate::plugins::accounts::rejoin(service, settings).await?;
             join
         }
         None if holds_own_socket => KeptRecordsOutcome::LaunchBeside,
