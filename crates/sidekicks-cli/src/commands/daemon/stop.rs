@@ -14,15 +14,15 @@ use anyhow::Context as _;
 use clap::Args;
 use futures::FutureExt as _;
 use sidekicks_client::daemon_connection::handshake_wait::is_not_ready_yet;
-use sidekicks_client::daemon_connection::{DaemonConnection, OpenedConnection};
+use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint, OpenedConnection};
 use sidekicks_client::daemon_ending::{DaemonEnd, DaemonEndingVerb};
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::controls::methods::{
     ProviderTerminalSessionList, ProviderTerminalSessionListResponse,
 };
+use sidekicks_platforms::ServiceOwner;
 use sidekicks_platforms::service::scheduled_service;
-use sidekicks_platforms::{DaemonInstance, ServiceOwner};
 use sidekicks_std::number::LocalNumberFormat;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -34,7 +34,7 @@ use crate::commands::daemon::service_status::{
     StopRecordReader, describe_failed_stop, read_status_file_at,
 };
 use crate::confirmation::{ConfirmationArgs, confirm};
-use crate::connected_command::{cancel_on_ctrl_c, daemon_endpoint, run_listening_for_ctrl_c};
+use crate::connected_command::{daemon_endpoint, run_listening_for_ctrl_c, with_cancellation};
 use crate::exit_codes::ExitCode;
 
 /// The question the stop asks before it ends anything.
@@ -116,11 +116,11 @@ pub(crate) fn stop<Output: Write, ErrorOutput: Write>(
     }
     let prompt = &mut context.stderr;
     let ended = run_listening_for_ctrl_c(async |ctrl_c| {
-        let cancel = CancellationToken::new();
-        let answer = tokio::select! {
-            asked = ask_to_stop(instance, &args.confirmation, prompt, &cancel, scheduled) => asked?,
-            () = cancel_on_ctrl_c(ctrl_c, &cancel) => return Err(ClientError::Canceled.into()),
-        };
+        let endpoint = daemon_endpoint(instance, ctrl_c).await?;
+        let answer = with_cancellation(ctrl_c, async |cancel| {
+            ask_to_stop(endpoint, &args.confirmation, prompt, cancel, scheduled).await
+        })
+        .await?;
         match answer {
             StopAnswer::NotRunning => Ok(Some(DaemonEnd::NotRunning)),
             StopAnswer::Declined => Ok(None),
@@ -190,16 +190,16 @@ fn report_stop(
 /// `ClientError::Canceled` once `cancel` is canceled, as the connect fails other than as a stopped
 /// or starting service's does, and as [`confirm`] does.
 async fn ask_to_stop(
-    instance: &DaemonInstance,
+    endpoint: DaemonEndpoint,
     args: &ConfirmationArgs,
     prompt: &mut impl Write,
     cancel: &CancellationToken,
     scheduled: bool,
 ) -> anyhow::Result<StopAnswer> {
-    let endpoint = daemon_endpoint(instance)?;
     let opened = tokio::select! {
-        opened = DaemonConnection::connect_or_repairing(endpoint) => opened,
+        biased;
         () = cancel.cancelled() => return Err(ClientError::Canceled.into()),
+        opened = DaemonConnection::connect_or_repairing(endpoint) => opened,
     };
     let count = match opened {
         Err(failure) if is_not_ready_yet(&failure) => {

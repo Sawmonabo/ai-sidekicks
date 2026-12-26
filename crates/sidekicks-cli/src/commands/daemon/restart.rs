@@ -10,12 +10,11 @@ use std::io::Write;
 use std::process::Stdio;
 
 use clap::Args;
+use sidekicks_client::daemon_connection::DaemonEndpoint;
 use sidekicks_client::daemon_ending::DaemonEndingVerb;
 use sidekicks_client::error::ClientError;
 use sidekicks_platforms::service::scheduled_service;
-use sidekicks_platforms::{
-    DaemonInstance, ServiceRegistration, SystemServiceKickstart, service_registration,
-};
+use sidekicks_platforms::{ServiceRegistration, SystemServiceKickstart, service_registration};
 use tokio_util::sync::CancellationToken;
 
 use crate::command_context::CommandContext;
@@ -28,7 +27,7 @@ use crate::commands::daemon::start::{
     wait_for_system_service,
 };
 use crate::confirmation::{ConfirmationArgs, confirm};
-use crate::connected_command::{cancel_on_ctrl_c, daemon_endpoint, run_listening_for_ctrl_c};
+use crate::connected_command::{daemon_endpoint, run_listening_for_ctrl_c, with_cancellation};
 use crate::exit_codes::{CommandFailure, ExitCode};
 
 /// The question the restart asks before it ends anything.
@@ -83,11 +82,11 @@ pub(crate) fn restart<Output: Write, ErrorOutput: Write>(
     let prompt = &mut context.stderr;
     // Its own runtime, ended before the start, which runs on a runtime of its own.
     let ending = run_listening_for_ctrl_c(async |ctrl_c| {
-        let cancel = CancellationToken::new();
-        let is_confirmed = tokio::select! {
-            asked = ask_to_restart(instance, &args.confirmation, prompt, &cancel) => asked?,
-            () = cancel_on_ctrl_c(ctrl_c, &cancel) => return Err(ClientError::Canceled.into()),
-        };
+        let endpoint = daemon_endpoint(instance, ctrl_c).await?;
+        let is_confirmed = with_cancellation(ctrl_c, async |cancel| {
+            ask_to_restart(&endpoint, &args.confirmation, prompt, cancel).await
+        })
+        .await?;
         match is_confirmed {
             None => Ok(RestartEnding::NotRunning),
             Some(false) => Ok(RestartEnding::Declined),
@@ -127,11 +126,10 @@ pub(crate) fn restart_system_service<Output: Write, ErrorOutput: Write>(
     refuse_other_system_program(args.start.daemon_path.as_deref(), registration)?;
     let prompt = &mut context.stderr;
     let is_confirmed = run_listening_for_ctrl_c(async |ctrl_c| {
-        let cancel = CancellationToken::new();
-        tokio::select! {
-            asked = confirm(RESTART_QUESTION, &args.confirmation, prompt, &cancel) => asked,
-            () = cancel_on_ctrl_c(ctrl_c, &cancel) => Err(ClientError::Canceled.into()),
-        }
+        with_cancellation(ctrl_c, async |cancel| {
+            confirm(RESTART_QUESTION, &args.confirmation, prompt, cancel).await
+        })
+        .await
     })?;
     if !is_confirmed {
         return Ok(ExitCode::Success);
@@ -155,17 +153,17 @@ pub(crate) fn restart_system_service<Output: Write, ErrorOutput: Write>(
 /// `ClientError::Canceled` once `cancel` is canceled, as the handshake fails other than as a
 /// stopped or starting service's does, and as [`confirm`] does.
 async fn ask_to_restart(
-    instance: &DaemonInstance,
+    endpoint: &DaemonEndpoint,
     args: &ConfirmationArgs,
     prompt: &mut impl Write,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Option<bool>> {
-    let endpoint = daemon_endpoint(instance)?;
     // The start's own line names a repair, so it is not shown here.
     let mut on_repairing = |_| {};
     let is_answering = tokio::select! {
-        answering = is_daemon_answering(&endpoint, &mut on_repairing) => answering?,
+        biased;
         () = cancel.cancelled() => return Err(ClientError::Canceled.into()),
+        answering = is_daemon_answering(endpoint, &mut on_repairing) => answering?,
     };
     if !is_answering {
         return Ok(None);

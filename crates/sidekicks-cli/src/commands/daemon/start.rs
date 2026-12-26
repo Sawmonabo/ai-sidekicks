@@ -45,7 +45,7 @@ use crate::command_context::CommandContext;
 use crate::commands::daemon::install::system_service::{read_system_service_owner, write_line};
 use crate::commands::daemon::registration::{read_owner, registration_failure};
 use crate::commands::daemon::service_status::read_cannot_start;
-use crate::connected_command::{daemon_endpoint, run_listening_for_ctrl_c};
+use crate::connected_command::{daemon_endpoint, interruptible, run_listening_for_ctrl_c};
 use crate::daemon_program::{daemon_program, is_same_program};
 use crate::exit_codes::{CommandFailure, ExitCode};
 use crate::program::describe_repairing;
@@ -196,10 +196,9 @@ pub(crate) fn start_daemon(
     mut on_repairing: impl FnMut(DaemonRepairingDetails),
 ) -> anyhow::Result<DaemonStart> {
     run_listening_for_ctrl_c(async |ctrl_c| {
-        tokio::select! {
-            started = start_and_wait(instance, daemon_path, deadline, &mut on_repairing) => started,
-            _ = ctrl_c.recv() => Err(ClientError::Canceled.into()),
-        }
+        let endpoint = daemon_endpoint(instance, ctrl_c).await?;
+        let start = start_and_wait(instance, endpoint, daemon_path, deadline, &mut on_repairing);
+        interruptible(ctrl_c, start).await
     })
 }
 
@@ -466,26 +465,56 @@ fn refuse_app_turned_off() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Prefer a scheduled service's recorded failure to a timeout with no explanation.
-pub(super) fn registered_start_failure(timeout: CommandFailure) -> anyhow::Error {
-    if scheduled_service().is_some() {
-        match read_cannot_start(&DaemonInstance::Account, &mut io::sink()) {
-            Ok(Some(reason)) => return CommandFailure::RegisteredCannotStart { reason }.into(),
-            Err(error) => return anyhow::Error::from(timeout).context(format!("{error:#}")),
-            Ok(None) => {}
+// A subsequent start replaces a torn record, so no warning is needed here.
+async fn startup_status(instance: &DaemonInstance) -> anyhow::Result<Option<DaemonCannotStart>> {
+    let instance = instance.clone();
+    tokio::task::spawn_blocking(move || read_cannot_start(&instance, &mut io::sink())).await?
+}
+
+/// Wait for the service manager's daemon and verify that it answered. Fails on a
+/// handshake or ownership error, preferring the service's recorded reason on timeout.
+pub(super) async fn wait_for_registered_daemon(
+    endpoint: DaemonEndpoint,
+    deadline: Duration,
+    on_repairing: impl FnMut(DaemonRepairingDetails),
+    timeout: impl FnOnce(ClientError) -> CommandFailure,
+) -> anyhow::Result<()> {
+    // The service manager owns the process, so there is no child exit to watch.
+    match wait_for_handshake(endpoint, deadline, on_repairing, pending::<Infallible>()).await {
+        Ok(HandshakeWaitEnd::Connected(connection)) => {
+            let verified = verify_scheduled_service(connection.client()).await;
+            connection.close().await;
+            verified?;
+            Ok(())
         }
+        Ok(HandshakeWaitEnd::Ended(never)) => match never {},
+        Err(failure) if is_not_ready_yet(&failure) => {
+            let timeout = timeout(failure);
+            if scheduled_service().is_some() {
+                match startup_status(&DaemonInstance::Account).await {
+                    Ok(Some(reason)) => {
+                        return Err(CommandFailure::RegisteredCannotStart { reason }.into());
+                    }
+                    Err(error) => {
+                        return Err(anyhow::Error::from(timeout).context(format!("{error:#}")));
+                    }
+                    Ok(None) => {}
+                }
+            }
+            Err(timeout.into())
+        }
+        Err(failure) => Err(failure.into()),
     }
-    timeout.into()
 }
 
 /// [`start_daemon`]'s body on its runtime.
 async fn start_and_wait(
     instance: &DaemonInstance,
+    endpoint: DaemonEndpoint,
     daemon_path: Option<&Path>,
     deadline: Duration,
     mut on_repairing: impl FnMut(DaemonRepairingDetails),
 ) -> anyhow::Result<DaemonStart> {
-    let endpoint = daemon_endpoint(instance)?;
     if is_daemon_answering(&endpoint, &mut on_repairing).await? {
         return Ok(DaemonStart::AlreadyRunning);
     }
@@ -498,32 +527,16 @@ async fn start_and_wait(
             .context("the background service's start stopped before it answered")??
     };
     if let StartRoute::Agent = route {
-        // The service manager owns the started process, so nothing here ends the wait early.
-        let waited = wait_for_handshake(
-            endpoint,
-            deadline,
-            &mut on_repairing,
-            pending::<Infallible>(),
-        )
-        .await;
-        return match waited {
-            Ok(HandshakeWaitEnd::Connected(connection)) => {
-                let verified = verify_scheduled_service(connection.client()).await;
-                connection.close().await;
-                verified?;
-                Ok(DaemonStart::Started {
-                    scope_refused: None,
-                })
+        wait_for_registered_daemon(endpoint, deadline, on_repairing, |last_failure| {
+            CommandFailure::RegisteredNotAnswering {
+                waited: deadline,
+                last_failure,
             }
-            Ok(HandshakeWaitEnd::Ended(never)) => match never {},
-            Err(failure) if is_not_ready_yet(&failure) => Err(registered_start_failure(
-                CommandFailure::RegisteredNotAnswering {
-                    waited: deadline,
-                    last_failure: failure,
-                },
-            )),
-            Err(failure) => Err(failure.into()),
-        };
+        })
+        .await?;
+        return Ok(DaemonStart::Started {
+            scope_refused: None,
+        });
     }
     let LastingChild {
         process, mut exit, ..
@@ -548,8 +561,7 @@ async fn start_and_wait(
                 return Ok(DaemonStart::AlreadyRunning);
             }
             let exit = read_child_exit(&status, None);
-            // The start this read serves replaces the file, so a torn one needs no warning.
-            Err(match read_cannot_start(instance, &mut io::sink()) {
+            Err(match startup_status(instance).await {
                 Ok(cannot_start) => CommandFailure::DaemonExited { exit, cannot_start }.into(),
                 Err(unread) => anyhow::Error::from(CommandFailure::DaemonExited {
                     exit,
@@ -603,30 +615,37 @@ async fn spawn_daemon(
     instance: &DaemonInstance,
     daemon_path: Option<&Path>,
 ) -> anyhow::Result<LastingChild> {
-    let program = daemon_program(daemon_path)?;
-    let is_isolated = instance.isolated_home().is_some();
-    let arguments = match instance.isolated_home() {
-        Some(home) => vec![
-            ISOLATED_SERVICE_MODE.to_owned(),
-            home.to_str()
-                .context("the isolated daemon home path is not UTF-8")?
-                .to_owned(),
-        ],
-        None => Vec::new(),
-    };
-    // Opened for writing too, since the child writes its error output to it.
-    let error_output = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(NULL_DEVICE_PATH)
-        .context("could not open the null device for the background service's error output")?;
-    let command = LastingCommand {
-        program: program.clone(),
-        arguments,
-        environment: std::env::vars_os().collect(),
-        working_folder: std::env::current_dir().context("could not read the current folder")?,
-        error_output,
-    };
+    let home = instance.isolated_home().map(Path::to_owned);
+    let is_isolated = home.is_some();
+    let path = daemon_path.map(Path::to_owned);
+    // A canceled preparation may finish, but only the waiting command can launch the child.
+    let command = tokio::task::spawn_blocking(move || -> anyhow::Result<LastingCommand> {
+        let program = daemon_program(path.as_deref())?;
+        let arguments = match home {
+            Some(home) => vec![
+                ISOLATED_SERVICE_MODE.to_owned(),
+                home.to_str()
+                    .context("the isolated daemon home path is not UTF-8")?
+                    .to_owned(),
+            ],
+            None => Vec::new(),
+        };
+        // Opened for writing too, since the child writes its error output to it.
+        let error_output = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(NULL_DEVICE_PATH)
+            .context("could not open the null device for the background service's error output")?;
+        Ok(LastingCommand {
+            program,
+            arguments,
+            environment: std::env::vars_os().collect(),
+            working_folder: std::env::current_dir().context("could not read the current folder")?,
+            error_output,
+        })
+    })
+    .await??;
+    let program = command.program.clone();
     tokio::task::spawn_blocking(move || {
         if is_isolated {
             spawn_isolated_lasting_child(command)

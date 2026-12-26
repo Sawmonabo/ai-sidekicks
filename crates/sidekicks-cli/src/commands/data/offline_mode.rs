@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
 use serde::de::DeserializeOwned;
+use sidekicks_client::daemon_connection::DaemonEndpoint;
 use sidekicks_client::error::{ClientError, RemoteError};
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_platforms::{
@@ -17,7 +18,9 @@ use sidekicks_platforms::{
 use tokio_util::sync::CancellationToken;
 
 use crate::commands::daemon::start::is_daemon_answering;
-use crate::connected_command::{cancel_on_ctrl_c, daemon_endpoint, run_listening_for_ctrl_c};
+use crate::connected_command::{
+    daemon_endpoint, interruptible, run_listening_for_ctrl_c, with_cancellation,
+};
 use crate::daemon_program::daemon_program;
 use crate::exit_codes::{CommandFailure, describe_child_ending};
 
@@ -34,20 +37,22 @@ pub(crate) fn run_offline_command<T: DeserializeOwned>(
     mode_arguments: Vec<OsString>,
 ) -> anyhow::Result<Option<T>> {
     run_listening_for_ctrl_c(async |ctrl_c| {
-        let cancel = CancellationToken::new();
-        let is_confirmed = tokio::select! {
-            asked = async {
-                refuse_while_running(instance, command, &cancel).await?;
-                ask(&cancel).await
-            } => asked?,
-            () = cancel_on_ctrl_c(ctrl_c, &cancel) => return Err(ClientError::Canceled.into()),
-        };
+        let endpoint = daemon_endpoint(instance, ctrl_c).await?;
+        let is_confirmed = with_cancellation(ctrl_c, async |cancel| {
+            refuse_while_running(&endpoint, command, cancel).await?;
+            ask(cancel).await
+        })
+        .await?;
         if !is_confirmed {
             return Ok(None);
         }
+        let program = interruptible(ctrl_c, async {
+            tokio::task::spawn_blocking(|| daemon_program(None)).await?
+        })
+        .await?;
         // The listener stays held while the child runs. An account mode shares the terminal and
         // receives its Ctrl-C directly, and the command reads how the mode ended.
-        run_offline_mode(instance, &daemon_program(None)?, mode_arguments)
+        run_offline_mode(instance, &program, mode_arguments)
             .await
             .map(Some)
     })
@@ -105,16 +110,16 @@ pub(crate) async fn run_offline_mode<T: DeserializeOwned>(
 /// with `ClientError::Canceled` once `cancel` is canceled, and as the handshake fails other than
 /// as a stopped or starting service's does.
 async fn refuse_while_running(
-    instance: &DaemonInstance,
+    endpoint: &DaemonEndpoint,
     command: &'static str,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
-    let endpoint = daemon_endpoint(instance)?;
     // A repairing service is running too, so its details are not shown.
     let mut on_repairing = |_| {};
     let answered = tokio::select! {
-        answered = is_daemon_answering(&endpoint, &mut on_repairing) => answered,
+        biased;
         () = cancel.cancelled() => return Err(ClientError::Canceled.into()),
+        answered = is_daemon_answering(endpoint, &mut on_repairing) => answered,
     };
     match answered {
         Ok(true) | Err(ClientError::Remote(_)) => {

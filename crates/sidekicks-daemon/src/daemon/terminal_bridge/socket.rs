@@ -1,5 +1,6 @@
 //! Private socket lifetime, caller admission and the native listener's connection budget.
 
+use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use sidekicks_platforms::{
     PinnedProcess, ProcessRecord, RUN_FOLDER_FILE_MODE, read_socket_path_entry,
 };
 use sidekicks_provider::bearer_token::BearerToken;
-use sidekicks_std::file::atomic_write::write_file_atomically;
+use sidekicks_std::file::atomic_write::{write_and_flush, write_file_atomically};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -51,6 +52,12 @@ pub(crate) async fn serve(
 ) -> AbortOnDropHandle<()> {
     let token = Arc::new(BearerToken::kept(token).expect("the start minted a session token"));
     let callers = Callers::new(reader, check);
+    if let Err(error) = publish_program(folder.clone()).await {
+        tracing::error!(
+            error = &error as &(dyn Error + 'static),
+            "the Windows CLI path could not be published"
+        );
+    }
     let socket = Socket::bind(folder).await;
     AbortOnDropHandle::new(tokio::spawn(async move {
         let guests = wsl::follow(Arc::clone(&bridge), gateway);
@@ -58,7 +65,10 @@ pub(crate) async fn serve(
             match socket {
                 Ok(socket) => callers.serve_native(socket, bridge, token).await,
                 Err(error) => {
-                    tracing::error!(%error, "the terminal bridge could not bind");
+                    tracing::error!(
+                        error = &error as &(dyn Error + 'static),
+                        "the terminal bridge could not bind"
+                    );
                     std::future::pending::<()>().await;
                 }
             }
@@ -71,6 +81,19 @@ pub(crate) async fn serve(
     }))
 }
 
+// RPC already owns the private run folder. Keep the launcher after stop, even if
+// HTTP cannot bind, so the distribution can start or uninstall the Windows service.
+async fn publish_program(folder: DaemonRunFolder) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        if let Some((file, program)) = folder.bridge_program()? {
+            write_and_flush(&file, program.as_bytes(), RUN_FOLDER_FILE_MODE)
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
 impl Socket {
     /// Publishes the address only after the listener owns it.
     pub(super) async fn bind(folder: &DaemonRunFolder) -> io::Result<Self> {
@@ -80,12 +103,6 @@ impl Socket {
             .await
             .map_err(io::Error::other)?;
         let listener = DaemonRunFolder::bind_bridge(&address)?;
-        // Keep the CLI path after stop so a distribution can start or uninstall the service.
-        if let Some((file, program)) = folder.bridge_program()? {
-            write_file_atomically(&file, program, RUN_FOLDER_FILE_MODE)
-                .await
-                .map_err(io::Error::other)?;
-        }
         let address_file = folder.folder_path.join("bridge.address");
         let text = address.into_os_string().into_string().map_err(|path| {
             io::Error::other(format!(
@@ -127,7 +144,10 @@ impl Callers {
         match peer {
             Ok(process) => Ok((stream, process)),
             Err(error) => {
-                tracing::warn!(%error, "the local caller could not be pinned");
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the local caller could not be pinned"
+                );
                 Ok((stream, None))
             }
         }
@@ -141,7 +161,10 @@ impl Callers {
         (self.admit)(process.clone(), false)
             .await
             .unwrap_or_else(|error| {
-                tracing::warn!(%error, "the local caller could not be verified");
+                tracing::warn!(
+                    error = error.as_ref() as &(dyn Error + 'static),
+                    "the local caller could not be verified"
+                );
                 CallerAdmission::Refused
             })
     }
@@ -179,7 +202,10 @@ impl Callers {
                     calls.spawn(Arc::clone(&bridge).connection(stream, caller, Arc::clone(&token)));
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "a terminal connection could not be accepted");
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "a terminal connection could not be accepted"
+                    );
                     sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -197,7 +223,10 @@ pub(super) async fn accept_with_capacity<T>(
         tokio::select! {
             Some(done) = calls.join_next(), if !calls.is_empty() => {
                 if let Err(error) = done {
-                    tracing::error!(%error, "a terminal request ended early");
+                    tracing::error!(
+                        error = &error as &(dyn Error + 'static),
+                        "a terminal request ended early"
+                    );
                 }
             }
             accepted = &mut accept, if calls.len() < MAX_CALLS_IN_FLIGHT => return accepted,
@@ -210,7 +239,10 @@ impl Drop for Socket {
         if let Err(error) = std::fs::remove_file(&self.address_file)
             && error.kind() != io::ErrorKind::NotFound
         {
-            tracing::warn!(%error, "the terminal address could not be removed");
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the terminal address could not be removed"
+            );
         }
     }
 }

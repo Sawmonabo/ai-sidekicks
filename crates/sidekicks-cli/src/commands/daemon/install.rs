@@ -5,23 +5,20 @@
 //! and the command waits for the service's handshake. With
 //! `--while-signed-out` the system service that runs while the person is logged out replaces it.
 
-use std::convert::Infallible;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::Args;
-use sidekicks_client::daemon_connection::handshake_wait::{
-    HandshakeWaitEnd, is_not_ready_yet, wait_for_handshake,
-};
-use sidekicks_client::daemon_connection::{DaemonEndpoint, HANDSHAKE_DEADLINE};
-use sidekicks_client::daemon_ending::{DaemonEndingVerb, verify_scheduled_service};
-use sidekicks_client::error::ClientError;
+use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
+use sidekicks_client::daemon_ending::DaemonEndingVerb;
 use sidekicks_platforms::service::{
     ScheduledProcess, ScheduledRegistration, ServiceSchedule, WhileSignedOut,
 };
-use sidekicks_platforms::{ServiceInstall, ServiceOwner, ServiceRegistration, SystemServiceOwner};
+use sidekicks_platforms::{
+    DaemonInstance, ServiceInstall, ServiceOwner, ServiceRegistration, SystemServiceOwner,
+};
 
 use crate::command_context::CommandContext;
 use crate::commands::daemon::ending::end_running_daemon;
@@ -31,8 +28,8 @@ use crate::commands::daemon::install::system_service::{
 use crate::commands::daemon::registration::{
     LoginRegistration, read_owner, read_schedule, registration_failure,
 };
-use crate::commands::daemon::start::{RepairLine, registered_start_failure};
-use crate::connected_command::run_listening_for_ctrl_c;
+use crate::commands::daemon::start::{RepairLine, wait_for_registered_daemon};
+use crate::connected_command::{daemon_endpoint, interruptible, run_listening_for_ctrl_c};
 use crate::daemon_program::{daemon_program, is_same_program};
 use crate::exit_codes::{CommandFailure, ExitCode};
 
@@ -260,34 +257,17 @@ pub(crate) fn wait_for_installed_daemon(
 ) -> anyhow::Result<()> {
     let mut repair_line = RepairLine::new(stderr);
     let waited = run_listening_for_ctrl_c(async |ctrl_c| {
-        let endpoint = DaemonEndpoint::this_machine()
-            .context("could not find where the background service listens")?;
-        // The service manager owns the started process, so nothing here ends the wait early.
-        let waiting = wait_for_handshake(
+        let endpoint = daemon_endpoint(&DaemonInstance::Account, ctrl_c).await?;
+        let waiting = wait_for_registered_daemon(
             endpoint,
             deadline,
             |details| repair_line.show(details),
-            std::future::pending::<Infallible>(),
-        );
-        tokio::select! {
-            waited = waiting => match waited {
-                Ok(HandshakeWaitEnd::Connected(connection)) => {
-                    let verified = verify_scheduled_service(connection.client()).await;
-                    connection.close().await;
-                    verified?;
-                    Ok(())
-                }
-                Ok(HandshakeWaitEnd::Ended(never)) => match never {},
-                Err(failure) if is_not_ready_yet(&failure) => {
-                    Err(registered_start_failure(CommandFailure::InstalledNotAnswering {
-                        waited: deadline,
-                        last_failure: failure,
-                    }))
-                }
-                Err(failure) => Err(failure.into()),
+            |last_failure| CommandFailure::InstalledNotAnswering {
+                waited: deadline,
+                last_failure,
             },
-            _ = ctrl_c.recv() => Err(ClientError::Canceled.into()),
-        }
+        );
+        interruptible(ctrl_c, waiting).await
     });
     repair_line.finish()?;
     waited

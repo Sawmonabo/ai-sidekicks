@@ -40,7 +40,7 @@ pub(crate) fn run_on_host(
     arguments: impl Future<Output = anyhow::Result<Vec<OsString>>>,
 ) -> anyhow::Result<ExitCode> {
     run_listening_for_ctrl_c(async move |ctrl_c| {
-        let (host, arguments) = before_dispatch(ctrl_c, async {
+        let (host, arguments) = interruptible(ctrl_c, async {
             Ok((guest.host_cli().await?, arguments.await?))
         })
         .await?;
@@ -48,15 +48,16 @@ pub(crate) fn run_on_host(
     })
 }
 
-/// Prefer an already received Ctrl-C to any command about to be dispatched.
-async fn before_dispatch<T>(
+/// Drop the operation on Ctrl-C, giving the signal priority over a simultaneous
+/// result. Fails with `ClientError::Canceled` or the operation's own error.
+pub(crate) async fn interruptible<T>(
     ctrl_c: &mut CtrlCListener,
-    prepare: impl Future<Output = anyhow::Result<T>>,
+    operation: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     tokio::select! {
         biased;
         _ = ctrl_c.recv() => Err(ClientError::Canceled.into()),
-        prepared = prepare => prepared,
+        result = operation => result,
     }
 }
 
@@ -64,7 +65,7 @@ async fn before_dispatch<T>(
 /// Fails on cancellation or if Windows could not start the listener.
 pub(crate) fn start_terminal_bridge(guest: GuestCli) -> anyhow::Result<ExitCode> {
     let (_, wake) = run_listening_for_ctrl_c(async |ctrl_c| {
-        before_dispatch(ctrl_c, async { Ok(guest.start_gateway().await?) }).await
+        interruptible(ctrl_c, async { Ok(guest.start_gateway().await?) }).await
     })?;
     if !wake.status.success() {
         anyhow::bail!(bridge_failure(&wake));
@@ -92,34 +93,25 @@ pub(crate) fn run_connected<T>(
     body: impl AsyncFnOnce(&DaemonConnection, &CancellationToken) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     run_listening_for_ctrl_c(async |ctrl_c| {
-        let connection = match before_dispatch(ctrl_c, connect(instance, guest, missing)).await? {
+        let endpoint = daemon_endpoint(instance, ctrl_c).await?;
+        let connection = match interruptible(ctrl_c, connect(endpoint, guest, missing)).await? {
             Destination::Service(connection) => connection,
             Destination::Windows(host, arguments) => return Err(host.run(&arguments).into()),
         };
-        let cancel = CancellationToken::new();
-        let outcome = tokio::select! {
-            biased;
-            () = cancel_on_ctrl_c(ctrl_c, &cancel) => Err(ClientError::Canceled.into()),
-            outcome = body(&connection, &cancel) => outcome,
-        };
+        let outcome =
+            with_cancellation(ctrl_c, async |cancel| body(&connection, cancel).await).await;
         connection.close().await;
-        if cancel.is_cancelled() {
-            Err(ClientError::Canceled.into())
-        } else {
-            outcome
-        }
+        outcome
     })
 }
 
 /// Only an absent socket is evidence of a stopped listener. Never switch clients
 /// after a refusal, an uncertain handshake or a lost reply to the command.
 async fn connect(
-    instance: &DaemonInstance,
+    endpoint: DaemonEndpoint,
     guest: Option<GuestCli>,
     missing: MissingGateway,
 ) -> anyhow::Result<Destination> {
-    let instance = instance.clone();
-    let endpoint = tokio::task::spawn_blocking(move || daemon_endpoint(&instance)).await??;
     let first = DaemonConnection::connect(endpoint.clone()).await;
     let Some(guest) = guest else {
         return Ok(Destination::Service(first?));
@@ -186,10 +178,19 @@ pub(crate) fn not_listening(error: &ClientError) -> bool {
     )
 }
 
-/// Resolves the run folder and connection address for the given daemon instance.
-pub(crate) fn daemon_endpoint(instance: &DaemonInstance) -> anyhow::Result<DaemonEndpoint> {
-    DaemonEndpoint::for_instance(instance)
-        .context("could not find where the background service listens")
+/// Resolve the instance's run folder off the command thread. Fails on Ctrl-C or
+/// when the address cannot be read safely. Only the lookup can outlive a cancellation.
+pub(crate) async fn daemon_endpoint(
+    instance: &DaemonInstance,
+    ctrl_c: &mut CtrlCListener,
+) -> anyhow::Result<DaemonEndpoint> {
+    interruptible(ctrl_c, async {
+        let instance = instance.clone();
+        tokio::task::spawn_blocking(move || DaemonEndpoint::for_instance(&instance))
+            .await?
+            .context("could not find where the background service listens")
+    })
+    .await
 }
 
 /// Runs `body` on the command's own runtime with the person's Ctrl-C taken first, so a Ctrl-C
@@ -216,14 +217,34 @@ pub(crate) fn run_listening_for_ctrl_c<T>(
     outcome
 }
 
-/// Cancels `cancel` at the first Ctrl-C and answers at the second, so a command whose daemon is
-/// slow to answer the cancel still ends when the person presses Ctrl-C again.
-pub(crate) async fn cancel_on_ctrl_c(ctrl_c: &mut CtrlCListener, cancel: &CancellationToken) {
-    // The listener answers `None` only once the runtime shuts down, which it cannot while the
-    // command runs on it.
-    ctrl_c.recv().await;
-    cancel.cancel();
-    ctrl_c.recv().await;
+/// Let the command clean up after the first Ctrl-C until the second. A prompt
+/// answered at the same time as Ctrl-C must never authorize the next step.
+/// Fails as the command does or with `ClientError::Canceled` on either Ctrl-C.
+pub(crate) async fn with_cancellation<T>(
+    ctrl_c: &mut CtrlCListener,
+    body: impl AsyncFnOnce(&CancellationToken) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let cancel = CancellationToken::new();
+    let interrupt = async {
+        ctrl_c.recv().await;
+        cancel.cancel();
+        ctrl_c.recv().await;
+    };
+    let outcome = tokio::select! {
+        biased;
+        () = interrupt => return Err(ClientError::Canceled.into()),
+        outcome = async {
+            if cancel.is_cancelled() {
+                return Err(ClientError::Canceled.into());
+            }
+            body(&cancel).await
+        } => outcome,
+    };
+    if cancel.is_cancelled() {
+        Err(ClientError::Canceled.into())
+    } else {
+        outcome
+    }
 }
 
 #[cfg(test)]
