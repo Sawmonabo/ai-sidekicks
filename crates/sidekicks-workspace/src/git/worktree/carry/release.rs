@@ -21,10 +21,11 @@ use tokio_util::sync::CancellationToken;
 use super::{
     CarriedStash, ambiguous, carry_stash_message, hold_for_carry, names_carry, stash_list,
 };
-use crate::git::process::prepared::{StashLock, UpdateFailure};
+use crate::git::process::prepared::{StashLock, StashUpdate, UpdateFailure};
 use crate::git::process::version::GitFeature;
 use crate::git::process::{
     GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read, read_git_common_folder,
+    strip_line_end,
 };
 use crate::git::turn_snapshot::capture::ObjectFormat;
 
@@ -184,9 +185,13 @@ impl CarriedStash {
         cancel: &CancellationToken,
     ) -> Result<(), UpdateFailure> {
         let next = match &stack.edit {
-            Edit::Delete => None,
-            Edit::Restore(previous) => Some(previous),
-            _ => Some(&stack.old),
+            Edit::Delete => StashUpdate::Delete,
+            Edit::Restore(previous) => {
+                stack
+                    .prepare_restore(git, &self.target, previous, receipt)
+                    .await?
+            }
+            Edit::Middle(_) | Edit::RestoredPair(_) | Edit::Unpublished(_) => StashUpdate::Hold,
         };
         git.update_stash_ref(
             &self.target,
@@ -454,6 +459,58 @@ impl Stack {
             log,
             old,
             edit,
+        })
+    }
+
+    // Git writes both ids, its committer with date, a tab, the receipt and a newline.
+    // Validate the prospective record with the recovery parser and pin the measured
+    // identity for this update. The locked check rejects any change to the old log.
+    async fn prepare_restore<'a>(
+        &self,
+        git: &GitRunner,
+        folder: &Path,
+        previous: &'a GitObjectId,
+        receipt: &str,
+    ) -> Result<StashUpdate<'a>, GitError> {
+        let output = git
+            .run(
+                None,
+                GitCall::read(background_read(folder, &["var", "GIT_COMMITTER_IDENT"])),
+            )
+            .await?;
+        let identity = strip_line_end(output.stdout);
+        if identity
+            .iter()
+            .any(|&byte| matches!(byte, 0 | b'\n' | b'\r' | b'\t'))
+        {
+            return Err(GitError::Read(changed()));
+        }
+        let prefix = format!("{} {} ", self.old.as_str(), previous.as_str());
+        let suffix = format!("\t{receipt}\n");
+        let remaining = git.stash_log_limit().saturating_sub(self.log.bytes.len());
+        if prefix.len() + identity.len() + suffix.len() > remaining {
+            return Err(GitError::Read(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "the stash history has no room for a recovery entry within the read limit",
+            )));
+        }
+        let record = [prefix.as_bytes(), identity.as_slice(), suffix.as_bytes()].concat();
+        let line = LineRef::from_bytes(&record)
+            .map_err(|error| GitError::Read(io::Error::other(error)))?;
+        check_time(&line).map_err(GitError::Read)?;
+        if line.message != receipt.as_bytes() || line.signature.name.is_empty() {
+            return Err(GitError::Read(changed()));
+        }
+        let text = |bytes: &[u8]| {
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|error| GitError::Read(io::Error::other(error)))
+        };
+        Ok(StashUpdate::Restore {
+            previous,
+            name: text(line.signature.name)?,
+            email: text(line.signature.email)?,
+            date: format!("@{}", line.signature.time),
         })
     }
 }

@@ -14,7 +14,30 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{GitCall, GitError, GitRunner, SHUTDOWN_STOP_GRACE, exited_failure, in_folder};
+use super::{
+    GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, SHUTDOWN_STOP_GRACE, exited_failure,
+    in_folder,
+};
+
+/// Only restoring a previous tip can append a record. Use the same Git
+/// committer and raw date the caller measured for that entry.
+pub(in crate::git) enum StashUpdate<'a> {
+    /// Delete the sole entry.
+    Delete,
+    /// Lock the unchanged tip for a conditional reflog edit.
+    Hold,
+    /// Advance to the previous tip with a recovery receipt.
+    Restore {
+        /// The tip that preceded the carried work.
+        previous: &'a GitObjectId,
+        /// Git's committer name on the repository host.
+        name: String,
+        /// The address Git selected with the name.
+        email: String,
+        /// Git's raw timestamp and time zone for this update.
+        date: String,
+    },
+}
 
 /// Only a failing Git exit after sending commit can have appended a reflog
 /// entry before failing to advance the loose reference.
@@ -51,6 +74,12 @@ impl StashLock {
 }
 
 impl GitRunner {
+    /// Keep a restoration readable under both limits. The verified listing
+    /// contains only the new object id, subject and two NULs per raw record.
+    pub(in crate::git) fn stash_log_limit(&self) -> usize {
+        GIT_OUTPUT_MAX_BYTES.min(self.limits.output_bytes)
+    }
+
     /// Track the lifetime of a prepared write including the owning reservation.
     /// Dropping its caller must allow Git to abort before shutdown ends the tree.
     pub(in crate::git) async fn track_transaction(
@@ -73,15 +102,31 @@ impl GitRunner {
         &self,
         folder: &Path,
         old: &GitObjectId,
-        new: Option<&GitObjectId>,
+        update: StashUpdate<'_>,
         message: &str,
         cancel: &CancellationToken,
         check: impl FnOnce(StashLock) -> Check,
     ) -> Result<(), UpdateFailure> {
-        let call = GitCall::write(in_folder(
+        let mut call = GitCall::write(in_folder(
             folder,
             &["update-ref", "--no-deref", "-m", message, "--stdin"],
         ));
+        let new = match update {
+            StashUpdate::Delete => None,
+            StashUpdate::Hold => Some(old),
+            StashUpdate::Restore {
+                previous,
+                name,
+                email,
+                date,
+            } => {
+                call = call
+                    .with_environment("GIT_COMMITTER_NAME", name)
+                    .with_environment("GIT_COMMITTER_EMAIL", email)
+                    .with_environment("GIT_COMMITTER_DATE", date);
+                Some(previous)
+            }
+        };
         let request = match new {
             Some(new) => format!("update refs/stash {} {}", new.as_str(), old.as_str()),
             None => format!("delete refs/stash {}", old.as_str()),
