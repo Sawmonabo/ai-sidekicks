@@ -124,7 +124,7 @@ fn plain_folder_name(lineage_id: RepoMountId) -> String {
 
 // Published with the bare repository, so a file, a link, a partial folder
 // or another project's store cannot be mistaken for a completed capture.
-fn lineage_marker(lineage: RepoMountId) -> String {
+pub(super) fn lineage_marker(lineage: RepoMountId) -> String {
     format!(".lineage-{}", lineage.text().as_str())
 }
 

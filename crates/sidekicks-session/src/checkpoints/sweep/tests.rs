@@ -202,9 +202,10 @@ async fn a_deleted_runs_objects_go_and_every_capture_the_store_holds_stays_whole
     fixture
         .packing
         .mark_reclaim_due(
-            &owner,
-            &repository.join(".git"),
-            workspace_mount_id(),
+            &sidekicks_store::data_folder::removal::RemovalRoot::open(&fixture.data_folder)
+                .expect("the test holds the data folder")
+                .select(&folder)
+                .expect("the capture folder is selected"),
             deleted_run,
         )
         .await

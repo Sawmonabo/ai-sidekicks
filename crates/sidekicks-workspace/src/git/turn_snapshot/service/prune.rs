@@ -1,7 +1,9 @@
 //! The prune of one ended run's snapshot refs from its owner's capture folder, which a run's
 //! deletion calls, marking the folder for the next sweep's reclaim of the run's objects.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,17 +11,23 @@ use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_platforms::wsl::GuestFolders;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::stored_column::optional_text_column;
 
 use crate::git::process::{GitCall, GitError};
-use crate::git::turn_snapshot::capture_folder::git_folder_argument;
+use crate::git::turn_snapshot::capture_folder::{
+    CaptureFolder, OBJECTS_SEGMENT, git_folder_argument, lineage_marker,
+};
+use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, TurnSnapshotRetentionSkipReason};
 use crate::git::turn_snapshot::refs::build_run_snapshot_ref_prefix;
+use crate::git::turn_snapshot::repack::{CapturePacking, OwnerFoldersHold};
 use crate::git::turn_snapshot::retention::{
     RunContextKey, RunContextRow, is_path_provably_absent, parse_snapshot_ref_listing,
 };
-use crate::git::turn_snapshot::service::TurnSnapshotService;
+use crate::wsl::distribution_place;
 
 /// The statements the prune's context read prepares on a read connection: the one row read.
 pub const TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY: usize = 1;
@@ -63,6 +71,9 @@ pub enum TurnSnapshotPruneFailure {
     /// Listing or deleting the run's refs failed.
     #[error(transparent)]
     Git(GitError),
+    /// The distribution reported a failed step on the disk that owns the checkout.
+    #[error("{0}")]
+    Guest(String),
     /// The capture folder's reclaim mark could not be written.
     #[error("the capture folder's reclaim mark could not be written")]
     ReclaimMark(#[source] std::io::Error),
@@ -97,7 +108,7 @@ impl RunContextRow {
     }
 }
 
-impl TurnSnapshotService {
+impl CapturePacking {
     /// Prunes the ended run's refs and marks its folder for reclaim after a delete commits.
     /// The caller supplies the context read before that write removed the row. A failed read
     /// or prune is reported as `Skipped`, a second prune as `Pruned` with no refs.
@@ -105,7 +116,7 @@ impl TurnSnapshotService {
         &self,
         place: Option<&Place>,
         run_key: RunContextKey,
-        owner_folder: &Path,
+        held: &OwnerFoldersHold<'_>,
         row: Result<Option<RunContextRow>, RunContextReadError>,
     ) -> TurnSnapshotPruneOutcome {
         let row = match row {
@@ -130,70 +141,88 @@ impl TurnSnapshotService {
         if row.released_at.is_none() {
             return skipped(TurnSnapshotRetentionSkipReason::RunNotEnded, None);
         }
-        self.prune_run_refs(
-            place,
-            run_key,
-            owner_folder,
-            &row.common_folder(owner_folder),
-            row.lineage_id,
-        )
-        .await
+        if !held.owner.is_present() {
+            return skipped(TurnSnapshotRetentionSkipReason::GitDirAbsent, None);
+        }
+        let owner = held.owner.clone();
+        if let Err(error) = joined(
+            self.folder_work()
+                .run_blocking(move || owner.verify())
+                .await,
+        ) {
+            return unusable(error);
+        }
+        let common = row.common_folder(held.owner.path());
+        if let Some(distribution) = distribution_place(place) {
+            return self
+                .prune_in(
+                    distribution,
+                    held.owner.clone(),
+                    &common,
+                    row.lineage_id,
+                    run_key,
+                )
+                .await
+                .unwrap_or_else(unusable);
+        }
+        self.prune_here(held, &common, row.lineage_id, run_key, None)
+            .await
     }
 
-    /// Deletes the snapshot refs of the run `run_key` from the capture folder of the owner whose
-    /// folder is `owner_folder` for the repository whose common git folder is `git_common_dir`, of
-    /// the run's workspace's mount lineage `lineage_id`, running git for the project at `place`;
-    /// the repository itself is never written. Once a ref is listed, the folder is marked for the
-    /// next sweep's reclaim before any is deleted, so no ref goes unmarked. The refs listed under
-    /// the run's prefix go in one `update-ref --no-deref --stdin` transaction, all or none, so a
-    /// refusal deletes none and the prune is retried. A dangling symref under the prefix, which the
-    /// daemon never writes, is not listed and so not deleted. Never fails; answers `Skipped` with
-    /// `GitDirAbsent`, `GitDirUnusable`, `ReclaimMarkFailed` or `RefDeleteFailed`.
-    async fn prune_run_refs(
+    /// Run the whole prune under the owning disk's packing locks. List, mark
+    /// and delete from one selection, never resolving a moved name a second time.
+    /// The delete is one transaction, so a refusal leaves all the listed refs.
+    pub(in crate::git::turn_snapshot) async fn prune_here(
         &self,
-        place: Option<&Place>,
+        held: &OwnerFoldersHold<'_>,
+        common: &Path,
+        lineage: RepoMountId,
         run_key: RunContextKey,
-        owner_folder: &Path,
-        git_common_dir: &Path,
-        lineage_id: RepoMountId,
+        guest: Option<GuestFolders>,
     ) -> TurnSnapshotPruneOutcome {
-        // Opened, never made: a folder no capture made holds no ref.
-        let opening =
-            self.recorder
-                .packing
-                .existing(place, owner_folder, git_common_dir, lineage_id);
+        let opening = CaptureFolder::open_existing(self, held.owner.path(), common, lineage);
         let capture_folder = match opening.await {
             Ok(Some(capture_folder)) => capture_folder,
             Ok(None) => return skipped(TurnSnapshotRetentionSkipReason::GitDirAbsent, None),
-            Err(failure) => {
-                return skipped(
-                    TurnSnapshotRetentionSkipReason::GitDirUnusable,
-                    Some(TurnSnapshotPruneFailure::CaptureFolder(failure)),
-                );
-            }
+            Err(failure) => return unusable(failure),
+        };
+        let folder = capture_folder.folder().to_owned();
+        if !held.holds.iter().any(|hold| hold.key() == &folder) {
+            return unusable(io::Error::other(
+                "the capture folder was not held for pruning",
+            ));
+        }
+        let owner = held.owner.clone();
+        let selected = joined(
+            self.folder_work()
+                .run_blocking(move || PruneTarget::select(&owner, &folder, lineage, guest))
+                .await,
+        );
+        let target = match selected {
+            Ok(target) => Arc::new(target),
+            Err(error) => return unusable(error),
         };
         let ref_prefix = build_run_snapshot_ref_prefix(run_key);
-        let git_dir_argument = git_folder_argument(capture_folder.folder());
+        let folder = target.capture.path();
+        let git_dir_argument = git_folder_argument(folder);
 
         let listing_call = GitCall::read([
             git_dir_argument.clone(),
             "for-each-ref".into(),
             "--format=%(objectname) %(refname)".into(),
             ref_prefix.as_str().into(),
-        ]);
-        let listing = match self.recorder.git.run(place, listing_call).await {
+        ])
+        .with_environment("GIT_COMMON_DIR", folder);
+        let listing = match self.git().run(None, listing_call).await {
             Ok(listing) => listing,
             // A folder removed since it was opened fails the same way as a fault (no permission, no
             // git); one stat on this failure path decides, never git's message.
             Err(failure) => {
-                let reason =
-                    if is_path_provably_absent(&self.recorder.git, place, capture_folder.folder())
-                        .await
-                    {
-                        TurnSnapshotRetentionSkipReason::GitDirAbsent
-                    } else {
-                        TurnSnapshotRetentionSkipReason::GitDirUnusable
-                    };
+                let reason = if is_path_provably_absent(self.git(), None, folder).await {
+                    TurnSnapshotRetentionSkipReason::GitDirAbsent
+                } else {
+                    TurnSnapshotRetentionSkipReason::GitDirUnusable
+                };
                 return skipped(reason, Some(TurnSnapshotPruneFailure::Git(failure)));
             }
         };
@@ -203,25 +232,15 @@ impl TurnSnapshotService {
                 deleted_refs: Vec::new(),
             };
         }
-        // Before the delete, so a stop between the two leaves a mark whose run still has refs,
-        // which the sweep holds until they go, never refs deleted with no mark.
-        if let Err(failure) = self
-            .recorder
-            .packing
-            .mark_run(place, owner_folder, git_common_dir, lineage_id, run_key)
-            .await
-        {
-            return skipped(
-                TurnSnapshotRetentionSkipReason::ReclaimMarkFailed,
-                Some(TurnSnapshotPruneFailure::ReclaimMark(failure)),
-            );
-        }
-
         // `--no-deref` deletes a symref planted under the prefix itself, never the branch it
         // names: the listing names the symref and its target's id, and without the flag the delete
         // would reach `refs/heads/<branch>` and report a clean prune (git 2.50.1).
+        let mut parents = BTreeSet::new();
         let mut deletions = String::new();
         for entry in &entries {
+            if let Some(parent) = Path::new(&entry.snapshot_ref).parent() {
+                parents.insert(parent.to_owned());
+            }
             writeln!(
                 deletions,
                 "delete {} {}",
@@ -236,8 +255,50 @@ impl TurnSnapshotService {
             "--no-deref".into(),
             "--stdin".into(),
         ])
+        .with_environment("GIT_COMMON_DIR", folder)
         .with_input(deletions.into_bytes());
-        match self.recorder.git.run(place, delete_call).await {
+
+        // The sweep waits while any refs for the marked run remain. A failed
+        // transaction therefore keeps the mark safe for the next attempt.
+        let before = Arc::clone(&target);
+        if let Err(error) = joined(
+            self.folder_work()
+                .run_blocking(move || before.verify())
+                .await,
+        ) {
+            return unusable(error);
+        }
+        let mark = match self.mark_reclaim_due(&target.capture, run_key).await {
+            Ok(mark) => Arc::new(mark),
+            Err(failure) => {
+                return skipped(
+                    TurnSnapshotRetentionSkipReason::ReclaimMarkFailed,
+                    Some(TurnSnapshotPruneFailure::ReclaimMark(failure)),
+                );
+            }
+        };
+        let check = Arc::clone(&target);
+        let marker = Arc::clone(&mark);
+        let ready = joined(
+            self.folder_work()
+                .run_blocking(move || {
+                    for parent in parents {
+                        check
+                            .capture
+                            .descendant(&check.capture.path().join(&parent))?;
+                        check
+                            .capture
+                            .descendant(&check.capture.path().join("logs").join(&parent))?;
+                    }
+                    check.verify()?;
+                    marker.verify(&check.capture, run_key)
+                })
+                .await,
+        );
+        if let Err(error) = ready {
+            return unusable(error);
+        }
+        match self.git().run(None, delete_call).await {
             Ok(_) => TurnSnapshotPruneOutcome::Pruned {
                 deleted_refs: entries
                     .into_iter()
@@ -250,6 +311,60 @@ impl TurnSnapshotService {
             ),
         }
     }
+}
+
+// Keep the owner, lineage and private ref roots pinned across both Git calls.
+// GIT_COMMON_DIR also prevents a newly planted commondir from redirecting Git.
+struct PruneTarget {
+    capture: StoredTree,
+    roots: Vec<StoredTree>,
+    guest: Option<GuestFolders>,
+}
+
+impl PruneTarget {
+    fn select(
+        owner: &StoredTree,
+        folder: &Path,
+        lineage: RepoMountId,
+        guest: Option<GuestFolders>,
+    ) -> io::Result<Self> {
+        let capture = owner.descendant(folder)?;
+        let mut roots = Vec::new();
+        for name in [lineage_marker(lineage), OBJECTS_SEGMENT.to_owned()] {
+            let required = capture.descendant(&folder.join(name))?;
+            required.held()?;
+            roots.push(required);
+        }
+        for name in ["refs", "logs", "reftable"] {
+            roots.push(capture.descendant(&folder.join(name))?);
+        }
+        let target = Self {
+            capture,
+            roots,
+            guest,
+        };
+        target.verify()?;
+        Ok(target)
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        if let Some(guest) = &self.guest {
+            guest.verify()?;
+        }
+        for root in &self.roots {
+            root.verify()?;
+        }
+        let folder = self.capture.held()?;
+        drop(folder.open_isolated_file(self.capture.path(), Path::new("packed-refs"))?);
+        Ok(())
+    }
+}
+
+fn unusable(error: io::Error) -> TurnSnapshotPruneOutcome {
+    skipped(
+        TurnSnapshotRetentionSkipReason::GitDirUnusable,
+        Some(TurnSnapshotPruneFailure::CaptureFolder(error)),
+    )
 }
 
 // One run's context row, `None` when it has none.

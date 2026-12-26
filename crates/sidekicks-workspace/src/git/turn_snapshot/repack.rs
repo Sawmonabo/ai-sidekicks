@@ -64,6 +64,7 @@ mod reclaim;
 mod ref_state;
 mod stale_captures;
 
+pub use reclaim::ReclaimMark;
 pub use stale_captures::SweepPoints;
 
 /// The packs a capture folder may hold before a fold is due, when no fold has run there yet.
@@ -217,7 +218,7 @@ pub struct OwnerFoldersHold<'a> {
     /// The tree selected before listing and waiting for its capture folders.
     pub owner: StoredTree,
     /// The lock's hold on each folder, released when this drops.
-    _holds: Vec<KeyHold<'a, PathBuf>>,
+    pub(super) holds: Vec<KeyHold<'a, PathBuf>>,
 }
 
 /// Why a pack, a fold or a sweep pass failed.
@@ -376,7 +377,7 @@ impl CapturePacking {
         )?;
         Ok(OwnerFoldersHold {
             owner,
-            _holds: self.folder_lock.acquire_all(folders).await,
+            holds: self.folder_lock.acquire_all(folders).await,
         })
     }
 

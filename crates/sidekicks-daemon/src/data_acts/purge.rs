@@ -446,6 +446,7 @@ impl SessionPurge {
                         place.as_ref(),
                         definition_id,
                         run_id,
+                        None,
                     )
                     .await
                     .map_err(|(_, error)| SessionPurgeError::CaptureFolders(error))?;

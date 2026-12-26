@@ -14,11 +14,11 @@ use std::time::SystemTime;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_contracts::repo::mount::RepoMountId;
-use sidekicks_platforms::create_private_folder;
+use sidekicks_platforms::{HeldFolder, open_file_identity};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::budget::run_blocking;
+use sidekicks_store::data_folder::removal::StoredTree;
 use tokio::time::Instant;
 
 use super::answers::read_object_ids;
@@ -32,7 +32,7 @@ use crate::git::cat_file::object_lines;
 use crate::git::process::{GitCall, GitError};
 use crate::git::turn_snapshot::capture::CORE_FSYNC_PIN;
 use crate::git::turn_snapshot::capture_folder::{
-    CaptureFolder, INDEXES_SEGMENT, OBJECTS_SEGMENT, in_git_folder, is_scratch_index_file_name,
+    INDEXES_SEGMENT, OBJECTS_SEGMENT, in_git_folder, is_scratch_index_file_name,
 };
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::turn_snapshot::refs::build_run_snapshot_ref_prefix;
@@ -55,30 +55,66 @@ struct FolderPack {
     modified: SystemTime,
 }
 
+/// The original empty mark, retained with its parent through the ref transaction.
+pub struct ReclaimMark {
+    folder: HeldFolder,
+    file: fs::File,
+}
+
+impl ReclaimMark {
+    fn create(capture: &StoredTree, run: RunContextKey) -> io::Result<Self> {
+        let path = capture.path().join(RECLAIMS_SEGMENT);
+        let folder = match HeldFolder::open_stored(capture.path(), &path).none_if_missing()? {
+            Some(folder) => folder,
+            None => capture
+                .held()?
+                .create_held_private_child(capture.path(), RECLAIMS_SEGMENT.as_ref())?,
+        };
+        capture.verify()?;
+        let name = PathBuf::from(run.to_string());
+        let file = match folder.open_isolated_file(&path, &name)? {
+            Some((file, _)) => file,
+            None => folder
+                .create_empty_child(&path, &name)
+                .map_err(io::Error::other)?,
+        };
+        let mark = Self { folder, file };
+        mark.verify(capture, run)?;
+        Ok(mark)
+    }
+
+    pub(in crate::git::turn_snapshot) fn verify(
+        &self,
+        capture: &StoredTree,
+        run: RunContextKey,
+    ) -> io::Result<()> {
+        capture.verify()?;
+        let path = capture.path().join(RECLAIMS_SEGMENT);
+        let selected = HeldFolder::open_stored(capture.path(), &path)?;
+        self.folder.require_named_entry(&path)?;
+        let (_, facts) = selected
+            .open_isolated_file(&path, Path::new(&run.to_string()))?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if facts.identity != open_file_identity(&self.file)? || facts.size != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        capture.verify()
+    }
+}
+
 impl CapturePacking {
-    /// Marks the capture folder of the owner whose folder is `owner_folder`, for the repository
-    /// whose common git folder is `common_folder`, of the run's mount lineage `lineage_id`, as
-    /// holding the objects of run `run_key`, whose refs are about to be deleted there, so the next
-    /// sweep pass reclaims them; an owner with no capture folder there has nothing to mark. Fails
-    /// as the file system does.
+    /// Mark exactly the capture selected for the ref transaction. Never
+    /// recreate a missing capture or truncate a preexisting file. Fail on
+    /// a displaced selection or an invalid mark.
     pub async fn mark_reclaim_due(
         &self,
-        owner_folder: &Path,
-        common_folder: &Path,
-        lineage_id: RepoMountId,
+        capture: &StoredTree,
         run_key: RunContextKey,
-    ) -> io::Result<()> {
-        let opening = CaptureFolder::open_existing(self, owner_folder, common_folder, lineage_id);
-        let Some(capture_folder) = opening.await? else {
-            return Ok(());
-        };
-        let reclaims = capture_folder.folder().join(RECLAIMS_SEGMENT);
+    ) -> io::Result<ReclaimMark> {
+        let capture = capture.clone();
         joined(
             self.folder_work
-                .run_blocking(move || {
-                    create_private_folder(&reclaims)?;
-                    fs::write(reclaims.join(run_key.to_string()), b"")
-                })
+                .run_blocking(move || ReclaimMark::create(&capture, run_key))
                 .await,
         )
     }

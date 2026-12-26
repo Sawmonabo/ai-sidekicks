@@ -295,6 +295,7 @@ impl HeldFolder {
         {
             let _ = write;
             crate::macos::volume::clone_child(source, &self.folder, name)?;
+            self.require_named_entry(parent)?;
         }
         #[cfg(target_os = "linux")]
         {
@@ -315,12 +316,50 @@ impl HeldFolder {
                 }
                 return Err(io::Error::from_raw_os_error(libc::EXDEV).into());
             }
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.create_written_child(parent, name, |file| write(source, file))?;
+        Ok(())
+    }
+
+    /// Create a new empty file in this directory without following or
+    /// replacing another entry. Flush the mark and check its original name.
+    /// Fail on a collision, a changed parent or a displaced or linked file.
+    pub fn create_empty_child(
+        &self,
+        parent: &Path,
+        name: &Path,
+    ) -> Result<File, crate::AtomicWriteError> {
+        check_child_name(name.as_os_str())?;
+        self.require_named_entry(parent)?;
+        let mut identity = None;
+        self.create_written_child(parent, name, |file| {
+            identity = Some(crate::open_file_identity(file)?);
+            file.sync_all()
+        })?;
+        let (file, facts) = self
+            .open_isolated_file(parent, name)?
+            .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+        if Some(facts.identity) != identity || facts.size != 0 {
+            return Err(io::Error::from(ErrorKind::InvalidData).into());
+        }
+        Ok(file)
+    }
+
+    fn create_written_child(
+        &self,
+        parent: &Path,
+        name: &Path,
+        write: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), crate::AtomicWriteError> {
+        #[cfg(unix)]
+        {
             let file = self.create_file(
                 name,
                 nix::fcntl::OFlag::O_WRONLY,
                 nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
             )?;
-            if let Err(failure) = write(source, &file) {
+            if let Err(failure) = write(&file) {
                 let removal_failure = self
                     .remove_regular_file_while(parent, name, &file, || Ok(true))
                     .err();
@@ -331,11 +370,7 @@ impl HeldFolder {
             }
         }
         #[cfg(target_os = "windows")]
-        crate::windows::file_system::children::create_file(
-            &self.folder,
-            name.as_os_str(),
-            |file| write(source, file),
-        )?;
+        crate::windows::file_system::children::create_file(&self.folder, name.as_os_str(), write)?;
         self.require_named_entry(parent)?;
         Ok(())
     }

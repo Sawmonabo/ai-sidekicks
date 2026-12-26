@@ -321,8 +321,16 @@ async fn a_run_prune_deletes_every_ref_under_its_prefix_in_the_capture_folder_an
     .expect("the test stores the run's context");
     let service = service_over(&git, &database, Arc::new(KeyedLock::new()));
 
+    let data = sidekicks_store::data_folder::removal::RemovalRoot::open(root.path())
+        .expect("the test holds the data folder");
+    let held = service
+        .packing()
+        .hold_owner_folders(&data, &owner)
+        .await
+        .expect("the test holds the capture folders");
     let pruned = service
-        .prune_snapshots_for_run(None, run_key, &owner, read_run_context(&rows, run_key))
+        .packing()
+        .prune_snapshots_for_run(None, run_key, &held, read_run_context(&rows, run_key))
         .await;
 
     let in_repository = in_folder(&repository, &["rev-parse", "--verify", &plain_ref]);
@@ -374,7 +382,8 @@ async fn a_run_prune_deletes_every_ref_under_its_prefix_in_the_capture_folder_an
     assert!(mark.exists(), "the prune marks the folder for its reclaim");
     std::fs::remove_file(&mark).expect("the mark is removed");
     let again = service
-        .prune_snapshots_for_run(None, run_key, &owner, read_run_context(&rows, run_key))
+        .packing()
+        .prune_snapshots_for_run(None, run_key, &held, read_run_context(&rows, run_key))
         .await;
     let is_empty_prune = matches!(
         &again,

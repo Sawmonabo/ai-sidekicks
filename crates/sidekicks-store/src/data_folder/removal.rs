@@ -32,11 +32,12 @@ pub struct RemovalRoot {
 }
 
 /// A session or run tree, including the case where it was never made.
+#[derive(Clone)]
 pub struct StoredTree {
     root: RemovalRoot,
-    parents: Vec<(PathBuf, HeldFolder)>,
+    parents: Vec<(PathBuf, Arc<HeldFolder>)>,
     path: PathBuf,
-    selected: Option<HeldFolder>,
+    selected: Option<Arc<HeldFolder>>,
 }
 
 impl RemovalRoot {
@@ -125,7 +126,7 @@ impl RemovalRoot {
                 }
                 existing
             } else if selection != Selection::Existing {
-                let previous = tree.parents.last().map_or(&*self.held, |(_, held)| held);
+                let previous = tree.parents.last().map_or(&self.held, |(_, held)| held);
                 match previous.create_held_private_child(&parent, part) {
                     Err(error) if child != path && error.kind() == io::ErrorKind::AlreadyExists => {
                         HeldFolder::open_stored(&self.path, &child)?
@@ -136,10 +137,10 @@ impl RemovalRoot {
                 break;
             };
             if child == path {
-                tree.selected = Some(held);
+                tree.selected = Some(Arc::new(held));
                 break;
             }
-            tree.parents.push((child.clone(), held));
+            tree.parents.push((child.clone(), Arc::new(held)));
             parent = child;
         }
         tree.verify()?;
@@ -156,6 +157,27 @@ impl StoredTree {
     /// Whether an existing folder was selected.
     pub fn is_present(&self) -> bool {
         self.selected.is_some()
+    }
+
+    /// Bind an existing descendant under this same owner. Fail for absent or
+    /// changed owners, paths outside their tree and unsafe storage.
+    pub fn descendant(&self, path: &Path) -> io::Result<Self> {
+        if !self.is_present() || !path.starts_with(&self.path) || path == self.path {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.verify()?;
+        let child = self.root.select(path)?;
+        self.verify()?;
+        Ok(child)
+    }
+
+    /// Return the selected directory for a relative operation. Fail on absence
+    /// or if this selection or its original ancestry changed.
+    pub fn held(&self) -> io::Result<&HeldFolder> {
+        self.verify()?;
+        self.selected
+            .as_deref()
+            .ok_or(io::ErrorKind::NotFound.into())
     }
 
     /// Confirm the same data root, ancestors, mount and selected entry or absence.

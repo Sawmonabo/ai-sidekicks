@@ -75,7 +75,9 @@ pub enum CommandCapturePhase {
 }
 
 /// Why one run's snapshot refs were not pruned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr, serde::Serialize, serde::Deserialize,
+)]
 #[strum(serialize_all = "camelCase")]
 pub enum TurnSnapshotRetentionSkipReason {
     /// The run has not ended (its context row carries no release time), so its refs stay.
@@ -90,7 +92,7 @@ pub enum TurnSnapshotRetentionSkipReason {
     /// The capture folder could not be reached, or it exists but listing its refs failed:
     /// permissions, a bad object store, no `git`, or a hook folder failure.
     GitDirUnusable,
-    /// The listing succeeded but an `update-ref -d` did not; refs already deleted still count.
+    /// The listing succeeded but the delete transaction did not.
     RefDeleteFailed,
     /// The capture folder's reclaim mark could not be written, so no ref was deleted; retry the
     /// prune.

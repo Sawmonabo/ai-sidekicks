@@ -13,17 +13,22 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_platforms::wsl::{self, WslStream};
+use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 
 use super::capture::{CheckoutCaptureInput, GitFloorReports};
 use super::capture_folder::carry::CaptureCarry;
 use super::capture_folder::{CaptureFolder, plain_capture_folder};
+use super::capture_steps::joined;
 use super::command_capture::CommandCaptureService;
 use super::command_capture::evidence::FileEvidence;
+use super::diagnostics::TurnSnapshotRetentionSkipReason;
 use super::refs::RunSnapshotPoint;
 use super::repack::{CaptureFolderPass, CapturePacking, CapturedCommit, SweepPoints};
 use super::retention::RunContextKey;
 use super::service::TurnSnapshotCaptureInput;
+use super::service::prune::{TurnSnapshotPruneFailure, TurnSnapshotPruneOutcome};
 use super::service::recovery::TurnComparison;
 use super::source::CheckoutSource;
 use super::uncommitted_work::{RestoreTarget, TreeRunCaptures, put_back_uncommitted_work};
@@ -111,8 +116,8 @@ pub(crate) enum Task {
     Pack(Box<CapturedCommit>),
     /// An existing capture folder, if present.
     Open(Location),
-    /// A durable mark written before deleting a run's snapshot refs.
-    Mark(Location, RunContextKey),
+    /// List, mark and delete an ended run's refs under one owner hold.
+    Prune(Location),
     /// The work of one capture folder's maintenance pass.
     Sweep(Location),
     /// A rebuilt worktree's files excluded from the fresh checkout.
@@ -121,6 +126,10 @@ pub(crate) enum Task {
         captures: Vec<TreeRunCaptures>,
     },
 }
+
+// Only the private disk operation crosses the stream. Keep the skip reason
+// and the original cause even when Git fails inside the guest.
+type PruneReply = Result<Vec<String>, (TurnSnapshotRetentionSkipReason, Option<String>)>;
 
 /// The changing inputs to a sweep. Large ref tables travel in the stream body.
 #[derive(Serialize, Deserialize)]
@@ -251,30 +260,54 @@ impl CapturePacking {
         CaptureFolder::open_existing(self, owner, common, lineage).await
     }
 
-    /// Marks the capture folder before dropping its refs.
-    pub(super) async fn mark_run(
+    /// Preserve the owner's write receipt through the guest's complete ref
+    /// transaction, including a caller timeout or disconnected reply.
+    pub(super) async fn prune_in(
         &self,
-        place: Option<&Place>,
-        owner: &Path,
+        distribution: &WslPlace,
+        owner: StoredTree,
         common: &Path,
         lineage: RepoMountId,
         run: RunContextKey,
-    ) -> io::Result<()> {
-        if let Some(distribution) = distribution_place(place) {
-            let common = self.carries().settled(lineage, owner, common).await?;
-            let location = Location::new(self.git(), owner, &common, lineage)?;
-            let relative = location.owner.clone();
-            return wsl::write_request(
-                self.spawner(),
-                distribution,
-                &relative,
-                &Request(Work::Snapshot(Task::Mark(location, run))),
-                None::<&()>,
-                wsl::WritePolicy::RunningOnly,
-            )
-            .await;
-        }
-        self.mark_reclaim_due(owner, common, lineage, run).await
+    ) -> io::Result<TurnSnapshotPruneOutcome> {
+        let common = self
+            .carries()
+            .settled(lineage, owner.path(), common)
+            .await?;
+        let location = Location::new(self.git(), owner.path(), &common, lineage)?;
+        let relative = location.owner.clone();
+        let work = self.folder_work().clone();
+        let reply: PruneReply = wsl::write_with_checks(
+            self.spawner(),
+            distribution,
+            &relative,
+            &Request(Work::Snapshot(Task::Prune(location))),
+            &run,
+            move |()| {
+                let owner = owner.clone();
+                let work = work.clone();
+                async move {
+                    match joined(work.run_blocking(move || owner.verify()).await) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = &error as &(dyn Error + 'static),
+                                "could not verify the original snapshot owner for guest pruning"
+                            );
+                            false
+                        }
+                    }
+                }
+            },
+        )
+        .await?;
+        Ok(match reply {
+            Ok(deleted_refs) => TurnSnapshotPruneOutcome::Pruned { deleted_refs },
+            Err((reason, cause)) => TurnSnapshotPruneOutcome::Skipped {
+                reason,
+                cause: cause.map(TurnSnapshotPruneFailure::Guest),
+            },
+        })
     }
 
     /// Runs a sweep on the distribution that owns the repository.
@@ -411,13 +444,45 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 )
                 .await
         }
-        Task::Mark(location, run) => {
+        Task::Prune(location) => {
+            let run: RunContextKey = stream.read_reply().await?;
             let (owner, common, lineage) = location.folders(data)?;
-            recorder
+            let folders = wsl::guest_folders(git.spawner())?.clone();
+            let (root, guest) = tokio::task::spawn_blocking(move || {
+                folders.verify()?;
+                let root = RemovalRoot::open(&folders.mounted_data)?;
+                folders.verify()?;
+                Ok::<_, io::Error>((root, folders))
+            })
+            .await??;
+            let held = recorder.packing.hold_owner_folders(&root, &owner).await?;
+            // The host selected the owner before guest startup. Ask it to verify
+            // that selection while we hold ours, before any marker or ref write.
+            let allowed = tokio::time::timeout(wsl::CALL_DEADLINE, async {
+                stream
+                    .reply(&wsl::WriteStep::<(), PruneReply>::Check(()))
+                    .await?;
+                stream.read_reply::<bool>().await
+            })
+            .await??;
+            if !allowed {
+                return stream
+                    .finish_write::<(), PruneReply>(Err(io::Error::other(
+                        "the host did not confirm the original snapshot owner",
+                    )))
+                    .await;
+            }
+            let result = recorder
                 .packing
-                .mark_reclaim_due(&owner, &common, lineage, run)
-                .await?;
-            stream.reply(&()).await
+                .prune_here(&held, &common, lineage, run, Some(guest))
+                .await;
+            let reply: PruneReply = match result {
+                TurnSnapshotPruneOutcome::Pruned { deleted_refs } => Ok(deleted_refs),
+                TurnSnapshotPruneOutcome::Skipped { reason, cause } => {
+                    Err((reason, cause.map(|failure| describe_error(&failure))))
+                }
+            };
+            stream.finish_write::<(), _>(Ok(reply)).await
         }
         Task::Sweep(location) => {
             let (owner, common, lineage) = location.folders(data)?;

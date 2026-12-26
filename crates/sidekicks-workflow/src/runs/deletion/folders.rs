@@ -19,10 +19,12 @@ use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_workspace::git::turn_snapshot::folder_work::{CaptureDrain, CaptureHold};
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
-use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
+use sidekicks_workspace::git::turn_snapshot::retention::{RunContextKey, RunContextRow};
 #[cfg(test)]
 use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
-use sidekicks_workspace::git::turn_snapshot::service::prune::TurnSnapshotPruneOutcome;
+use sidekicks_workspace::git::turn_snapshot::service::prune::{
+    RunContextReadError, TurnSnapshotPruneOutcome,
+};
 use sidekicks_workspace::wsl::distribution_place;
 
 use super::{RunToDelete, WorkflowRunDeletion};
@@ -63,33 +65,19 @@ impl WorkflowRunDeletion {
     ) -> Result<(), (PathBuf, io::Error)> {
         let root = self.data_folder.clone();
         let snapshots = Arc::clone(&self.snapshots);
-        let folder = run.folder(root.path());
-        let failed = folder.clone();
+        let failed = run.folder(root.path());
         self.snapshots
             .packing()
             .folder_work()
             .finish_removal(async move {
                 let _drain = drain;
-                let run_key = RunContextKey::from(run.workflow_run_id);
-                let pruned = snapshots
-                    .prune_snapshots_for_run(run.place.as_ref(), run_key, &folder, run.context)
-                    .await;
-                if let TurnSnapshotPruneOutcome::Skipped {
-                    reason,
-                    cause: Some(error),
-                } = pruned
-                {
-                    tracing::warn!(
-                        %run_key, ?reason, error = &error as &(dyn Error + 'static),
-                        "the run's snapshot refs could not be pruned before folder removal"
-                    );
-                }
                 remove_captured_run_folder(
                     snapshots.packing(),
                     &root,
                     run.place.as_ref(),
                     run.definition_id,
                     run.workflow_run_id,
+                    Some(run.context),
                 )
                 .await
             })
@@ -99,18 +87,36 @@ impl WorkflowRunDeletion {
 }
 
 /// Removes an ended run's folder while the caller holds its capture drain.
-/// Returns the folder left behind and the reason when removal fails.
+/// Standalone deletion supplies the context to prune under the same holds.
+/// A session purge needs no context or Git access. Returns the folder left
+/// behind and the reason when removal fails.
 pub async fn remove_captured_run_folder(
     packing: &CapturePacking,
     data: &RemovalRoot,
     place: Option<&Place>,
     definition: WorkflowDefinitionId,
     run: WorkflowRunId,
+    prune: Option<Result<Option<RunContextRow>, RunContextReadError>>,
 ) -> Result<(), (PathBuf, io::Error)> {
     // Admission is drained and the run was deleted or its session marked for purge.
     // A failed listing or removal cannot leave a live owner for packing to wait on.
     let folder = workflow_run_folder(data.path(), &definition, &run);
     let held = packing.hold_owner_folders(data, &folder).await;
+    if let (Ok(held), Some(context)) = (&held, prune) {
+        let run_key = RunContextKey::from(run);
+        if let TurnSnapshotPruneOutcome::Skipped {
+            reason,
+            cause: Some(error),
+        } = packing
+            .prune_snapshots_for_run(place, run_key, held, context)
+            .await
+        {
+            tracing::warn!(
+                %run_key, ?reason, error = &error as &(dyn Error + 'static),
+                "the run's snapshot refs could not be pruned before folder removal"
+            );
+        }
+    }
     packing.forget_owner(&folder).await;
     let held = held.map_err(|error| (folder.clone(), error))?;
     if let Some(place) = distribution_place(place) {
