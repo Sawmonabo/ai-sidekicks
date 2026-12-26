@@ -9,11 +9,13 @@ use std::sync::Arc;
 use sidekicks_agent::tools::session::start::{
     LevelOrigin, SessionStartArguments, SessionStartResult,
 };
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::project::{ProjectId, ProjectState};
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, VcsType};
 use sidekicks_contracts::session::directory::{
     ChatBindingKind, ProjectBindingKind, SessionChatBinding, SessionCreateChatRequest,
@@ -26,16 +28,16 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
 use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_provider::driver::callback_tool::{
     CallbackToolInvocation, CallbackToolSessionLink, CallbackToolStanding,
 };
-use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
 use sidekicks_session::create::fork::SessionForkSettings;
-use sidekicks_session::create::session_lead;
-use sidekicks_session::run::agent::read_session_lead;
+use sidekicks_session::create::{SessionModelChoice, session_lead};
+use sidekicks_session::run::agent::{read_session_lead, uses_provider_model};
 use sidekicks_session::working_folder::SessionWorkingFolderError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
@@ -72,6 +74,18 @@ pub(super) struct StartedSession {
     pub(super) fork_tree: Option<WorktreeId>,
 }
 
+// A reported terminal model or a new selection has no inherited model-specific options.
+fn selected_lead(provider: &ProviderId, model_id: ProviderToken) -> SessionLead {
+    SessionLead {
+        provider_name: provider.clone(),
+        model_id,
+        effort: None,
+        output_speed: None,
+        options: None,
+        larger_window: None,
+    }
+}
+
 impl SessionToolExecutor {
     /// Start or fork at the caller's level or a stricter one, then hand over the first message.
     pub(in crate::agent_tools) async fn start(
@@ -97,8 +111,12 @@ impl SessionToolExecutor {
             .message_files(call, request.files.take().unwrap_or_default())
             .await?;
         let key = ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted client id");
+        let choice = SessionModelChoice {
+            model: request.model.take(),
+            effort: request.effort.take(),
+        };
         let mut origin = LevelOrigin::Yours;
-        let (id, fork_tree) = if let Some(reference) = &request.from_session {
+        let (id, fork_tree, preview) = if let Some(reference) = &request.from_session {
             let source = listing.resolve(call, reference, CallerReference::AnySession)?;
             let session_id = source.hosted_id()?;
             if let Some(project) = request.project.as_ref()
@@ -111,14 +129,7 @@ impl SessionToolExecutor {
                     "A conversation copy stays in its original project.".into(),
                 ));
             }
-            let lead = if request.provider.is_some()
-                || request.model.is_some()
-                || request.effort.is_some()
-            {
-                Some(self.lead(call, listing, &request, Some(source)).await?)
-            } else {
-                None
-            };
+            let provider = self.start_provider(&request, &source.provider)?;
             let anchor_cursor = self.last_message(session_id).await?;
             let level = super::acting_level(call)?;
             let copied = self
@@ -133,7 +144,8 @@ impl SessionToolExecutor {
                     },
                     Some(SessionForkSettings {
                         caller_level: level,
-                        lead,
+                        provider,
+                        choice,
                     }),
                 )
                 .await
@@ -157,10 +169,41 @@ impl SessionToolExecutor {
                         .as_ref()
                         .is_none_or(|branch| branch.as_str() == "new")
             });
-            (id, tree)
+            (id, tree, false)
         } else {
             let project = self.project(call, &request).await?;
-            let lead = self.lead(call, listing, &request, None).await?;
+            let caller = listing.provider(call)?;
+            let provider = self.start_provider(&request, &caller)?;
+            let inherited = if provider != caller {
+                None
+            } else if call.terminal.is_some() {
+                listing
+                    .caller(call)
+                    .filter(|entry| entry.provider == provider)
+                    .and_then(|entry| entry.model.clone())
+                    .map(ProviderToken::new)
+                    .transpose()
+                    .map_err(AgentToolError::failed)?
+                    .map(|id| selected_lead(&provider, id))
+            } else {
+                let (lead, pending) = self.hosted_lead(call.session_id).await?;
+                (!pending && lead.provider_name == provider).then_some(lead)
+            };
+            let selected =
+                inherited.or_else(|| choice.model.clone().map(|id| selected_lead(&provider, id)));
+            let (mut lead, use_provider_model) = if let Some(lead) = selected {
+                (lead, None)
+            } else {
+                let preview = self
+                    .actions
+                    .forks
+                    .creation
+                    .preview_initial_lead(&provider, project, super::acting_level(call)?)
+                    .await
+                    .map_err(tool_error)?;
+                (preview, Some(True::default()))
+            };
+            choice.apply(&mut lead);
             let level = super::acting_level(call)?;
             let create = if let Some(project_id) = project {
                 SessionCreateRequest::Project(SessionCreateProjectRequest {
@@ -171,7 +214,7 @@ impl SessionToolExecutor {
                         execution_mode: ExecutionMode::BoundRoot,
                     },
                     lead,
-                    use_provider_model: None,
+                    use_provider_model,
                     permission_level: Some(level),
                     session_mode: None,
                     group_id: None,
@@ -189,7 +232,7 @@ impl SessionToolExecutor {
                         kind: ChatBindingKind::Value,
                     },
                     lead,
-                    use_provider_model: None,
+                    use_provider_model,
                     permission_level: Some(level),
                     session_mode: None,
                     group_id: None,
@@ -206,7 +249,7 @@ impl SessionToolExecutor {
             if let Some(name) = request.name.take() {
                 self.rename_session(call, id, name).await?;
             }
-            (id, None)
+            (id, None, use_provider_model.is_some())
         };
         let (branch, checkout) = self.bind_folder(call, id, &request, fork_tree).await?;
         if let Some(group) = request.group {
@@ -222,6 +265,16 @@ impl SessionToolExecutor {
             .iter()
             .find(|entry| entry.id == id.to_string() && !entry.origin.is_typed_in_terminal())
             .ok_or_else(|| AgentToolError::Refused("The new session was deleted.".to_owned()))?;
+        let model = if preview {
+            let (lead, pending) = self.hosted_lead(id).await?;
+            if pending {
+                format!("{} (preview)", lead.model_id.as_str())
+            } else {
+                lead.model_id.into_string()
+            }
+        } else {
+            target.model.clone().unwrap_or_default()
+        };
         let result = SessionStartResult {
             name: target.label(),
             id: id.to_string(),
@@ -231,7 +284,7 @@ impl SessionToolExecutor {
                 .map_err(tool_error)?
                 .name
                 .to_owned(),
-            model: target.model.clone().unwrap_or_default(),
+            model,
             project: target.project.clone().unwrap_or_else(|| "Chat".to_owned()),
             branch,
             level: self.stored_level(id).await?,
@@ -344,103 +397,40 @@ impl SessionToolExecutor {
             .await
     }
 
-    async fn lead(
+    fn start_provider(
         &self,
-        call: &CallbackToolInvocation,
-        listing: &SessionDirectoryListing,
         request: &SessionStartArguments,
-        source: Option<&super::SessionDirectoryEntry>,
-    ) -> ToolResult<SessionLead> {
-        let caller = match source {
-            Some(source) => source.provider.clone(),
-            None => listing.provider(call)?,
+        fallback: &ProviderId,
+    ) -> ToolResult<ProviderId> {
+        let Some(name) = &request.provider else {
+            return Ok(fallback.clone());
         };
-        let provider = match &request.provider {
-            None => caller.clone(),
-            Some(name) => self
-                .providers
-                .drivers()
-                .find_map(|(id, _)| {
-                    let descriptor = self.providers.descriptor(id).ok()?;
-                    (id.as_str() == name.as_str()
-                        || fold_name(descriptor.name) == fold_name(name.as_str()))
-                    .then(|| id.clone())
-                })
-                .ok_or_else(|| {
-                    AgentToolError::Refused(format!("No provider named \"{}\".", name.as_str()))
-                })?,
-        };
-        let inherited = if (call.terminal.is_none() || source.is_some()) && provider == caller {
-            let session = match source {
-                Some(source) => source.hosted_id()?,
-                None => call.session_id,
-            };
-            let bound =
-                session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
-            self.pool
-                .read(ReadLength::Short, move |reader| {
-                    Ok::<_, AgentToolError>(
-                        read_session_lead(reader, &session, bound)?
-                            .map(|lead| session_lead(&lead.binding)),
-                    )
-                })
-                .await?
-        } else {
-            None
-        };
-        if let Some(mut lead) = inherited.clone()
-            && request.model.is_none()
-        {
-            if let Some(effort) = &request.effort {
-                lead.effort = Some(effort.clone());
+        for (id, _) in self.providers.drivers() {
+            let descriptor = self.providers.descriptor(id).map_err(tool_error)?;
+            if id.as_str() == name.as_str()
+                || fold_name(descriptor.name) == fold_name(name.as_str())
+            {
+                return Ok(id.clone());
             }
-            return Ok(lead);
         }
-        let models = self
-            .providers
-            .lookup(&provider)
-            .map_err(tool_error)?
-            .list_models(ListModelsParams {
-                independent_agent: None,
-                session_id: None,
-                provider_account_id: None,
+        Err(AgentToolError::Refused(format!(
+            "No provider named \"{}\".",
+            name.as_str()
+        )))
+    }
+
+    // Read the binding and its origin together so a provider preview never becomes a choice.
+    async fn hosted_lead(&self, session: SessionId) -> ToolResult<(SessionLead, bool)> {
+        let bound = session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let lead = read_session_lead(&snapshot, &session, bound)?
+                    .ok_or_else(|| AgentToolError::Refused("The session has no lead.".into()))?;
+                let pending = uses_provider_model(&snapshot, &session, &lead.agent_id)?;
+                Ok((session_lead(&lead.binding), pending))
             })
             .await
-            .map_err(tool_error)?;
-        let model_name = request
-            .model
-            .as_ref()
-            .map(FreeFormText::as_str)
-            .or_else(|| {
-                (provider == caller)
-                    .then(|| listing.caller(call)?.model.as_deref())
-                    .flatten()
-            });
-        let selected = match model_name {
-            Some(name) => models.iter().find(|model| {
-                model.id.as_str() == name || fold_name(model.name.as_str()) == fold_name(name)
-            }),
-            None => models
-                .iter()
-                .find(|model| model.is_default)
-                .or_else(|| models.first()),
-        }
-        .ok_or_else(|| AgentToolError::Refused("Choose a model from session_options.".into()))?;
-        Ok(SessionLead {
-            provider_name: provider,
-            model_id: selected.id.clone(),
-            effort: request
-                .effort
-                .clone()
-                .or_else(|| inherited.and_then(|lead| lead.effort)),
-            output_speed: None,
-            options: None,
-            larger_window: if selected.larger_window {
-                selected.context_window
-            } else {
-                None
-            },
-        })
     }
 
     async fn bind_folder(

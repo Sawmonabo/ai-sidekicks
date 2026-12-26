@@ -11,14 +11,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_provider::account::resolver::credential_guard;
+use sidekicks_provider::account::resolver::{credential_guard, current_registered_account};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::runs::store::WorkflowFix;
 use sidekicks_workspace::managed::service::ManagedWorkspace;
 use sidekicks_workspace::project::records::read_project_root_on;
 
-use super::lead::{current_lead_account, default_lead};
+use super::lead::default_lead;
 use super::{
     CreateTarget, NewSession, ResolvedAccount, SessionCreateError, SessionCreation,
     project_folder_not_attached,
@@ -128,7 +128,7 @@ impl SessionCreation {
                 .reads
                 .read(ReadLength::Short, move |reader| {
                     let snapshot = reader.unchecked_transaction()?;
-                    let payer = current_lead_account(&snapshot, &provider)?;
+                    let payer = current_registered_account(&snapshot, &provider)?;
                     let root = project_id
                         .map(|id| read_project_root_on(&snapshot, &id))
                         .transpose()?
@@ -153,7 +153,7 @@ impl SessionCreation {
                 }
             };
             let (lead, _) = self
-                .read_initial_lead(&payer, place.clone(), folder, None, None)
+                .read_initial_lead(&payer, place.clone(), Some(folder), None, None)
                 .await?;
             let (mut session, account) = self
                 .prepare_repair(fix, key, session_id, &lead, None)

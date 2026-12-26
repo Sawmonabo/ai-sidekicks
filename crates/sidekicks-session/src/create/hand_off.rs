@@ -41,7 +41,9 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::account::registry::RegisteredAccount;
-use sidekicks_provider::account::resolver::{credential_guard, current_account_guard};
+use sidekicks_provider::account::resolver::{
+    credential_guard, current_account_guard, current_registered_account,
+};
 use sidekicks_provider::driver::session_control::{StartingLevel, permission_level_not_offered};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -60,7 +62,6 @@ use crate::queue_store::plan_message::plan_message_item_sql;
 use crate::run::agent::{lead_binding_guard, read_lead_revision};
 
 use super::destination::level_guard;
-use super::lead::current_lead_account;
 
 const INSERT_HAND_OFF_SQL: &str = "INSERT INTO session_hand_offs
   (session_id, client_idempotency_key, plan_id, planning_session_id, lead, permission_level,
@@ -412,7 +413,7 @@ impl SessionCreation {
                 let snapshot = reader.unchecked_transaction()?;
                 let planning = read_lead_revision(&snapshot, &session_id, read_bound)?
                     .ok_or_else(|| session_not_found(&session_id))?;
-                let payer = current_lead_account(&snapshot, &target)?;
+                let payer = current_registered_account(&snapshot, &target)?;
                 Ok::<_, SessionCreateError>((
                     planning,
                     planning_folder(&snapshot, session_id)?,
@@ -430,7 +431,7 @@ impl SessionCreation {
             .read_initial_lead(
                 &payer,
                 source.place.clone(),
-                source.path.clone(),
+                Some(source.path.clone()),
                 inherited,
                 None,
             )
@@ -744,8 +745,14 @@ impl SessionCreation {
                 || *folder != destination
             {
                 replacement = Some(
-                    self.read_initial_lead(&payer, destination.place, destination.path, None, None)
-                        .await?,
+                    self.read_initial_lead(
+                        &payer,
+                        destination.place,
+                        Some(destination.path),
+                        None,
+                        None,
+                    )
+                    .await?,
                 );
             }
         }
@@ -872,7 +879,7 @@ fn read_hand_off_birth(
         }
     };
     Ok(HandOffBirth {
-        payer: current_lead_account(&snapshot, &hand_off.lead.selected().provider_name)?,
+        payer: current_registered_account(&snapshot, &hand_off.lead.selected().provider_name)?,
         hand_off,
         planning_folder,
         project_id,

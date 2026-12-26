@@ -28,8 +28,8 @@ pub struct SessionOptions {
     pub projects: Vec<ProjectOptions>,
     /// The providers.
     pub providers: Vec<ProviderOptions>,
-    /// The permission levels.
-    pub permission_levels: Vec<PermissionLevel>,
+    /// Vocabulary only. Each start checks the level for its destination.
+    pub permission_level_names: &'static [PermissionLevel],
     /// The person's computers, by name.
     pub computers: Vec<String>,
 }
@@ -50,22 +50,22 @@ pub struct ProjectOptions {
 pub struct ProviderOptions {
     /// The provider's name as the person reads it.
     pub name: String,
-    /// Its models.
-    pub models: Vec<ModelOptions>,
+    /// Its current catalog or the reason it could not be read.
+    pub models: Result<Vec<ModelOptions>, String>,
 }
 
 /// One model of a provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelOptions {
-    /// The model's name.
-    pub name: String,
+    /// The provider's exact model name for `session_start`.
+    pub id: String,
     /// Its effort levels; empty for a model with none.
     pub efforts: Vec<String>,
 }
 
 impl fmt::Display for ModelOptions {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.name)?;
+        formatter.write_str(&self.id)?;
         if self.efforts.is_empty() {
             return Ok(());
         }
@@ -88,17 +88,28 @@ impl fmt::Display for SessionOptions {
         }
         for provider in &self.providers {
             let mut line = format!("provider {}", provider.name);
-            for model in &provider.models {
-                write!(line, " · {model}")?;
+            match provider.models.as_deref() {
+                Err(reason) => write!(line, " · Models unavailable · {reason}")?,
+                Ok([]) => line.push_str(" · No models listed"),
+                Ok(models) => {
+                    for model in models {
+                        write!(line, " · {model}")?;
+                    }
+                }
             }
             lines.push(line);
         }
-        for &level in &self.permission_levels {
-            lines.push(format!(
-                "permission level {}",
-                permission_level_words(level)
-            ));
-        }
+        // A fieldless lookup has no destination model, account or folder to check.
+        let levels = self
+            .permission_level_names
+            .iter()
+            .copied()
+            .map(permission_level_words)
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "permission level names · {} · Availability checked at session start",
+            levels.join(", ")
+        ));
         for computer in &self.computers {
             lines.push(format!("computer {computer}"));
         }

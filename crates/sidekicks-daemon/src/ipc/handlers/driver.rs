@@ -12,9 +12,7 @@ use futures::future::{join_all, try_join_all};
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_contracts::provider::account::record::{
-    ProviderAccountHealthState, ProviderAccountId,
-};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::declaration::ProviderDeclarationText;
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::driver::commands::{
@@ -43,8 +41,7 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_provider::account::resolver::select_current_account_with_health;
-use sidekicks_provider::driver::CurrentProviderAccount;
+use sidekicks_provider::account::resolver::{check_sign_in, read_current_models};
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -229,7 +226,7 @@ async fn list_models(
                 false,
             )
             .await?;
-            check_catalog_sign_in(credential.1)?;
+            check_sign_in(credential.1, "Sign in again to list models.")?;
             (
                 None,
                 Some(CatalogLead {
@@ -525,60 +522,26 @@ async fn read_catalogs(
         .into_iter()
         .filter(|(_, _, own)| session_id.is_some() || lead.is_none() || *own)
         .map(|(provider, driver, own)| async move {
-            let read = async {
-                let provider_account_id = if session_id.is_none() && lead.is_none() {
-                    Some(catalog_account(&sources.pool, provider.clone()).await?)
-                } else {
-                    lead.filter(|_| own).and_then(|lead| lead.payer.clone())
-                };
+            let read = if session_id.is_none() && lead.is_none() {
+                read_current_models(&sources.pool, provider, driver.as_ref()).await
+            } else {
                 driver
                     .list_models(ListModelsParams {
                         independent_agent: None,
                         session_id,
-                        provider_account_id,
+                        provider_account_id: lead
+                            .filter(|_| own)
+                            .and_then(|lead| lead.payer.clone()),
                     })
                     .await
             };
             CatalogRead {
                 provider: provider.clone(),
                 pricer: driver.request_pricer(),
-                read: read.await,
+                read,
             }
         });
     join_all(reads).await
-}
-
-// A provider may return a catalog after sign-out. Keep that provider on the ordinary failed-read
-// retry path and pin the listed account to the one whose sign-in was observed.
-async fn catalog_account(
-    pool: &DatabaseReadPool,
-    provider: ProviderId,
-) -> Result<ProviderAccountId, DriverError> {
-    let reading = pool
-        .read(
-            ReadLength::Short,
-            move |reader| -> Result<_, DriverMethodReadError> {
-                Ok(select_current_account_with_health(reader, &provider)?)
-            },
-        )
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    if let Some((account, health)) = reading {
-        check_catalog_sign_in(health)?;
-        Ok(account)
-    } else {
-        CurrentProviderAccount::NoneRegistered.into_required()
-    }
-}
-
-fn check_catalog_sign_in(health: Option<ProviderAccountHealthState>) -> Result<(), DomainError> {
-    if health == Some(ProviderAccountHealthState::ReauthRequired) {
-        return Err(DomainError::new(
-            "Sign in again to list models.",
-            RefusalCode::ProviderAccountNotAuthenticated,
-        ));
-    }
-    Ok(())
 }
 
 // A session without a lead still lists the installed providers. Only a missing session is

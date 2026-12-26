@@ -2,17 +2,17 @@
 //! provider with the models and efforts its current account offers, the permission levels and the
 //! computers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use futures::future::try_join_all;
+use futures::future::{join_all, try_join_all};
 use sidekicks_agent::tools::session::options::{
     ModelOptions, ProjectOptions, ProviderOptions, SessionOptions,
 };
 use sidekicks_contracts::project::ProjectState;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_session::create::SessionCreation;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::machine::local::read_local_machine;
 use sidekicks_workspace::git::worktree::branch_list::BranchListReader;
@@ -29,12 +29,13 @@ struct ProjectRow {
 }
 
 /// `session_options`: everything a new session can be started with, as its contract prints it.
-/// Fails as a read of the projects, a project's branches, a provider's models or this computer
-/// fails.
+/// Project, branch or machine read failures stop the call. Catalog failures stay
+/// with their provider so the other options remain usable.
 pub(crate) async fn list_session_options(
     pool: &DatabaseReadPool,
     branches: &BranchListReader,
     providers: &ProviderRegistry,
+    creation: &SessionCreation,
     row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
 ) -> Result<String, AgentToolError> {
     let project_rows = read_project_rows(pool).await?;
@@ -60,50 +61,68 @@ pub(crate) async fn list_session_options(
         })
     }))
     .await?;
-    let provider_options = try_join_all(providers.drivers().map(|(provider, driver)| async move {
-        let models = driver
-            .list_models(ListModelsParams {
-                independent_agent: None,
-                session_id: None,
-                provider_account_id: None,
-            })
-            .await
-            .map_err(AgentToolError::failed)?;
+    let provider_options = join_all(providers.drivers().map(|(provider, _)| async move {
         let name = providers
             .descriptor(provider)
-            .map_err(AgentToolError::failed)?
+            .expect("each listed driver is registered")
             .name;
-        Ok::<_, AgentToolError>(ProviderOptions {
+        let models = match creation.draft_models(provider).await {
+            Ok(models) => {
+                // The tool names a provider ID, with no separate window choice.
+                // Prefer the ordinary row even when the large window was listed first.
+                let mut seen = HashSet::new();
+                Ok(models
+                    .iter()
+                    .filter(|model| !model.larger_window)
+                    .chain(models.iter().filter(|model| model.larger_window))
+                    .filter(|model| seen.insert(model.id.as_str()))
+                    .map(|model| ModelOptions {
+                        id: model.id.as_str().to_owned(),
+                        efforts: model
+                            .effort_levels
+                            .as_deref()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|level| level.as_str().to_owned())
+                            .collect(),
+                    })
+                    .collect())
+            }
+            Err(error) => Err(match super::tool_error(error) {
+                AgentToolError::Denied(reason) | AgentToolError::Refused(reason) => reason,
+                AgentToolError::Failed(error) => {
+                    tracing::warn!(
+                        %provider,
+                        error = &*error as &(dyn std::error::Error + 'static),
+                        "could not list models for a new session"
+                    );
+                    "The model list could not be read.".to_owned()
+                }
+            }),
+        };
+        ProviderOptions {
             name: name.to_owned(),
-            models: models
-                .into_iter()
-                .map(|model| ModelOptions {
-                    name: model.name.as_str().to_owned(),
-                    efforts: model
-                        .effort_levels
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|effort| effort.as_str().to_owned())
-                        .collect(),
-                })
-                .collect(),
-        })
+            models,
+        }
     }))
-    .await?;
+    .await;
     let machine = read_local_machine(pool)
         .await
         .map_err(AgentToolError::failed)?;
     let options = SessionOptions {
         projects,
         providers: provider_options,
-        permission_levels: PermissionLevel::VARIANTS.to_vec(),
+        permission_level_names: PermissionLevel::VARIANTS,
         computers: machine.into_iter().map(|machine| machine.name).collect(),
     };
     let words = options.to_string();
     if let Some(row) = row {
         let count = options.projects.len()
-            + options.providers.len()
-            + options.permission_levels.len()
+            + options
+                .providers
+                .iter()
+                .filter(|provider| provider.models.is_ok())
+                .count()
             + options.computers.len();
         row.result = Some(if count == 1 {
             "1 option".into()

@@ -12,6 +12,7 @@ use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::ExecutionMode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::directory::{
@@ -24,6 +25,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::contract::settings::resolve_auto_memory;
 use sidekicks_provider::driver::session_control::{
@@ -45,7 +47,11 @@ use sidekicks_workspace::git::worktree::creation::fork::ForkWorktree;
 
 use self::history::History;
 use self::source::Source;
-use super::{ChatBeingCreated, CreateTarget, SessionCreation, created_prelude};
+use super::lead::agent_binding;
+use super::{
+    ChatBeingCreated, CreateTarget, SessionCreation, SessionModelChoice, created_prelude,
+    session_lead,
+};
 use crate::changes::renamed_event;
 use crate::checkpoints::put_back::{CheckpointFiles, HeldFilePlan};
 use crate::checkpoints::restore_cuts::FilesPutBack;
@@ -74,8 +80,10 @@ pub trait ForkResume: Send + Sync {
 pub struct SessionForkSettings {
     /// The calling session's own permission level.
     pub caller_level: PermissionLevel,
-    /// Model and effort requested on the copied provider, if any.
-    pub lead: Option<sidekicks_contracts::session::directory::SessionLead>,
+    /// The provider named by the caller or shown on the source.
+    pub provider: ProviderId,
+    /// Only explicit choices override the source that owns the conversation.
+    pub choice: SessionModelChoice,
 }
 
 /// The creation service and the existing workspace and queue ports a fork needs.
@@ -186,35 +194,33 @@ impl SessionForks {
         let history = self
             .history(request.session_id, source.sequence, session_id)
             .await?;
-        if let Some(lead) = settings
-            .as_ref()
-            .and_then(|settings| settings.lead.as_ref())
-        {
-            if lead.provider_name != source.binding.provider_name {
+        let caller_level = if let Some(settings) = settings {
+            if settings.provider != source.binding.provider_name {
                 return Err(refused(
                     "A conversation copy stays with its original provider.",
                 ));
             }
-            let binding = &mut source.lead.binding;
-            binding.model_id.clone_from(&lead.model_id);
-            binding.effort.clone_from(&lead.effort);
-            binding.larger_window = lead.larger_window;
-        }
+            let mut lead = session_lead(&source.lead.binding);
+            settings.choice.apply(&mut lead);
+            let pin = source.lead.binding.provider_account_id.take();
+            source.lead.binding = agent_binding(&lead, pin);
+            Some(settings.caller_level)
+        } else {
+            None
+        };
         let mut resume = self
             .resume
             .compose(request.session_id, &source.binding, source.lead.clone())
             .await?;
-        if let Some(settings) = settings {
+        if let Some(caller_level) = caller_level {
             // The copy must already have the stricter level when its provider first opens it.
-            let level = std::cmp::min_by_key(
-                settings.caller_level,
-                source.session.permission_level,
-                |level| *level as u8,
-            );
+            let level =
+                std::cmp::min_by_key(caller_level, source.session.permission_level, |level| {
+                    *level as u8
+                });
             let posture = compose_execution_posture(level, None);
             // An agent copy cannot inherit a suspended choice above its effective ceiling.
             source.requested_level = level;
-            source.binding.spawn_config.execution_posture = Some(posture.clone());
             resume.execution_posture = Some(posture);
         }
         let _chat = source
@@ -223,7 +229,7 @@ impl SessionForks {
             .then(|| ChatBeingCreated::enter(&self.creation.chats_being_created, session_id));
         let (destination, files) = self.prepare_folder(&source, session_id).await?;
         let result = match self
-            .make_copy(&source, &destination, history, resume, &request, files)
+            .make_copy(&mut source, &destination, history, resume, &request, files)
             .await
         {
             Ok(result) => result,
@@ -320,9 +326,9 @@ impl SessionForks {
 
     async fn make_copy(
         &self,
-        source: &Source,
+        source: &mut Source,
         destination: &Destination,
-        history: History,
+        mut history: History,
         resume: ResumeSessionParams,
         request: &SessionForkRequest,
         files: Option<HeldFilePlan>,
@@ -335,22 +341,24 @@ impl SessionForks {
         if let Some(tree) = &destination.tree {
             tree.require_current(&self.git).await?;
         }
-        // The provider copy and the durable override must use the same source snapshot.
-        let auto_memory = if source.auto_memory.is_some() {
-            source.auto_memory
-        } else {
-            let settings = self
-                .creation
-                .settings
-                .read_machine_settings()
-                .await
-                .map_err(super::SessionCreateError::Settings)?;
-            resolve_auto_memory(
-                None,
-                &settings.provider_settings,
-                &source.binding.provider_name,
-            )
-        };
+        // Recheck the source and its enabled state after folder creation, immediately
+        // before the provider side effect. Carry the same guards into the local append.
+        let provider = &source.binding.provider_name;
+        let settings = self.creation.enabled_settings(provider).await?;
+        self.creation
+            .providers
+            .check_capability(provider, DriverCapabilityFlag::SessionFork)?;
+        let auto_memory =
+            resolve_auto_memory(source.auto_memory, &settings.provider_settings, provider);
+        if resume.provider_account_id != source.binding.spawn_config.provider_account_id {
+            return Err(refused("Session settings changed"));
+        }
+        history.statements.extend(self.verify_source(source).await?);
+        let spawn_config = &mut source.binding.spawn_config;
+        spawn_config
+            .execution_posture
+            .clone_from(&resume.execution_posture);
+        spawn_config.output_speed.clone_from(&resume.output_speed);
         let handle = driver
             .fork_session(ForkSessionParams {
                 auto_memory,
@@ -439,7 +447,7 @@ impl SessionForks {
     ) -> Result<(), ForkError> {
         let session_id = destination.session_id;
         let binding = &source.lead.binding;
-        let lead = super::definition::session_lead(binding);
+        let lead = session_lead(binding);
         let target = CreateTarget {
             use_provider_model: false,
             key: &request.client_idempotency_key,

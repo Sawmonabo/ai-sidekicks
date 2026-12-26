@@ -14,9 +14,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::account::registry::RegisteredAccount;
-use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::{
-    credential_guard, current_account_guard, select_current_account,
+    credential_guard, current_account_guard, registered_provider_account, select_current_account,
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -99,14 +98,7 @@ impl StartTarget {
             guards.push(current_account_guard(&selected, provider));
             selected
         };
-        let payer = query_registered_account(snapshot, &account)?
-            .filter(|row| row.provider == *provider)
-            .ok_or_else(|| {
-                DomainError::new(
-                    "The provider account is not registered",
-                    RefusalCode::ProviderAccountNotRegistered,
-                )
-            })?;
+        let payer = registered_provider_account(snapshot, provider, &account)?;
         let folder = read_run_folder_on(snapshot, id, None)?.ok_or_else(|| {
             DomainError::new(
                 "The fresh session's folder is no longer attached.",
@@ -152,7 +144,7 @@ impl StartTarget {
                 .read_initial_lead(
                     &self.payer,
                     self.folder.place.clone(),
-                    self.folder.path.clone(),
+                    Some(self.folder.path.clone()),
                     None,
                     requested,
                 )

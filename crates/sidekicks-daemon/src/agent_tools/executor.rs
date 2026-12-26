@@ -268,7 +268,14 @@ impl SessionToolExecutor {
             _ => {}
         }
         if name == options::DESCRIPTION.name {
-            return list_session_options(&self.pool, &self.branches, &self.providers, row).await;
+            return list_session_options(
+                &self.pool,
+                &self.branches,
+                &self.providers,
+                &self.actions.forks.creation,
+                row,
+            )
+            .await;
         }
         if name == list::DESCRIPTION.name {
             return list_sessions(

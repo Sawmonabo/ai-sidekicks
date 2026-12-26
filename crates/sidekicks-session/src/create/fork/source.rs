@@ -8,6 +8,9 @@ use rusqlite::Connection;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::account::record::{
+    CredentialGeneration, ProviderAccountHealthState,
+};
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -21,14 +24,23 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_provider::account::registry::record::query_registered_account;
+use sidekicks_provider::account::resolver::{
+    active_credential_guard, check_sign_in, credential_guard, registered_provider_account,
+};
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
+use sidekicks_provider::driver::session_control::permission_level_not_offered;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_newest_binding_on_provider};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::stored_column::text_column;
-use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
+use sidekicks_store::events::session::read::{
+    DamagedFromSequenceReader, SessionEventReads, session_read_bound,
+};
 use sidekicks_workspace::git::process::{GitCall, background_read};
 use sidekicks_workspace::working_folder::read_working_folder;
 
+use super::super::destination::level_guard;
 use super::{ForkError, SessionForks, refused};
 use crate::checkpoints::store::Checkpoint;
 use crate::checkpoints::store::kept::{
@@ -36,8 +48,10 @@ use crate::checkpoints::store::kept::{
     read_provider_turn_id, turn_start_checkpoint,
 };
 use crate::console_state::read_session_auto_memory;
-use crate::run::agent::{SessionLead, read_session_lead};
+use crate::permission_level::{SessionPermission, read_session_permission_level};
+use crate::run::agent::{SessionLead, lead_binding_guard, read_lead_revision};
 use crate::run::ids::read_agent_run_ids;
+use crate::run::stored_leg::{read_lead_binding_on, runtime_payer_guard};
 use crate::service::{SessionReadRecord, read_session_record_and_permission};
 
 /// The parent's folder and the commit the new branch starts on.
@@ -56,6 +70,8 @@ pub(super) struct Source {
     pub(super) title: String,
     pub(super) lead: SessionLead,
     pub(super) binding: RuntimeBinding,
+    revision: i64,
+    generation: Option<CredentialGeneration>,
     pub(super) project: Option<ProjectSource>,
     pub(super) anchor: EventCursor,
     pub(super) sequence: i64,
@@ -89,6 +105,66 @@ impl SessionForks {
         Ok(source)
     }
 
+    /// Reconfirm the exact conversation after workspace setup. A different
+    /// current account is immaterial. The original payer must still be usable.
+    pub(super) async fn verify_source(
+        &self,
+        source: &Source,
+    ) -> Result<Vec<WriteStatement>, ForkError> {
+        let id = source.session.id;
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &id, None);
+        let revision = source.revision;
+        let generation = source.generation;
+        let level = source.session.permission_level;
+        // A suspended preference or a stricter caller cannot grant Reviewed.
+        let reviewed = level == PermissionLevel::Reviewed && source.requested_level == level;
+        let original = source.binding.clone();
+        self.creation
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let changed = || refused("Session settings changed");
+                let stored =
+                    read_lead_binding_on(&snapshot, &id, bound, None, true)?.ok_or_else(changed)?;
+                if stored.sequence != revision
+                    || stored.binding.as_ref() != Some(&original)
+                    || read_session_permission_level(&snapshot, &id)? != level
+                {
+                    return Err(changed());
+                }
+                let account = &original.spawn_config.provider_account_id;
+                let payer =
+                    registered_provider_account(&snapshot, &original.provider_name, account)?;
+                let health = payer.health.as_ref().map(|health| health.state);
+                check_sign_in(health, "Sign in again to copy this session.")?;
+                if generation != Some(payer.credential_generation) {
+                    return Err(changed());
+                }
+                let credential = if reviewed {
+                    let authenticated = health == Some(ProviderAccountHealthState::Authenticated);
+                    if SessionPermission::starting(level, level, authenticated).effective != level {
+                        return Err(permission_level_not_offered(level).into());
+                    }
+                    credential_guard(account, payer.credential_generation, true)
+                } else {
+                    active_credential_guard(account, payer.credential_generation)
+                };
+                Ok(vec![
+                    lead_binding_guard(&id, revision, bound),
+                    runtime_payer_guard(
+                        &id,
+                        &stored.lead,
+                        bound,
+                        true,
+                        Some((&original.id, account)),
+                    ),
+                    level_guard(id, level),
+                    credential,
+                ])
+            })
+            .await
+    }
+
     /// Reads the current commit from this session's checkout, which can itself be a linked tree.
     pub(super) async fn head(
         &self,
@@ -120,11 +196,16 @@ fn read_source(
         read_session_record_and_permission(reader, &id)?.ok_or_else(|| session_not_found(&id))?;
     let events = SessionEventReads::new(reader, damaged);
     let read_bound = events.read_bound(&id, None);
-    let lead = read_session_lead(reader, &id, read_bound)?.ok_or_else(|| session_not_found(&id))?;
+    let (lead, revision) =
+        read_lead_revision(reader, &id, read_bound)?.ok_or_else(|| session_not_found(&id))?;
     let runs = read_agent_run_ids(reader, &id, &lead.agent_id, read_bound)?;
     let binding =
         read_newest_binding_on_provider(reader, &runs, &lead.binding.provider_name, true)?
             .ok_or_else(|| refused("The session has no conversation to fork"))?;
+    // Preview may still show the local history of an unavailable account.
+    let generation = query_registered_account(reader, &binding.spawn_config.provider_account_id)?
+        .filter(|account| account.provider == binding.provider_name)
+        .map(|account| account.credential_generation);
     let invalid = || {
         DomainError::new(
             "The message is no longer in this session",
@@ -222,6 +303,8 @@ fn read_source(
         turn_count: SafeInt::from_usize(turns.len()),
         lead,
         binding,
+        revision,
+        generation,
         anchor,
         sequence,
         message_id: read_provider_message_id(reader, message_id)?,

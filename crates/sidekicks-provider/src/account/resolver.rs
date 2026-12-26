@@ -19,16 +19,21 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use secrecy::SecretString;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountHealthState, ProviderAccountId, ProviderAuthMode,
 };
+use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_store::credential_store::SecretKeychain;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
+use sidekicks_store::database::stored_column::{closed_word, text_column};
 
 use crate::account::credential_home::CredentialHome;
 use crate::account::errors::ProviderAccountRegistryError;
@@ -36,8 +41,11 @@ use crate::account::observed_auth_modes::{ObservedAuthModeRead, ObservedAuthMode
 use crate::account::registry::record::{ACCOUNT_HEALTH_SQL, query_registered_account};
 use crate::account::registry::tokens::SealedTokens;
 use crate::account::registry::{
-    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY, ProviderAccountRegistry,
+    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY, ProviderAccountRegistry, RegisteredAccount,
 };
+use crate::driver::contract::ProviderDriver;
+use crate::driver::contract::error::DriverError;
+use crate::driver::contract::params_and_results::ListModelsParams;
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader,
     ProviderDescriptor, ProviderDescriptorLookup,
@@ -49,12 +57,8 @@ pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize =
     PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY + 2;
 
 // The removal's marking write clears the mark, so a row marked for removal is never current.
-static SELECT_CURRENT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT account_id, {ACCOUNT_HEALTH_SQL} FROM provider_accounts
-  WHERE provider = @provider AND is_default = 1"
-    )
-});
+const SELECT_CURRENT_ACCOUNT_SQL: &str = "SELECT account_id FROM provider_accounts
+  WHERE provider = @provider AND is_default = 1";
 
 // Holds only while the account the lead was resolved to is still its provider's current one.
 const CURRENT_ACCOUNT_GUARD_SQL: &str = "SELECT 1 FROM provider_accounts
@@ -98,29 +102,116 @@ pub fn select_current_account(
     reader: &Connection,
     provider: &ProviderId,
 ) -> rusqlite::Result<CurrentProviderAccount> {
-    let account = select_current_account_with_health(reader, provider)?;
-    Ok(
-        account.map_or(CurrentProviderAccount::NoneRegistered, |(id, _)| {
-            CurrentProviderAccount::Current(id)
-        }),
-    )
+    Ok(reader
+        .prepare_cached(SELECT_CURRENT_ACCOUNT_SQL)?
+        .query_row(named_params! { "@provider": provider.as_str() }, |row| {
+            text_column(row, 0, closed_word::<ProviderAccountId>)
+                .map(CurrentProviderAccount::Current)
+        })
+        .optional()?
+        .unwrap_or(CurrentProviderAccount::NoneRegistered))
 }
 
-/// The default account and its settled health from the same row. Absence of a reading
-/// does not imply a lost sign-in.
-pub fn select_current_account_with_health(
-    reader: &Connection,
+/// Read a new session's catalog on the current login. A sign-out or credential change
+/// during the read invalidates the result, even when the provider still lists models.
+pub async fn read_current_models(
+    pool: &DatabaseReadPool,
     provider: &ProviderId,
-) -> rusqlite::Result<Option<(ProviderAccountId, Option<ProviderAccountHealthState>)>> {
-    reader
-        .prepare_cached(&SELECT_CURRENT_ACCOUNT_SQL)?
-        .query_row(named_params! { "@provider": provider.as_str() }, |row| {
-            Ok((
-                text_column(row, 0, closed_word::<ProviderAccountId>)?,
-                optional_text_column(row, 1, closed_word::<ProviderAccountHealthState>)?,
-            ))
+    driver: &dyn ProviderDriver,
+) -> Result<Vec<ProviderModel>, DriverError> {
+    let before = current_catalog_account(pool, provider).await?;
+    let models = driver
+        .list_models(ListModelsParams {
+            independent_agent: None,
+            session_id: None,
+            provider_account_id: Some(before.account_id.clone()),
         })
-        .optional()
+        .await?;
+    before.verify_catalog_account(pool).await?;
+    Ok(models)
+}
+
+/// Resolve a provider's current account and its credential revision in one snapshot.
+/// Fails when no current account is registered or the database cannot be read.
+pub fn current_registered_account(
+    snapshot: &Connection,
+    provider: &ProviderId,
+) -> Result<RegisteredAccount, DriverError> {
+    let account = select_current_account(snapshot, provider)
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .into_required()?;
+    registered_provider_account(snapshot, provider, &account)
+}
+
+/// Resolve a known payer without consulting the current account. Fails if the
+/// account was removed, belongs to another provider or cannot be read.
+pub fn registered_provider_account(
+    snapshot: &Connection,
+    provider: &ProviderId,
+    account: &ProviderAccountId,
+) -> Result<RegisteredAccount, DriverError> {
+    query_registered_account(snapshot, account)
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .filter(|account| account.provider == *provider)
+        .ok_or_else(|| {
+            DomainError::new(
+                "The provider account is not registered",
+                RefusalCode::ProviderAccountNotRegistered,
+            )
+            .into()
+        })
+}
+
+/// The login to use for a draft catalog or settings preview. Fails if the
+/// current account has signed out, disappeared or cannot be read.
+pub async fn current_catalog_account(
+    pool: &DatabaseReadPool,
+    provider: &ProviderId,
+) -> Result<RegisteredAccount, DriverError> {
+    let provider = provider.clone();
+    let account = pool
+        .read(ReadLength::Short, move |reader| {
+            let snapshot = reader.unchecked_transaction()?;
+            Ok::<_, ProviderAccountRegistryError>(current_registered_account(&snapshot, &provider))
+        })
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))??;
+    check_sign_in(
+        account.health.as_ref().map(|health| health.state),
+        "Sign in again to list models.",
+    )?;
+    Ok(account)
+}
+
+impl RegisteredAccount {
+    /// Refuse a draft reading if the current login changed while the driver was responding.
+    pub async fn verify_catalog_account(&self, pool: &DatabaseReadPool) -> Result<(), DriverError> {
+        let after = current_catalog_account(pool, &self.provider).await?;
+        if self.account_id != after.account_id
+            || self.credential_generation != after.credential_generation
+        {
+            return Err(DomainError::new(
+                "Session settings changed",
+                RefusalCode::SessionChangeRefused,
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// Refuse an operation on a signed-out account. An unknown reading is not a sign-out.
+pub fn check_sign_in(
+    health: Option<ProviderAccountHealthState>,
+    message: &'static str,
+) -> Result<(), DomainError> {
+    if health == Some(ProviderAccountHealthState::ReauthRequired) {
+        return Err(DomainError::new(
+            message,
+            RefusalCode::ProviderAccountNotAuthenticated,
+        ));
+    }
+    Ok(())
 }
 
 /// Retains the selected credential through publication. An import can read defaults
@@ -130,11 +221,36 @@ pub fn credential_guard(
     generation: CredentialGeneration,
     require_authenticated: bool,
 ) -> WriteStatement {
+    let required = require_authenticated.then_some(ProviderAccountHealthState::Authenticated);
+    guard_login(account, generation, required, None)
+}
+
+/// Keep a catalog or copy on its original login. An undecided health reading
+/// permits the provider to answer, but a subsequent sign-out invalidates it.
+pub fn active_credential_guard(
+    account: &ProviderAccountId,
+    generation: CredentialGeneration,
+) -> WriteStatement {
+    guard_login(
+        account,
+        generation,
+        None,
+        Some(ProviderAccountHealthState::ReauthRequired),
+    )
+}
+
+fn guard_login(
+    account: &ProviderAccountId,
+    generation: CredentialGeneration,
+    required: Option<ProviderAccountHealthState>,
+    refused: Option<ProviderAccountHealthState>,
+) -> WriteStatement {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT 1 FROM provider_accounts WHERE account_id = @account
             AND credential_generation = @generation AND removal_intent = 0
-            AND (@check = 0 OR {ACCOUNT_HEALTH_SQL} = @authenticated)"
+            AND (@required IS NULL OR {ACCOUNT_HEALTH_SQL} = @required)
+            AND (@refused IS NULL OR {ACCOUNT_HEALTH_SQL} IS NOT @refused)"
         )
     });
     WriteStatement {
@@ -142,11 +258,8 @@ pub fn credential_guard(
         bindings: StatementBindings::Named(vec![
             text_binding("@account", account.as_str()),
             crate::account::usage_turns::credential_generation_binding("@generation", generation),
-            ("@check".into(), i64::from(require_authenticated).into()),
-            text_binding(
-                "@authenticated",
-                <&'static str>::from(ProviderAccountHealthState::Authenticated),
-            ),
+            nullable_text_binding("@required", required.map(<&'static str>::from)),
+            nullable_text_binding("@refused", refused.map(<&'static str>::from)),
         ]),
         expected_row_count: Some(1),
     }

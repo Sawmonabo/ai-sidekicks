@@ -3,14 +3,16 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rusqlite::Connection;
 use serde_json::json;
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
+use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{MachineSettings, ProviderRowValues};
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::directory::SessionLead;
@@ -20,8 +22,10 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::registry::RegisteredAccount;
-use sidekicks_provider::account::registry::record::query_registered_account;
-use sidekicks_provider::account::resolver::{current_account_guard, select_current_account};
+use sidekicks_provider::account::resolver::{
+    active_credential_guard, check_sign_in, current_account_guard, current_catalog_account,
+    read_current_models, registered_provider_account, select_current_account,
+};
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -30,8 +34,38 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_workspace::project::records::read_project_root_on;
 
-use super::{CreateTarget, NewSession, ResolvedAccount, SessionCreateError, SessionCreation};
+use super::{
+    CreateTarget, NewSession, ResolvedAccount, SessionCreateError, SessionCreation,
+    project_folder_not_attached,
+};
+
+/// The model controls a session can request for another session.
+pub struct SessionModelChoice {
+    /// The exact provider token, including aliases absent from a model list.
+    pub model: Option<ProviderToken>,
+    /// An explicit effort replaces the inherited choice even without a model.
+    pub effort: Option<ProviderToken>,
+}
+
+impl SessionModelChoice {
+    /// Keep the original model's controls only while it is still the selected model.
+    pub fn apply(self, lead: &mut SessionLead) {
+        if let Some(model) = self.model
+            && model != lead.model_id
+        {
+            lead.model_id = model;
+            lead.output_speed = None;
+            lead.options = None;
+            lead.larger_window = None;
+        }
+        if self.effort.is_some() {
+            lead.effort = self.effort;
+        }
+    }
+}
 
 impl SessionCreation {
     /// Resolves the lead, account and advisor before the session has a name or place.
@@ -75,20 +109,37 @@ impl SessionCreation {
     /// Fails if the capability, model or choice cannot be confirmed.
     pub(super) async fn check_initial_speed(
         &self,
-        agent: &AgentSubscribeEntry,
+        session: &NewSession<'_>,
         account: &ResolvedAccount,
-    ) -> Result<(), SessionCreateError> {
+    ) -> Result<Option<WriteStatement>, SessionCreateError> {
+        let agent = &session.agent;
+        if session.repair.is_some() || agent.resolved_configuration.is_some() {
+            return Ok(None);
+        }
         let binding = &agent.binding;
         let Some(speed) = &binding.output_speed else {
-            return Ok(());
+            return Ok(None);
         };
         let provider = &binding.provider_name;
         self.providers
             .check_capability(provider, DriverCapabilityFlag::OutputSpeed)?;
         let standard = self.providers.descriptor(provider)?.standard_output_speed;
         if speed.as_str() == standard {
-            return Ok(());
+            return Ok(None);
         }
+        let id = account.provider_account_id.clone();
+        let name = provider.clone();
+        let generation = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let payer = registered_provider_account(reader, &name, &id)?;
+                check_sign_in(
+                    payer.health.as_ref().map(|health| health.state),
+                    "Sign in again to check the output speed.",
+                )?;
+                Ok::<_, SessionCreateError>(payer.credential_generation)
+            })
+            .await?;
         let rows = self
             .providers
             .lookup(provider)?
@@ -107,7 +158,10 @@ impl SessionCreation {
             standard,
         )
         .map_err(DriverError::from)?;
-        Ok(())
+        Ok(Some(active_credential_guard(
+            &account.provider_account_id,
+            generation,
+        )))
     }
 
     /// Resolves the lead's provider, reporting a missing driver on its provider axis.
@@ -190,6 +244,48 @@ impl SessionCreation {
         Ok(app_values)
     }
 
+    /// List models for an ordinary new session. Fails if disabled or the current
+    /// account or its catalog cannot be confirmed.
+    pub async fn draft_models(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Vec<ProviderModel>, SessionCreateError> {
+        self.enabled_settings(provider).await?;
+        let driver = self.providers.lookup(provider)?;
+        Ok(read_current_models(&self.reads, provider, driver.as_ref()).await?)
+    }
+
+    /// Preview a new session with no selected model. The provider chooses again
+    /// in the final workspace. Fails if the project, login or settings are unavailable.
+    pub async fn preview_initial_lead(
+        &self,
+        provider: &ProviderId,
+        project: Option<ProjectId>,
+        level: PermissionLevel,
+    ) -> Result<SessionLead, SessionCreateError> {
+        let payer = current_catalog_account(&self.reads, provider).await?;
+        let (place, folder) = if let Some(project) = project {
+            let root = self
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    read_project_root_on(reader, &project)?.ok_or_else(|| {
+                        SessionCreateError::from(project_folder_not_attached(project))
+                    })
+                })
+                .await?;
+            (root.place, Some(root.canonical_root))
+        } else {
+            (self.chat_place(provider).await?, None)
+        };
+        let (mut lead, _) = self
+            .read_initial_lead(&payer, place, folder, None, Some(level))
+            .await?;
+        payer.verify_catalog_account(&self.reads).await?;
+        // A preview is never a request for the provider's larger window.
+        lead.larger_window = None;
+        Ok(lead)
+    }
+
     /// Read the destination model and controls in this folder, preserving inherited
     /// choices and leaving reported effort out of the binding. Fails when the
     /// provider is disabled or its settings cannot be read.
@@ -197,7 +293,7 @@ impl SessionCreation {
         &self,
         payer: &RegisteredAccount,
         place: Option<Place>,
-        folder: PathBuf,
+        folder: Option<PathBuf>,
         inherited: Option<SessionLead>,
         requested_level: Option<PermissionLevel>,
     ) -> Result<(SessionLead, LeadReading), SessionCreateError> {
@@ -210,7 +306,7 @@ impl SessionCreation {
                 requested_level,
                 place,
                 provider_account_id: payer.account_id.clone(),
-                working_folder: Some(folder),
+                working_folder: folder,
                 model_id: inherited.as_ref().map(|lead| lead.model_id.clone()),
                 larger_window: inherited.as_ref().and_then(|lead| lead.larger_window),
                 auto_compact_percent: knobs.auto_compact_percent,
@@ -228,22 +324,20 @@ impl SessionCreation {
     }
 }
 
-/// Read the current payer and its credential revision in the same snapshot.
-/// Fails when the provider has no registered current account.
-pub(super) fn current_lead_account(
-    reader: &Connection,
-    provider: &ProviderId,
-) -> Result<RegisteredAccount, SessionCreateError> {
-    let id = select_current_account(reader, provider)?.into_required()?;
-    query_registered_account(reader, &id)?
-        .filter(|account| account.provider == *provider)
-        .ok_or_else(|| {
-            DomainError::new(
-                "The provider account is not registered",
-                RefusalCode::ProviderAccountNotRegistered,
-            )
-            .into()
-        })
+// Apply the chosen model settings with the account selection for this session.
+pub(super) fn agent_binding(
+    lead: &SessionLead,
+    provider_account_id: Option<ProviderAccountId>,
+) -> AgentProviderBinding {
+    AgentProviderBinding {
+        provider_name: lead.provider_name.clone(),
+        model_id: lead.model_id.clone(),
+        provider_account_id,
+        effort: lead.effort.clone(),
+        output_speed: lead.output_speed.clone(),
+        options: lead.options.clone(),
+        larger_window: lead.larger_window,
+    }
 }
 
 /// The provider's own lead, following its current account.
@@ -255,15 +349,7 @@ pub(super) fn default_lead(
     AgentSubscribeEntry {
         agent_id,
         name: FreeFormText::new(name.to_owned()).expect("a provider's name is short visible text"),
-        binding: AgentProviderBinding {
-            provider_name: lead.provider_name.clone(),
-            model_id: lead.model_id.clone(),
-            provider_account_id: None,
-            effort: lead.effort.clone(),
-            output_speed: lead.output_speed.clone(),
-            options: lead.options.clone(),
-            larger_window: lead.larger_window,
-        },
+        binding: agent_binding(lead, None),
         observed_effort: None,
         observed_output_speed: None,
         observed_options: None,

@@ -93,6 +93,7 @@ pub mod hand_off;
 pub mod import;
 pub use definition::session_lead;
 mod lead;
+pub use lead::SessionModelChoice;
 mod provisioning;
 mod record;
 mod repair;
@@ -445,12 +446,7 @@ impl SessionCreation {
         let (place, project, agent) = resolved
             .map(|lead| (lead.place, lead.project_id, Some(lead.agent)))
             .unwrap_or_default();
-        let fresh = agent.is_none();
         let (mut new_session, account) = self.prepare_birth(target, session_id, agent).await?;
-        if fresh {
-            self.check_initial_speed(&new_session.agent, &account)
-                .await?;
-        }
         new_session.place = place;
         if scratch_for.is_some() {
             let title = format!("Try {}", new_session.agent.name.as_str());
@@ -583,8 +579,9 @@ impl SessionCreation {
         mut account: ResolvedAccount,
     ) -> Result<(AgentProviderBinding, ProviderAccountId), SessionCreateError> {
         loop {
+            let credential = self.check_initial_speed(new_session, &account).await?;
             match self
-                .append_created_once(new_session, account, None, Vec::new())
+                .append_created_once(new_session, account, credential, Vec::new())
                 .await
             {
                 Err(SessionCreateError::LeadAccountChanged)
