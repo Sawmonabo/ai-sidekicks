@@ -221,7 +221,6 @@ impl ProviderTokenCustody {
         let change = AccountSettingsChange {
             display_label,
             billing_mode: Some(billing_mode),
-            ..AccountSettingsChange::default()
         };
         let was_settled = self.registry.begin_token_replacement(account_id).await?;
         let committed = async {

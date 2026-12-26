@@ -290,17 +290,17 @@ refusal_codes! {
     /// A `highlight.read` that a newer read for the same block, on the same connection, replaced
     /// while it waited to be colored.
     HighlightReadReplaced = "highlight.readReplaced" (Canceled, 409);
-    /// `machine.folder.list` asked for the top level (`{top: true}`) on macOS or Linux, which has
-    /// none: only a Windows computer lists drives and distributions above its folders.
+    /// Only Windows offers `machine.folder.list {top: true}` for drives and distributions.
     MachineFolderTopLevelNotOffered = "machine.folder.topLevel.notOffered" (InvalidArgument, 422);
-    /// `machine.register` named a machine id this account holds under another identity key: the
-    /// machine's database was restored from before its registration, and only linking it again
-    /// gives it a key the account trusts.
+    /// `machine.register` named a machine restored with a different identity key.
+    /// Linking it again gives it a key the account trusts.
     MachineKeyChanged = "machine.keyChanged" (AlreadyExists, 409);
-    /// Caller is not authorized for the machine the request names: the caller's verified principal
-    /// does not own the machine the request's `machineId` names, by the account the machine is
-    /// registered to.
+    /// The caller's verified principal does not own the machine named by `machineId`.
     MachinePermissionDenied = "machine.permissionDenied" (PermissionDenied, 403);
+    /// The machine's wake helper could not be installed. Wake stays off.
+    MachineWakeHelperInstallFailed = "machine.wakeHelper.installFailed" (FailedPrecondition, 409);
+    /// Wake is off but a booking may remain or the helper could not be removed.
+    MachineWakeHelperCleanupFailed = "machine.wakeHelper.cleanupFailed" (FailedPrecondition, 409);
     /// The daemon's stores of a server's bindings and receipts, or its receipt key, cannot be used,
     /// so every MCP change fails closed; `data.fields.cause` names why where it is known: the
     /// keychain's `locked` or `unavailable`, or `receiptKeyLost`, which a retry under the same

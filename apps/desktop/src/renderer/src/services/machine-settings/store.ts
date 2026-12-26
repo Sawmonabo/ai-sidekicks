@@ -1,10 +1,11 @@
 // The store that folds the service's answers about the machine's settings file into a
 // snapshot; `holder.ts` owns its lifetime.
 
-import type {
-  MachineSettings,
-  MachineSettingsChange,
-  MachineSettingsReading,
+import {
+  MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE,
+  type MachineSettings,
+  type MachineSettingsChange,
+  type MachineSettingsReading,
 } from "@ai-sidekicks/contracts/machine/settings";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import { MACHINE_SETTINGS_STREAM } from "#shared/daemon/streams.js";
@@ -50,14 +51,17 @@ const MACHINE_SETTINGS_WRITE_FAILED: RejectionFallback = {
   detail: NOT_ANSWERING_MESSAGE,
 };
 
-/** What the store asks of the bridge's `machineSettings`: the write and the feed. */
-export type MachineSettingsService = Pick<PlatformBridge["machineSettings"], "write" | "subscribe">;
+/** The live file, updates and one read after a partial success. */
+export type MachineSettingsService = Pick<
+  PlatformBridge["machineSettings"],
+  "read" | "write" | "subscribe"
+>;
 
 /**
  * The machine settings for one window.
  *
- * The feed is the read: the bridge's subscription delivers the file as it stands and then
- * each written change, so a delivery always installs and no separate read is made. A feed that
+ * The bridge's subscription delivers the file as it stands and then each written change.
+ * Only a committed wake opt-out with failed cleanup needs a separate read. A feed that
  * could not open, or ended before delivering, publishes why and is retried by itself on the
  * retry waits until its retries are spent, and again whenever the transport comes back or the
  * window regains focus; the store publishes which of the two it is in. One that ended after
@@ -189,6 +193,16 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   /** Send a refused member's change again; a member with no refusal standing sends nothing. */
   public async retry(member: MachineSettingsMember): Promise<void> {
     const change = this.#refusedChanges.get(member);
+    if (
+      member === "wakeForWindowStart" &&
+      this.#snapshot.refusalByMember.get(member)?.code ===
+        MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE &&
+      this.#snapshot.reading?.settings.wakeForWindowStart
+    ) {
+      // The verification read failed. Never send an old off while the switch still reads on.
+      this.readAgain();
+      return;
+    }
     if (change !== undefined) {
       await this.#write(member, change);
     }
@@ -197,6 +211,9 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   async #write(member: MachineSettingsMember, change: MachineSettingsChange): Promise<void> {
     if (this.#disposed || (member === "backup" && this.#writesInFlight.has(member))) return;
     const answer = this.#answers.supersedeAndClaim(this, ANSWER_KEY);
+    // A later successful enable in another window retires both install and cleanup retries.
+    const wakeAttempt =
+      member === "wakeForWindowStart" ? this.#answers.supersedeAndClaim(this, member) : undefined;
     this.#writesInFlight.set(member, (this.#writesInFlight.get(member) ?? 0) + 1);
     this.#refusedChanges.delete(member);
     this.#publish({
@@ -219,6 +236,14 @@ export class MachineSettingsStore implements ReadTriggerTarget {
           ? { ...failure, backupField: "folder" in change.backup ? "folder" : "automatic" }
           : failure;
     }
+    if (
+      !this.#disposed &&
+      refusal?.code === MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE &&
+      wakeAttempt?.isCurrent &&
+      (await this.#wakeEnabledAfterCleanup())
+    ) {
+      refusal = undefined;
+    }
     this.#settleWrite(member);
     if (this.#disposed) {
       return;
@@ -226,6 +251,11 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     const reading =
       written !== undefined && answer.isCurrent ? { settings: written } : this.#snapshot.reading;
     answer.release();
+    if (wakeAttempt !== undefined && !wakeAttempt.isCurrent) {
+      this.#publish({ ...this.#snapshot, pendingMembers: this.#pendingMembers() });
+      return;
+    }
+    wakeAttempt?.release();
     if (refusal !== undefined) {
       this.#refusedChanges.set(member, change);
     }
@@ -235,6 +265,25 @@ export class MachineSettingsStore implements ReadTriggerTarget {
       pendingMembers: this.#pendingMembers(),
       refusalByMember: this.#refusalsWith(member, refusal),
     });
+  }
+
+  // The service committed off but a later enable can replace it before the feed arrives.
+  // A delivery during this read remains authoritative, including a coalesced on → on.
+  async #wakeEnabledAfterCleanup(): Promise<boolean> {
+    const before = this.#snapshot.reading;
+    try {
+      const reading = await this.#machineSettings.read();
+      if (this.#snapshot.reading === before) {
+        this.#install(reading);
+        return reading.settings.wakeForWindowStart;
+      }
+    } catch {
+      if (this.#snapshot.reading === before) {
+        this.readAgain();
+        return false;
+      }
+    }
+    return this.#snapshot.reading?.settings.wakeForWindowStart === true;
   }
 
   #install(reading: MachineSettingsReading): void {
@@ -286,7 +335,21 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   }
 
   #publish(next: MachineSettingsSnapshot): void {
-    this.#snapshot = next;
+    if (
+      next.reading?.settings.wakeForWindowStart &&
+      (!this.#snapshot.reading?.settings.wakeForWindowStart ||
+        (next.reading !== this.#snapshot.reading &&
+          next.refusalByMember.get("wakeForWindowStart")?.code ===
+            MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE))
+    ) {
+      this.#answers.supersede(this, "wakeForWindowStart");
+      this.#refusedChanges.delete("wakeForWindowStart");
+      const refusalByMember = new Map(next.refusalByMember);
+      refusalByMember.delete("wakeForWindowStart");
+      this.#snapshot = { ...next, refusalByMember };
+    } else {
+      this.#snapshot = next;
+    }
     this.#changes.emit();
   }
 }

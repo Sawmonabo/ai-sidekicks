@@ -1,6 +1,6 @@
 //! The machine's one wake helper as the account plane reaches it: a wake booked and canceled for
-//! an account's window reset, the helper installed when the first account's wake switch turns on
-//! and removed when the last one turns off, and its status. The system's helper is
+//! an account's window reset, the helper installed when the shared wake switch turns on
+//! and removed when it turns off, and its status. The system's helper is
 //! [`SystemWakeHelper`], built only where the platforms crate supplies one.
 
 use std::path::PathBuf;
@@ -8,17 +8,13 @@ use std::time::SystemTime;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::provider::account::methods::{
-    PROVIDER_WAKE_HELPER_REASON_MAX_LEN, ProviderWakeHelperState,
-};
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::provider::account::methods::ProviderWakeHelperState;
 use sidekicks_platforms::{Spawner, WakeHelper, WakeHelperError, WakeHelperStatus, WakeReply};
-use sidekicks_std::text_cut::cut_to_code_points;
 use tokio::sync::RwLock;
 
-/// The wake helper the window start books its wakes on and the account settings install.
+/// The wake helper the window start books its wakes on and the machine settings install.
 pub trait MachineWakeHelper: Send + Sync {
-    /// A write orders changes across accounts, from checking the installation through
+    /// A write orders wake changes, from checking the installation through
     /// committing the setting and removing an unused helper. A status read can take a shared
     /// hold without waiting for an administrator prompt.
     fn settings(&self) -> &RwLock<()>;
@@ -81,17 +77,6 @@ pub fn wake_helper_state(status: WakeHelperStatus) -> ProviderWakeHelperState {
         WakeHelperStatus::Installed => ProviderWakeHelperState::Installed {},
         WakeHelperStatus::TurnedOff => ProviderWakeHelperState::TurnedOff {},
         WakeHelperStatus::Missing => ProviderWakeHelperState::Missing {},
-    }
-}
-
-/// A helper that did not install, its reason `error`'s own words, cut to the wire's cap.
-pub fn wake_helper_not_installed(error: &WakeHelperError) -> ProviderWakeHelperState {
-    let words = error.to_string().replace('\0', " ");
-    ProviderWakeHelperState::NotInstalled {
-        reason: FreeFormText::new(
-            cut_to_code_points(&words, PROVIDER_WAKE_HELPER_REASON_MAX_LEN).to_owned(),
-        )
-        .expect("an error's words are neither blank nor hold a NUL"),
     }
 }
 

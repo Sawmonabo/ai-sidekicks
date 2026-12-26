@@ -26,6 +26,12 @@ export interface AppFacts {
   readonly platform: SupportedPlatform;
   /** The microphone privacy pane main offers to open. */
   readonly microphoneSettings?: string;
+  /** Installation disclosure and remedies on hosts that schedule wakes through a helper. */
+  readonly wakeHelper?: {
+    readonly disclosure: string;
+    readonly turnedOff: string;
+    readonly missing: string;
+  };
   readonly arch: Arch;
   /**
    * Whether the system keeps a primary selection, the text a middle-click pastes, beside its
@@ -51,6 +57,9 @@ export type MachineClock = Pick<AppFacts, "regionLocale" | "hourCycle">;
 
 const VERSION_SWITCH = "--sidekicks-app-version=";
 const MICROPHONE_SWITCH = "--sidekicks-microphone-settings=";
+const WAKE_HELPER_SWITCH = "--sidekicks-wake-helper=";
+const WAKE_HELPER_OFF_SWITCH = "--sidekicks-wake-helper-off=";
+const WAKE_HELPER_MISSING_SWITCH = "--sidekicks-wake-helper-missing=";
 const PLATFORM_SWITCH = "--sidekicks-app-platform=";
 const ARCH_SWITCH = "--sidekicks-app-arch=";
 const WINDOW_TITLE_SWITCH = "--sidekicks-draw-window-title=";
@@ -104,6 +113,13 @@ export function appFactsSwitches(facts: AppFacts): string[] {
     ...(facts.microphoneSettings === undefined
       ? []
       : [`${MICROPHONE_SWITCH}${encodeURIComponent(facts.microphoneSettings)}`]),
+    ...(facts.wakeHelper === undefined
+      ? []
+      : [
+          `${WAKE_HELPER_SWITCH}${encodeURIComponent(facts.wakeHelper.disclosure)}`,
+          `${WAKE_HELPER_OFF_SWITCH}${encodeURIComponent(facts.wakeHelper.turnedOff)}`,
+          `${WAKE_HELPER_MISSING_SWITCH}${encodeURIComponent(facts.wakeHelper.missing)}`,
+        ]),
     `${ARCH_SWITCH}${facts.arch}`,
     ...(facts.drawsWindowTitle ? [`${WINDOW_TITLE_SWITCH}true`] : []),
     ...(facts.usesNativeViewDrag ? [`${NATIVE_DRAG_SWITCH}true`] : []),
@@ -121,6 +137,7 @@ export function appFactsSwitches(facts: AppFacts): string[] {
  */
 export function readAppFactsSwitches(argv: readonly string[]): AppFacts {
   const microphoneSettings = readSwitchValue(argv, MICROPHONE_SWITCH);
+  const disclosure = readSwitchValue(argv, WAKE_HELPER_SWITCH);
   const physicalMemoryBytes = Number(readRequiredSwitchValue(argv, PHYSICAL_MEMORY_SWITCH));
   if (!Number.isSafeInteger(physicalMemoryBytes) || physicalMemoryBytes <= 0) {
     throw new RangeError("The physical memory switch is not a positive whole number of bytes.");
@@ -128,6 +145,15 @@ export function readAppFactsSwitches(argv: readonly string[]): AppFacts {
   return {
     version: readRequiredSwitchValue(argv, VERSION_SWITCH),
     ...(microphoneSettings === undefined ? {} : { microphoneSettings }),
+    ...(disclosure === undefined
+      ? {}
+      : {
+          wakeHelper: {
+            disclosure,
+            turnedOff: readRequiredSwitchValue(argv, WAKE_HELPER_OFF_SWITCH),
+            missing: readRequiredSwitchValue(argv, WAKE_HELPER_MISSING_SWITCH),
+          },
+        }),
     platform: supportedPlatform(readRequiredSwitchValue(argv, PLATFORM_SWITCH)),
     arch: supportedArch(readRequiredSwitchValue(argv, ARCH_SWITCH)),
     ...(readSwitchValue(argv, WINDOW_TITLE_SWITCH) === "true" ? { drawsWindowTitle: true } : {}),

@@ -13,6 +13,7 @@ import type {
 
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
+import type { AppFacts } from "#shared/app-facts.js";
 import type { ColorScheme } from "#shared/color-scheme.js";
 
 import type { MachineClockReader } from "../bridge/machine-clock/reader.js";
@@ -72,6 +73,8 @@ export interface MainOperatingSystem
   readonly taskbarOverlay?: (count: number) => NativeImage | null;
   /** A privacy pane for the microphone, where this system offers one. */
   readonly microphoneSettings?: string;
+  /** How this host schedules wake-ups when it requires an administrator-installed helper. */
+  readonly wakeHelper?: AppFacts["wakeHelper"];
   /** The native prompt a recording must wait for on systems with app-level microphone consent. */
   readonly requestMicrophone?: () => Promise<boolean>;
   /** Where the machine's region and 12- or 24-hour clock are read. */

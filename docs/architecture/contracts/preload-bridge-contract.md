@@ -228,6 +228,7 @@ interface PlatformBridge {
   app: {
     version: string; // the running app's version
     platform: "darwin" | "linux" | "win32"; // the operating system
+    wakeHelper?: { disclosure: string; turnedOff: string; missing: string }; // host wording where wakes need a helper
     arch: "arm64" | "x64"; // the processor architecture
     locale: string; // the app's UI language, which no clock figure or date follows
     physicalMemoryBytes: number; // the machine's physical memory, of which the screen's cache budgets are a share

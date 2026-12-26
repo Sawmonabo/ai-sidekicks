@@ -86,10 +86,7 @@ export const WORK_ACCOUNT: ProviderAccount = {
   observedAuthMode: "oauthSubscription",
   signedInAt: "2025-12-02T09:00:00.000Z",
   signInNeededAtEstimate: "2026-01-01T09:00:00.000Z",
-  probeEnabled: true,
   lastRefreshObservedAt: null,
-  windowStartEnabled: true,
-  wakeForWindowStartEnabled: false,
   memoryImport: null,
 };
 
@@ -108,10 +105,7 @@ const PERSONAL_ACCOUNT: ProviderAccount = {
   observedAuthMode: null,
   signedInAt: null,
   signInNeededAtEstimate: null,
-  probeEnabled: true,
   lastRefreshObservedAt: null,
-  windowStartEnabled: true,
-  wakeForWindowStartEnabled: false,
   memoryImport: null,
 };
 
@@ -128,10 +122,7 @@ const TOKEN_ACCOUNT: ProviderAccount = {
   observedAuthMode: "oauthToken",
   signedInAt: null,
   signInNeededAtEstimate: null,
-  probeEnabled: true,
   lastRefreshObservedAt: null,
-  windowStartEnabled: true,
-  wakeForWindowStartEnabled: false,
   memoryImport: null,
 };
 
@@ -371,10 +362,6 @@ function updateAccount(account: ProviderAccount, request: unknown): ProviderAcco
         ...account,
         ...(update.displayLabel === undefined ? {} : { displayLabel: update.displayLabel }),
         billingMode: update.billingMode ?? account.billingMode,
-        probeEnabled: update.probeEnabled ?? account.probeEnabled,
-        windowStartEnabled: update.windowStartEnabled ?? account.windowStartEnabled,
-        wakeForWindowStartEnabled:
-          update.wakeForWindowStartEnabled ?? account.wakeForWindowStartEnabled,
       }
     : account;
 }

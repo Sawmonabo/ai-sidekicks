@@ -2,12 +2,14 @@
 
 use std::ops::ControlFlow;
 use std::sync::{Arc, Weak};
+use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::mutex_lock::lock;
 
+use super::schedule::OBSERVATION_INTERVAL;
 use super::window_start::TurnPurpose;
 use super::{
     AccountReadAnswer, AccountReading, ObserverShared, ProviderAccountObserverError, READ_BOUND,
@@ -21,7 +23,7 @@ use crate::driver::contract::account::{ProviderObservation, ProviderObserveLegs}
 use crate::driver::{AccountFoldersError, ProviderAccountFolders};
 
 // How old the last read may be for `Check now` to answer it rather than read again.
-const CHECK_NOW_FLOOR: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);
+const CHECK_NOW_FLOOR: Duration = Duration::from_mins(1);
 
 // A hold or recent reading answers the request immediately. Otherwise keep
 // the last reading to report if the home or dispatch is no longer available.
@@ -33,12 +35,10 @@ impl ObserverShared {
         self: Arc<Self>,
         provider_account_id: ProviderAccountId,
         interval: Weak<()>,
+        asker: ReadAsker,
     ) {
         tokio::spawn(async move {
-            if let Err(error) = self
-                .read(provider_account_id, ReadAsker::Cadence, Some(interval))
-                .await
-            {
+            if let Err(error) = self.read(provider_account_id, asker, Some(interval)).await {
                 log_read_failure(&error);
             }
         });
@@ -59,9 +59,12 @@ impl ObserverShared {
             .filter(|memory| memory.generation == Some(account.credential_generation))
             .and_then(|memory| memory.last.clone());
         if interval.is_some_and(|interval| interval.strong_count() == 0)
-            || (asker.writer() == HealthObserver::Background && !account.probe_enabled)
-            || (!matches!(asker, ReadAsker::CheckNow | ReadAsker::Cadence)
-                && self.token_limits_legs_of(account).is_some())
+            || (asker.writer() == HealthObserver::Background
+                && !self.settings.borrow().keep_accounts_fresh)
+            || (!matches!(
+                asker,
+                ReadAsker::CheckNow | ReadAsker::FirstCadence | ReadAsker::Cadence
+            ) && self.token_limits_legs_of(account).is_some())
         {
             return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last }));
         }
@@ -70,8 +73,19 @@ impl ObserverShared {
         {
             return Ok(ControlFlow::Break(AccountReadAnswer::Held { until }));
         }
-        if asker.writer() == HealthObserver::Probe
-            && let Some(last) = last.as_ref().filter(|last| self.is_under_floor(last))
+        // A prior interval's paid check may have landed after the job was rearmed.
+        // Check its age at the first staggered slot, including after the provider queue.
+        let floor = match asker {
+            ReadAsker::FirstCadence => Some(OBSERVATION_INTERVAL),
+            ReadAsker::CheckNow | ReadAsker::Switch => Some(CHECK_NOW_FLOOR),
+            ReadAsker::Cadence | ReadAsker::TurnEnd | ReadAsker::Dictation => None,
+        };
+        if let (Some(floor), Some(last)) = (floor, &last)
+            && let Some(read_at) = last.read_at.timestamp()
+            && now
+                .duration_since(SystemTime::from(read_at))
+                .unwrap_or_default()
+                < floor
         {
             return Ok(ControlFlow::Break(AccountReadAnswer::Read(last.clone())));
         }
@@ -123,14 +137,6 @@ impl ObserverShared {
         }
     }
 
-    fn is_under_floor(&self, reading: &AccountReading) -> bool {
-        let now = ladder::timestamp(self.wall_clock.now());
-        reading
-            .read_at
-            .timestamp()
-            .is_some_and(|read_at| now.duration_since(read_at) < CHECK_NOW_FLOOR)
-    }
-
     // The read itself, run under the home's hold: the provider's one reader at a time where its
     // reads each start a process, the answer bounded, then stored.
     async fn take_reading(
@@ -145,7 +151,7 @@ impl ObserverShared {
             Some(one_at_a_time) => Some(one_at_a_time.lock().await),
             None => None,
         };
-        // The provider queue may have kept this home waiting while its switches changed.
+        // The provider queue may have kept this home waiting while settings changed.
         let account = self.registry.read(payer.account_id.clone()).await?;
         if !Self::same_payer(&payer, &account) {
             return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last: None }));
@@ -190,6 +196,12 @@ impl ObserverShared {
                 return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last }));
             };
             return Ok(ControlFlow::Continue(reading));
+        }
+        // Folder resolution can outlive the interval, including an off/on in another window.
+        if interval.is_some_and(|claim| claim.strong_count() == 0)
+            || !self.can_read_account(&account, writer)
+        {
+            return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last }));
         }
         let reading = AccountReading {
             observation: self.observe(&account, &*legs, folders).await,

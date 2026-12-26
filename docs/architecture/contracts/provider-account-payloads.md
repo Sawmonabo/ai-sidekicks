@@ -10,6 +10,8 @@ Each of the namespace's verbs carries the payload pair named below: the reads `p
 
 **The probe verb is not the only writer of the stored pair.** Every validation that actually observes an account's authentication state writes it back under the same rule — the deliberate probe above, the registration-time status invocation (Spec-025 §Non-interactive token registration), and the **background health observer** (Spec-025 §Credential-home health observation), which is the third writer and joins the set rather than replacing it. **The generation-bump authority is deliberately NOT widened with it.** `credentialGeneration` still bumps only on I-023-2's credential-home lifecycle transitions, and a background observation is not one, so an observer that bumped on a transient fault would tell every consumer of the generation that the home changed when nothing did — the precise harm the both-directions bump rule above exists to produce **only** when the boundary is genuinely crossed by an act that changed the home. The observer is constrained in what the DAEMON may do to take its reading, not in what the provider may do inside its own home: the daemon never reads, writes or copies credential material, never speaks a provider token endpoint itself, and never puts a provider into external-authentication mode. What it does is ask a provider its own limits question inside that provider's own per-account home, which on one pinned leg renews that login as a side effect — the provider's own rotation, taken by the provider, under the provider's own re-read-before-refresh guard. That is the keep-alive, and it is safe only because the home is daemon-owned and is never the person's own; a renewal of that kind is NOT a credential-home lifecycle transition and moves no `credentialGeneration`. Anything else would make the stored reading a record of _explicit probes_ rather than of _the last validation_, which is what the readiness derivation reads and what `observedAt` claims, and the row records observations.
 
+**Account maintenance is shared.** The [machine settings](settings-payloads.md) control automatic checks, window starts and wakes across eligible accounts. Each account keeps its own sign-in state, readings, holds and billing. `provider.account.probe` remains available for supported accounts when automatic checks are off.
+
 **The identifier is opaque everywhere.** `ProviderAccountId` is daemon-minted and immutable. No client, driver, or renderer parses it, decomposes it, or uses it to locate credential material — it selects a credential environment and nothing else. It is deliberately not derived from an email, a provider subject id, or any credential value, because those rotate and an identity that rotates cannot key historical spend.
 
 ```ts
@@ -59,12 +61,6 @@ interface ProviderAccount {
   // still spawns no provider process, and an edit to a billing mode must not read as a fresh
   // authentication observation.
   healthObservedAt: string | null;
-  // The window-start switch sits UNDER `probeEnabled` rather than beside it: on by default, and
-  // inert while `probeEnabled` is false, so an account silenced for the observer spends nothing at a
-  // window's reset either. It is its own durable value because the two are separately settable in
-  // the direction that matters — the person may keep the limits read running and still decline to
-  // spend a turn at every reset (Spec-025 §Credential-home health observation).
-  windowStartEnabled: boolean;
   // The four members below are nullable-by-absence rather than defaulted: an unobserved fact is
   // reported as unobserved, never as a value the daemon has not seen. They are required-shape
   // rather than additive-optional, the same reading the readiness member takes.
@@ -77,12 +73,9 @@ interface ProviderAccount {
   // the interval belongs to the provider's issuance policy, which the daemon cannot verify, and at
   // least one pinned leg's horizon is server-rewritable on any refresh.
   expectedReloginAtEstimate: string | null;
-  probeEnabled: boolean; // false = the person silenced the background observer for this account; the deliberate probe verb and spawn validation still write the stored pair
   // When the credential was last seen refreshed; null on a token account, which has no refresh, and
   // until a refresh is observed. The page draws it as an age, never a countdown.
   lastRefreshObservedAt: string | null;
-  // Wake this computer for this account's window start (set through `provider.account.update`).
-  wakeForWindowStartEnabled: boolean;
   // The one-time memory import's recorded outcome, which the account row reads in place of the button
   // once it has run; null until then.
   memoryImport:
@@ -342,33 +335,15 @@ interface ProviderAccountUpdateRequest {
   // `provider.account.displayLabelTaken` when it matches another of that provider's account names
   // under `foldName`. Trimmed. Omitted = unchanged.
   displayLabel?: string;
-  // The durable per-account opt-out AC-19 requires. Carried on the update verb rather than as a
-  // dedicated verb: it is an ordinary mutable account preference, and a verb of its own would add
-  // a verb for a boolean. Omitted = unchanged; the column default is enabled, so
-  // silence never silences an observer.
-  probeEnabled?: boolean;
-  // The window-start switch, carried here for the same reason its sibling is: an ordinary mutable
-  // account preference, not a verb. Omitted = unchanged; the column default is enabled. Setting it
-  // true while `probeEnabled` is false leaves it inert rather than refusing, because the two are one
-  // switch under another on the surface and the parent is what silences both.
-  windowStartEnabled?: boolean;
-  // Wake this computer for this account's window start. The first account turned on installs the
-  // wake helper and the last one turned off uninstalls it; on Windows the service schedules the wake
-  // itself and no helper exists. Omitted = unchanged.
-  wakeForWindowStartEnabled?: boolean;
 }
-// The machine's one wake helper. This reply reads `installed` or `notInstalled`; `daemon.status.read`
-// reads `installed`, `turnedOff` (macOS, turned off in the system's login items) or `missing`.
+// Only `daemon.status.read` reports this state. On macOS, `turnedOff` means the person
+// disabled the helper in Login Items. Installation and removal errors are settings refusals.
 type ProviderWakeHelperState =
   | { state: "installed" }
-  | { state: "notInstalled"; reason: string }
   | { state: "turnedOff" }
   | { state: "missing" };
 interface ProviderAccountUpdateResponse {
   account: ProviderAccount;
-  // Present when this update moved `wakeForWindowStartEnabled`: whether the wake helper is installed
-  // now, or why it could not be.
-  wakeHelper?: ProviderWakeHelperState;
 }
 // NOT updatable, by omission from the request and enforced on write: `accountId` (immutable
 // identity), `provider` (an account does not change vendor), `credentialHomePath` (rebinding a

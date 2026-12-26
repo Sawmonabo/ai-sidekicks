@@ -48,6 +48,9 @@
   "defaults": {
     "updatesAutomatic": true,
     "providerUpdatesAutomatic": false,
+    "keepAccountsFresh": true,
+    "startUsageWindowsAutomatically": true,
+    "wakeForWindowStart": false,
     "keepCrashReports": true,
     "editorId": null,
     "providerSettings": {},

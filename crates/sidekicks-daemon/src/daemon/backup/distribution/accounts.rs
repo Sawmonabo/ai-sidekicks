@@ -177,8 +177,8 @@ const COLUMNS: &str = "provider, display_label, display_label_folded, credential
     is_default, health_state, health_observed_at, known_health_state, observed_auth_mode,
     last_refresh_observed_at, logged_in_at, sign_in_needed_at_estimate, observed_account_email,
     observed_account_plan, observed_account_org_id, observed_account_org_name,
-    removal_intent, probe_enabled, read_hold_rung, read_held_until, limits_read_at,
-    reset_credits_available, window_start_enabled, wake_for_window_start_enabled,
+    removal_intent, read_hold_rung, read_held_until, limits_read_at,
+    reset_credits_available,
     window_start_sent_at, memory_import_outcome, memory_import_count, memory_imported_at,
     created_at, updated_at";
 

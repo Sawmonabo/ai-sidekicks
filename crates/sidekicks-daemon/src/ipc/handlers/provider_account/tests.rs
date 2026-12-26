@@ -1,6 +1,6 @@
 //! The `provider.account.*` methods: who reaches them, the gateway's admission before any of them
 //! runs; and, over the method sources a test builds, the subscription's notices and the wake
-//! helper's install and removal behind an account's wake switch.
+//! helper's install and removal behind the shared machine switch.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -81,6 +81,11 @@ use tokio::sync::watch;
 use self::stand_ins::{AcceptingStatusRead, EndlessSignIn, NoSessions};
 use super::notifications::ProviderAccountNotifications;
 use super::{ProviderAccountMethodSources, register_provider_account_methods};
+use crate::daemon::machine_settings::account::account_maintenance;
+use crate::daemon::machine_settings::file::{MachineSettingsFile, machine_settings_file_path};
+use crate::daemon::machine_settings::methods::{
+    MachineSettingsMethodsDeps, register_machine_settings_methods,
+};
 use crate::daemon::schema::schema_parts;
 use crate::orchestration::account_switch::{AccountSwitch, AccountSwitchDeps};
 
@@ -483,7 +488,14 @@ impl MethodInputs {
         let accounts_in_flight = Arc::new(AccountsInFlight::default());
         let wake_helper = wake_helper as Arc<dyn MachineWakeHelper>;
         let publisher = Arc::new(ProviderAccountNotifications::new());
+        let settings_file = Arc::new(MachineSettingsFile::new(machine_settings_file_path(
+            data_folder.path(),
+        )));
         let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {
+            settings: settings_file
+                .watch()
+                .await
+                .expect("the settings are readable"),
             registry: Arc::clone(&accounts),
             account_reader: Arc::clone(&account_reader),
             legs: HashMap::new(),
@@ -538,6 +550,23 @@ impl MethodInputs {
             Arc::clone(&accounts_in_flight),
         ));
         let mut builder = MethodRegistryBuilder::new();
+        let spawner = sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+            .expect("the spawner starts");
+        register_machine_settings_methods(
+            &mut builder,
+            MachineSettingsMethodsDeps {
+                spawner: spawner.clone(),
+                settings_file,
+                update_maintenance: account_maintenance(
+                    Arc::clone(&observer),
+                    Arc::clone(&sign_in),
+                    Some(wake_helper),
+                ),
+                driver_set_names: Vec::new(),
+                find_branch_pattern_refusal: Arc::new(|_pattern| async { Ok(None) }.boxed()),
+            },
+        )
+        .expect("the settings methods register");
         register_provider_account_methods(
             &mut builder,
             ProviderAccountMethodSources {
@@ -548,8 +577,7 @@ impl MethodInputs {
                 token_custody,
                 observer,
                 account_legs: HashMap::new(),
-                spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
-                    .expect("the spawner starts"),
+                spawner,
                 memory_import_legs: HashMap::new(),
                 home_lock,
                 live_turns: Arc::new(NoLiveTurns),
@@ -557,7 +585,6 @@ impl MethodInputs {
                 database_reads: reads,
                 machine_device_id: DeviceId::new("device".to_owned())
                     .expect("the id is well formed"),
-                wake_helper: Some(wake_helper),
                 account_switch,
             },
         )

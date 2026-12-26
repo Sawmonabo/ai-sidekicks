@@ -343,7 +343,7 @@ pub struct DaemonStatusReadResponse {
     #[schemars(with = "StatusText")]
     pub app_tools_failure: Option<StatusText>,
     /// The machine's one wake helper, `installed`, `turnedOff` or `missing`: present on a system
-    /// that uses the helper while any account's wake switch is on, and absent on one with no
+    /// that uses the helper while the wake switch is on, and absent on one with no
     /// helper.
     #[serde(
         default,

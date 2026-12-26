@@ -36,10 +36,15 @@ class HandDrivenMachineSettings implements MachineSettingsService {
   #deliver: ((reading: MachineSettingsReading) => void) | undefined;
   #onEnded: ((end: DaemonSubscriptionEnd) => void) | undefined;
   #subscriptions = 0;
+  #reading: MachineSettingsReading = { settings: MACHINE_SETTINGS_DEFAULTS };
   readonly #settlers: HeldWrite[] = [];
 
   public get subscriptions(): number {
     return this.#subscriptions;
+  }
+
+  public read(): Promise<MachineSettingsReading> {
+    return Promise.resolve(this.#reading);
   }
 
   public write(change: MachineSettingsChange): Promise<MachineSettings> {
@@ -66,6 +71,7 @@ class HandDrivenMachineSettings implements MachineSettingsService {
   }
 
   public deliver(reading: MachineSettingsReading): void {
+    this.#reading = reading;
     this.#deliver?.(reading);
   }
 

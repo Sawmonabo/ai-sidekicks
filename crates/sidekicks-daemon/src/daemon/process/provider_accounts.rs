@@ -19,6 +19,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::usage::{
     UsageRateLimitUpdatedPayload, UsageTokenCountRecordedPayload,
 };
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::account::record::{
     PROVIDER_QUOTA_DEFAULT_LIMIT_ID, ProviderAccountNotification,
 };
@@ -72,6 +73,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
+use crate::daemon::machine_settings::account::{UpdateMaintenance, account_maintenance};
 use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
 use crate::ipc::handlers::provider_account::ProviderAccountMethodSources;
@@ -90,6 +92,8 @@ const WAKE_HELPER_PROGRAM_NAME: &str = "sidekicks-wake-helper";
 pub(crate) struct ProviderAccountPlaneStart<'start> {
     /// Changes of the attached roots that the providers keep in their own account settings.
     pub(crate) project_changes: watch::Receiver<()>,
+    /// The settings all accounts follow.
+    pub(crate) settings: watch::Receiver<MachineSettings>,
     /// The daemon's one read pool.
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// The daemon's one database writer.
@@ -144,6 +148,10 @@ pub(crate) struct ProviderAccountPlane {
     pub(crate) home_lock: Arc<AccountHomeLock>,
     /// What the `provider.account.*` methods act through.
     pub(crate) methods: ProviderAccountMethodSources,
+    /// The machine's shared account maintenance settings.
+    pub(crate) update_maintenance: UpdateMaintenance,
+    /// The wake helper the status method reports on machines with one.
+    pub(crate) wake_helper: Option<Arc<dyn MachineWakeHelper>>,
     /// The background observer, started once the recovery pass has run.
     pub(crate) observation: ProviderAccountObservation,
 }
@@ -216,6 +224,7 @@ pub(crate) async fn build_provider_account_plane(
 ) -> ProviderAccountPlane {
     let ProviderAccountPlaneStart {
         project_changes,
+        settings,
         reads,
         writer,
         data_folder,
@@ -287,6 +296,7 @@ pub(crate) async fn build_provider_account_plane(
     let accounts_in_flight = Arc::new(AccountsInFlight::default());
     let live_turns: Arc<dyn AccountLiveTurns> = Arc::clone(&binding_cursors) as _;
     let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {
+        settings,
         registry: Arc::clone(&registry),
         account_reader: Arc::clone(&reader),
         legs: observe_legs,
@@ -359,6 +369,12 @@ pub(crate) async fn build_provider_account_plane(
     ));
     ProviderAccountPlane {
         starts,
+        update_maintenance: account_maintenance(
+            Arc::clone(&observer),
+            Arc::clone(&sign_in),
+            wake_helper.clone(),
+        ),
+        wake_helper,
         methods: ProviderAccountMethodSources {
             accounts: Arc::clone(&registry),
             providers,
@@ -374,7 +390,6 @@ pub(crate) async fn build_provider_account_plane(
             publisher: Arc::clone(&publisher),
             database_reads: Arc::clone(&reads),
             machine_device_id: machine_device_id.clone(),
-            wake_helper,
             account_switch: Arc::clone(&account_switch),
         },
         reader,

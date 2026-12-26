@@ -158,7 +158,6 @@ pub(crate) async fn register_method_inputs(
         close_data_folder,
         work_stop,
     } = start;
-    let wake_helper_spawner = spawner.clone();
     let resource_copy_spawner = spawner.clone();
     let reads = Arc::clone(&database.pool);
     let writer = Arc::clone(&database.writer);
@@ -266,7 +265,7 @@ pub(crate) async fn register_method_inputs(
         machine: machine.clone(),
         machine_device_id: machine_device_id.clone(),
         shell_lines,
-        live_settings,
+        live_settings: live_settings.clone(),
         background_work: Arc::clone(&providers.background_work),
         authorizer,
         data_folder: data_folder.to_path_buf(),
@@ -386,7 +385,8 @@ pub(crate) async fn register_method_inputs(
         scheduler: Arc::clone(&scheduler),
         clock,
         machine_device_id: machine_device_id.clone(),
-        spawner: wake_helper_spawner,
+        spawner: resource_copy_spawner.clone(),
+        settings: live_settings.clone(),
         daemon_program,
         provider_sessions: Arc::clone(&session.provider_sessions),
         appender: Arc::clone(&session.appender),
@@ -411,8 +411,7 @@ pub(crate) async fn register_method_inputs(
         .ports
         .binding_reports
         .register(Arc::new(switches.agent_changes.clone()))?;
-    // Before the drivers' ports, the socket and the recovery pass, so every session open now is
-    // held before a driver can publish for it and no create or close races the read.
+    // Hold open sessions before driver publication, the socket or recovery can race this read.
     session.open_sessions.take_in_stored(&reads).await?;
     registry
         .agent_hooks
@@ -720,8 +719,8 @@ pub(crate) async fn register_method_inputs(
                 usage_reader: Arc::new(ProcessTreeUsageReader::new()),
                 secret_items,
                 machine_identity,
-                accounts: Arc::clone(&accounts.methods.accounts),
-                wake_helper: accounts.methods.wake_helper.clone(),
+                settings: live_settings,
+                wake_helper: accounts.wake_helper,
             },
             lifecycle: stored.lifecycle,
             retention: stored.retention,
@@ -734,6 +733,7 @@ pub(crate) async fn register_method_inputs(
             machine_settings: MachineSettingsMethodsDeps {
                 spawner: resource_copy_spawner.clone(),
                 settings_file: Arc::clone(&settings),
+                update_maintenance: accounts.update_maintenance,
                 driver_set_names,
                 find_branch_pattern_refusal: machine_pattern_refusal(Arc::clone(&projects)),
             },

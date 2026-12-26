@@ -108,6 +108,8 @@ ts_constants! {
     PROJECT_ENVIRONMENT_NAME_REFUSED_CODE = RefusalCode::ProjectEnvironmentNameRefused;
     /// The code the service answers with when a branch-name pattern is refused.
     PROJECT_BRANCH_PATTERN_REFUSED_CODE = RefusalCode::ProjectBranchPatternRefused;
+    /// A saved wake opt-out whose cleanup can be retried even while window starts are paused.
+    MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE = RefusalCode::MachineWakeHelperCleanupFailed;
     /// The placeholder a branch-name pattern holds exactly once: the tail of the session's title.
     pub const BRANCH_NAME_TITLE_PLACEHOLDER: &str = "{title}";
     /// Every [`EmailDigestPeriod`], shortest first.
@@ -494,8 +496,7 @@ pub struct CommitTextModel {
     pub larger_window: bool,
 }
 
-/// Every value the machine's settings file holds; its check refuses two entries for one place in
-/// a provider's command paths or a declared switch row.
+/// Machine settings reject duplicate command paths for one place and duplicate switch rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -508,6 +509,12 @@ pub struct MachineSettings {
     pub updates_automatic: bool,
     /// `Automatically update provider CLIs` across every account and session.
     pub provider_updates_automatic: bool,
+    /// Check all eligible saved accounts, including inactive ones.
+    pub keep_accounts_fresh: bool,
+    /// Start eligible usage windows while automatic checks are on.
+    pub start_usage_windows_automatically: bool,
+    /// Wake this computer for a reset while automatic window starts are on.
+    pub wake_for_window_start: bool,
     /// `Keep crash reports`.
     pub keep_crash_reports: bool,
     /// `Editor that opens files`; `null` is `System default`.
@@ -581,6 +588,9 @@ impl Default for MachineSettings {
         Self {
             updates_automatic: true,
             provider_updates_automatic: false,
+            keep_accounts_fresh: true,
+            start_usage_windows_automatically: true,
+            wake_for_window_start: false,
             keep_crash_reports: true,
             editor_id: None,
             provider_settings: Record::default(),
@@ -653,6 +663,12 @@ pub enum MachineSettingsChange {
     UpdatesAutomatic(bool),
     /// `Automatically update provider CLIs`.
     ProviderUpdatesAutomatic(bool),
+    /// Keep accounts fresh.
+    KeepAccountsFresh(bool),
+    /// Start usage windows automatically.
+    StartUsageWindowsAutomatically(bool),
+    /// Wake this computer for a reset.
+    WakeForWindowStart(bool),
     /// `Keep crash reports`.
     KeepCrashReports(bool),
     /// `Editor that opens files`.
@@ -805,6 +821,8 @@ methods! {
             result: MachineSettingsUpdateResponse,
             refusals: [
                 DaemonBackupFolderRefused,
+                MachineWakeHelperInstallFailed,
+                MachineWakeHelperCleanupFailed,
                 ProjectEnvironmentNameRefused,
                 ProjectBranchPatternRefused,
                 RepoMountDistributionNeedsWsl2,

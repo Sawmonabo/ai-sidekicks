@@ -545,6 +545,7 @@ async fn fixture_switching_through(holding: Option<replaced::HoldingSwitchLegs>)
     // No provider here has a limits read, so a switch's read of a sign-in fails.
     let publisher = Arc::new(ProviderAccountNotifications::new());
     let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {
+        settings: watch::channel(Default::default()).1,
         registry: Arc::clone(&accounts),
         account_reader: Arc::clone(&account_reader),
         legs: HashMap::new(),

@@ -90,9 +90,6 @@ CREATE TABLE provider_accounts (
   -- credential store commit separately, so a crash strands a row marked unusable, never a live
   -- secret. Admission refuses a marked account.
   removal_intent            INTEGER NOT NULL DEFAULT 0 CHECK(removal_intent IN (0, 1)),
-  -- Opt-out for the background health observer only; the probe verb and spawn validation still
-  -- write the pair.
-  probe_enabled             INTEGER NOT NULL DEFAULT 1 CHECK(probe_enabled IN (0, 1)),
   -- The limits read's place on its throttle ladder: 0 when the last read answered, one step up
   -- for each read the provider throttled or refused since. Kept here so a restart resumes it.
   read_hold_rung            INTEGER NOT NULL DEFAULT 0 CHECK(read_hold_rung >= 0),
@@ -105,12 +102,6 @@ CREATE TABLE provider_accounts (
   -- carried none.
   reset_credits_available   INTEGER
                             CHECK(reset_credits_available IS NULL OR reset_credits_available >= 0),
-  -- Start each usage window as it opens; does nothing while probe_enabled is 0.
-  window_start_enabled      INTEGER NOT NULL DEFAULT 1 CHECK(window_start_enabled IN (0, 1)),
-  -- Wake the machine for a window that resets while it sleeps; does nothing while
-  -- window_start_enabled is 0.
-  wake_for_window_start_enabled INTEGER NOT NULL DEFAULT 0
-                            CHECK(wake_for_window_start_enabled IN (0, 1)),
   -- When the daemon last spent a turn that starts the account's closed windows; NULL before the
   -- first. A window whose reset came before it was started by it, so a restart sends no second.
   window_start_sent_at      TEXT,

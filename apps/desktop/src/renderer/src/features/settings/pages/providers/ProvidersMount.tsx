@@ -4,6 +4,7 @@
 import { useCallback, useMemo, type ReactNode } from "react";
 
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -36,11 +37,13 @@ export function ProvidersMount({
   );
   const requestRegistryRead = useCallback(() => read.refresh("terminal-event"), [read]);
   const operations = useMemo(() => accountOperationsOver(bridge, read), [bridge, read]);
+  const preferences = useMachineSettings(bridge);
   const status = useDaemonRead(
     useCallback(
       (signal: AbortSignal) => callDaemon(bridge, "daemon.status.read", {}, { signal }),
       [bridge],
     ),
+    Number(preferences.settings.wakeForWindowStart && !preferences.isPending("wakeForWindowStart")),
   );
   const machine = status.reply?.status === "served" ? status.reply.value : undefined;
 
@@ -57,7 +60,6 @@ export function ProvidersMount({
           readiness: value.readiness,
           signIns: read.signIns,
           secretsPlace: machine === undefined ? undefined : secretsPlaceOf(machine.secretsFile),
-          wakeHelper: machine?.wakeHelper,
         };
   return (
     <>
@@ -73,7 +75,8 @@ export function ProvidersMount({
         registry={registry}
         requestRegistryRead={requestRegistryRead}
         operations={operations}
-        refreshWakeHelper={status.retry}
+        preferences={preferences}
+        wakeHelper={machine?.wakeHelper}
       />
       {status.reply?.status === "refused" && (
         <InlineRefusal

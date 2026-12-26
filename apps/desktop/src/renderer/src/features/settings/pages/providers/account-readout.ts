@@ -1,4 +1,3 @@
-import type { ProviderWakeHelperState } from "@ai-sidekicks/contracts/provider/account/methods";
 import type {
   ProviderAccount,
   ProviderAccountUsageWindow,
@@ -25,7 +24,6 @@ export interface ReadAccountList extends ProviderAccountReadout {
   readonly failure?: InlineRefusalProps | undefined;
   /** `undefined` while the service's status names no place, read or refused. */
   readonly secretsPlace: SecretsPlace | undefined;
-  readonly wakeHelper?: ProviderWakeHelperState | undefined;
 }
 
 /** Keep provider commands available before the first successful registry read. */

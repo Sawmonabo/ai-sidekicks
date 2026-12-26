@@ -41,8 +41,6 @@ use crate::workflow::run::id::WorkflowRunId;
 ts_constants! {
     /// The longest model id on a usage row, as the provider names it.
     pub const PROVIDER_ACCOUNT_USAGE_MODEL_MAX_LEN: usize = crate::event::version::EVENT_FIELD_MAX_LEN;
-    /// The longest reason the wake helper did not install, in the installer's own words.
-    pub const PROVIDER_WAKE_HELPER_REASON_MAX_LEN: usize = 1024;
     /// The update renamed an account the person did not name: only an account added from a
     /// pasted token or API key carries a typed name.
     PROVIDER_ACCOUNT_RENAME_REFUSED_CODE = RefusalCode::ProviderAccountRenameRefused;
@@ -88,38 +86,9 @@ pub struct ProviderAccountUpdateRequest {
     )]
     #[schemars(with = "BillingMode")]
     pub billing_mode: Option<BillingMode>,
-    /// The lasting per-account opt-out for the background observer; on by default.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "bool")]
-    pub probe_enabled: Option<bool>,
-    /// Start each usage window as soon as it opens; it does nothing while the observer is off,
-    /// and turning it on then is kept rather than refused.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "bool")]
-    pub window_start_enabled: Option<bool>,
-    /// Wake this computer for a window that resets while it sleeps; the first account turned on
-    /// installs the wake helper and the last one turned off removes it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "bool")]
-    pub wake_for_window_start_enabled: Option<bool>,
 }
 
-/// Where the helper that wakes this computer for a window start stands. The update reply reads
-/// `installed` or `notInstalled`, one that did not install leaving the switch off and giving its
-/// reason; `daemon.status.read` reads `installed`, `turnedOff` (turned off in the system's login
-/// items) or `missing`.
+/// The wake helper's state on this machine, reported by `daemon.status.read`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "state",
@@ -130,14 +99,9 @@ pub struct ProviderAccountUpdateRequest {
 pub enum ProviderWakeHelperState {
     /// Installed.
     Installed {},
-    /// Not installed.
-    NotInstalled {
-        /// Why, in the installer's own words.
-        reason: FreeFormText<PROVIDER_WAKE_HELPER_REASON_MAX_LEN>,
-    },
     /// Turned off in the system's login items, on macOS alone; nothing wakes the computer.
     TurnedOff {},
-    /// Gone while an account's wake switch is on; nothing wakes the computer.
+    /// Gone while the machine's wake switch is on; nothing wakes the computer.
     Missing {},
 }
 
@@ -149,14 +113,6 @@ pub struct ProviderAccountUpdateResponse {
     /// The account.
     #[garde(dive)]
     pub account: ProviderAccount,
-    /// Present when the request changed the wake switch on a machine that uses the helper.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "ProviderWakeHelperState")]
-    pub wake_helper: Option<ProviderWakeHelperState>,
 }
 
 /// Removes one account.

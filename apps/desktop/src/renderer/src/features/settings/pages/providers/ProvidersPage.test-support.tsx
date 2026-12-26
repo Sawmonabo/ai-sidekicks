@@ -10,6 +10,7 @@ import type {
   ProviderReadiness,
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import { unscriptedScenario } from "#test/helpers/fixture/bridge.js";
 import { FixtureBridgeProvider } from "#test/helpers/app/frame-fixtures.js";
@@ -42,10 +43,7 @@ const WORK_ACCOUNT: ProviderAccount = {
   observedAuthMode: "oauthSubscription",
   signedInAt: "2025-12-02T09:00:00.000Z",
   signInNeededAtEstimate: "2026-01-01T09:00:00.000Z",
-  probeEnabled: true,
   lastRefreshObservedAt: null,
-  windowStartEnabled: true,
-  wakeForWindowStartEnabled: false,
   memoryImport: null,
 };
 
@@ -63,10 +61,7 @@ const PERSONAL_ACCOUNT: ProviderAccount = {
   observedAuthMode: null,
   signedInAt: null,
   signInNeededAtEstimate: null,
-  probeEnabled: true,
   lastRefreshObservedAt: null,
-  windowStartEnabled: true,
-  wakeForWindowStartEnabled: false,
   memoryImport: null,
 };
 
@@ -156,14 +151,21 @@ export function mountAccountsPage(options: {
     setCurrent: () => NEVER_SETTLES,
     ...options.operations,
   };
+  function Page() {
+    const preferences = useMachineSettings(fixture.bridge);
+    return (
+      <ProvidersPage
+        preferences={preferences}
+        registry={options.registry}
+        requestRegistryRead={() => undefined}
+        operations={operations}
+      />
+    );
+  }
   const { container } = render(
     <FixtureBridgeProvider fixture={fixture}>
       <LiveAnnouncerProvider>
-        <ProvidersPage
-          registry={options.registry}
-          requestRegistryRead={() => undefined}
-          operations={operations}
-        />
+        <Page />
       </LiveAnnouncerProvider>
     </FixtureBridgeProvider>,
   );

@@ -14,12 +14,13 @@ use sidekicks_std::scheduler::{JobCondition, ScheduleError, ScheduledJobHandle, 
 use tokio::sync::Notify;
 
 use super::{TurnPurpose, WINDOW_START_JOB};
-use crate::account::registry::{AccountSettingsChange, HealthObserver, RegisteredAccount};
+use crate::account::registry::HealthObserver;
 use crate::account::wake_helper::MachineWakeHelper;
 
 struct Timer {
     handle: ScheduledJobHandle,
-    wake: Option<SystemTime>,
+    reset: SystemTime,
+    wake: bool,
 }
 
 #[derive(Default)]
@@ -34,7 +35,9 @@ struct Timers {
 impl Timers {
     fn withdraw(&mut self, previous: Timer) {
         previous.handle.cancel();
-        self.pending.extend(previous.wake.map(booking_second));
+        if previous.wake {
+            self.pending.insert(booking_second(previous.reset));
+        }
     }
 }
 
@@ -91,14 +94,14 @@ impl WindowSchedule {
     /// scheduler cannot arm the timer or the observer has stopped.
     pub(super) fn arm(
         &self,
-        account: &RegisteredAccount,
+        id: &ProviderAccountId,
+        wake: bool,
         reset: Option<SystemTime>,
     ) -> Result<(), ScheduleError> {
         let mut timers = lock(&self.timers);
         let timers = timers.as_mut().ok_or(ScheduleError::Stopped {
             job: WINDOW_START_JOB,
         })?;
-        let id = &account.account_id;
         let previous = if let Some(reset) = reset {
             let on_due = Arc::clone(&self.on_due);
             let due_account = id.clone();
@@ -111,10 +114,18 @@ impl WindowSchedule {
                     async { Ok(()) }.boxed()
                 },
             )?;
-            let wake =
-                (account.wake_for_window_start_enabled && self.helper.is_some()).then_some(reset);
-            timers.pending.extend(wake.map(booking_second));
-            timers.accounts.insert(id.clone(), Timer { handle, wake })
+            let wake = wake && self.helper.is_some();
+            if wake {
+                timers.pending.insert(booking_second(reset));
+            }
+            timers.accounts.insert(
+                id.clone(),
+                Timer {
+                    handle,
+                    reset,
+                    wake,
+                },
+            )
         } else {
             timers.accounts.remove(id)
         };
@@ -124,12 +135,23 @@ impl WindowSchedule {
         Ok(())
     }
 
-    /// Withdraw a wake immediately when its switch turns off, keeping the local timer.
-    pub(in crate::account::observer) fn disable_wake(&self, id: &ProviderAccountId) {
-        if let Some(timers) = lock(&self.timers).as_mut()
-            && let Some(timer) = timers.accounts.get_mut(id)
-        {
-            timers.pending.extend(timer.wake.take().map(booking_second));
+    /// Apply the machine switches to every armed timer without scheduling an extra turn.
+    pub(in crate::account::observer) fn configure(&self, start: bool, wake: bool) {
+        let mut timers = lock(&self.timers);
+        let Some(timers) = timers.as_mut() else {
+            return;
+        };
+        if !start {
+            for timer in std::mem::take(&mut timers.accounts).into_values() {
+                timers.withdraw(timer);
+            }
+        } else if self.helper.is_some() {
+            for timer in timers.accounts.values_mut() {
+                if timer.wake != wake {
+                    timer.wake = wake;
+                    timers.pending.insert(booking_second(timer.reset));
+                }
+            }
         }
     }
 
@@ -168,31 +190,21 @@ impl WindowSchedule {
         Some(admission)
     }
 
-    /// A window opt-out leaves ordinary token checks alone. Only the explicit check
-    /// survives a freshness opt-out. A retired credential withdraws any unsent request.
-    pub(in crate::account::observer) fn withdraw(
-        &self,
-        id: &ProviderAccountId,
-        settings: Option<&AccountSettingsChange>,
-    ) {
-        let mut timers = lock(&self.timers);
-        let Some(timers) = timers.as_mut() else {
-            return;
-        };
-        if let Some((purpose, _)) = timers.admissions.get(id) {
-            let keep = match (purpose, settings) {
-                (TurnPurpose::Limits(writer, _), Some(change)) => {
-                    *writer == HealthObserver::Probe || change.probe_enabled != Some(false)
-                }
-                (TurnPurpose::Window, Some(change)) => {
-                    change.probe_enabled != Some(false)
-                        && change.window_start_enabled != Some(false)
-                }
-                (_, None) => false,
-            };
-            if !keep {
-                timers.admissions.remove(id);
-            }
+    /// A retired credential withdraws any unsent request.
+    pub(in crate::account::observer) fn withdraw(&self, id: &ProviderAccountId) {
+        if let Some(timers) = lock(&self.timers).as_mut() {
+            timers.admissions.remove(id);
+        }
+    }
+
+    /// A window opt-out leaves ordinary token checks alone. Only a manual check
+    /// survives a freshness opt-out.
+    pub(in crate::account::observer) fn opt_out(&self, keep_checks: bool) {
+        if let Some(timers) = lock(&self.timers).as_mut() {
+            timers.admissions.retain(|_, (purpose, _)| match purpose {
+                TurnPurpose::Limits(writer, _) => keep_checks || *writer == HealthObserver::Probe,
+                TurnPurpose::Window => false,
+            });
         }
     }
 
@@ -219,7 +231,8 @@ impl WindowSchedule {
                 timers
                     .accounts
                     .values()
-                    .filter_map(|timer| timer.wake)
+                    .filter(|timer| timer.wake)
+                    .map(|timer| timer.reset)
                     .find(|reset| booking_second(*reset) == second)
                     .map_or(
                         WakeChange::Cancel {
@@ -320,7 +333,7 @@ impl WindowSchedule {
         let mut booked = self.booked.lock().await;
         if !lock(&self.timers)
             .as_ref()
-            .is_some_and(|timers| timers.accounts.values().all(|timer| timer.wake.is_none()))
+            .is_some_and(|timers| timers.accounts.values().all(|timer| !timer.wake))
         {
             return false;
         }

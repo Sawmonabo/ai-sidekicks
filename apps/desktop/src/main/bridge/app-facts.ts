@@ -24,6 +24,7 @@ export function readAppFacts(
     | "usesNativeViewDrag"
     | "machineClock"
     | "microphoneSettings"
+    | "wakeHelper"
   >,
 ): AppFacts {
   return {
@@ -33,6 +34,7 @@ export function readAppFacts(
     ...(operatingSystem.microphoneSettings === undefined
       ? {}
       : { microphoneSettings: operatingSystem.microphoneSettings }),
+    ...(operatingSystem.wakeHelper === undefined ? {} : { wakeHelper: operatingSystem.wakeHelper }),
     arch: supportedArch(process.arch),
     hasPrimarySelection: operatingSystem.hasPrimarySelection,
     ...(operatingSystem.usesNativeViewDrag ? { usesNativeViewDrag: true } : {}),

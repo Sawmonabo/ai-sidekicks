@@ -23,6 +23,7 @@ import { KEYBOARD_CONTROLS } from "./keyboard/controls.js";
 import { KeyboardPage } from "./keyboard/KeyboardPage.js";
 import { PROJECT_CONTROLS } from "./projects/controls.js";
 import {
+  ACCOUNT_MAINTENANCE,
   COMMAND_APPROVALS,
   GIT_APPROVAL_CONTROLS,
   RESET_APPROVALS,
@@ -221,6 +222,7 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
     {
       pageId: "providers",
       controls: [
+        ...Object.values(ACCOUNT_MAINTENANCE),
         COMMAND_APPROVALS,
         SHARED_SHELL_CONTROL,
         ...YOLO_APPROVAL_CONTROLS,

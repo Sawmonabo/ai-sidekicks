@@ -12,10 +12,10 @@
 //! - It is looked at on the timer armed for the account's earliest reset ahead, re-armed at each
 //!   look, at the observer's start, at an account's registration, at each wake of the machine and
 //!   after each limits read.
-//! - It runs only under the observer's opt-out and the account's own switch, and never while a
+//! - It runs only under the machine's freshness and window switches, and never while a
 //!   turn is live on the account, a turn that starts the window itself, nor on a login or a home
 //!   gone. A pasted token uses its own limits read for the turn and restarts its cadence.
-//! - With the account's wake switch on, the machine's wake helper books a wake for the timer's
+//! - With the machine's wake switch on, the machine's wake helper books a wake for the timer's
 //!   reset, so a machine asleep then wakes a minute before it; the booking follows the timer and
 //!   is canceled once the switch or the window start is off or the account is removed. A time
 //!   two accounts share stays booked while either holds it.
@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use rusqlite::OptionalExtension as _;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::account::record::{
     ProviderAccountHealthState, ProviderAccountId,
 };
@@ -46,9 +47,7 @@ use crate::account::observer::{
     ObserverShared, ProviderAccountObserver, ProviderAccountObserverError, READ_BOUND, ladder,
     log_read_failure, signed_out_token,
 };
-use crate::account::registry::{
-    AccountSettingsChange, HealthObserver, RegisteredAccount, refusal_or_failure,
-};
+use crate::account::registry::{HealthObserver, RegisteredAccount, refusal_or_failure};
 use crate::account::usage_turns::unpriced::UnpricedUsageKey;
 use crate::account::usage_turns::{
     credential_generation_binding, mint_sessionless_turn_id, sessionless_usage_turn_statement,
@@ -80,10 +79,17 @@ impl TurnPurpose {
         }
     }
 
-    fn is_current(&self) -> bool {
+    // The live file can also change through repair. Check it at the native handoff even
+    // when no explicit settings write has withdrawn the dispatch identity.
+    fn is_current(&self, settings: &MachineSettings) -> bool {
         match self {
-            Self::Limits(_, Some(interval)) => interval.strong_count() != 0,
-            Self::Limits(_, None) | Self::Window => true,
+            Self::Window => super::windows_enabled(settings),
+            Self::Limits(writer, interval) => {
+                (*writer == HealthObserver::Probe || settings.keep_accounts_fresh)
+                    && interval
+                        .as_ref()
+                        .is_none_or(|claim| claim.strong_count() != 0)
+            }
         }
     }
 }
@@ -175,13 +181,6 @@ impl AccountWindows {
 }
 
 impl ProviderAccountObserver {
-    /// Under publication, withdraw an unsent paid request before committing an opt-out.
-    /// Only a successful write changes timers or observation jobs. Later admissions always
-    /// consult the stored settings again.
-    pub fn withdraw_before_settings(&self, id: &ProviderAccountId, change: &AccountSettingsChange) {
-        self.shared.windows.withdraw(id, Some(change));
-    }
-
     /// Wait out any booking already in progress and cancel all outstanding wakes before
     /// uninstalling the helper. Return false if a wake may still be booked.
     pub async fn release_wakes(&self) -> bool {
@@ -231,19 +230,40 @@ impl ObserverShared {
         });
     }
 
-    /// Looks at every account's windows at each wake of the machine, until the scheduler stops
-    /// telling wakes or the observer is dropped.
+    /// Watch wakes and the settings file, including repairs from an ordinary read.
+    /// Neither path may prompt for a helper installation or removal.
     pub(super) fn spawn_wake_watch(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let mut wakes = self.scheduler.on_wake();
+        let mut settings = self.settings.clone();
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut following = true;
             loop {
-                match wakes.recv().await {
-                    Ok(_) | Err(RecvError::Lagged(_)) => match this.upgrade() {
-                        Some(shared) => shared.spawn_every_window_start(),
-                        None => return,
-                    },
-                    Err(RecvError::Closed) => return,
+                tokio::select! {
+                    changed = settings.changed(), if following => {
+                        if changed.is_err() {
+                            following = false;
+                            continue;
+                        }
+                        let Some(shared) = this.upgrade() else { return };
+                        let observer = ProviderAccountObserver { shared };
+                        let _publication = observer.shared.registry.publication().await;
+                        if let Err(error) = observer.sync_maintenance(None).await {
+                            log_read_failure(&error);
+                            if matches!(error, ProviderAccountObserverError::Registry(_))
+                                && let Err(error) = observer.shared.schedule.recover_maintenance(this.clone())
+                            {
+                                log_read_failure(&error.into());
+                            }
+                        }
+                    }
+                    wake = wakes.recv() => match wake {
+                        Ok(_) | Err(RecvError::Lagged(_)) => match this.upgrade() {
+                            Some(shared) => shared.spawn_every_window_start(),
+                            None => return,
+                        },
+                        Err(RecvError::Closed) => return,
+                    }
                 }
             }
         })
@@ -307,7 +327,11 @@ impl ObserverShared {
             };
             let windows = AccountWindows::read(&self.database_reads, id.clone()).await?;
             let now = ladder::timestamp(self.wall_clock.now());
-            self.windows.arm(&account, windows.next_reset(now))?;
+            self.windows.arm(
+                id,
+                self.settings.borrow().wake_for_window_start,
+                windows.next_reset(now),
+            )?;
             Ok(windows
                 .has_unstarted_closed_window(now)
                 .then(|| (account, Arc::clone(legs))))
@@ -317,10 +341,10 @@ impl ObserverShared {
         turn
     }
 
-    /// Whether a registered account's switches and login permit window starts.
+    /// Whether the machine's switches and this login permit window starts.
     pub(super) fn can_start_windows(&self, account: &RegisteredAccount) -> bool {
-        account.probe_enabled
-            && account.window_start_enabled
+        let settings = self.settings.borrow();
+        super::windows_enabled(&settings)
             && account
                 .health
                 .as_ref()
@@ -333,7 +357,7 @@ impl ObserverShared {
         account: &RegisteredAccount,
         writer: HealthObserver,
     ) -> bool {
-        (writer == HealthObserver::Probe || account.probe_enabled)
+        (writer == HealthObserver::Probe || self.settings.borrow().keep_accounts_fresh)
             && self.windows.is_running()
             && self.account_is_idle(&account.account_id)
     }
@@ -366,7 +390,7 @@ impl ObserverShared {
             Err(ProviderAccountRegistryError::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if !Self::same_payer(payer, &account) || !purpose.is_current() {
+        if !Self::same_payer(payer, &account) || !purpose.is_current(&self.settings.borrow()) {
             return Ok(None);
         }
         match purpose {
@@ -472,7 +496,9 @@ impl ObserverShared {
         let id = account.account_id.clone();
         let receipt = WindowTurnReceipt::until(deadline, move || {
             let observer = shared.upgrade()?;
-            (observer.account_is_idle(&id) && purpose.is_current() && claim.strong_count() != 0)
+            (observer.account_is_idle(&id)
+                && purpose.is_current(&observer.settings.borrow())
+                && claim.strong_count() != 0)
                 .then(|| observer.wall_clock.now())
         });
         let answer = {
@@ -613,7 +639,7 @@ mod tests {
     use crate::account::observer::test_fixture::{
         Fixture, ScriptedLegs, TestClock, new_clock, usage_rows,
     };
-    use crate::account::registry::{AccountSettingsChange, RegisteredAccount};
+    use crate::account::registry::RegisteredAccount;
     use crate::account::wake_helper::WakeHelperCall;
     use crate::driver::schema::schema_parts;
     use crate::driver::test_registry::{first_provider, second_provider};
@@ -801,23 +827,11 @@ mod tests {
         )
         .await;
 
-        for change in [
-            AccountSettingsChange {
-                window_start_enabled: Some(false),
-                ..AccountSettingsChange::default()
-            },
-            AccountSettingsChange {
-                window_start_enabled: Some(true),
-                probe_enabled: Some(false),
-                ..AccountSettingsChange::default()
-            },
-        ] {
-            fixture
-                .registry
-                .change_settings(account.account_id.clone(), change)
-                .await
-                .expect("the switch changes");
-
+        for (fresh, start) in [(true, false), (false, true)] {
+            fixture.settings.send_modify(|settings| {
+                settings.keep_accounts_fresh = fresh;
+                settings.start_usage_windows_automatically = start;
+            });
             look(&fixture, &account).await;
             assert_eq!(window_starts(&fixture, &first_provider()), 0);
             assert_eq!(
@@ -845,30 +859,14 @@ mod tests {
         assert_eq!(fixture.wakes.calls(), [] as [WakeHelperCall; 0]);
 
         fixture
-            .registry
-            .change_settings(
-                account.account_id.clone(),
-                AccountSettingsChange {
-                    wake_for_window_start_enabled: Some(true),
-                    ..AccountSettingsChange::default()
-                },
-            )
-            .await
-            .expect("the wake switch turns on");
+            .settings
+            .send_modify(|settings| settings.wake_for_window_start = true);
         look(&fixture, &account).await;
         assert_eq!(fixture.wakes.calls(), [WakeHelperCall::Book(stored_reset)]);
 
         fixture
-            .registry
-            .change_settings(
-                account.account_id.clone(),
-                AccountSettingsChange {
-                    wake_for_window_start_enabled: Some(false),
-                    ..AccountSettingsChange::default()
-                },
-            )
-            .await
-            .expect("the wake switch turns off");
+            .settings
+            .send_modify(|settings| settings.wake_for_window_start = false);
         look(&fixture, &account).await;
         assert_eq!(
             fixture.wakes.calls(),

@@ -46,10 +46,7 @@ export function account(overrides: Partial<ProviderAccount> = {}): ProviderAccou
     observedAuthMode: "oauthSubscription",
     signedInAt: null,
     signInNeededAtEstimate: null,
-    probeEnabled: true,
     lastRefreshObservedAt: null,
-    windowStartEnabled: true,
-    wakeForWindowStartEnabled: false,
     memoryImport: null,
     ...overrides,
   } as ProviderAccount;

@@ -8,7 +8,7 @@
 //!   sign-in is in flight on it, whose save a crossing read would fail; the next pass reads it.
 //! - A provider whose reads each start a process reads one account at a time.
 //! - `Check now` answers the last read while it is under a minute old, and a hold's end while the
-//!   throttle ladder holds the account; the opt-out stops every read but `Check now`.
+//!   throttle ladder holds the account; turning freshness off stops background reads.
 //! - An answer with figures records its quota windows as the account's whole set, or as a partial
 //!   set where a pasted token's turn read them, and the identity and sign-in renewal the provider
 //!   reported with it on the account's row.
@@ -31,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use sidekicks_contracts::machine::settings::{MachineSettings, MachineSettingsChange};
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
 };
@@ -123,8 +124,9 @@ pub struct ProviderAccountObserverDeps {
     pub scheduler: Arc<Scheduler>,
     /// The clock a reading's time, the minute's floor and a hold's end are read on.
     pub wall_clock: Arc<dyn WallClock>,
-    /// The machine's wake helper, which wakes it for a window reset on an account whose wake
-    /// switch is on; `None` on a system with none.
+    /// The settings file's live feed for maintenance of all saved accounts.
+    pub settings: tokio::sync::watch::Receiver<MachineSettings>,
+    /// The machine's wake helper, `None` on a system with none.
     pub wake_helper: Option<Arc<dyn MachineWakeHelper>>,
     /// Where each account a read rewrote goes out as changed.
     pub publisher: Arc<dyn ProviderAccountNotificationPublisher>,
@@ -156,7 +158,7 @@ pub enum AccountReadAnswer {
         /// When the hold ends.
         until: WireInstant,
     },
-    /// No read may run now: the account is opted out, a turn or a sign-in is live on it, or
+    /// No read may run now: automatic checks are off, a turn or a sign-in is live on it, or
     /// another act holds its home; the last read, `None` before the first.
     NotNow {
         /// The last read taken.
@@ -199,6 +201,7 @@ pub enum ProviderAccountObserverError {
 // Who asked for a read: it decides the opt-out, the minute's floor and the stored writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadAsker {
+    FirstCadence,
     Cadence,
     TurnEnd,
     Dictation,
@@ -227,7 +230,27 @@ pub struct ProviderAccountObserver {
     shared: Arc<ObserverShared>,
 }
 
+// A cursor for synchronizing jobs. Reads and dispatch always check the live feed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScheduledMaintenance {
+    fresh: bool,
+    start: bool,
+    wake: bool,
+}
+
+impl From<&MachineSettings> for ScheduledMaintenance {
+    fn from(settings: &MachineSettings) -> Self {
+        Self {
+            fresh: settings.keep_accounts_fresh,
+            start: windows_enabled(settings),
+            wake: settings.wake_for_window_start,
+        }
+    }
+}
+
 struct ObserverShared {
+    scheduled: Mutex<ScheduledMaintenance>,
+    settings: tokio::sync::watch::Receiver<MachineSettings>,
     registry: Arc<ProviderAccountRegistry>,
     account_reader: Arc<dyn ProviderAccountReader>,
     legs: HashMap<ProviderId, Arc<dyn ProviderObserveLegs>>,
@@ -274,9 +297,12 @@ impl ProviderAccountObserver {
             .filter(|(_, legs)| legs.reads_one_at_a_time())
             .map(|(provider, _)| (provider.clone(), Arc::default()))
             .collect();
+        let scheduled = ScheduledMaintenance::from(&*deps.settings.borrow());
         let shared = Arc::new_cyclic(|this: &Weak<ObserverShared>| {
             let (read_due, window_due) = (this.clone(), this.clone());
             ObserverShared {
+                scheduled: Mutex::new(scheduled),
+                settings: deps.settings,
                 registry: deps.registry,
                 account_reader: deps.account_reader,
                 legs: deps.legs,
@@ -300,9 +326,9 @@ impl ProviderAccountObserver {
                 turn_end_reads_owed: Mutex::default(),
                 schedule: ObservationSchedule::new(
                     Arc::clone(&deps.scheduler),
-                    Arc::new(move |account_id, interval| {
+                    Arc::new(move |account_id, interval, asker| {
                         if let Some(shared) = read_due.upgrade() {
-                            shared.spawn_read(account_id, interval);
+                            shared.spawn_read(account_id, interval, asker);
                         }
                     }),
                 ),
@@ -325,9 +351,95 @@ impl ProviderAccountObserver {
     /// spread across the interval, looks at every account's windows now and at each wake. Fails
     /// when the accounts cannot be listed or the scheduler has stopped.
     pub async fn start(&self) -> Result<(), ProviderAccountObserverError> {
+        let _publication = self.shared.registry.publication().await;
+        let accounts = self.shared.registry.list(None).await?;
+        let scheduled = ScheduledMaintenance::from(&*self.shared.settings.borrow());
+        if scheduled.fresh {
+            self.schedule_accounts(accounts)?;
+        }
+        *lock(&self.shared.scheduled) = scheduled;
+        if let Some(replaced) =
+            lock(&self.shared.wake_watch).replace(self.shared.spawn_wake_watch())
+        {
+            replaced.abort();
+        }
+        if scheduled.start {
+            Arc::clone(&self.shared).spawn_every_window_start();
+        }
+        Ok(())
+    }
+
+    /// Commit one machine preference in publication order with sign-in, removal and final
+    /// dispatch. A revoked unsent turn cannot reach a driver during the write. Only a successful
+    /// save changes the schedule. The caller handles any administrator prompt outside this hold.
+    pub async fn update_maintenance(
+        &self,
+        change: MachineSettingsChange,
+        save: impl AsyncFnOnce(MachineSettingsChange) -> Result<MachineSettings, HandlerError>,
+    ) -> Result<MachineSettings, HandlerError> {
+        let _publication = self.shared.registry.publication().await;
+        let previous = *lock(&self.shared.scheduled);
+        // Prepare the staggered list before writing an opt-in. Opting out needs no
+        // database read and also cancels jobs for accounts pending publication.
+        let accounts = match &change {
+            MachineSettingsChange::KeepAccountsFresh(true) if !previous.fresh => {
+                Some(self.shared.registry.list(None).await?)
+            }
+            MachineSettingsChange::KeepAccountsFresh(false) => {
+                self.shared.windows.opt_out(false);
+                None
+            }
+            MachineSettingsChange::StartUsageWindowsAutomatically(false) => {
+                self.shared.windows.opt_out(true);
+                None
+            }
+            _ => None,
+        };
+        let settings = save(change).await?;
+        self.sync_maintenance(accounts).await?;
+        Ok(settings)
+    }
+
+    // Called under account publication, both by explicit writes and by the feed for repairs.
+    // Compare to the last applied jobs, since a repair may already have published the new value.
+    async fn sync_maintenance(
+        &self,
+        accounts: Option<Vec<RegisteredAccount>>,
+    ) -> Result<(), ProviderAccountObserverError> {
+        let previous = *lock(&self.shared.scheduled);
+        let next = ScheduledMaintenance::from(&*self.shared.settings.borrow());
+        if previous == next {
+            return Ok(());
+        }
+        if !next.start {
+            self.shared.windows.opt_out(next.fresh);
+        }
+        self.shared.windows.configure(next.start, next.wake);
+        Arc::clone(&self.shared).spawn_wake_update();
+        if !next.fresh {
+            self.shared.schedule.pause();
+            lock(&self.shared.turn_end_reads_owed).clear();
+        } else if !previous.fresh {
+            let accounts = match accounts {
+                Some(accounts) => accounts,
+                None => self.shared.registry.list(None).await?,
+            };
+            self.schedule_accounts(accounts)?;
+        }
+        if next.start && !previous.start {
+            Arc::clone(&self.shared).spawn_every_window_start();
+        }
+        *lock(&self.shared.scheduled) = next;
+        Ok(())
+    }
+
+    fn schedule_accounts(
+        &self,
+        accounts: Vec<RegisteredAccount>,
+    ) -> Result<(), ProviderAccountObserverError> {
         let mut by_provider: HashMap<ProviderId, Vec<ProviderAccountId>> = HashMap::new();
-        for account in self.shared.registry.list(None).await? {
-            if self.can_schedule(&account) {
+        for account in accounts {
+            if self.supports_checks(&account) {
                 by_provider
                     .entry(account.provider)
                     .or_default()
@@ -340,12 +452,6 @@ impl ProviderAccountObserver {
                 self.shared.schedule.watch(account_id, first_delay)?;
             }
         }
-        if let Some(replaced) =
-            lock(&self.shared.wake_watch).replace(self.shared.spawn_wake_watch())
-        {
-            replaced.abort();
-        }
-        Arc::clone(&self.shared).spawn_every_window_start();
         Ok(())
     }
 
@@ -353,7 +459,7 @@ impl ProviderAccountObserver {
     /// sign-in just read it, and looks at its windows now; an account of a provider with no limits
     /// read is not scheduled. Refused once the scheduler has stopped.
     pub fn watch(&self, account: &RegisteredAccount) -> Result<(), ProviderAccountObserverError> {
-        let watched = if self.can_schedule(account) {
+        let watched = if lock(&self.shared.scheduled).fresh && self.supports_checks(account) {
             self.shared
                 .schedule
                 .watch(account.account_id.clone(), schedule::OBSERVATION_INTERVAL)
@@ -365,10 +471,8 @@ impl ProviderAccountObserver {
         watched.map_err(Into::into)
     }
 
-    fn can_schedule(&self, account: &RegisteredAccount) -> bool {
-        account.probe_enabled
-            && self.shared.legs.contains_key(&account.provider)
-            && signed_out_token(account).is_none()
+    fn supports_checks(&self, account: &RegisteredAccount) -> bool {
+        self.shared.legs.contains_key(&account.provider) && signed_out_token(account).is_none()
     }
 
     /// Stops observing a removed or signed-out account, forgets its last read and cancels its wake.
@@ -381,15 +485,11 @@ impl ProviderAccountObserver {
 
     /// Withdraw disabled timers and wakes together with the setting. A fresh look reads the
     /// next reset and applies its wake after the publication hold is released.
-    pub fn look_at_windows(&self, account: &RegisteredAccount) {
+    fn look_at_windows(&self, account: &RegisteredAccount) {
         if !self.shared.can_start_windows(account) {
             self.shared.windows.forget(&account.account_id);
             Arc::clone(&self.shared).spawn_wake_update();
             return;
-        }
-        if !account.wake_for_window_start_enabled {
-            self.shared.windows.disable_wake(&account.account_id);
-            Arc::clone(&self.shared).spawn_wake_update();
         }
         Arc::clone(&self.shared).spawn_window_start(account.account_id.clone());
     }
@@ -466,7 +566,7 @@ impl AccountTurnObserver for ProviderAccountObserver {
 
 impl SignedInAccountWatcher for ProviderAccountObserver {
     fn invalidate_windows(&self, account_id: &ProviderAccountId) {
-        self.shared.windows.withdraw(account_id, None);
+        self.shared.windows.withdraw(account_id);
         self.shared.windows.forget(account_id);
         Arc::clone(&self.shared).spawn_wake_update();
     }
@@ -493,6 +593,10 @@ impl SignedInAccountWatcher for ProviderAccountObserver {
     }
 }
 
+fn windows_enabled(settings: &MachineSettings) -> bool {
+    settings.keep_accounts_fresh && settings.start_usage_windows_automatically
+}
+
 // A signed-out token account can only be restored by pasting a new credential.
 fn signed_out_token(account: &RegisteredAccount) -> Option<&HealthObservation> {
     account.health.as_ref().filter(|health| {
@@ -505,7 +609,9 @@ impl ReadAsker {
     fn writer(self) -> HealthObserver {
         match self {
             Self::CheckNow | Self::Switch => HealthObserver::Probe,
-            Self::Cadence | Self::TurnEnd | Self::Dictation => HealthObserver::Background,
+            Self::FirstCadence | Self::Cadence | Self::TurnEnd | Self::Dictation => {
+                HealthObserver::Background
+            }
         }
     }
 }
@@ -541,7 +647,7 @@ impl ObserverShared {
     ) -> Result<(), ProviderAccountObserverError> {
         let account = self.registry.read(provider_account_id.clone()).await?;
         // A turn on a pasted token already supplied the figures that another paid turn would.
-        if !account.probe_enabled
+        if !self.settings.borrow().keep_accounts_fresh
             || self.token_limits_legs_of(&account).is_some()
             || !self
                 .legs

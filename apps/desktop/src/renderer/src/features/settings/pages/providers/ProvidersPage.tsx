@@ -8,6 +8,9 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
+import type { ProviderWakeHelperState } from "@ai-sidekicks/contracts/provider/account/methods";
+import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import { AccountMaintenance } from "./components/AccountMaintenance.js";
 import type { ProviderAccountSignInRequest } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -86,7 +89,8 @@ export function ProvidersPage(props: {
   /** Asks for a fresh registry read once a sign-in flow has ended. Held stable by the caller. */
   readonly requestRegistryRead: () => void;
   readonly operations: AccountOperations;
-  readonly refreshWakeHelper?: () => void;
+  readonly preferences: MachineSettingsBinding;
+  readonly wakeHelper?: ProviderWakeHelperState | undefined;
 }): ReactNode {
   const { registry, requestRegistryRead, operations } = props;
   const clock = useClock();
@@ -222,10 +226,7 @@ export function ProvidersPage(props: {
       </>
     );
   };
-  const renderAccountControls = (
-    account: ListedProviderAccount,
-    canReadLimits: boolean,
-  ): ReactNode => {
+  const renderAccountControls = (account: ListedProviderAccount): ReactNode => {
     if (registry.phase !== "read") return null;
     const { accountId } = account;
     const readiness = readinessForProvider(registry.readiness, account.provider);
@@ -278,15 +279,7 @@ export function ProvidersPage(props: {
           }
         >
           <AccountDetail account={account} />
-          <AccountUsageControls
-            account={account}
-            wakeHelper={registry.wakeHelper}
-            canReadLimits={canReadLimits}
-            onUpdated={(helper) => {
-              requestRegistryRead();
-              if (helper !== undefined) props.refreshWakeHelper?.();
-            }}
-          />
+          <AccountUsageControls account={account} onUpdated={requestRegistryRead} />
           <AccountActions
             account={account}
             accounts={registry.accounts}
@@ -334,6 +327,7 @@ export function ProvidersPage(props: {
             Windows and the Linux app in WSL have separate sign-ins.
           </p>
         )}
+      <AccountMaintenance preferences={props.preferences} wakeHelper={props.wakeHelper} />
       {providerSections.map((section, index) => {
         const { provider, name } = section;
         const accounts = listed?.accounts.filter((account) => account.provider === provider) ?? [];

@@ -11,9 +11,6 @@
 //! - A re-supply commits the token's generation, name and billing together before handoff.
 //! - An account made current here goes through the same switch as the switch method, which moves
 //!   the provider's running sessions onto it.
-//! - The first account whose wake switch turns on installs the machine's wake helper, one that did
-//!   not install leaving the switch off and its reason in the reply, and the last one turned off
-//!   removes it.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -26,7 +23,7 @@ use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::provider::account::methods::{
     ProviderAccountDelete, ProviderAccountDeleteRequest, ProviderAccountDeleteResponse,
     ProviderAccountRegister, ProviderAccountUpdate, ProviderAccountUpdateRequest,
-    ProviderAccountUpdateResponse, ProviderWakeHelperState,
+    ProviderAccountUpdateResponse,
 };
 use sidekicks_contracts::provider::account::record::{DisplayLabel, ProviderAccountId};
 use sidekicks_contracts::provider::account::sign_in::{
@@ -35,28 +32,20 @@ use sidekicks_contracts::provider::account::sign_in::{
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::True;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_platforms::WakeHelperStatus;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::registry::{
     AccountAdmission, AccountSettingsChange, MintedAccount, RegisteredAccount,
 };
 use sidekicks_provider::account::sign_in::{ProviderSignInError, SignedInAccountWatcher};
 use sidekicks_provider::account::token_custody::{TokenAccountRegistration, TokenCustodyError};
-use sidekicks_provider::account::wake_helper::{MachineWakeHelper, wake_helper_not_installed};
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
 
 use super::ProviderAccountMethodSources;
 use crate::orchestration::account_switch::SwitchTarget;
-
-/// Why the helper is not installed once the last account's wake switch turned off, in the words
-/// the switch's own line uses for it.
-pub(super) const WAKE_HELPER_REMOVED_REASON: &str =
-    "Wake this computer for it is off on every account, so the wake helper was removed";
 
 /// Registers the three verbs. `register` refuses an unknown provider `provider.notFound`, a
 /// re-supply naming an account not registered under its provider `provider.account.notFound`, and
@@ -95,7 +84,7 @@ pub(super) fn register_provider_account_registration(
             let sources = Arc::clone(&updating);
             async move {
                 let device = context.calling_device(ProviderAccountUpdate::DESCRIPTOR.method)?;
-                let (account, wake_helper) = tokio::spawn(async move {
+                let account = tokio::spawn(async move {
                     let _change = sources.sign_in.begin_account_change()?;
                     update_account(&sources, request, &device).await
                 })
@@ -103,7 +92,6 @@ pub(super) fn register_provider_account_registration(
                 .map_err(|error| HandlerError::Internal(Box::new(error)))??;
                 Ok(ProviderAccountUpdateResponse {
                     account: account.to_provider_account(),
-                    wake_helper,
                 })
             }
             .boxed()
@@ -396,139 +384,29 @@ async fn resupply_token(
     }
 }
 
-// Writes `request`'s settings, the wake switch on only once the helper is installed, and has the
-// observer look at the account's windows again where a window switch changed; answers the helper's
-// state after enabling the switch or turning it off on a machine with a helper.
+// Rename or change billing without disturbing the account's active observations.
 async fn update_account(
     sources: &ProviderAccountMethodSources,
     request: ProviderAccountUpdateRequest,
     device: &DeviceId,
-) -> Result<(RegisteredAccount, Option<ProviderWakeHelperState>), HandlerError> {
-    let helper = sources
-        .wake_helper
-        .as_deref()
-        .filter(|_| request.wake_for_window_start_enabled.is_some());
-    // A last uninstall must finish before a later enable can trust the installation.
-    // Only wake settings queue behind a prompt. Account publication is held separately.
-    let _wake_change = match helper {
-        Some(helper) => Some(helper.settings().write().await),
-        None => None,
-    };
+) -> Result<RegisteredAccount, HandlerError> {
+    let _publication = sources.accounts.publication().await;
     let account = sources.accounts.read(request.account_id).await?;
-    let turns_wake_off = account.wake_for_window_start_enabled
-        && request.wake_for_window_start_enabled == Some(false);
-    let mut wake_for_window_start_enabled = request.wake_for_window_start_enabled;
-    let mut wake_helper = None;
-    if let Some(helper) = helper
-        && request.wake_for_window_start_enabled == Some(true)
-    {
-        let installed = install_wake_helper(helper).await;
-        if matches!(installed, ProviderWakeHelperState::NotInstalled { .. }) {
-            wake_for_window_start_enabled = Some(false);
-        }
-        wake_helper = Some(installed);
-    }
-    let is_window_change = request.window_start_enabled.is_some()
-        || turns_wake_off
-        || request.wake_for_window_start_enabled == Some(true);
-    let publication = sources.accounts.publication().await;
-    let account = change_settings(
-        sources,
-        &account,
-        AccountSettingsChange {
-            display_label: request.display_label,
-            billing_mode: request.billing_mode,
-            probe_enabled: request.probe_enabled,
-            window_start_enabled: request.window_start_enabled,
-            wake_for_window_start_enabled,
-        },
-    )
-    .await?;
-    // A later switch can change the mark while the machine's helper is being removed.
+    refuse_unnamed_rename(&account, request.display_label.as_ref())?;
+    let account = sources
+        .accounts
+        .change_settings(
+            account.account_id,
+            AccountSettingsChange {
+                display_label: request.display_label,
+                billing_mode: request.billing_mode,
+            },
+        )
+        .await?;
     sources
         .publisher
         .publish_change(ProviderAccountUpdate::DESCRIPTOR.method, device, &account);
-    // Keep the schedule in the same order as the committed settings. Helper cleanup can
-    // outlast a newer edit, and still runs if arming this schedule failed.
-    let observed = if request.probe_enabled.is_some() {
-        sources.observer.watch(&account)
-    } else {
-        if is_window_change {
-            sources.observer.look_at_windows(&account);
-        }
-        Ok(())
-    };
-    drop(publication);
-    if let Some(helper) = helper
-        && turns_wake_off
-    {
-        wake_helper = Some(remove_unused_wake_helper(sources, helper).await?);
-    }
-    observed?;
-    Ok((account, wake_helper))
-}
-
-// The helper installed where it is not already, behind one administrator prompt; a failed install
-// answers its reason.
-async fn install_wake_helper(helper: &dyn MachineWakeHelper) -> ProviderWakeHelperState {
-    // An installed helper disabled in system settings is still installed. The machine's
-    // status reports that choice separately.
-    if matches!(
-        helper.status().await,
-        Ok(WakeHelperStatus::Installed | WakeHelperStatus::TurnedOff)
-    ) {
-        return ProviderWakeHelperState::Installed {};
-    }
-    match helper.install().await {
-        Ok(()) => ProviderWakeHelperState::Installed {},
-        Err(error) => wake_helper_not_installed(&error),
-    }
-}
-
-// Remove a present helper only after the last switch turns off. An already absent helper
-// needs no prompt. A failed removal is logged and leaves the helper installed.
-async fn remove_unused_wake_helper(
-    sources: &ProviderAccountMethodSources,
-    helper: &dyn MachineWakeHelper,
-) -> Result<ProviderWakeHelperState, HandlerError> {
-    if matches!(helper.status().await, Ok(WakeHelperStatus::Missing)) {
-        return Ok(ProviderWakeHelperState::NotInstalled {
-            reason: FreeFormText::new("The wake helper is missing".to_owned())
-                .expect("the missing helper's reason is text"),
-        });
-    }
-    if sources.accounts.uses_wake_helper().await? || !sources.observer.release_wakes().await {
-        return Ok(ProviderWakeHelperState::Installed {});
-    }
-    match helper.uninstall().await {
-        Ok(()) => Ok(ProviderWakeHelperState::NotInstalled {
-            reason: FreeFormText::new(WAKE_HELPER_REMOVED_REASON.to_owned())
-                .expect("the removal's reason is text"),
-        }),
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the wake helper no account uses could not be removed"
-            );
-            Ok(ProviderWakeHelperState::Installed {})
-        }
-    }
-}
-
-// Writes `change` on `account`, a rename refused on an account the person did not name.
-async fn change_settings(
-    sources: &ProviderAccountMethodSources,
-    account: &RegisteredAccount,
-    change: AccountSettingsChange,
-) -> Result<RegisteredAccount, HandlerError> {
-    refuse_unnamed_rename(account, change.display_label.as_ref())?;
-    sources
-        .observer
-        .withdraw_before_settings(&account.account_id, &change);
-    Ok(sources
-        .accounts
-        .change_settings(account.account_id.clone(), change)
-        .await?)
+    Ok(account)
 }
 
 // Only pasted credentials have a name the person can change.

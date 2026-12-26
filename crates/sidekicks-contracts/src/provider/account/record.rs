@@ -450,13 +450,6 @@ macro_rules! provider_account_arm {
             #[schemars(with = "crate::wire::NullableSchema<WireInstant>")]
             #[garde(dive)]
             pub sign_in_needed_at_estimate: Option<WireInstant>,
-            /// `false` when the person silenced the background observer for this account.
-            pub probe_enabled: bool,
-            /// Start each usage window as soon as it opens; it does nothing while the observer is
-            /// off.
-            pub window_start_enabled: bool,
-            /// Wake this computer for a window that resets while it sleeps.
-            pub wake_for_window_start_enabled: bool,
             /// The account's one memory import, or `null` until it has run.
             #[serde(deserialize_with = "crate::wire::nullable")]
             #[schemars(with = "crate::wire::NullableSchema<ProviderAccountMemoryImportOutcome>")]

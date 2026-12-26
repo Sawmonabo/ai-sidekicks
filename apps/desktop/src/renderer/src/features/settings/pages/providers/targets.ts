@@ -196,40 +196,9 @@ export function accountControls(id: ProviderAccountId) {
     check: { id: `check-${id}`, label: "Check now" },
     makeDefault: { id: `default-${id}`, label: "Set as default" },
     billing: { id: `billing-${id}`, label: "Billing" },
-    probe: { id: `probe-${id}`, label: "Keep this account fresh" },
-    start: { id: `start-window-${id}`, label: "Start each usage window as soon as it opens" },
-    wake: { id: `wake-${id}`, label: "Wake this computer for it" },
     rename: { id: `rename-${id}`, label: "Rename" },
     signOut: { id: `sign-out-${id}`, label: "Sign out" },
     remove: { id: `remove-${id}`, label: "Remove" },
-  };
-}
-
-/** Descriptions reflect the active parent switch and the account's authentication mode. */
-export function usageControls(account: ProviderAccount, provider: string) {
-  const rows = accountControls(account.accountId);
-  return {
-    probe: {
-      ...rows.probe,
-      hint: !account.probeEnabled
-        ? "Automatic checks are off. You can still use Check now."
-        : account.observedAuthMode === "oauthToken"
-          ? "Checks limits every five minutes with a short message on the smallest model. Each check counts toward this account’s spend."
-          : `Checks limits every five minutes without spending a turn, signing in or accessing credentials.${hasPastedCredential(account) ? "" : ` ${provider} can renew your login during a check.`}`,
-    },
-    start: {
-      ...rows.start,
-      hint: account.probeEnabled
-        ? "Sends one short message on the smallest model at each reset. This costs about one small turn per window."
-        : "Turn on Keep this account fresh to start windows automatically.",
-    },
-    wake: {
-      ...rows.wake,
-      hint:
-        account.probeEnabled && account.windowStartEnabled
-          ? "Wakes this computer for a reset so the new window starts on time."
-          : "Turn on automatic window starts to wake this computer.",
-    },
   };
 }
 
@@ -307,13 +276,6 @@ function controlsForSection(
     ];
     if (!account.isDefault) actions.push(rows.makeDefault);
     actions.push(rows.billing);
-    if (
-      showsUsageControls(
-        account,
-        registry.usageWindows.some((window) => window.accountId === accountId),
-      )
-    )
-      actions.push(...Object.values(usageControls(account, section.name)));
     if (account.displayLabel !== undefined) actions.push(rows.rename);
     if (account.memoryImport === null) actions.push(memoryControl(accountId, section.name));
     if (showsSignOut(account)) actions.push(rows.signOut);

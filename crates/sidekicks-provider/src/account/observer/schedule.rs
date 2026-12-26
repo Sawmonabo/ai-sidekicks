@@ -13,7 +13,7 @@ use sidekicks_std::scheduler::{
     JobCadence, JobCondition, ScheduleError, ScheduledJobHandle, ScheduledJobOutcome, Scheduler,
 };
 
-use super::{ObserverShared, ProviderAccountObserver};
+use super::{ObserverShared, ProviderAccountObserver, ReadAsker};
 use crate::account::errors::ProviderAccountRegistryError;
 
 /// How often an account is read.
@@ -21,18 +21,19 @@ pub(super) const OBSERVATION_INTERVAL: Duration = Duration::from_mins(5);
 
 const OBSERVATION_JOB: &str = "provider account observation";
 
-// Give a temporarily unavailable read connection time to recover. This job only checks the
-// registered row, never the provider. A second failure waits for a later edit or daemon start.
+// Give the account registry one chance to recover a missed row or a failed listing.
+// A second failure waits for a later edit or daemon start.
 const RECOVERY_DELAY: Duration = Duration::from_secs(1);
 
 /// What a due job calls with its account; it starts the read and returns at once, so a read never
 /// holds the scheduler's task.
-pub(super) type ObservationDue = Arc<dyn Fn(ProviderAccountId, Weak<()>) + Send + Sync>;
+pub(super) type ObservationDue = Arc<dyn Fn(ProviderAccountId, Weak<()>, ReadAsker) + Send + Sync>;
 
 /// The observed accounts' jobs, one per account.
 pub(super) struct ObservationSchedule {
     scheduler: Arc<Scheduler>,
     on_due: ObservationDue,
+    maintenance_retry: Mutex<Option<ScheduledJobHandle>>,
     // None after stop. A job already running must not be able to rearm the observer.
     jobs: Mutex<Option<HashMap<ProviderAccountId, ObservationJob>>>,
 }
@@ -51,6 +52,7 @@ impl ObservationSchedule {
         Self {
             scheduler,
             on_due,
+            maintenance_retry: Mutex::default(),
             jobs: Mutex::new(Some(HashMap::new())),
         }
     }
@@ -122,13 +124,15 @@ impl ObservationSchedule {
         let due_account = account_id.clone();
         let claim = Arc::new(());
         let interval = Arc::downgrade(&claim);
+        let mut asker = ReadAsker::FirstCadence;
         let handle = self.scheduler.schedule_repeating(
             OBSERVATION_JOB,
             JobCondition::Always,
             OBSERVATION_INTERVAL,
             first_delay,
             move |_| {
-                on_due(due_account.clone(), interval.clone());
+                on_due(due_account.clone(), interval.clone(), asker);
+                asker = ReadAsker::Cadence;
                 async { Ok(()) }.boxed()
             },
         )?;
@@ -164,14 +168,58 @@ impl ObservationSchedule {
         }
     }
 
+    /// Cancel every interval and pending recovery while allowing a later opt-in.
+    pub(super) fn pause(&self) {
+        if let Some(jobs) = lock(&self.jobs).as_mut() {
+            for (_, job) in jobs.drain() {
+                job.handle.cancel();
+            }
+        }
+    }
+
+    /// Retry a failed account listing once after a settings file repair. Re-read the
+    /// live settings under publication when due so a later opt-out always wins.
+    pub(super) fn recover_maintenance(
+        &self,
+        observer: Weak<ObserverShared>,
+    ) -> Result<(), ScheduleError> {
+        let mut retry = lock(&self.maintenance_retry);
+        if retry.is_none() && lock(&self.jobs).is_some() {
+            *retry = Some(self.scheduler.schedule_job(
+                OBSERVATION_JOB,
+                JobCondition::Always,
+                JobCadence::Delay(RECOVERY_DELAY),
+                move |_| retry_maintenance(observer.clone()).boxed(),
+            )?);
+        }
+        Ok(())
+    }
+
     /// Stops the schedule and removes every job.
     pub(super) fn forget_all(&self) {
-        if let Some(jobs) = lock(&self.jobs).take() {
+        let jobs = lock(&self.jobs).take();
+        if let Some(retry) = lock(&self.maintenance_retry).take() {
+            retry.cancel();
+        }
+        if let Some(jobs) = jobs {
             for job in jobs.into_values() {
                 job.handle.cancel();
             }
         }
     }
+}
+
+async fn retry_maintenance(observer: Weak<ObserverShared>) -> ScheduledJobOutcome {
+    let Some(shared) = observer.upgrade() else {
+        return Ok(());
+    };
+    let observer = ProviderAccountObserver { shared };
+    let _publication = observer.shared.registry.publication().await;
+    let schedule = &observer.shared.schedule;
+    if lock(&schedule.maintenance_retry).take().is_some() && lock(&schedule.jobs).is_some() {
+        observer.sync_maintenance(None).await?;
+    }
+    Ok(())
 }
 
 // Take the publication hold before claiming a due recovery, so no later setting or removal

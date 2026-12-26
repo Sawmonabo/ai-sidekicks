@@ -134,6 +134,7 @@ pub(super) struct Fixture {
     pub(super) notifications: Arc<RecordedNotifications>,
     pub(super) held_requests: Arc<RecordedHeldRequests>,
     pub(super) observer: ProviderAccountObserver,
+    pub(super) settings: watch::Sender<sidekicks_contracts::machine::settings::MachineSettings>,
     _keychain_folder: tempfile::TempDir,
 }
 
@@ -196,7 +197,9 @@ impl Fixture {
         request_held
             .register(Arc::clone(&held_requests) as Arc<dyn RequestHeldListener>)
             .expect("a new registration takes its port");
+        let (settings, live_settings) = watch::channel(Default::default());
         let observer = ProviderAccountObserver::new(ProviderAccountObserverDeps {
+            settings: live_settings,
             registry: Arc::clone(&registry),
             account_reader: Arc::new(HomeFolders(Arc::clone(&registry))),
             legs: HashMap::from([(
@@ -239,6 +242,7 @@ impl Fixture {
             notifications,
             held_requests,
             observer,
+            settings,
             _keychain_folder: keychain_folder,
         }
     }

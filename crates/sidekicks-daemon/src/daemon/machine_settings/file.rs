@@ -594,6 +594,11 @@ fn apply_change(
             settings.new_session_carries_last_model = value;
         }
         MachineSettingsChange::LastLeadModel(value) => settings.last_lead_model = value,
+        MachineSettingsChange::KeepAccountsFresh(value) => settings.keep_accounts_fresh = value,
+        MachineSettingsChange::StartUsageWindowsAutomatically(value) => {
+            settings.start_usage_windows_automatically = value;
+        }
+        MachineSettingsChange::WakeForWindowStart(value) => settings.wake_for_window_start = value,
         MachineSettingsChange::KeepAwakeWhileAgentWorks(value) => {
             settings.keep_awake_while_agent_works = value;
         }

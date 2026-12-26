@@ -34,10 +34,7 @@ export function ProviderUsage(props: {
   readonly arrival?: { readonly accountId: string; readonly id: string } | undefined;
   readonly selected: ListedProviderAccount | undefined;
   readonly onSelect: (account: ListedProviderAccount) => void;
-  readonly renderAccountControls: (
-    account: ListedProviderAccount,
-    canReadLimits: boolean,
-  ) => ReactNode;
+  readonly renderAccountControls: (account: ListedProviderAccount) => ReactNode;
 }): ReactNode {
   const { section, accounts } = props;
   if (accounts.length === 0) {
@@ -141,7 +138,7 @@ function AccountList({
               summary={usage?.accounts.find((entry) => entry.accountId === account.accountId)}
               revision={revision}
             />
-            {renderAccountControls(account, canReadLimits)}
+            {renderAccountControls(account)}
           </li>
         ))}
       </ul>

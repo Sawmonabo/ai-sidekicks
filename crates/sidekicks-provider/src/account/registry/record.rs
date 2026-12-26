@@ -43,8 +43,7 @@ static ACCOUNT_COLUMNS_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT account_id, provider, credential_home_path, credential_generation, billing_mode,
          is_default, {ACCOUNT_HEALTH_SQL},
          CASE WHEN token_replacement_pending = 0 THEN health_observed_at END,
-         probe_enabled, window_start_enabled,
-         wake_for_window_start_enabled, observed_auth_mode, display_label,
+         observed_auth_mode, display_label,
          observed_account_email, observed_account_plan, observed_account_org_id,
          observed_account_org_name, logged_in_at, last_refresh_observed_at,
          memory_import_outcome, memory_import_count, memory_imported_at, distribution_homes,
@@ -238,9 +237,6 @@ impl RegisteredAccount {
                     signed_in_at: self.signed_in_at.clone(),
                     last_refresh_observed_at: self.last_refresh_observed_at.clone(),
                     sign_in_needed_at_estimate: self.sign_in_needed_at_estimate.clone(),
-                    probe_enabled: self.probe_enabled,
-                    window_start_enabled: self.window_start_enabled,
-                    wake_for_window_start_enabled: self.wake_for_window_start_enabled,
                     memory_import: self.memory_import.clone(),
                 }
             };
@@ -283,8 +279,8 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {
         provider: text_column(row, 1, |text| {
             ProviderId::new(text).ok_or(StoredValueRefused("provider id"))
         })?,
-        credential_home: CredentialHome::from_row(row, 2, 24)?,
-        distribution_homes: text_column(row, 22, |value| serde_json::from_str(&value))?,
+        credential_home: CredentialHome::from_row(row, 2, 21)?,
+        distribution_homes: text_column(row, 19, |value| serde_json::from_str(&value))?,
         credential_generation: super::credential_generation(3, row.get(3)?)?,
         billing_mode: text_column(row, 4, closed_word)?,
         is_default: row.get(5)?,
@@ -292,21 +288,18 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {
         health: health_state
             .zip(health_observed_at)
             .map(|(state, observed_at)| HealthObservation { state, observed_at }),
-        probe_enabled: row.get(8)?,
-        window_start_enabled: row.get(9)?,
-        wake_for_window_start_enabled: row.get(10)?,
-        observed_auth_mode: optional_text_column(row, 11, closed_word)?,
-        display_label: optional_text_column(row, 12, FreeFormText::new)?,
+        observed_auth_mode: optional_text_column(row, 8, closed_word)?,
+        display_label: optional_text_column(row, 9, FreeFormText::new)?,
         observed_identity: ObservedAccountIdentity {
-            email: optional_text_column(row, 13, FreeFormText::new)?,
-            plan: optional_text_column(row, 14, FreeFormText::new)?,
-            org_id: optional_text_column(row, 15, FreeFormText::new)?,
-            org_name: optional_text_column(row, 16, FreeFormText::new)?,
+            email: optional_text_column(row, 10, FreeFormText::new)?,
+            plan: optional_text_column(row, 11, FreeFormText::new)?,
+            org_id: optional_text_column(row, 12, FreeFormText::new)?,
+            org_name: optional_text_column(row, 13, FreeFormText::new)?,
         },
-        signed_in_at: optional_text_column(row, 17, WireInstant::try_from)?,
-        sign_in_needed_at_estimate: optional_text_column(row, 23, WireInstant::try_from)?,
-        last_refresh_observed_at: optional_text_column(row, 18, WireInstant::try_from)?,
-        memory_import: read_memory_import(row, 19)?,
+        signed_in_at: optional_text_column(row, 14, WireInstant::try_from)?,
+        sign_in_needed_at_estimate: optional_text_column(row, 20, WireInstant::try_from)?,
+        last_refresh_observed_at: optional_text_column(row, 15, WireInstant::try_from)?,
+        memory_import: read_memory_import(row, 16)?,
     })
 }
 

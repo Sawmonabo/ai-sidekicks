@@ -39,10 +39,7 @@ function account(overrides: Partial<ProviderAccount> = {}): ProviderAccount {
     observedAuthMode: "oauthSubscription",
     signedInAt: null,
     signInNeededAtEstimate: null,
-    probeEnabled: true,
     lastRefreshObservedAt: null,
-    windowStartEnabled: true,
-    wakeForWindowStartEnabled: false,
     memoryImport: null,
     ...overrides,
   } as ProviderAccount;

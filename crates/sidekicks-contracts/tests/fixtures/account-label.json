@@ -30,9 +30,6 @@
     "signedInAt": "2026-08-31T00:00:00.000Z",
     "lastRefreshObservedAt": null,
     "signInNeededAtEstimate": null,
-    "probeEnabled": true,
-    "windowStartEnabled": true,
-    "wakeForWindowStartEnabled": false,
     "memoryImport": null
   },
   "cases": [

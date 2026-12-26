@@ -38,10 +38,7 @@ const REGISTERED: ProviderAccountRegisterResponse = {
     observedAuthMode: null,
     signedInAt: null,
     signInNeededAtEstimate: null,
-    probeEnabled: true,
     lastRefreshObservedAt: null,
-    windowStartEnabled: true,
-    wakeForWindowStartEnabled: false,
     memoryImport: null,
   },
 };

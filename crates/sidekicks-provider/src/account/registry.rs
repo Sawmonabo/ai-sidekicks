@@ -73,9 +73,9 @@ pub mod removal;
 pub(super) mod tokens;
 
 /// The registry reads all accounts, a provider's accounts, one account, removal intents,
-/// waiting workflow runs, display label use, wake helper use and sealed token authorization.
+/// waiting workflow runs, display label use and sealed token authorization.
 /// The observer also reads stored quotas, the read hold, resets and the last window-start turn.
-pub const PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY: usize = 12;
+pub const PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY: usize = 11;
 
 // The provider's first account becomes its current one; a later one leaves the mark where it is.
 static INSERT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -154,10 +154,6 @@ static CHANGE_SETTINGS_SQL: LazyLock<String> = LazyLock::new(|| {
      SET display_label = COALESCE(@display_label, display_label),
          display_label_folded = COALESCE(@display_label_folded, display_label_folded),
          billing_mode = COALESCE(@billing_mode, billing_mode),
-         probe_enabled = COALESCE(@probe_enabled, probe_enabled),
-         window_start_enabled = COALESCE(@window_start_enabled, window_start_enabled),
-         wake_for_window_start_enabled =
-           COALESCE(@wake_for_window_start_enabled, wake_for_window_start_enabled),
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0"
     )
@@ -211,12 +207,6 @@ pub struct AccountSettingsChange {
     pub display_label: Option<DisplayLabel>,
     /// How the account is charged.
     pub billing_mode: Option<BillingMode>,
-    /// The background observer's opt-out.
-    pub probe_enabled: Option<bool>,
-    /// Start each usage window as it opens.
-    pub window_start_enabled: Option<bool>,
-    /// Wake the machine for a window that resets while it sleeps.
-    pub wake_for_window_start_enabled: Option<bool>,
 }
 
 /// The account now current and the account the same write cleared, if any.
@@ -256,12 +246,6 @@ pub struct RegisteredAccount {
     pub is_default: bool,
     /// Its last stored observation, `None` until one is made.
     pub health: Option<HealthObservation>,
-    /// The background observer's opt-out.
-    pub probe_enabled: bool,
-    /// Start each usage window as it opens.
-    pub window_start_enabled: bool,
-    /// Wake the machine for a window that resets while it sleeps.
-    pub wake_for_window_start_enabled: bool,
     /// The mode the provider's own status output last reported, `None` until one is observed.
     pub observed_auth_mode: Option<ProviderAuthMode>,
     /// The name the person typed for a pasted-token account, `None` for one its provider names.
@@ -516,20 +500,6 @@ impl ProviderAccountRegistry {
         run_on_blocking_thread(move || clear_minted_mark(&data, &home))
             .await
             .map_err(ProviderAccountRegistryError::from)
-    }
-
-    /// Whether any registered account has opted into the machine's wake helper. Fails when
-    /// the stored switches cannot be read.
-    pub async fn uses_wake_helper(&self) -> Result<bool, ProviderAccountRegistryError> {
-        self.reads
-            .read(ReadLength::Short, |connection| {
-                const SQL: &str = "SELECT EXISTS (SELECT 1 FROM provider_accounts
-                    WHERE removal_intent = 0 AND wake_for_window_start_enabled = 1)";
-                Ok(connection
-                    .prepare_cached(SQL)?
-                    .query_row([], |row| row.get(0))?)
-            })
-            .await
     }
 
     /// Every registered account, or `provider`'s alone, oldest first. Fails when the accounts
@@ -831,22 +801,9 @@ fn settings_statement(
                 "@billing_mode",
                 change.billing_mode.map(<&'static str>::from),
             ),
-            switch_binding("@probe_enabled", change.probe_enabled),
-            switch_binding("@window_start_enabled", change.window_start_enabled),
-            switch_binding(
-                "@wake_for_window_start_enabled",
-                change.wake_for_window_start_enabled,
-            ),
         ]),
         expected_row_count: Some(1),
     }
-}
-
-fn switch_binding(name: &'static str, switch: Option<bool>) -> (Cow<'static, str>, Value) {
-    (
-        Cow::Borrowed(name),
-        switch.map_or(Value::Null, |switch| Value::Integer(i64::from(switch))),
-    )
 }
 
 /// The generation `stored` in the column at `index`; one below 1 or past 2^53 − 1 is refused as

@@ -23,6 +23,7 @@ use sidekicks_workspace::project::refusals::{refuse_branch_pattern, refuse_envir
 use sidekicks_workspace::project::service::ProjectService;
 use sidekicks_workspace::wsl;
 
+use super::account::UpdateMaintenance;
 use crate::daemon::machine_settings::file::{MachineSettingsFile, MachineSettingsFileError};
 
 /// Why a `Branch names` pattern cannot be saved, `None` when it can: git's branch-name rule and
@@ -42,6 +43,8 @@ pub(crate) struct MachineSettingsMethodsDeps {
     pub(crate) spawner: Spawner,
     /// The settings file.
     pub(crate) settings_file: Arc<MachineSettingsFile>,
+    /// The observer and wake helper follow the shared preferences.
+    pub(crate) update_maintenance: UpdateMaintenance,
     /// The names a registered provider's driver sets, which no environment row may name.
     pub(crate) driver_set_names: Vec<&'static str>,
     /// The check of a pattern past its placeholder rule.
@@ -69,6 +72,7 @@ pub(crate) fn register_machine_settings_methods(
         move |mut request: MachineSettingsUpdateRequest, _context: HandlerContext| {
             let file = Arc::clone(&updating_file);
             let spawner = deps.spawner.clone();
+            let update_maintenance = Arc::clone(&deps.update_maintenance);
             let driver_set_names = Arc::clone(&driver_set_names);
             let find_branch_pattern_refusal = Arc::clone(&find_branch_pattern_refusal);
             async move {
@@ -92,6 +96,12 @@ pub(crate) fn register_machine_settings_methods(
                             folder.path = path;
                             folder.place = wsl::distribution_place(place.as_ref()).cloned();
                         }
+                    }
+                    MachineSettingsChange::KeepAccountsFresh(_)
+                    | MachineSettingsChange::StartUsageWindowsAutomatically(_)
+                    | MachineSettingsChange::WakeForWindowStart(_) => {
+                        let settings = update_maintenance(file, request.change).await?;
+                        return Ok(MachineSettingsUpdateResponse { settings });
                     }
                     MachineSettingsChange::UpdatesAutomatic(_)
                     | MachineSettingsChange::ProviderUpdatesAutomatic(_)
@@ -209,6 +219,7 @@ mod tests {
                 spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
                     .expect("the spawner starts"),
                 settings_file: Arc::new(MachineSettingsFile::new(file_path.clone())),
+                update_maintenance: Arc::new(|_, _| panic!("no account change requested")),
                 driver_set_names: Vec::new(),
                 find_branch_pattern_refusal: Arc::new(|_pattern| async { Ok(None) }.boxed()),
             },

@@ -18,6 +18,13 @@ export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   // The daemon admits the packaged app by its code signature.
   isTokenPresented: (isPackaged) => !isPackaged,
   microphoneSettings: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+  wakeHelper: {
+    disclosure:
+      "Turning this on asks once for an administrator password to install a small helper that only schedules wakes. Turning it off removes the helper.",
+    turnedOff:
+      "The wake helper is turned off in System Settings › General › Login Items & Extensions, so this Mac starts the window at the next wake.",
+    missing: "The wake helper is missing. Turn this off and on to install it again.",
+  },
   requestMicrophone: async () => {
     const status = systemPreferences.getMediaAccessStatus("microphone");
     return status === "not-determined"

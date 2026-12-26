@@ -8,6 +8,8 @@ import {
   MACHINE_SETTINGS_DEFAULTS,
   type MachineSettings,
 } from "@ai-sidekicks/contracts/machine/settings";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import type { MachineSettingsMember } from "#renderer/services/machine-settings/snapshot.js";
 import type { SettingsControl } from "../types.js";
@@ -28,6 +30,10 @@ export interface MachineSettingSwitchRowProps {
   >;
   /** The settings-file member the switch reads and writes. */
   readonly member: MachineSettingsSwitchMember;
+  /** A disabled parent suspends this switch without changing the saved choice. */
+  readonly isSuspended?: boolean;
+  /** A failed cleanup can still run while the parent has suspended ordinary changes. */
+  readonly allowSuspendedRetry?: boolean;
   /** The findable control the row draws, whose label it shows. */
   readonly control: SettingsControl;
   /** The lines under the label, each its own paragraph. */
@@ -47,13 +53,20 @@ export function MachineSettingSwitchRow(props: MachineSettingSwitchRowProps): Re
       control={props.control}
       descriptionLines={descriptionLines}
       isPastLoadingDelay={props.isPastLoadingDelay}
+      {...(props.isSuspended && !props.allowSuspendedRetry
+        ? {
+            renderWriteRefusal: (refusal: ExtendedRefusal) => (
+              <InlineRefusal code={refusal.code} detail={refusal.detail} />
+            ),
+          }
+        : {})}
       renderControlRow={() => (
         <PreferenceToggleRow
           control={props.control}
           descriptionLines={descriptionLines}
-          checked={preferences.settings[member]}
-          checkedByDefault={MACHINE_SETTINGS_DEFAULTS[member]}
-          isPending={preferences.isPending(member)}
+          checked={!props.isSuspended && preferences.settings[member]}
+          checkedByDefault={!props.isSuspended && MACHINE_SETTINGS_DEFAULTS[member]}
+          isPending={props.isSuspended || preferences.isPending(member)}
           onCheckedChange={(checked) => {
             preferences.choose(member, checked);
           }}

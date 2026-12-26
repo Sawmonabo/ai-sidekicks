@@ -16,6 +16,7 @@ use sidekicks_contracts::daemon::status::{
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::process_identity::ProcessIdentity;
@@ -30,7 +31,6 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_platforms::{Spawner, wsl};
-use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, wake_helper_state};
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_store::credential_store::items::SecretItems;
@@ -71,8 +71,8 @@ pub(crate) struct StatusMethodsDeps {
     pub(crate) machine_identity: Arc<MachineIdentity>,
     /// The same public state the current sign-in subscription reports.
     pub(crate) hosted_account: tokio::sync::watch::Receiver<AccountSignInState>,
-    /// The provider accounts, whose wake switches decide whether the wake helper is reported.
-    pub(crate) accounts: Arc<ProviderAccountRegistry>,
+    /// The wake preference decides whether the wake helper is reported.
+    pub(crate) settings: tokio::sync::watch::Receiver<MachineSettings>,
     /// The machine's wake helper; `None` on a system with none.
     pub(crate) wake_helper: Option<Arc<dyn MachineWakeHelper>>,
 }
@@ -176,7 +176,7 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
                 BoundedText::new(cause.clone())
                     .expect("the app tools startup messages fit the status line")
             }),
-        wake_helper: read_wake_helper(deps).await?,
+        wake_helper: read_wake_helper(deps).await,
         hosted_account,
     })
 }
@@ -241,34 +241,25 @@ async fn read_distributions(
     ))
 }
 
-// The wake helper's status while any account's wake switch is on; none on a system with no
-// helper, while every switch is off, or when the status cannot be read, which is logged.
-async fn read_wake_helper(
-    deps: &StatusMethodsDeps,
-) -> Result<Option<ProviderWakeHelperState>, HandlerError> {
-    let Some(helper) = &deps.wake_helper else {
-        return Ok(None);
-    };
-    // Omit a changing installation instead of delaying the whole status behind a prompt.
-    let Ok(_settings) = helper.settings().try_read() else {
-        return Ok(None);
-    };
-    if !deps.accounts.uses_wake_helper().await? {
-        return Ok(None);
+// Omit a changing installation instead of delaying status behind an administrator prompt.
+async fn read_wake_helper(deps: &StatusMethodsDeps) -> Option<ProviderWakeHelperState> {
+    let helper = deps.wake_helper.as_ref()?;
+    let _settings = helper.settings().try_read().ok()?;
+    if !deps.settings.borrow().wake_for_window_start {
+        return None;
     }
     match helper.status().await {
-        // A removal can withdraw the last account while the system checks the helper.
-        Ok(status) => Ok(deps
-            .accounts
-            .uses_wake_helper()
-            .await?
-            .then(|| wake_helper_state(status))),
+        Ok(status) => deps
+            .settings
+            .borrow()
+            .wake_for_window_start
+            .then(|| wake_helper_state(status)),
         Err(error) => {
             tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),
                 "the wake helper's status could not be read"
             );
-            Ok(None)
+            None
         }
     }
 }
