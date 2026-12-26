@@ -10,7 +10,7 @@ export interface DiffToolbarProps {
   readonly controls: DiffViewControls;
   readonly showFiles: boolean;
   readonly toggleFiles: () => void;
-  readonly folded: boolean;
+  readonly folded: boolean | undefined;
   readonly toggleAll: () => void;
   readonly foldSlot: HTMLSpanElement | null | undefined;
 }
@@ -26,6 +26,8 @@ export function DiffToolbar(props: DiffToolbarProps): React.JSX.Element {
         className="meridian-diff-pane__toggle"
         aria-label={label}
         aria-pressed={props.folded}
+        disabled={props.folded === undefined}
+        aria-busy={props.folded === undefined}
         onClick={props.toggleAll}
       >
         <Glyph name="fold" size={GLYPH_SIZE_ROW} />

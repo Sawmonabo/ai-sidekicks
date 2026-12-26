@@ -1,5 +1,5 @@
 import "./CheckoutReview.css";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -32,7 +32,8 @@ import { BasePicker } from "../../acts/components/BasePicker.js";
 import { ShipStrip } from "../../acts/components/ShipStrip.js";
 import { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
 import { useCheckoutDiff } from "../hooks/useCheckoutDiff.js";
-import type { DiffModel } from "../model.js";
+import { useCatalogPath } from "../hooks/useCatalogPath.js";
+import { type DiffModel, fileCount } from "../model.js";
 import {
   matchesNoteAnchor,
   type HostedReview,
@@ -170,17 +171,15 @@ export function CheckoutReview({
   );
   const requested = checkout.target;
   const anchor = requested?.comparison;
+  const lookup = useCatalogPath(diff, anchor ? requested?.path : undefined);
   const wrongAnchor = Boolean(
+    !lookup.pending &&
+    !lookup.failure &&
     requested &&
     anchor &&
     comparison &&
     diff &&
-    !matchesNoteAnchor(
-      diff,
-      comparison,
-      diff.files.find((file) => file.path === requested.path),
-      { ...requested, comparison: anchor },
-    ),
+    !matchesNoteAnchor(diff, comparison, lookup.file, { ...requested, comparison: anchor }),
   );
   const wrongRequest =
     anchor?.scope === "changeRequest" &&
@@ -233,11 +232,6 @@ export function CheckoutReview({
     : !showNotes && branch.change && branch.change !== checkout.change
       ? "Tree changed — reload"
       : undefined;
-  const visibleNotes = useMemo(() => {
-    if (!comparison || !diff || !notes.length) return [];
-    const files = new Map(diff.files.map((file) => [file.path, file]));
-    return notes.filter((note) => matchesNoteAnchor(diff, comparison, files.get(note.path), note));
-  }, [notes, comparison, diff]);
   const counts = diff?.totals;
   function openRequest(changeRequestNumber: number): void {
     select({ scope: "changeRequest", changeRequestNumber, sessionId });
@@ -261,7 +255,7 @@ export function CheckoutReview({
         >
           Changes{" "}
           {context?.uncommittedFileCount ??
-            (comparison?.scope === "changes" ? diff?.files.length : "")}
+            (comparison?.scope === "changes" ? diff && fileCount(diff) : "")}
         </button>
         {repoMountId && (
           <>
@@ -350,6 +344,9 @@ export function CheckoutReview({
             <TryAgainButton onPress={retryOpening} />
           </div>
         )}
+        {!showNotes && lookup.failure && (
+          <InlineRefusal {...lookup.failure} onTryAgain={checkout.retryLost ?? lookup.retry} />
+        )}
         {!showNotes && wrongAnchor && (
           <AnnouncedLine
             element="div"
@@ -398,8 +395,8 @@ export function CheckoutReview({
           <div className="meridian-review__line">
             {diff && counts && (
               <span>
-                {diff.headRef} → {diff.baseRef} · {diff.files.length}{" "}
-                {diff.files.length === 1 ? "file" : "files"}
+                {diff.headRef} → {diff.baseRef} · {fileCount(diff)}{" "}
+                {fileCount(diff) === 1 ? "file" : "files"}
                 {" · "}
                 <span className="meridian-review__added">+{counts.insertions}</span>{" "}
                 <span className="meridian-review__removed">−{counts.deletions}</span>
@@ -441,6 +438,7 @@ export function CheckoutReview({
               review={hosted}
               kind={kind}
               diff={canPlaceThreads ? diff : undefined}
+              retryLost={checkout.retryLost}
               jump={(line) => select(comparison, line)}
             />
           )
@@ -468,8 +466,9 @@ export function CheckoutReview({
             <LoadingNotice clock={clock} placement="block" title="Loading…" />
           </div>
         )}
-      {!showNotes && comparison && (
+      {comparison && (!showNotes || diff) && (
         <ComparisonChanges
+          paused={showNotes}
           view={view}
           source={comparison}
           foldSlot={foldSlot}
@@ -479,14 +478,20 @@ export function CheckoutReview({
           review={{
             session: review,
             comparison,
-            notes: visibleNotes,
+            notes,
             hosted: canPlaceThreads ? hosted : undefined,
             filePath: checkout.filePath,
             fileVisit: checkout.fileVisit,
+            requested,
+            ordinal: lookup.ordinal,
+            checking: !!lookup.pending || !!lookup.failure,
             cancelPendingOpen,
             reload: checkout.retryLost ?? reload,
             target:
-              wrongAnchor || (checkout.target?.threadId && !canPlaceThreads)
+              lookup.pending ||
+              lookup.failure ||
+              wrongAnchor ||
+              (checkout.target?.threadId && !canPlaceThreads)
                 ? undefined
                 : checkout.target,
           }}

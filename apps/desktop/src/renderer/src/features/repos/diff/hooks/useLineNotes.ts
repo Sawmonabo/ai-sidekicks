@@ -16,6 +16,7 @@ import {
   type ReviewAnnotations,
   type ReviewLine,
 } from "../review.js";
+import { useCatalogPath } from "./useCatalogPath.js";
 import { useHeldReviewAction } from "./useReviewAct.js";
 
 const DRAFT = new HeldValueKey<LineDraft>();
@@ -31,6 +32,7 @@ export function useLineNotes(
     [session],
   );
   const draft = useSyncExternalStore(owner.subscribe, owner.snapshot);
+  const { file: draftFile, pending, failure, retry } = useCatalogPath(diff, draft?.path);
   const act = useHeldReviewAction(owner.controller);
   return useMemo<LineEditor>(() => {
     const checkout = diff?.checkout;
@@ -44,12 +46,7 @@ export function useLineNotes(
         draft.sessionId !== review.session.sessionId ||
         draft.checkout.workspaceId !== checkout.workspaceId ||
         draft.checkout.version !== checkout.version ||
-        !matchesNoteAnchor(
-          diff,
-          review.comparison,
-          diff.files.find((file) => file.path === draft.path),
-          draft,
-        ));
+        (!pending && !failure && !matchesNoteAnchor(diff, review.comparison, draftFile, draft)));
     const replace = (next: Draft | undefined): ReviewNoteId | undefined => {
       if (owner.controller.snapshot.status === "sending" || owner.snapshot() !== draft) return;
       act.clear();
@@ -58,6 +55,16 @@ export function useLineNotes(
     return {
       draft,
       detached,
+      verifying: !detached && !!pending,
+      failed:
+        !detached && failure && review
+          ? {
+              refusal: failure,
+              retry: diff?.catalog?.comparison.lost.aborted
+                ? review.reload
+                : (retry ?? review.reload),
+            }
+          : undefined,
       write: (body) => {
         if (draft) replace(body === undefined ? undefined : { ...draft, body });
       },
@@ -91,6 +98,8 @@ export function useLineNotes(
           !review ||
           !comparisonTag ||
           detached ||
+          pending ||
+          failure ||
           !draft?.body.trim() ||
           owner.snapshot() !== draft
         )
@@ -120,7 +129,7 @@ export function useLineNotes(
         );
       },
     };
-  }, [draft, owner, act, review, diff]);
+  }, [draft, owner, act, review, diff, draftFile, pending, failure, retry]);
 }
 
 type Draft = Omit<SessionReviewNoteAddRequest, "comparisonTag">;
@@ -146,6 +155,13 @@ class LineDraft {
 
 interface LineEditor {
   readonly detached: boolean;
+  readonly verifying: boolean;
+  readonly failed:
+    | {
+        readonly refusal: NonNullable<ReturnType<typeof useCatalogPath>["failure"]>;
+        readonly retry: () => void;
+      }
+    | undefined;
   readonly draft: Draft | undefined;
   readonly write: (body: string | undefined) => void;
   readonly act: ReturnType<typeof useHeldReviewAction>;

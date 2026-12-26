@@ -10,9 +10,10 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 
 /** What one file-list row's control is drawn from, plus the row's target props. */
 export type DiffFileEntryButtonProps = {
-  readonly entry: DiffFileListEntry;
+  readonly entry: DiffFileListEntry | undefined;
+  readonly failed: boolean;
   readonly isSelected: boolean;
-  readonly onSelectFilePath: (path: string | undefined) => void;
+  readonly onSelectFilePath: (path: string | undefined, ordinal?: number) => void;
 } & WindowedRowTargetProps;
 
 /**
@@ -23,12 +24,13 @@ export type DiffFileEntryButtonProps = {
  */
 export function DiffFileEntryButton({
   entry,
+  failed,
   isSelected,
   onSelectFilePath,
   ...targetProps
 }: DiffFileEntryButtonProps): React.JSX.Element {
-  const selectedPath = entry.kind === "all-files" ? undefined : entry.path;
-  const entryFace = useMemo(() => renderEntryFace(entry), [entry]);
+  const selectedPath = entry?.kind === "file" ? entry.path : undefined;
+  const entryFace = useMemo(() => (entry ? renderEntryFace(entry) : undefined), [entry]);
   // The path is the button's hover label, so the keyboard on the button shows a truncated path
   // whole, as the pointer anywhere on it does.
   return (
@@ -37,9 +39,13 @@ export function DiffFileEntryButton({
         type="button"
         className="meridian-diff-files__entry meridian-focus-inset"
         aria-current={isSelected}
+        aria-disabled={!entry}
+        aria-busy={!entry && !failed}
+        aria-label={entry ? undefined : failed ? "File unavailable" : "Loading file"}
         {...targetProps}
         onClick={() => {
-          onSelectFilePath(selectedPath);
+          if (entry)
+            onSelectFilePath(selectedPath, entry.kind === "file" ? entry.ordinal : undefined);
         }}
       >
         {entryFace}
@@ -58,7 +64,7 @@ function renderEntryFace(entry: DiffFileListEntry): React.JSX.Element {
   ) : (
     <>
       <FilePathLabel path={entry.path} rowHasLabel />
-      {entry.newestTurn === undefined ? null : <span>turn {formatCount(entry.newestTurn)}</span>}
+      {entry.turn === undefined ? null : <span>{entry.turn}</span>}
       {entry.stepName === undefined ? null : <DiffStepMark stepName={entry.stepName} />}
       {entry.changeNotes.length === 0 ? null : (
         <HoverLabel text={entry.changeNotes} textRole="visible-text">

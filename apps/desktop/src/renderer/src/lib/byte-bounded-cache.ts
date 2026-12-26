@@ -115,6 +115,16 @@ export class ByteBoundedCache<TValue> {
     this.#evictToCap();
   }
 
+  /** Retire an unheld entry when its owning reader closes. */
+  public delete(key: string): void {
+    const entry = this.#unheldEntriesByKey.get(key);
+    if (!entry) return;
+    this.#unheldEntriesByKey.delete(key);
+    this.#entriesByKey.delete(key);
+    this.#retainedByteCount -= entry.byteLength;
+    this.#hearRemoved?.(entry.value);
+  }
+
   /** Forget everything. The cap survives — it is how the cache was built. */
   public clear(): void {
     const hearRemoved = this.#hearRemoved;
@@ -145,14 +155,9 @@ export class ByteBoundedCache<TValue> {
   }
 
   #evictToCap(): void {
-    for (const [key, entry] of this.#unheldEntriesByKey) {
-      if (this.#retainedByteCount <= this.#byteCap) {
-        return;
-      }
-      this.#unheldEntriesByKey.delete(key);
-      this.#entriesByKey.delete(key);
-      this.#retainedByteCount -= entry.byteLength;
-      this.#hearRemoved?.(entry.value);
+    for (const key of this.#unheldEntriesByKey.keys()) {
+      if (this.#retainedByteCount <= this.#byteCap) return;
+      this.delete(key);
     }
   }
 }

@@ -1,29 +1,32 @@
 import "./DiffFileList.css";
 
-import { useId, useMemo, useRef, useState } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
-import { useWindowedRovingIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
-import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useRowBand } from "../hooks/useRowBand.js";
+import { useFileEntries, useFileList } from "../hooks/useFileList.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import {
-  DIFF_FILE_ROW_HEIGHT_PX,
-  DIFF_VIEWPORT_FALLBACK_HEIGHT_PX,
-  DIFF_WINDOW_OVERSCAN_ROWS,
-} from "../measures.js";
+  WINDOWED_ROW_MOVE_BY_KEY,
+  useWindowedRovingIndex,
+} from "#renderer/hooks/useWindowedRovingIndex.js";
+import { DIFF_FILE_ROW_HEIGHT_PX } from "../measures.js";
 import { DIFF_FILE_LIST_SCROLL_THRESHOLD } from "../caps.js";
-import { HIDDEN_SELECTION_COPY, diffFileListReading, selectedEntryRow } from "../file-entries.js";
-import type { DiffModel } from "../model.js";
+import { HIDDEN_SELECTION_COPY } from "../file-entries.js";
+import { fileCount, type DiffModel } from "../model.js";
 import { DiffFileEntryButton } from "./DiffFileEntryButton.js";
 
 /** What the changed-file list is drawn from. */
 export interface DiffFileListProps {
   readonly diff: DiffModel;
+  readonly onMove?: () => void;
+  readonly reload?: (() => void) | undefined;
   /** The last file chosen for navigation, or `undefined` at All files. */
   readonly selectedFilePath: string | undefined;
-  readonly onSelectFilePath: (path: string | undefined) => void;
+  readonly onSelectFilePath: (path: string | undefined, ordinal?: number) => void;
 }
 
 /** The filter and windowed list of a change set's changed files, with the reset row first. */
@@ -32,41 +35,57 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
   const [filterText, publishFilterText] = useState("");
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const scrollerScrollbarRef = useDrawOverlayScrollbar(scrollerRef, {
-    isEnabled: props.diff.files.length > DIFF_FILE_LIST_SCROLL_THRESHOLD,
+    isEnabled: fileCount(props.diff) > DIFF_FILE_LIST_SCROLL_THRESHOLD,
   });
-  const clock = useBridgeClock();
-
-  const { entries, matchCount } = useMemo(
-    () => diffFileListReading(props.diff, filterText),
-    [props.diff, filterText],
+  const { list, position } = useFileList(props.diff, filterText, props.selectedFilePath);
+  const { matchCount } = list;
+  const rowCount = (matchCount ?? 0) + 1;
+  const currentIndex = position.index;
+  const { value: keyboardAnchor, publish: claim } = useSubjectScopedState<number | undefined>(
+    list,
+    props.selectedFilePath,
+    () => undefined,
   );
-  const selectedRow = selectedEntryRow(entries, props.selectedFilePath);
-  // A file hidden by the filter has no current row in this list.
-  const currentIndex = selectedRow.kind === "row" ? selectedRow.index : undefined;
-  // Where the window opens and the keyboard starts. Row zero is the one row a filter that
-  // hides the selection always draws.
-  const openingIndex = currentIndex ?? 0;
-
-  const { virtualizer: entryWindow, revealRow } = useRowWindow({
-    rowCount: entries.length,
-    getScrollElement: () => scrollerRef.current,
-    clock,
-    estimateRowHeightPx: () => DIFF_FILE_ROW_HEIGHT_PX,
-    overscanRows: DIFF_WINDOW_OVERSCAN_ROWS,
-    initialViewportHeightPx: DIFF_VIEWPORT_FALLBACK_HEIGHT_PX,
-    // Where the list opens: first paint precedes any scroll, so a reopened deep selection would
-    // start unmounted at the top. The roving index reveals every later move of the anchor.
-    initialOffsetPx: openingIndex * DIFF_FILE_ROW_HEIGHT_PX,
-  });
+  const openingIndex = keyboardAnchor ?? currentIndex ?? 0;
+  const {
+    virtualizer: entryWindow,
+    start,
+    advance,
+    move,
+  } = useRowBand(list, rowCount, openingIndex, scrollerRef, undefined, DIFF_FILE_ROW_HEIGHT_PX);
+  useLayoutEffect(() => advance(() => undefined));
   const virtualRows = entryWindow.getVirtualItems();
+  const entries = useFileEntries(
+    list,
+    start + (virtualRows[0]?.index ?? 0),
+    start + (virtualRows.at(-1)?.index ?? 0),
+  );
+  const failure = list.failure ?? position.failure ?? entries.failure;
+  // Programmatic selection reveals once. Scrolling past that row must leave
+  // the nearest mounted stop in place until another keyboard or selection move.
+  const revealed = useRef<{ list: object; row: number }>(undefined);
+  const revealRow = useCallback(
+    (row: number) => {
+      if (revealed.current?.list === list && revealed.current.row === row) return;
+
+      revealed.current = { list, row };
+      if (row < start || row >= start + entryWindow.options.count) move({ row, within: 0 });
+      else entryWindow.scrollToIndex(row - start, { align: "auto" });
+    },
+    [move, entryWindow, start, list],
+  );
+  useLayoutEffect(() => {
+    if (keyboardAnchor === undefined && (currentIndex !== undefined || position.hidden))
+      revealRow(openingIndex);
+  }, [list, openingIndex, currentIndex, position.hidden, keyboardAnchor]);
   // One tab stop with arrow keys inside it. The drawn sequence is the move's identity: the
   // filter can shrink the set under a move, and a stale index addresses another file or none.
   const { activeIndex, onKeyDown } = useWindowedRovingIndex({
-    rowCount: entries.length,
+    rowCount,
     anchorIndex: openingIndex,
     containerRef: scrollerRef,
     revealIndex: revealRow,
-    rowSetIdentity: entries,
+    rowSetIdentity: list,
     windowRevision: virtualRows,
   });
 
@@ -87,38 +106,47 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
         />
       </label>
       <div className="meridian-diff-files__scroller" ref={scrollerScrollbarRef}>
-        {/* The list holds the whole height so the scrollbar spans every entry; each row sits at
+        {/* Only the measured band contributes to the scroll box. Each row sits at
             its own offset. Row height lives in `measures.ts`, and the sheet reads it. */}
         <ul
           className="meridian-diff-files__list"
+          aria-busy={matchCount === undefined && !failure}
           style={
             {
               blockSize: entryWindow.getTotalSize(),
               "--meridian-diff-file-row-height": `${String(DIFF_FILE_ROW_HEIGHT_PX)}px`,
             } as React.CSSProperties
           }
-          onKeyDown={onKeyDown}
+          onKeyDown={(event) => {
+            if (!WINDOWED_ROW_MOVE_BY_KEY[event.key]) return;
+            props.onMove?.();
+            claim(openingIndex);
+            revealed.current = undefined;
+            onKeyDown(event);
+          }}
         >
           {virtualRows.map((virtualRow) => {
-            const entry = entries[virtualRow.index];
-            return entry === undefined ? null : (
+            const index = start + virtualRow.index;
+            const entry = entries.at(index);
+            return (
               // Each row says how long the list is and where it sits, since the window mounts
               // only a slice. The tab stop is the button inside, not the `<li>`: the row is
               // told which row is active and delegates the stop through the renderer form, as
               // `focus()` on an `<li>` without `tabindex` is a no-op in Chromium.
               <WindowedListRow
                 as="li"
-                key={entry.kind === "all-files" ? "all-files" : `file:${entry.path}`}
+                key={index}
                 className="meridian-diff-files__row"
-                rowIndex={virtualRow.index}
-                totalRowCount={entries.length}
-                isTabbable={virtualRow.index === activeIndex}
+                rowIndex={index}
+                totalRowCount={rowCount}
+                isTabbable={index === activeIndex}
                 style={{ transform: `translateY(${String(virtualRow.start)}px)` }}
               >
                 {(targetProps) => (
                   <DiffFileEntryButton
                     entry={entry}
-                    isSelected={virtualRow.index === currentIndex}
+                    failed={!!failure}
+                    isSelected={index === currentIndex}
                     onSelectFilePath={props.onSelectFilePath}
                     {...targetProps}
                   />
@@ -128,10 +156,11 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
           })}
         </ul>
       </div>
+      {failure && <InlineRefusal {...failure} onTryAgain={props.reload} />}
       {matchCount === 0 ? (
         <p className="meridian-diff-files__no-match">No changed file matches that filter</p>
       ) : null}
-      {selectedRow.kind === "hidden-by-filter" ? (
+      {position.hidden ? (
         <p className="meridian-diff-files__hidden-selection">{HIDDEN_SELECTION_COPY}</p>
       ) : null}
     </div>

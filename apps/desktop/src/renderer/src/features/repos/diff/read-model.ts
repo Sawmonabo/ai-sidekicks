@@ -7,6 +7,7 @@ import {
 } from "#renderer/services/daemon/session/comparison.js";
 import { sameCheckout } from "#renderer/services/daemon/session/workspace.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
+import { FileCatalog, groupStart } from "./catalog.js";
 import { indexPatch, PatchSource, patchSource } from "./hunk/bands.js";
 import {
   DIFF_FILE_GROUP,
@@ -47,10 +48,10 @@ export interface IndexedComparison extends Omit<
 
 /** Keep the displayed selection alive until a replacement has been indexed successfully. */
 export class ComparisonPages {
-  #shown: ReviewComparison | undefined;
+  #shown: FileCatalog | undefined;
 
   public get lost(): AbortSignal | undefined {
-    return this.#shown?.lost;
+    return this.#shown?.comparison.lost;
   }
 
   public release(): void {
@@ -64,6 +65,9 @@ export class ComparisonPages {
     signal: AbortSignal,
     supplied?: ServedDaemonCall<ReviewComparison>,
     previous?: DiffModel,
+    openingPath?: string,
+    retainAnchor = true,
+    checked?: number,
   ): Promise<DaemonReply<DiffModel>> {
     const reply = supplied
       ? { ...supplied, status: "served" as const }
@@ -71,8 +75,8 @@ export class ComparisonPages {
     if (reply.status === "refused") return reply;
     const comparison = reply.value;
     comparison.transfer(signal);
+    const catalog = new FileCatalog(comparison, bridge);
     try {
-      const files: IndexedFile[] = [];
       // Workflow comparisons have no checkout on either side of a refresh.
       const prior =
         previous?.checkout === comparison.checkout ||
@@ -81,52 +85,47 @@ export class ComparisonPages {
           sameCheckout(previous.checkout, comparison.checkout))
           ? previous
           : undefined;
-      const held = new Map(prior?.files.map((file) => [file.path, file]));
-      const replacements: (() => void)[] = [];
-      let next = 0;
-      let layout: readonly DiffBand[] = [];
-      let cursor = 0;
-      while (files.length < comparison.fileCount) {
-        const page = await comparison.files(files.length, DIFF_FILE_GROUP, signal);
-        for (const entry of page) {
-          if (entry.firstBand !== next) throw new Error("The file layout is incomplete.");
-          const bands: DiffBand[] = [];
-          while (bands.length < entry.bandCount) {
-            if (cursor === layout.length) {
-              layout = await comparison.layout(next, signal);
-              cursor = 0;
-            }
-            const band = layout[cursor++];
-            if (band?.file !== files.length) throw new Error("The file layout has changed.");
-            bands.push(band);
-            next++;
-          }
-          files.push(
-            indexFile(
-              comparison,
-              files.length,
-              entry,
-              bands,
-              held.get(entry.file.path),
-              replacements,
-            ),
-          );
-        }
+      const opening =
+        openingPath && catalog.count ? await catalog.find(openingPath, signal, checked) : undefined;
+      if (openingPath && opening !== undefined) catalog.opening = openingPath;
+      let model: DiffModel;
+      // A scroll can cross several file groups during a refresh. Recheck
+      // both the anchor and its neighbors before transferring any grants.
+      for (;;) {
+        const displayed = prior?.catalog;
+        const resident = displayed?.current ?? prior;
+        const anchor = retainAnchor ? displayed?.anchor : undefined;
+        const range = displayed?.viewport;
+        const position =
+          anchor && anchor !== openingPath && catalog.count
+            ? await catalog.find(anchor, signal)
+            : undefined;
+        const center = position ?? opening ?? 0;
+        const radius = anchor && range ? range.last - range.first + 1 : 0;
+        const first = groupStart(Math.max(0, center - radius));
+        const end = groupStart(center + radius) + DIFF_FILE_GROUP;
+        const replacements: (() => void)[] = [];
+        model = await projectFiles(catalog, first, end, signal, resident, replacements);
+        signal.throwIfAborted();
+        if (
+          retainAnchor &&
+          (displayed?.anchor !== anchor ||
+            (displayed?.current !== resident && displayed !== undefined) ||
+            displayed?.viewport !== range)
+        )
+          continue;
+        for (const replace of replacements) replace();
+        break;
       }
-      if (next !== comparison.bandCount || comparison.lost.aborted)
-        throw new Error("The comparison layout is unavailable.");
-      if (isReadAbandoned(signal)) throw new RefusalError(abandonedReadRefusal());
-      const totals = { insertions: comparison.additions, deletions: comparison.deletions };
-      const model = diffModelFromRead({ ...comparison, files, totals }, prior, replacements);
-      for (const replace of replacements) replace();
+      catalog.current = model;
       this.release();
       if (comparison.fileCount || comparison.commits) {
         comparison.transfer();
-        this.#shown = comparison;
-      } else comparison.release();
+        this.#shown = catalog;
+      } else catalog.release();
       return { status: "served", value: model };
     } catch (error) {
-      comparison.release();
+      catalog.release();
       return {
         status: "refused",
         refusal: comparisonReadFailure(error),
@@ -248,6 +247,72 @@ export function diffModelFromPatchList(
   };
 }
 
+/** Project only the current file window. Identity and editor grants change together. */
+export async function projectFiles(
+  catalog: FileCatalog,
+  first: number,
+  until: number,
+  signal: AbortSignal,
+  prior?: DiffModel,
+  replacements: (() => void)[] = [],
+): Promise<DiffModel> {
+  const { comparison } = catalog;
+  const held = new Map(prior?.files.map((file) => [file.path, file]));
+  const files: IndexedFile[] = [];
+  let layout: readonly DiffBand[] = [];
+  let start = 0;
+  let next: number | undefined;
+  const end = Math.min(until, catalog.count);
+  for (let page = groupStart(first); page < end; page += DIFF_FILE_GROUP) {
+    const group = await catalog.group(page, signal);
+    for (const entry of group.slice(Math.max(first - page, 0), end - page)) {
+      if (next !== undefined && entry.firstBand !== next)
+        throw new Error("The file layout is incomplete.");
+      next = entry.firstBand + entry.bandCount;
+      const index = first + files.length;
+      const existing = held.get(entry.file.path);
+      if (existing && prior?.catalog === catalog) {
+        files.push({ ...entry.file, editor: existing.editor, indexed: existing.hunks });
+        continue;
+      }
+      const bands: DiffBand[] = [];
+      for (let ordinal = entry.firstBand; ordinal < next; ordinal++) {
+        if (ordinal >= start + layout.length) {
+          start = ordinal;
+          layout = await comparison.layout(ordinal, signal);
+        }
+        const band = layout[ordinal - start];
+        if (band?.file !== index) throw new Error("The file layout has changed.");
+        bands.push(band);
+      }
+      files.push(indexFile(comparison, index, entry, bands, existing, replacements));
+    }
+  }
+  if (files.length !== end - first || comparison.lost.aborted)
+    throw new Error("The comparison layout is unavailable.");
+  if (isReadAbandoned(signal)) throw new RefusalError(abandonedReadRefusal());
+  const totals = { insertions: comparison.additions, deletions: comparison.deletions };
+  const model = diffModelFromRead({ ...comparison, files, totals }, prior, replacements);
+  return { ...model, catalog, firstFile: first };
+}
+
+/** List rows and off-screen notes use the same change and count projection without any hunks. */
+export function catalogFile(file: WireDiffFile): DiffFile {
+  return {
+    path: file.path,
+    change: changeOf(file),
+    newestTurn: file.newestTurn,
+    oldBlobId: file.oldBlobId,
+    newBlobId: file.newBlobId,
+    counts: { insertions: file.additions, deletions: file.deletions },
+    ...(file.modeChanged === true ? { modeChanged: true } : {}),
+    ...(file.binary === true ? { binary: true } : {}),
+    ...(file.unreadable === undefined ? {} : { unreadable: file.unreadable }),
+    ...(file.step === undefined ? {} : { stepName: file.step.nodeName }),
+    hunks: [],
+  };
+}
+
 type IndexedFile = WireDiffFile & {
   readonly editor?: DiffFile["editor"];
   readonly patch?: string;
@@ -298,16 +363,7 @@ function diffFileFromWire(
   // Git can represent a change of type with two patches in one wire file.
   const parsed = file.patch ? parseFilePatch(file.patch, comparedStates) : [];
   return {
-    path: file.path,
-    change: changeOf(file),
-    newestTurn: file.newestTurn,
-    oldBlobId: file.oldBlobId,
-    newBlobId: file.newBlobId,
-    counts: { insertions: file.additions, deletions: file.deletions },
-    ...(file.modeChanged === true ? { modeChanged: true } : {}),
-    ...(file.binary === true ? { binary: true } : {}),
-    ...(file.unreadable === undefined ? {} : { unreadable: file.unreadable }),
-    ...(file.step === undefined ? {} : { stepName: file.step.nodeName }),
+    ...catalogFile(file),
     ...(file.patch === undefined ? {} : { patch: file.patch }),
     ...(file.indexed === null
       ? { hunks: [], patchUnavailable: { reason: "damaged" as const } }

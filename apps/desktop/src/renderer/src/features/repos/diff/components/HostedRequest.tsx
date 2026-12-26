@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { GitHostKind } from "@ai-sidekicks/contracts/git/hosting";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { requestWords } from "#renderer/lib/change-request.js";
@@ -24,11 +25,13 @@ export function HostedRequest({
   review,
   kind,
   diff,
+  retryLost,
   jump,
 }: {
   readonly review: HostedReview;
   readonly kind: GitHostKind | undefined;
   readonly diff: DiffModel | undefined;
+  readonly retryLost: (() => void) | undefined;
   readonly jump: (line: ReviewLine) => void;
 }): React.JSX.Element {
   const { request } = review;
@@ -126,11 +129,14 @@ export function HostedRequest({
           })}
         </details>
       )}
+      {anchors.failure && (
+        <InlineRefusal {...anchors.failure} onTryAgain={retryLost ?? anchors.retry} />
+      )}
       <details open={unresolved > 0}>
         <summary>Conversation · {unresolved} unresolved</summary>
         {threads.map((thread, index) => {
           const line = lines[index];
-          const anchored = anchors[index];
+          const anchored = anchors.matches[index];
           return anchored && line ? (
             <div key={thread.threadId}>
               <button type="button" className="meridian-clickable-word" onClick={() => jump(line)}>

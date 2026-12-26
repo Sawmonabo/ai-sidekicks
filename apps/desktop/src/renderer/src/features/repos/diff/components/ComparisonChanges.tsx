@@ -16,6 +16,7 @@ import { ReviewDraft } from "./ReviewDraft.js";
 /** The read-only change set for a pinned comparison, with its own retry and empty wording. */
 export function ComparisonChanges({
   state,
+  paused = false,
   readAgain,
   empty,
   review,
@@ -24,6 +25,7 @@ export function ComparisonChanges({
   foldSlot,
 }: {
   readonly state: PushDrivenReadState<DiffModel>;
+  readonly paused?: boolean;
   readonly readAgain: () => void;
   readonly empty: string;
   readonly review?: ReviewAnnotations;
@@ -81,6 +83,7 @@ export function ComparisonChanges({
       )}
       <DiffChangeSet
         key={comparisonKey(model, source)}
+        paused={paused}
         reload={review?.reload ?? readAgain}
         view={view}
         source={source}

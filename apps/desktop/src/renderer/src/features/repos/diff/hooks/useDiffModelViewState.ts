@@ -1,150 +1,337 @@
 import { useLayoutEffect, useMemo, useState } from "react";
+import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { comparisonReadFailure } from "#renderer/services/daemon/session/comparison.js";
+import { PERSISTENCE_RECORD_BYTE_CAP } from "#renderer/store/persistence/caps.js";
 import { wideHashOf } from "#renderer/lib/text/hash.js";
-import { type ReviewHistory, ReviewVisit } from "../history.js";
+import { type ReviewHistory, type ReviewLayout, ReviewVisit } from "../history.js";
 import { HunkLayouts, hunkBodyRowCount } from "../hunk/row-layout.js";
-import type { DiffFile, DiffModel, DiffViewMode } from "../model.js";
+import { type FileNavigation, useCatalogWindow } from "./useCatalogWindow.js";
+import { useFileSummary } from "./useFileSummary.js";
+import { fileCount, type DiffFile, type DiffModel, type DiffViewMode } from "../model.js";
+import { catalogFile, projectFiles } from "../read-model.js";
 import type { ReviewAnnotations, ReviewLine } from "../review.js";
 
 /** Each deliberate press requests a fresh reveal, even of the same path. */
 export interface ReviewJump {
   readonly path: string | undefined;
   readonly target?: ReviewLine | undefined;
+  readonly end?: boolean;
+  readonly saved?: ReviewLayout;
 }
 
 /** A reload can move any file, so only paths and line identities survive a read. */
 export function useDiffModelViewState(
-  diff: DiffModel,
+  initial: DiffModel,
   opening: ReviewAnnotations | undefined,
   history: ReviewHistory | undefined,
   key: string,
   screen: number | undefined,
   mode: DiffViewMode,
-): {
-  readonly visit: ReviewVisit;
-  readonly review: ReviewAnnotations | undefined;
-  readonly selectedFilePath: string | undefined;
-  readonly jump: ReviewJump | undefined;
-  readonly folded: ReadonlySet<string>;
-  selectFilePath(path: string | undefined, target?: ReviewLine): void;
-  toggleFile(path: string): void;
-  toggleAll(): void;
-} {
+  probe: React.RefObject<HTMLDivElement | null>,
+  size: number,
+  paused: boolean,
+) {
   const visit = useMemo(() => new ReviewVisit(history, key), [history, key]);
-  const paths = useMemo(
-    () => new Map(diff.files.map((file) => [wideHashOf([file.path]), file.path])),
-    [diff],
+  const { model: diff, seek, viewport, stop, failure } = useCatalogWindow(initial);
+  const [openingLayout] = useState(() => visit.layout);
+  // Only the opening row index can place the saved point automatically.
+  // A subsequent prefetch can make the file resident without positioning it.
+  const [placedOnOpen] = useState(() =>
+    diff.files.some((file) => wideHashOf([file.path]) === openingLayout["anchor"]),
   );
+  const [parked, setParked] = useState<ReviewJump>();
+  const [restored, setRestored] = useState(false);
+  const [selected, setSelected] = useState<string>();
+  const [jump, setJump] = useState<ReviewJump>();
+  const [received, setReceived] = useState<ReviewJump>();
+  const intent = opening?.requested ?? opening?.target;
   const request = useMemo<ReviewJump | undefined>(
     () =>
-      opening?.target || opening?.filePath
-        ? { path: opening.target?.path ?? opening.filePath, target: opening.target }
+      intent || opening?.filePath
+        ? { path: intent?.path ?? opening?.filePath, target: intent }
         : undefined,
-    [opening?.target, opening?.filePath, opening?.fileVisit],
+    [intent, opening?.filePath, opening?.fileVisit],
   );
-  const [reading, setReading] = useState<Reading>(() => {
-    const saved = visit.layout;
-    const selected = saved["selected"];
-    const choices = new Map<string, boolean>();
-    return {
-      choices,
-      selected: typeof selected === "string" ? paths.get(selected) : undefined,
-      jump: undefined,
-    };
-  });
-  const [received, setReceived] = useState<ReviewJump>();
-  function select(jump: ReviewJump): void {
-    setReading((current) => ({
-      jump,
-      selected: jump.path,
-      choices: jump.path ? new Map(current.choices).set(jump.path, false) : current.choices,
-    }));
-  }
-  // Apply a new link before drawing its rows. A refresh retains the same visit and
-  // cannot replay the link over a later manual fold, move or file selection.
-  if (received !== request) {
-    setReceived(request);
-    if (request) select(request);
-    else if (reading.jump === received) setReading({ ...reading, jump: undefined });
-  }
-  const review =
-    opening && reading.jump !== request
-      ? { ...opening, filePath: undefined, target: undefined }
-      : opening;
+  const eligible = !intent || opening?.target === intent;
+  const summary = useFileSummary(initial, visit, selected, probe, size);
+  const selectedHash = selected && wideHashOf([selected]);
   const selectedFilePath =
-    reading.selected && paths.has(wideHashOf([reading.selected])) ? reading.selected : undefined;
-  // Auto-fold is an opening choice. Moving tips, changing the layout or
-  // measuring a wrapped line again cannot close an already open file.
-  const [defaults, setDefaults] = useState<ReadonlyMap<string, boolean>>(() => new Map());
-  const visibleDefaults = useMemo(() => {
-    if (screen === undefined) return defaults;
-    const selected = new Map<string, boolean>();
-    for (const file of diff.files) {
-      const saved = visit.folds[wideHashOf([file.path])];
-      const choice =
-        defaults.get(file.path) ??
-        (typeof saved === "boolean" ? saved : initiallyFolded(file, screen, mode));
-      selected.set(file.path, choice);
-    }
-    return selected;
-  }, [screen, diff, visit, mode, defaults]);
-  useLayoutEffect(() => {
-    if (
-      visibleDefaults.size !== defaults.size ||
-      [...visibleDefaults.keys()].some((key) => !defaults.has(key))
-    )
-      setDefaults(visibleDefaults);
-  }, [defaults, visibleDefaults]);
-  const folded = useMemo(
-    () =>
-      new Set(
-        diff.files
-          .filter((file) => reading.choices.get(file.path) ?? visibleDefaults.get(file.path))
-          .map((file) => file.path),
-      ),
-    [diff, reading.choices, visibleDefaults],
+    selectedHash &&
+    summary.complete &&
+    summary.targets.has(selectedHash) &&
+    !summary.present.has(selectedHash)
+      ? undefined
+      : selected;
+  const [defaults, setDefaults] = useState<Defaults>();
+  if (!defaults && screen !== undefined) setDefaults({ screen, mode });
+  const { value: folds, publish: change } = useSubjectScopedState<Folds>(
+    initial,
+    undefined,
+    () => ({
+      manual: new Map(),
+      saved: visit.folds,
+    }),
   );
+  const folded = useMemo(() => {
+    const paths = new Set<string>();
+    for (const file of diff.files) if (closed(file, folds, defaults)) paths.add(file.path);
+    return paths;
+  }, [diff, folds, defaults]);
+  const collective = useAllFolded(initial, folds, defaults, folded.size === diff.files.length);
+  const restoring = !restored && (!!openingLayout["anchor"] || !!request);
+
+  function chooseFold(path: string, value: boolean): void {
+    const hash = wideHashOf([path]);
+    change((current) => {
+      const manual = new Map(current.manual);
+      manual.delete(hash);
+      manual.set(hash, value);
+      // Keep recent overrides first in the durable record. This also bounds
+      // the active overrides when navigating a very large folded comparison.
+      let bytes = 0;
+      for (const key of [...manual.keys()].reverse()) {
+        bytes += key.length + 9;
+        if (bytes > PERSISTENCE_RECORD_BYTE_CAP) manual.delete(key);
+      }
+      return { ...current, manual };
+    });
+  }
+  function select(destination: ReviewJump, file: DiffFile | undefined): void {
+    setRestored(true);
+    setSelected(file?.path);
+    setJump(destination);
+    if (file && (!defaults || closed(file, folds, defaults))) chooseFold(file.path, false);
+  }
+  function interrupt(): void {
+    opening?.cancelPendingOpen();
+    stop();
+    setRestored(true);
+    setReceived(request);
+  }
+
+  // Consuming a jump and checking its eligibility are separate. A refresh can
+  // temporarily withdraw a verified target without creating another press.
+  const pendingRequest = !paused && eligible && request !== received ? request : undefined;
   useLayoutEffect(() => {
-    const live = new Map<string, boolean>();
-    const saved: Record<string, boolean> = {};
-    for (const [id, path] of paths) {
-      const choice = reading.choices.get(path);
-      if (choice === undefined) continue;
-      saved[id] = choice;
-      live.set(path, choice);
+    if (!pendingRequest?.path) return;
+    return seek(opening?.ordinal ?? pendingRequest.path, (file) => {
+      setReceived(pendingRequest);
+      select(pendingRequest, file);
+    });
+  }, [pendingRequest, initial]);
+
+  useLayoutEffect(() => {
+    if (paused) {
+      stop();
+      setParked(jump);
+      return;
     }
+    if (pendingRequest) return;
+    if (!request && received) {
+      setReceived(undefined);
+      if (jump === received) setJump(undefined);
+    }
+    if (restored || opening?.checking || !summary.complete) return;
+    const anchor = openingLayout["anchor"];
+    const saved = openingLayout["selected"];
+    const path = typeof anchor === "string" ? summary.paths.get(anchor) : undefined;
+    if (typeof saved === "string") setSelected(summary.paths.get(saved));
+    if (path && !placedOnOpen) {
+      seek(path, () => {
+        setJump({ path, saved: openingLayout });
+        setRestored(true);
+      });
+    } else setRestored(true);
+  }, [
+    request,
+    received,
+    pendingRequest,
+    opening?.checking,
+    restored,
+    summary.complete,
+    initial,
+    paused,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!restored) return;
+    if (selectedFilePath !== selected) setSelected(selectedFilePath);
+    visit.rememberSelection(selectedFilePath && wideHashOf([selectedFilePath]));
+  }, [visit, selected, selectedFilePath, restored]);
+
+  useLayoutEffect(() => {
+    if (!summary.complete && !folds.manual.size && folds.all === undefined) return;
+    const changed: Record<string, boolean> = Object.fromEntries([...folds.manual].reverse());
+    const present = new Set(summary.present);
+    for (const hash of folds.manual.keys()) present.add(hash);
+    if (folds.all !== undefined) {
+      for (const hash of present) changed[hash] ??= folds.all;
+      for (const hash of folds.resident ?? []) changed[hash] ??= folds.all;
+      for (const hash of summary.bulk) changed[hash] ??= folds.all;
+      for (const hash of Object.keys(changed)) present.add(hash);
+    }
+    const { anchor, selected } = visit.layout;
+    if (typeof anchor === "string" && !summary.targets.has(anchor)) present.add(anchor);
     visit.rememberFiles(
-      paths,
-      selectedFilePath ? { selected: wideHashOf([selectedFilePath]) } : {},
-      saved,
+      summary.complete ? present : undefined,
+      typeof selected === "string" ? { selected } : {},
+      changed,
     );
-    if (live.size !== reading.choices.size || reading.selected !== selectedFilePath) {
-      setReading({ ...reading, choices: live, selected: selectedFilePath });
-    }
-  }, [visit, paths, reading, selectedFilePath]);
+  }, [visit, summary.complete, summary.present, summary.targets, summary.bulk, folds]);
+
+  const navigation: FileNavigation = {
+    restoring,
+    interrupt,
+    viewport,
+    neighbor: (ordinal) => {
+      interrupt();
+      seek(ordinal, (file) => {
+        if (file) select({ path: file.path }, file);
+      });
+    },
+    edge: (end) => {
+      interrupt();
+      seek(end ? fileCount(diff) - 1 : 0, () => setJump({ path: undefined, end }));
+    },
+  };
   return {
+    diff,
     visit,
-    review,
     selectedFilePath,
-    jump: reading.jump?.path && !selectedFilePath ? undefined : reading.jump,
+    jump: parked === jump ? undefined : jump,
     folded,
-    selectFilePath: (path, target) => select({ path, target }),
-    toggleFile: (path) =>
-      setReading((current) => ({
-        ...current,
-        choices: new Map(current.choices).set(path, !folded.has(path)),
-      })),
-    toggleAll: () =>
-      setReading((current) => ({
-        ...current,
-        choices: new Map(diff.files.map(({ path }) => [path, folded.size !== diff.files.length])),
-      })),
+    navigation,
+    review:
+      opening && jump !== request
+        ? { ...opening, filePath: undefined, target: undefined }
+        : opening,
+    allFolded: collective.all,
+    defaultWidth: summary.width,
+    failure: failure ?? summary.failure ?? collective.failure,
+    selectFilePath: (path: string | undefined, target?: ReviewLine, ordinal?: number) => {
+      interrupt();
+      seek(ordinal ?? path ?? 0, (file) =>
+        select({ path: file ? path : undefined, target }, path ? file : undefined),
+      );
+    },
+    toggleFile: (path: string) => {
+      interrupt();
+      chooseFold(path, !folded.has(path));
+    },
+    toggleAll: () => {
+      interrupt();
+      change({
+        ...folds,
+        all: !collective.all,
+        manual: new Map(),
+        resident: diff.files.map((file) => wideHashOf([file.path])),
+      });
+    },
   };
 }
 
-interface Reading {
-  readonly jump: ReviewJump | undefined;
-  readonly selected: string | undefined;
-  readonly choices: ReadonlyMap<string, boolean>;
+interface Defaults {
+  readonly screen: number;
+  readonly mode: DiffViewMode;
+}
+
+interface Folds {
+  readonly manual: ReadonlyMap<string, boolean>;
+  readonly all?: boolean;
+  readonly resident?: readonly string[];
+  readonly saved: ReviewLayout;
+}
+
+interface Collective {
+  readonly all: boolean | undefined;
+  readonly failure?: ReturnType<typeof comparisonReadFailure>;
+}
+
+function choice(path: string, folds: Folds): boolean | undefined {
+  const hash = wideHashOf([path]);
+  const saved = folds.saved[hash];
+  return folds.manual.get(hash) ?? folds.all ?? (typeof saved === "boolean" ? saved : undefined);
+}
+
+function closed(file: DiffFile, folds: Folds, defaults: Defaults | undefined): boolean {
+  return (
+    choice(file.path, folds) ??
+    !!(defaults && initiallyFolded(file, defaults.screen, defaults.mode))
+  );
+}
+
+/** One open file decides the aggregate. Only an otherwise completely folded
+ * window needs an offscreen reduction. Path rules need no layout at all. */
+function useAllFolded(
+  initial: DiffModel,
+  folds: Folds,
+  defaults: Defaults | undefined,
+  local: boolean,
+): Collective {
+  const clock = useClock();
+  const question = useMemo(
+    () => ({ initial, folds, defaults, local }),
+    [initial, folds, defaults, local],
+  );
+  const { catalog } = initial;
+  const { value } = useSubjectRead<Collective, Collective>(
+    question,
+    undefined,
+    (_key, signal) => {
+      if (
+        !catalog ||
+        !defaults ||
+        !local ||
+        folds.all === true ||
+        initial.files.length === catalog.count
+      )
+        return;
+      return (async () => {
+        try {
+          for await (const { files, first } of catalog.scan(clock, signal)) {
+            let projected: DiffModel | undefined;
+            for (const [offset, entry] of files.entries()) {
+              const selected = choice(entry.file.path, folds);
+              if (selected === false) return { all: false };
+              if (
+                selected ||
+                initiallyFolded(catalogFile(entry.file), defaults.screen, defaults.mode)
+              )
+                continue;
+              if (!entry.bandCount) return { all: false };
+              projected ??= await projectFiles(
+                catalog,
+                first,
+                first + files.length,
+                signal,
+                catalog.current,
+              );
+              const file = projected.files[offset];
+              if (!file || !closed(file, folds, defaults)) return { all: false };
+            }
+          }
+          return { all: true };
+        } catch (error) {
+          return { all: undefined, failure: comparisonReadFailure(error) };
+        }
+      })();
+    },
+    {
+      unsettled: () => ({
+        all: !local
+          ? false
+          : folds.all === true
+            ? ![...folds.manual.values()].includes(false)
+            : initial.files.length === fileCount(initial)
+              ? true
+              : undefined,
+      }),
+      settled: (result) => result,
+    },
+  );
+  return value;
 }
 
 function initiallyFolded(file: DiffFile, screen: number, mode: DiffViewMode): boolean {

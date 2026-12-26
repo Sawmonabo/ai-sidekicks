@@ -6,7 +6,7 @@
 
 import "./DiffRenderer.css";
 
-import { Fragment, useId, useMemo, useRef } from "react";
+import { Fragment, useId, useLayoutEffect, useMemo, useRef } from "react";
 
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { RenderFailureCard } from "#renderer/components/ErrorBoundary/RenderFailureCard.js";
@@ -17,7 +17,8 @@ import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLocalKeybinding.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { DIFF_FILE_ROW_HEIGHT_PX, DIFF_ROW_HEIGHT_REM } from "../measures.js";
-import type { DiffModel, DiffViewMode } from "../model.js";
+import type { FileNavigation } from "../hooks/useCatalogWindow.js";
+import { fileCount, type DiffModel, type DiffViewMode } from "../model.js";
 import type { ReviewAnnotations } from "../review.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { ReviewSource, ReviewVisit } from "../history.js";
@@ -38,6 +39,7 @@ import { diffFileGutterDigitCount, diffGutterDigitCount } from "../rows/gutter.j
 /** Props for `DiffRenderer`. */
 export interface DiffRendererProps {
   readonly model: DiffModel;
+  readonly navigation?: FileNavigation | undefined;
   readonly review?: ReviewAnnotations | undefined;
   readonly editor?: ReturnType<typeof useLineNotes>;
   readonly onDraftVisible?: (visible: boolean) => void;
@@ -117,6 +119,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   );
   const {
     destination,
+    moving,
     headerHeight,
     measureRow,
     landing,
@@ -127,7 +130,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
     windowStart,
     jumpToEnd,
     prepareFold,
-  } = useDiffPosition(index, scrollerRef, props.visit, props.jump, expand);
+  } = useDiffPosition(index, scrollerRef, props.visit, props.jump, expand, props.navigation);
   function revealFocusedControl(event: React.FocusEvent<HTMLDivElement>): void {
     const header = event.currentTarget.previousElementSibling;
     const scroller = scrollerRef.current;
@@ -143,7 +146,15 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   const previousFile = useLocalKeybinding("review.previousFile");
   function moveFile(event: React.KeyboardEvent<HTMLDivElement>): void {
     if (event.defaultPrevented || event.repeat || isEditableTarget(event.target)) return;
-    jumpToEnd(event);
+    if (
+      props.navigation &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.key === "Home" || event.key === "End")
+    ) {
+      event.preventDefault();
+      props.navigation.edge(event.key === "End");
+    } else jumpToEnd(event);
     if (event.defaultPrevented) {
       event.currentTarget.focus({ preventScroll: true });
       return;
@@ -159,14 +170,29 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
     const source = focused ? Number(focused) : first?.index;
     const file = source === undefined ? undefined : index.rowAt(windowStart + source)?.fileIndex;
     if (file === undefined) return;
+    const ordinal = (props.model.firstFile ?? 0) + file + (forward ? 1 : -1);
     const neighbor = props.model.files[file + (forward ? 1 : -1)];
     if (neighbor) {
       event.currentTarget.focus({ preventScroll: true });
       props.selectFile(neighbor.path);
+    } else if (props.navigation && ordinal >= 0 && ordinal < fileCount(props.model)) {
+      event.currentTarget.focus({ preventScroll: true });
+      props.navigation.neighbor(ordinal);
     }
     event.preventDefault();
   }
 
+  const virtualRows = virtualizer.getVirtualItems();
+  useLayoutEffect(() => {
+    const first = virtualRows[0];
+    const last = virtualRows.at(-1);
+    if (!props.navigation || !first || !last || moving()) return;
+    if (Math.abs((scrollerRef.current?.scrollTop ?? 0) - (virtualizer.scrollOffset ?? 0)) > 1)
+      return;
+    const top = index.rowAt(windowStart + first.index);
+    const bottom = index.rowAt(windowStart + last.index);
+    if (top && bottom) props.navigation.viewport(top.fileIndex, bottom.fileIndex);
+  });
   if (index.rowCount === 0) {
     return (
       <div className="meridian-diff meridian-diff--empty">
@@ -175,20 +201,21 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
     );
   }
 
-  const virtualRows = virtualizer.getVirtualItems();
   // Leave room to place a selected header at the top, or a line just below it.
   // Extra room beyond that would let End hide the final line under the header.
   const start = landing === undefined ? 0 : (virtualizer.measurementsCache[landing]?.start ?? 0);
-  const blockSize = Math.max(
-    virtualizer.getTotalSize(),
-    start -
-      headerHeight +
-      Math.min(
-        within,
-        landing === undefined ? 0 : (virtualizer.measurementsCache[landing]?.size ?? 0),
-      ) +
-      (virtualizer.scrollRect?.height ?? 0),
-  );
+  const blockSize = props.jump?.end
+    ? virtualizer.getTotalSize()
+    : Math.max(
+        virtualizer.getTotalSize(),
+        start -
+          headerHeight +
+          Math.min(
+            within,
+            landing === undefined ? 0 : (virtualizer.measurementsCache[landing]?.size ?? 0),
+          ) +
+          (virtualizer.scrollRect?.height ?? 0),
+      );
   // A contiguous window can omit only its first file's header. Keep the same keyed
   // row even when it precedes the entire measured band, without mounting the gap.
   const first = virtualRows[0];
@@ -363,7 +390,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         className="meridian-diff__content"
         role="table"
         aria-labelledby={scrollerId}
-        aria-rowcount={index.rowCount}
+        aria-rowcount={fileCount(props.model) === props.model.files.length ? index.rowCount : -1}
         style={{ blockSize }}
       >
         <div {...(continuation === undefined && windowOffset)}>

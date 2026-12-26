@@ -7,6 +7,7 @@ import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import type { ReviewLayout, ReviewVisit } from "../history.js";
 import { hunkOrdinal, type DiffRowIndex } from "../rows/flat-index.js";
 import type { DiffGapRow } from "../rows/model.js";
+import type { FileNavigation } from "./useCatalogWindow.js";
 import type { ReviewJump } from "./useDiffModelViewState.js";
 
 /** Position once per opening or explicit jump. A deep landing may need a tail
@@ -17,12 +18,18 @@ export function useDiffPosition(
   visit: ReviewVisit | undefined,
   jump: ReviewJump | undefined,
   expand: (row: DiffGapRow, direction: number, step: number) => void,
+  navigation?: FileNavigation,
 ) {
+  const motion = useRef(navigation);
+  useLayoutEffect(() => {
+    motion.current = navigation;
+  });
   const previous = useRef<{ index: DiffRowIndex; jump: ReviewJump | undefined }>(undefined);
   const position = useRef<ReviewLayout>({});
   const pending = useRef<Placement>(undefined);
   const foldedHeader = useRef<number | string | undefined>(undefined);
   const opening = useMemo<ReviewLayout>(() => {
+    if (jump?.saved) return jump.saved;
     if (!jump) {
       const { anchor, line, hunk, within, piece, gapStart } = visit?.layout ?? {};
       return {
@@ -51,7 +58,9 @@ export function useDiffPosition(
     () =>
       refined?.index === index && refined.point === opening
         ? refined.row
-        : (restore(index, opening) ?? (jump ? 0 : undefined)),
+        : jump?.end
+          ? index.rowCount - 1
+          : (restore(index, opening) ?? (jump ? 0 : undefined)),
     [index, opening, jump, refined],
   );
   const targetRow = jump?.target && landing !== undefined ? index.rowAt(landing) : undefined;
@@ -102,7 +111,13 @@ export function useDiffPosition(
     if (pending.current || moving() || !element) return;
     const top = element.scrollTop;
     const item = virtualizer.getVirtualItemForOffset(top);
-    if (item) position.current = positionOf(index, start + item.index, top - item.start);
+    if (item) {
+      const row = start + item.index;
+      position.current = positionOf(index, row, top - item.start);
+      const file = index.rowAt(row);
+      const path = file && index.model.files[file.fileIndex]?.path;
+      if (path && index.source.catalog) index.source.catalog.anchor = path;
+    }
   }, [index, moving, virtualizer, start]);
 
   function prepareFold(fileIndex: number): void {
@@ -172,12 +187,20 @@ export function useDiffPosition(
         !current ||
         start + current.index !== row
       )
-        move({ row, within: 0 });
+        move({ row, within: 0, end: openingJump && Boolean(jump?.end) });
       if (reveal !== undefined && target?.kind === "gap") expand(target, reveal, screen);
     }
-    const save = (): void => visit?.rememberPosition(position.current);
+    const save = (): void => {
+      if (!motion.current?.restoring) visit?.rememberPosition(position.current);
+    };
     const withdraw = pendingSaves.register(save);
-    const interrupt = (): void => {
+    const interrupt = (event: Event): void => {
+      if (
+        event instanceof KeyboardEvent &&
+        !["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " "].includes(event.key)
+      )
+        return;
+      motion.current?.interrupt();
       pending.current = undefined;
       foldedHeader.current = undefined;
       remember();
@@ -268,9 +291,15 @@ export function useDiffPosition(
     [index, virtualizer, start, moving, remember, move],
   );
   useLayoutEffect(() => settle());
-  useLayoutEffect(() => () => visit?.rememberPosition(position.current), [visit]);
+  useLayoutEffect(
+    () => () => {
+      if (!motion.current?.restoring) visit?.rememberPosition(position.current);
+    },
+    [visit],
+  );
   return {
     destination,
+    moving,
     headerHeight,
     measureRow,
     landing: landing === undefined ? undefined : landing - start,

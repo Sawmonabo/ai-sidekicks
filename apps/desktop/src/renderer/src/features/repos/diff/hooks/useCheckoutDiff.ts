@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { WorkingTreeChange } from "@ai-sidekicks/contracts/repo/git-reads";
@@ -10,11 +18,8 @@ import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
-import type {
-  ReviewFile,
-  ReviewComparison,
-  ReviewCommit,
-} from "#renderer/store/session/composer-requests.js";
+import type { ReviewComparison, ReviewCommit } from "#renderer/store/session/composer-requests.js";
+import type { ReviewFileVisit } from "../catalog.js";
 import type { DiffModel } from "../model.js";
 import { ComparisonPages } from "../read-model.js";
 import {
@@ -35,6 +40,7 @@ export function useCheckoutDiff(
 ): Reading & {
   readonly isCurrent: boolean;
   readonly filePath: string | undefined;
+  readonly fileVisit: number | undefined;
   readonly target: ReviewLine | undefined;
   readonly showNotes: boolean;
   readonly select: (comparison: CheckoutComparison, target?: ReviewLine) => void;
@@ -142,12 +148,19 @@ export function useCheckoutDiff(
       const saved = !superseded
         ? restoredReview?.takeGit?.(bridge.transportReconnect.connection, selection.comparison)
         : undefined;
+      const previous = value.state.kind === "loaded" ? value.state.value : undefined;
+      const displayed = previous?.catalog?.displayed;
       return pages.load(
         bridge,
         selection.comparison,
         signal,
         supplied?.value.lost.aborted ? undefined : (supplied ?? saved),
-        value.state.kind === "loaded" ? value.state.value : undefined,
+        previous,
+        selection.file?.path ?? selection.target?.path,
+        selection.file?.visit === displayed?.file?.visit && selection.target === displayed?.target,
+        supplied && !supplied.value.lost.aborted && selection.file?.changeOnly
+          ? selection.file.ordinal
+          : undefined,
       );
     },
     {
@@ -159,24 +172,15 @@ export function useCheckoutDiff(
             : { state: { kind: "failed", refusal: reply.refusal } };
         }
         const model = reply.value;
-        // A deletion has no live file. Only a path from this comparison may become
-        // the selected file, as a standalone path would trigger a working file read.
-        const file = selection?.file;
-        const filePath = file?.changeOnly
-          ? model.files.find((item) => item.path === file.path)?.path
-          : file?.path;
         return {
           // Recheck a standalone working path but retain every unchanged patch and gap.
-          state: { kind: "loaded", value: file?.changeOnly === false ? { ...model } : model },
-          filePath,
-          shownTarget: selection?.target,
-          // A refresh may drop a removed patch while the reader has chosen another file.
-          // Keep the same visit without opening a missing patch as a standalone file.
-          fileVisit: file?.visit,
+          state: {
+            kind: "loaded",
+            value: selection?.file?.changeOnly === false ? { ...model } : model,
+          },
           comparison: selection?.comparison,
           picked: selection?.picked,
           lost: pages.lost,
-          file,
           revision: selection?.revision,
           change,
         };
@@ -213,14 +217,14 @@ export function useCheckoutDiff(
     });
   }, [bridge, lost, value.state.kind, reread]);
   const isCurrent = value.state.kind === "loaded" && value.revision === selection?.revision;
-  // A note or thread can open against an already loaded comparison. Retain the actual
-  // displayed anchor through a reload, even when the original read predated that press.
-  const target = isCurrent
-    ? selection?.target
-    : selection?.refresh
-      ? selection.refresh.shownTarget
-      : value.shownTarget;
-  const file = isCurrent ? selection?.file : value.file;
+  // Pin navigation after every committed selection, including a link on a
+  // comparison already on screen. A pending reload still draws that visit.
+  const catalog = value.state.kind === "loaded" ? value.state.value.catalog : undefined;
+  const target = isCurrent ? selection?.target : catalog?.displayed?.target;
+  const file = isCurrent ? selection?.file : catalog?.displayed?.file;
+  useLayoutEffect(() => {
+    if (catalog && isCurrent) catalog.displayed = { file, target };
+  }, [catalog, isCurrent, file, target]);
   function retry(): void {
     cancelPendingOpen();
     reread();
@@ -230,8 +234,9 @@ export function useCheckoutDiff(
     refreshFailed: value.refreshFailed ?? lostRefusal,
     comparison: value.comparison ?? selection?.comparison,
     isCurrent: isCurrent && !disconnected,
-    filePath: isCurrent && !selection?.file ? undefined : value.filePath,
-    fileVisit: isCurrent ? selection?.file?.visit : value.fileVisit,
+    // A removed patch must never turn a deleted path into a working-file read.
+    filePath: file?.changeOnly ? catalog?.opening : file?.path,
+    fileVisit: file?.visit,
     target,
     showNotes,
     select,
@@ -278,7 +283,6 @@ export function useCheckoutDiff(
                 ? selectAllCommits(previous.comparison)
                 : { scope: "changeRequest", sessionId, changeRequestNumber: requestNumber },
             revision: previous.revision + 1,
-            refresh: { shownTarget: target },
             ...(requestNumber === undefined &&
               selectedCommit(previous.comparison) === undefined && {
                 ...(previous.file && { file: previous.file }),
@@ -317,10 +321,9 @@ type Supplied = ServedDaemonCall<ReviewComparison>;
 interface Selection {
   readonly comparison: CheckoutComparison;
   readonly picked?: ReviewCommit;
-  readonly file?: ReviewFile & { readonly visit: number };
+  readonly file?: ReviewFileVisit;
   readonly supplied?: symbol;
   readonly target?: ReviewLine;
-  readonly refresh?: { readonly shownTarget: ReviewLine | undefined };
   readonly revision: number;
 }
 
@@ -328,10 +331,6 @@ interface Reading {
   readonly state: PushDrivenReadState<DiffModel>;
   readonly picked?: ReviewCommit | undefined;
   readonly lost?: AbortSignal | undefined;
-  readonly file?: Selection["file"];
-  readonly filePath?: string | undefined;
-  readonly shownTarget?: ReviewLine | undefined;
-  readonly fileVisit?: number | undefined;
   readonly comparison?: CheckoutComparison | undefined;
   readonly revision?: number | undefined;
   readonly change?: WorkingTreeChange | undefined;

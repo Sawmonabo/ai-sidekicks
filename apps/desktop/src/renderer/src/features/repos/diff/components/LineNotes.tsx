@@ -38,7 +38,10 @@ export function LineNotes({
       anchor.line === (anchor.side === "added" ? head.headLineNumber : line.baseLineNumber)
     );
   }
-  const editing = !editor.detached && draft && matches(draft) ? draft : undefined;
+  const editing =
+    !editor.detached && !editor.verifying && !editor.failed && draft && matches(draft)
+      ? draft
+      : undefined;
   const editingId = editing?.noteId;
   const input = useRef<HTMLTextAreaElement>(null);
   const starting = useRef<typeof editingId>(undefined);

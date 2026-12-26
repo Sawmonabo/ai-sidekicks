@@ -3,10 +3,11 @@
 // control. The filter is a substring match over the wire-verbatim path, not a fuzzy match:
 // a subsequence match over a short list of exact paths surfaces paths that merely look wrong.
 
-import { diffFileChangeNotes, type DiffModel } from "./model.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
+import { diffFileChangeNotes, type DiffModel, type DiffFile } from "./model.js";
 import { diffFileCountLabels, type DiffFileCountLabels } from "./rows/row-text.js";
 
-/** Row zero: the control that clears the one-file filter, and what it counts. */
+/** Row zero: the control that clears the selected file, and what it counts. */
 export interface AllFilesEntry {
   readonly kind: "all-files";
   /** Every file the change set holds, which the filter never narrows. */
@@ -16,6 +17,7 @@ export interface AllFilesEntry {
 /** One changed file's row. */
 export interface ChangedFileEntry {
   readonly kind: "file";
+  readonly ordinal?: number;
   /** Wire-verbatim path, rendered as received and never re-rooted. */
   readonly path: string;
   /** Absent for a file with no lines to count, whose zero counts are left off. */
@@ -24,7 +26,7 @@ export interface ChangedFileEntry {
   readonly changeNotes: string;
   /** On a workflow run's comparison, the step that changed the file. */
   readonly stepName?: string;
-  readonly newestTurn?: number;
+  readonly turn?: string;
 }
 
 /** One row of the changed-file list. Narrow on `kind`. */
@@ -41,39 +43,27 @@ export interface DiffFileListReading {
 }
 
 /**
- * Where the shown file sits in the drawn rows, or that the filter hides it. A hidden shown
- * file has no row; answering row zero would mark "All files" current while the renderer
- * still shows the file, and `-1` would pass as an index, so the state is a union member.
+ * A hidden selection has no row. Row zero means the All files control is selected.
  */
 export type SelectedEntryRow =
   /** Row zero for the whole change set, or the row a selected path is drawn on. */
   | { readonly kind: "row"; readonly index: number }
-  /** A file is narrowed to and this filter draws no row for it. */
+  /** The selected path has no row under this filter. */
   | { readonly kind: "hidden-by-filter" };
 
 /** Read the rows a change set and a filter produce, in the order they are drawn. */
 export function diffFileListReading(diff: DiffModel, filterText: string): DiffFileListReading {
-  const needle = filterText.trim().toLowerCase();
-  const matching = diff.files.filter(
-    (file) => needle === "" || file.path.toLowerCase().includes(needle),
-  );
+  const matching = diff.files.filter(pathFilter(filterText));
   return {
     entries: [
       { kind: "all-files", fileCount: diff.files.length },
-      ...matching.map((file) => ({
-        kind: "file" as const,
-        path: file.path,
-        counts: diffFileCountLabels(file),
-        changeNotes: diffFileChangeNotes(file, "row"),
-        ...(file.newestTurn === undefined ? {} : { newestTurn: file.newestTurn }),
-        ...(file.stepName === undefined ? {} : { stepName: file.stepName }),
-      })),
+      ...matching.map(changedFileEntry),
     ],
     matchCount: matching.length,
   };
 }
 
-/** Read which row the current narrowing is on, or that the filter hides it. */
+/** Locate the selected path in the filtered list. */
 export function selectedEntryRow(
   entries: readonly DiffFileListEntry[],
   selectedFilePath: string | undefined,
@@ -87,6 +77,23 @@ export function selectedEntryRow(
   return found === -1 ? { kind: "hidden-by-filter" } : { kind: "row", index: found };
 }
 
-/** What the list says where the filter hides the file the renderer is showing. */
-export const HIDDEN_SELECTION_COPY =
-  "This filter hides the file the diff is showing, so no row here is current.";
+/** The filter changes the list and leaves the patch selection alone. */
+export const HIDDEN_SELECTION_COPY = "This filter hides the selected file.";
+
+/** Compare literal paths using the same substring for resident and paged lists. */
+export function pathFilter(text: string): (file: Pick<DiffFile, "path">) => boolean {
+  const needle = text.trim().toLowerCase();
+  return (file) => !needle || file.path.toLowerCase().includes(needle);
+}
+
+/** Format a file only when its row is needed. */
+export function changedFileEntry(file: DiffFile): ChangedFileEntry {
+  return {
+    kind: "file",
+    path: file.path,
+    counts: diffFileCountLabels(file),
+    changeNotes: diffFileChangeNotes(file, "row"),
+    ...(file.newestTurn === undefined ? {} : { turn: `turn ${formatCount(file.newestTurn)}` }),
+    ...(file.stepName === undefined ? {} : { stepName: file.stepName }),
+  };
+}

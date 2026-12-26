@@ -54,6 +54,10 @@ export interface ReviewAnnotations {
   readonly filePath: string | undefined;
   /** Repeat presses start at the file again. A reload keeps the previous position. */
   readonly fileVisit: number | undefined;
+  /** Stable even while a refresh checks whether the line still belongs to this comparison. */
+  readonly requested?: ReviewLine | undefined;
+  readonly checking?: boolean;
+  readonly ordinal?: number | undefined;
   readonly target: ReviewLine | undefined;
 }
 

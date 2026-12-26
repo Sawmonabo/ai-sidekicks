@@ -21,6 +21,7 @@ import type { AgentSubscribeResponse } from "@ai-sidekicks/contracts/agent/metho
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { QuestionAskedPayload, QuestionId } from "@ai-sidekicks/contracts/question";
+import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { RepoMountId, WorkspaceId } from "@ai-sidekicks/contracts/repo/mount";
 import type { AgentTurnStartedPayload } from "@ai-sidekicks/contracts/run/events";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
@@ -68,6 +69,11 @@ export const SESSION_ID = "019b793b-7b60-75e5-8510-ada11a5a44a5" as SessionId;
  * so a row id cannot be rebuilt from the session and the sequence.
  */
 export const EVENT_ID_STEM = "019b793b-7b60-7ea1-8110-e5e0d115";
+
+const CHECKOUT: ReviewCheckout = {
+  workspaceId: "019b793b-7b60-7061-8510-ada11a5a2405" as WorkspaceId,
+  version: "1".repeat(64) as ReviewCheckout["version"],
+};
 
 // The row the reasoning read's entries belong to: an id past every beat's, since no beat here
 // writes those entries.
@@ -579,6 +585,7 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
       select: () => ({
         base: BRANCH,
         head: "Working tree",
+        checkout: CHECKOUT,
         files: [{ kind: "modified", firstLine: 42, ...EDIT }],
       }),
     },
@@ -659,7 +666,7 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
               deletions,
               files: 1,
               ...(readMember(request, "includePaths") === true
-                ? { paths: [{ path, additions, deletions }] }
+                ? { checkout: CHECKOUT, paths: [{ path, additions, deletions }] }
                 : {}),
             };
           },
@@ -676,7 +683,7 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
           result: {
             workspaces: [
               {
-                id: "019b793b-7b60-7061-8510-ada11a5a2405" as WorkspaceId,
+                id: CHECKOUT.workspaceId,
                 repoMountId: PROJECT.repoMountId,
                 executionMode: "boundRoot",
                 state: "ready",

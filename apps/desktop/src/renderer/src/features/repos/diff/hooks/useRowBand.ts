@@ -19,6 +19,7 @@ export function useRowBand(
   requested: number,
   scroller: React.RefObject<HTMLDivElement | null>,
   identify?: (row: number) => number | string,
+  fixedHeight?: number,
 ) {
   const [band, setBand] = useState<Band>(() => ({ base: centered(requested, total) }));
   const start = Math.min(band.base, Math.max(0, total - BAND_ROWS));
@@ -28,7 +29,8 @@ export function useRowBand(
     [start, identify],
   );
   const clock = useClock();
-  const height = useDiffRowHeightPx();
+  const measured = useDiffRowHeightPx();
+  const height = fixedHeight ?? measured;
   const { virtualizer, revealRow } = useRowWindow({
     rowCount: count,
     getScrollElement: () => scroller.current,

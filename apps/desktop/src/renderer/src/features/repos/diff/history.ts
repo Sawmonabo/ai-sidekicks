@@ -151,7 +151,7 @@ export class ReviewHistory {
       const folds: Record<string, boolean> = {};
       for (const entry of Object.values(this.#state.value)) {
         for (const [path, value] of Object.entries(entry)) {
-          if (typeof value === "boolean") folds[path] = value;
+          if (typeof value === "boolean" && isKey(path)) folds[path] = value;
         }
       }
       this.#folds = folds;
@@ -160,7 +160,12 @@ export class ReviewHistory {
   }
 
   /** Keep the most recent comparisons within one session record, newest first. */
-  public keep(key: string, layout: ReviewLayout, files?: ReadonlyMap<string, string>): void {
+  public keep(
+    key: string,
+    layout: ReviewLayout,
+    files?: ReadonlySet<string>,
+    changed?: Readonly<Record<string, boolean>>,
+  ): void {
     const previous = this.#state.value;
     const held = this.layout(key);
     if (
@@ -171,7 +176,7 @@ export class ReviewHistory {
     const next: Record<string, ReviewLayout> = { opening: this.opening, [key]: layout };
     for (const [name, entry] of Object.entries(previous)) {
       if (name === key || name === "opening") continue;
-      if (!files) {
+      if (!files && !changed) {
         next[name] = entry;
         continue;
       }
@@ -179,8 +184,12 @@ export class ReviewHistory {
       for (const path of Object.keys(entry)) {
         if (!isKey(path) || gapAddress(path)) continue;
         // Only a comparison that used to contain a path can retire it everywhere.
-        if (held[path] !== undefined && !files.has(path)) delete retained[path];
-        else if (typeof layout[path] === "boolean") retained[path] = ALSO_PRESENT;
+        if (files && held[path] !== undefined && !files.has(path)) delete retained[path];
+        else if (
+          typeof changed?.[path] === "boolean" ||
+          (files && typeof layout[path] === "boolean")
+        )
+          retained[path] = ALSO_PRESENT;
       }
       if (Object.keys(retained).length) next[name] = retained;
     }
@@ -226,23 +235,31 @@ export class ReviewVisit {
     this.#history?.keep(this.#key, { ...position, ...choices });
   }
 
+  /** Selection changes do not enumerate the session's fold choices. */
+  public rememberSelection(selected: string | undefined): void {
+    if (this.layout["selected"] === selected) return;
+    const { selected: _selected, ...rest } = this.layout;
+    this.#history?.keep(this.#key, selected ? { selected, ...rest } : rest);
+  }
+
   /** Prune absent paths and preserve the top line only if its file still exists. */
   public rememberFiles(
-    files: ReadonlyMap<string, string>,
+    files: ReadonlySet<string> | undefined,
     choices: ReviewLayout,
     changed: Readonly<Record<string, boolean>>,
   ): void {
     const previous = this.layout;
     const { anchor, line, hunk, within, piece, gapStart } = previous;
     const folds: Record<string, string | number | boolean> = { ...changed };
-    for (const [path, folded] of Object.entries(this.folds)) {
-      if (files.has(path)) folds[path] ??= folded;
+    // Before the directory is known, only keep confirmed membership.
+    for (const [path, folded] of Object.entries(files ? this.folds : previous)) {
+      if (isKey(path) && (!files || files.has(path))) folds[path] ??= folded;
     }
     this.#history?.keep(
       this.#key,
       {
         ...(typeof anchor === "string" &&
-          files.has(anchor) && {
+          (!files || files.has(anchor)) && {
             anchor,
             ...(line !== undefined && { line }),
             ...(hunk !== undefined && { hunk }),
@@ -255,6 +272,7 @@ export class ReviewVisit {
         ...Object.fromEntries(Object.entries(previous).filter(([field]) => gapAddress(field))),
       },
       files,
+      changed,
     );
   }
 
@@ -316,15 +334,17 @@ function boundedHistory(partition: string, history: History): History {
     return history;
   const kept: Record<string, Record<string, string | number | boolean>> = {};
   let bytes = measureRecordByteLength(partition, RECORD, "layout", kept);
-  // Preserve actual choices and positions before overlapping membership or gap intervals.
-  for (const priority of ["choice", "membership", "gap"]) {
+  // Reserve the opening, selected path and position before fitting fold choices.
+  for (const priority of ["navigation", "choice", "membership", "gap"]) {
     for (const [key, entry] of Object.entries(history)) {
       for (const [name, value] of Object.entries(entry)) {
         const kind = gapAddress(name)
           ? "gap"
-          : value === ALSO_PRESENT && isKey(name)
-            ? "membership"
-            : "choice";
+          : !isKey(name)
+            ? "navigation"
+            : value === ALSO_PRESENT
+              ? "membership"
+              : "choice";
         if (kind !== priority) continue;
         const existing = kept[key];
         // Each pair of outer braces becomes at most one comma in its parent.

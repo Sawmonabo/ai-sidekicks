@@ -61,12 +61,9 @@
   overflow: hidden;
 }
 
-.meridian-diff-pane__measure > span {
-  display: inline-block;
-  white-space: pre;
-  padding-inline: var(--meridian-space-3);
-  font-family: var(--meridian-font-mono);
-  font-size: var(--meridian-text-xs);
+.meridian-diff-pane__measure > .meridian-diff-files__entry {
+  inline-size: max-content;
+  white-space: nowrap;
 }
 
 .meridian-diff-pane__column {

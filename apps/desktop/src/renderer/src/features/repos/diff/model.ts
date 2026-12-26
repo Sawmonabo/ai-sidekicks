@@ -10,6 +10,7 @@ import type {
   GitDiffFrame,
 } from "@ai-sidekicks/contracts/git/local";
 
+import type { FileCatalog } from "./catalog.js";
 import type { ReviewCommits } from "#renderer/store/session/composer-requests.js";
 import type { HunkBatch } from "./hunk/bands.js";
 import type { HunkPages } from "./hunk/pages.js";
@@ -157,6 +158,9 @@ export interface DiffModel {
   readonly totals?: DiffFileChangeCounts;
   readonly baseRef: string;
   readonly headRef: string;
+  /** A mounted range of a pinned comparison. Tool patches are already complete. */
+  readonly catalog?: FileCatalog;
+  readonly firstFile?: number;
   readonly files: readonly DiffFile[];
 }
 
@@ -167,6 +171,11 @@ export type DiffFileNotePlace = "header" | "row" | "flow";
 export interface DiffFileChangeCounts {
   readonly insertions: number;
   readonly deletions: number;
+}
+
+/** Every changed path belongs to the comparison, including paths outside the mounted window. */
+export function fileCount(model: DiffModel): number {
+  return model.catalog?.count ?? model.files.length;
 }
 
 /**

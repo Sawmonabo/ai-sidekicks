@@ -69,7 +69,7 @@ export async function openChanges(
     if (isReadAbandoned(signal)) return;
   }
   if (changeCandidate && found !== undefined) {
-    file = { path: changeCandidate, changeOnly: true };
+    file = { path: changeCandidate, ordinal: found, changeOnly: true };
   } else if (checked) {
     file = { path: checked.path, line: checked.line, changeOnly: false };
   } else if (changeCandidate !== undefined) {

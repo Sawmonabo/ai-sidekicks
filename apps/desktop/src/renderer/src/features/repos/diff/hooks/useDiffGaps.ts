@@ -75,7 +75,10 @@ export function useDiffGaps(
   useLayoutEffect(() => {
     // An evicted batch still owns its expanded ranges. Only the mounted
     // checkpoints can enumerate all of its keys.
-    if (model.files.some((file) => file.gap && file.hunks.some((hunk) => hunk.batch))) {
+    if (
+      model.catalog ||
+      model.files.some((file) => file.gap && file.hunks.some((hunk) => hunk.batch))
+    ) {
       visit?.rememberGaps(expansion);
       return;
     }

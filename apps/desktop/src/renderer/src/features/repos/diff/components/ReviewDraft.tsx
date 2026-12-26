@@ -1,3 +1,4 @@
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import type { useLineNotes } from "../hooks/useLineNotes.js";
 import type { ReviewLine } from "../review.js";
@@ -15,7 +16,11 @@ export function ReviewDraft({
   return (
     <div className="meridian-review__card">
       {onReturn &&
-        (editor.detached ? (
+        (editor.failed ? (
+          <InlineRefusal {...editor.failed.refusal} onTryAgain={editor.failed.retry} />
+        ) : editor.verifying ? (
+          <AnnouncedLine element="span" politeness="polite" words="Checking the draft location…" />
+        ) : editor.detached ? (
           <AnnouncedLine
             element="span"
             politeness="polite"

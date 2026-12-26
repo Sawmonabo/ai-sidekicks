@@ -28,7 +28,12 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
 /** A literal change may only select a real diff row. A checked file can also stand alone. */
 export type ReviewFile =
-  | { readonly path: string; readonly changeOnly: true; readonly line?: never }
+  | {
+      readonly path: string;
+      readonly changeOnly: true;
+      readonly ordinal: number;
+      readonly line?: never;
+    }
   | { readonly path: string; readonly changeOnly: false; readonly line?: number | undefined };
 
 /** A commit's first readable piece. Longer subjects stay with the selected comparison. */
