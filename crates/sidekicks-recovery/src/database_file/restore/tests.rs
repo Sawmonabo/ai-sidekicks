@@ -4,7 +4,7 @@ use std::path::Path;
 use serde_json::json;
 use sidekicks_platforms::{make_folder_link, real_path, remove_link};
 use sidekicks_provider::driver::schema::schema_parts;
-use sidekicks_store::backup_mirror::MirrorRoot;
+use sidekicks_store::backup_mirror::{MirrorCopySource, MirrorRoot};
 use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::data_folder::{agent_memory_folder, data_folder};
 use sidekicks_store::database::connection::writer_open::{
@@ -355,7 +355,11 @@ async fn an_isolated_restore_refuses_a_mirror_place_outside_its_home() {
         fs::create_dir_all(folder).expect("the fixture folder is made");
     }
     let refused = check_kept_places(
-        vec![KeptPlace { copy, place }],
+        vec![KeptPlace {
+            copy,
+            place,
+            origin: MirrorCopySource::Place,
+        }],
         &data_folder,
         &backup,
         Some(&home),

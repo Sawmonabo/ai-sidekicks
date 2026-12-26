@@ -11,10 +11,11 @@ use sha2::{Digest, Sha256};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
-    HeldFolder, VolumeId, check_mount_path, entry_identity, is_owned_by_user, read_volume,
-    real_path, volume_user_folder_name,
+    HeldFolder, VolumeId, entry_identity, is_owned_by_user, read_volume, real_path,
+    volume_user_folder_name,
 };
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
+use sidekicks_store::data_folder::check_clone_volume;
 
 use crate::checkpoints::store::shadows::VolumeFolder;
 
@@ -23,7 +24,7 @@ use crate::checkpoints::store::shadows::VolumeFolder;
 pub const RESTORED_CLONES_SEGMENT: &str = "restored-clones";
 
 /// Whether a session's folder on another volume can be reached.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeFolderState {
     /// The folder's volume is mounted.
     Mounted {
@@ -41,16 +42,6 @@ pub enum VolumeFolderRemoval {
     Removed,
     /// The folder's volume is absent, so nothing was removed.
     VolumeAbsent,
-}
-
-/// Reads whether `folder`'s volume is mounted, from the volume of the folder's nearest existing
-/// path, the folder itself first: a path whose volume is the recorded one is mounted; another
-/// volume, a volume with no id, or no existing path at all is absent. Blocks on the file system.
-/// Fails with a path's read error other than its being gone, and with the volume read's error
-/// other than `Unsupported`.
-pub fn read_volume_folder_state(folder: &VolumeFolder) -> io::Result<VolumeFolderState> {
-    let (state, _held) = checked_folder(folder)?;
-    Ok(state)
 }
 
 /// Removes the session's clones on a mounted volume, then both folders if empty.
@@ -88,7 +79,7 @@ pub(super) fn hold_registered_folder(
     if row.session_id != session {
         return Err(ErrorKind::InvalidData.into());
     }
-    match checked_folder(row)? {
+    match read_volume_folder(row)? {
         (VolumeFolderState::Mounted { .. }, held) => Ok(held),
         (VolumeFolderState::Absent, _) => Err(io::Error::new(
             ErrorKind::NotConnected,
@@ -124,7 +115,12 @@ pub(super) fn open_registered_clone(
     Ok(Some(file))
 }
 
-fn checked_folder(row: &VolumeFolder) -> io::Result<(VolumeFolderState, Option<HeldFolder>)> {
+/// Read the owning disk and hold a present folder through the caller's selection.
+/// A different or unidentified volume is absent. Refuse unreadable folders and
+/// paths outside the registered session's placement. Blocks on the file system.
+pub fn read_volume_folder(
+    row: &VolumeFolder,
+) -> io::Result<(VolumeFolderState, Option<HeldFolder>)> {
     let path = Path::new(row.folder.as_str());
     if volume_session(path)? != row.session_id {
         return Err(ErrorKind::InvalidData.into());
@@ -139,19 +135,8 @@ fn checked_folder(row: &VolumeFolder) -> io::Result<(VolumeFolderState, Option<H
 }
 
 fn hold_clone_folder(path: &Path, volume: &VolumeId) -> io::Result<HeldFolder> {
-    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
     let held = HeldFolder::open(path)?;
-    if real_path(path)? != path
-        || read_volume(path)?.id != *volume
-        || !is_owned_by_user(parent)?
-        || !is_owned_by_user(path)?
-    {
-        return Err(io::Error::other(
-            "the session's folder on a volume changed owners or paths",
-        ));
-    }
-    check_mount_path(parent, path)?;
-    held.require_named_entry(path)?;
+    check_clone_volume(path, volume, &held)?;
     Ok(held)
 }
 

@@ -1,18 +1,20 @@
-//! A conversation root and its owner, selected when the mirror is listed.
+//! A conversation or clone root and its owner, selected when the mirror is listed.
 //! The owner must survive every copy and prune. A missing conversation root
 //! under that owner is different from losing the owner itself.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    DirectoryIdentity, FileFacts, HeldFolder, RegularFileOpen, check_mount_path,
+    DirectoryIdentity, FileFacts, HeldFolder, RegularFileOpen, VolumeId, check_mount_path,
     check_no_nested_mounts, create_new_file, create_new_private_folder, entry_identity, file_facts,
-    file_facts_of, file_mode_of, flush_folder, open_regular_file, real_path, remove_tree,
-    rename_without_replacing,
+    file_facts_of, file_mode_of, flush_folder, is_regular_write_stage, open_regular_file,
+    real_path, remove_tree, rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -20,10 +22,13 @@ use sidekicks_std::random_hex::random_hex;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
+mod clones;
+
 use super::{
     LevelStop, Leveling, MirrorCopySource, MirrorError, MirrorReport, UnwrittenGitFolders,
     copy_file, in_progress_path, is_in_progress_name, is_unchanged_copy, level_with_git_folders,
 };
+use crate::data_folder::check_clone_volume;
 
 // Inside the mirror's reserved interrupted-copy namespace.
 const SWAP: &str = "swap-";
@@ -37,12 +42,40 @@ pub struct MirrorDirectory {
     parents: Vec<(PathBuf, DirectoryIdentity)>,
     path: PathBuf,
     original: Option<DirectoryIdentity>,
+    contents: Contents,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Contents {
+    Conversations,
+    Clones,
+    Volume(VolumeId),
 }
 
 impl MirrorDirectory {
     /// Bind every parent under the service data folder. A missing parent
     /// means the account itself is unavailable and its last copy must stay.
     pub fn select(data: &Path, path: &Path) -> io::Result<Option<Self>> {
+        Self::bind(data, path, None, Contents::Conversations)
+    }
+
+    /// Bind a flat clone store opened through its service or archive storage.
+    pub fn clones(data: &Path, path: &Path, held: &HeldFolder) -> io::Result<Self> {
+        Self::bind(data, path, Some(held), Contents::Clones)?.ok_or_else(changed)
+    }
+
+    /// Bind the registered disk and its placement checks through the last file.
+    pub fn volume_clones(path: &Path, volume: &VolumeId, held: &HeldFolder) -> io::Result<Self> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        Self::bind(parent, path, Some(held), Contents::Volume(volume.clone()))?.ok_or_else(changed)
+    }
+
+    fn bind(
+        data: &Path,
+        path: &Path,
+        held: Option<&HeldFolder>,
+        contents: Contents,
+    ) -> io::Result<Option<Self>> {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let relative = parent.strip_prefix(data).map_err(io::Error::other)?;
         if !path
@@ -66,7 +99,11 @@ impl MirrorDirectory {
             parents,
             path: path.to_owned(),
             original: identify(path).none_if_missing()?,
+            contents,
         };
+        if let Some(held) = held {
+            held.require_identity(path, selected.original.ok_or_else(changed)?)?;
+        }
         selected.check_mounts()?;
         Ok(Some(selected))
     }
@@ -83,9 +120,25 @@ impl MirrorDirectory {
         Err(changed())
     }
 
-    /// The conversation root used for this selection.
+    /// The source used for this selection.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Clone stores contain only direct files, never subtrees or repositories.
+    pub fn is_clone_folder(&self) -> bool {
+        !matches!(self.contents, Contents::Conversations)
+    }
+
+    /// List only through the selected directory. Before opening each file, both
+    /// the native mirror and the guest recheck its name against this selection.
+    pub fn clone_names(&self) -> io::Result<impl Iterator<Item = io::Result<OsString>> + Send> {
+        self.check()?;
+        Ok(self.hold_clones()?.entry_names()?.filter(|entry| {
+            !entry.as_ref().is_ok_and(|name| {
+                is_in_progress_name(name) || name.to_str().is_some_and(is_regular_write_stage)
+            })
+        }))
     }
 
     /// The selected root and every parent must still have the original names.
@@ -101,7 +154,7 @@ impl MirrorDirectory {
         Ok(())
     }
 
-    /// Refuse a mount redirecting an account or any of its files.
+    /// Refuse a mount redirecting a selected folder or any of its files.
     pub fn check_mounts(&self) -> io::Result<()> {
         self.check()?;
         self.check_parent(&self.path)?;
@@ -111,25 +164,51 @@ impl MirrorDirectory {
         Ok(())
     }
 
-    fn check_parent(&self, path: &Path) -> io::Result<()> {
-        let root = &self
+    fn storage(&self) -> &Path {
+        &self
             .parents
             .first()
             .expect("a selection includes its root")
-            .0;
+            .0
+    }
+
+    fn hold_clones(&self) -> io::Result<HeldFolder> {
+        if !self.is_clone_folder() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // The data root itself may be mounted in a guest.
+        let held = HeldFolder::open_stored(self.storage(), &self.path)?;
+        held.require_identity(&self.path, self.original.ok_or_else(changed)?)?;
+        if let Contents::Volume(volume) = &self.contents {
+            check_clone_volume(&self.path, volume, &held)?;
+        }
+        Ok(held)
+    }
+
+    fn check_parent(&self, path: &Path) -> io::Result<()> {
+        if self.is_clone_folder() {
+            return self.hold_clones().map(drop);
+        }
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        check_mount_path(&real_path(root)?, &real_path(parent)?)
+        check_mount_path(&real_path(self.storage())?, &real_path(parent)?)
     }
 
     /// Open through real folders only, refusing links into the credential store.
     /// Keep the open file and its original facts through the transfer.
     pub fn open(&self, relative: &Path) -> io::Result<(File, FileFacts)> {
         self.check()?;
-        self.check_parent(&self.path.join(relative))?;
-        let RegularFileOpen::Opened(file) = open_regular_file(&self.path, relative)? else {
-            return Err(changed());
+        let (file, facts) = if self.is_clone_folder() {
+            self.hold_clones()?
+                .open_isolated_file(&self.path, relative)?
+                .ok_or_else(changed)?
+        } else {
+            self.check_parent(&self.path.join(relative))?;
+            let RegularFileOpen::Opened(file) = open_regular_file(&self.path, relative)? else {
+                return Err(changed());
+            };
+            let facts = file_facts_of(&file)?;
+            (file, facts)
         };
-        let facts = file_facts_of(&file)?;
         self.check_file(relative, &file, facts)?;
         Ok((file, facts))
     }
@@ -137,9 +216,11 @@ impl MirrorDirectory {
     /// Check the file's name and its single link again before publishing any bytes.
     pub fn check_file(&self, relative: &Path, file: &File, facts: FileFacts) -> io::Result<()> {
         self.check_parent(&self.path.join(relative))?;
-        if facts.link_count != 1
+        let entry = entry_identity(&self.path.join(relative))?;
+        if !entry.metadata.is_file()
+            || facts.link_count != 1
             || file_facts_of(file)? != facts
-            || entry_identity(&self.path.join(relative))?.identity != facts.identity
+            || entry.identity != facts.identity
         {
             return Err(changed());
         }
@@ -235,6 +316,15 @@ struct SwapFolders {
     holding: HeldFolder,
 }
 
+/// An ancestor of the clone store cannot turn into a Git repository and
+/// bypass selection of its children.
+#[derive(PartialEq, Eq)]
+pub(super) enum CloneBranch {
+    Parent,
+    Folder,
+    Other,
+}
+
 impl SwapFolders {
     fn open(stage: &Path, parent: HeldFolder) -> io::Result<Self> {
         let stage_folder = HeldFolder::open(stage)?;
@@ -257,6 +347,70 @@ impl SwapFolders {
 }
 
 impl Leveling<'_> {
+    pub(super) fn check_source(&self) -> Result<(), LevelStop> {
+        self.check_away()?;
+        if let Some(directory) = self.selection {
+            directory
+                .check_mounts()
+                .map_err(|error| self.failed(directory.path(), error))?;
+        }
+        Ok(())
+    }
+
+    // Fails with `Away` when the folder the copy is taken from, other than the root's place, is
+    // gone or its stat fails, as a drive pulled mid-read answers before its mount goes.
+    pub(super) fn check_away(&self) -> Result<(), LevelStop> {
+        if self
+            .away_folder
+            .is_some_and(|folder| fs::symlink_metadata(folder).is_err())
+        {
+            return Err(LevelStop::Away);
+        }
+        if let Some(directory) = self.selection {
+            directory.check().map_err(|source| MirrorError::Io {
+                path: directory.path().to_owned(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn allows_git(&self) -> bool {
+        self.selection.is_none()
+            || self.away_folder.is_some()
+                && !self.selection.is_some_and(MirrorDirectory::is_clone_folder)
+    }
+
+    // Match the reserved ASCII names on case-insensitive volumes too.
+    pub(super) fn clone_branch(&self, relative: &Path) -> CloneBranch {
+        let Some(clones) = self.session_clones else {
+            return CloneBranch::Other;
+        };
+        let mut parts = relative.iter();
+        let Some(session) = parts.next() else {
+            return CloneBranch::Parent;
+        };
+        if !session
+            .to_str()
+            .is_some_and(|name| SessionId::new(name).is_ok())
+        {
+            return CloneBranch::Other;
+        }
+        for name in clones {
+            let Some(part) = parts.next() else {
+                return CloneBranch::Parent;
+            };
+            if !name.eq_ignore_ascii_case(part) {
+                return CloneBranch::Other;
+            }
+        }
+        if parts.next().is_none() {
+            CloneBranch::Folder
+        } else {
+            CloneBranch::Other
+        }
+    }
+
     /// Build the replacement before moving the old copy aside. A failed
     /// publication puts the original back, preserving it across interruption.
     pub(super) fn replace_kind(&mut self, source: &Path, copy: &Path) -> Result<(), LevelStop> {
@@ -279,7 +433,7 @@ impl Leveling<'_> {
         self.check_away()?;
         let selected_owner = self
             .selection
-            .expect("only selected conversations change kind");
+            .expect("only selected directories change kind");
         let publish = || {
             flush_folder(&stage)?;
             flush_folder(parent)?;
@@ -538,5 +692,5 @@ fn identify(path: &Path) -> io::Result<DirectoryIdentity> {
 }
 
 fn changed() -> io::Error {
-    io::Error::other("the conversation folder or one of its files changed during backup")
+    io::Error::other("the selected folder or one of its files changed during backup")
 }

@@ -18,7 +18,7 @@ use sidekicks_provider::account::credential_home::{
 use sidekicks_recovery::database_file::restore::{
     RestoreChange, RestoreFiles, RestoreReplacement, check_restore_destination, check_restore_path,
 };
-use sidekicks_session::checkpoints::volume_folders::{VolumeFolderState, read_volume_folder_state};
+use sidekicks_session::checkpoints::volume_folders::read_volume_folder;
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -30,7 +30,7 @@ use walkdir::WalkDir;
 use super::{
     BackupSource, CHUNK_BYTES, Checked, Entry, Request, Restore, Root, Target, Work, chunk_size,
 };
-use crate::daemon::backup::roots::account_folder;
+use crate::daemon::backup::roots::{account_folder, clone_source};
 
 /// Serves a single mirrored root over its own flow-controlled stream.
 pub(crate) async fn serve(
@@ -49,22 +49,23 @@ pub(crate) async fn serve(
                     owner,
                 } => {
                     let mut source = root.resolve(&folders)?;
-                    if let Some(volume) = volume {
-                        if !matches!(&root, Root::Clones(session, id)
-                            if session == &volume.session_id && id == &volume.volume_id)
-                            || !matches!(
-                                read_volume_folder_state(&volume)?,
-                                VolumeFolderState::Mounted { is_present: true }
-                            )
+                    let selected = match (&root, volume) {
+                        (Root::Clones(session, id), Some(volume))
+                            if session == &volume.session_id && id == &volume.volume_id =>
                         {
-                            return Err(io::Error::other(
-                                "the checkpoint volume changed during backup",
-                            ));
+                            let Some(selection) = clone_source(
+                                root.storage(&folders),
+                                &source,
+                                &volume,
+                                read_volume_folder(&volume)?,
+                            )?
+                            else {
+                                return stream.reply(&BackupSource::Missing).await;
+                            };
+                            source = selection.path().to_owned();
+                            Some(selection)
                         }
-                        source = volume.folder.as_str().into();
-                    }
-                    let selected = match &root {
-                        Root::Conversations { account, .. } => {
+                        (Root::Conversations { account, .. }, None) => {
                             let Some(selection) = MirrorDirectory::select(&folders.data, &source)?
                             else {
                                 return stream.reply(&BackupSource::OwnerMissing).await;
@@ -80,7 +81,8 @@ pub(crate) async fn serve(
                             }
                             Some(selection)
                         }
-                        Root::Workspaces | Root::Clones(..) => None,
+                        (Root::Workspaces, None) => None,
+                        _ => return Err(io::ErrorKind::InvalidData.into()),
                     };
                     check_location(&source).await?;
                     let present = fs::symlink_metadata(&source).none_if_missing()?.is_some();
@@ -356,70 +358,42 @@ async fn send_tree(
     stream: &mut WslStream,
 ) -> io::Result<()> {
     let mut buffer = vec![0; CHUNK_BYTES];
-    for item in WalkDir::new(source).follow_root_links(false) {
-        let item = item?;
-        if let Some(directory) = directory {
-            directory.check()?;
+    if let Some(clones) = directory.filter(|selected| selected.is_clone_folder()) {
+        for name in clones.clone_names()? {
+            let name = name?;
+            send_entry(
+                source,
+                directory,
+                Path::new(&name),
+                None,
+                stream,
+                &mut buffer,
+            )
+            .await?;
         }
-        if item.depth() == 0 {
-            if !item.file_type().is_dir() {
-                return Err(io::Error::other(
-                    "the distribution backup root is not a directory",
-                ));
-            }
-            continue;
-        }
-        let relative = item.path().strip_prefix(source).map_err(io::Error::other)?;
-        let mut checked = None;
-        let mut file = if item.file_type().is_file() {
+    } else {
+        for item in WalkDir::new(source).follow_root_links(false) {
+            let item = item?;
             if let Some(directory) = directory {
-                let (file, facts) = directory.open(relative)?;
-                checked = Some((directory, facts));
-                Some(file)
-            } else {
-                let RegularFileOpen::Opened(file) = open_regular_file(source, relative)? else {
+                directory.check()?;
+            }
+            if item.depth() == 0 {
+                if !item.file_type().is_dir() {
                     return Err(io::Error::other(
-                        "a distribution file changed during backup",
+                        "the distribution backup root is not a directory",
                     ));
-                };
-                Some(file)
+                }
+                continue;
             }
-        } else if item.file_type().is_dir() {
-            None
-        } else {
-            continue;
-        };
-        let metadata = match &file {
-            Some(file) => file.metadata()?,
-            None => item.metadata()?,
-        };
-        let entry = Entry {
-            relative: relative
-                .to_str()
-                .ok_or_else(|| io::Error::other("a distribution file name is not UTF-8"))?
-                .to_owned(),
-            size: file.as_ref().map(|_| metadata.len()),
-            mode: file
-                .as_ref()
-                .map(file_mode_of)
-                .transpose()?
-                .unwrap_or_default(),
-            modified: metadata.modified()?,
-        };
-        stream.reply(&Some(entry)).await?;
-        if let Some(file) = &mut file
-            && stream.read_reply::<bool>().await?
-        {
-            let mut remaining = metadata.len();
-            while remaining > 0 {
-                let count = chunk_size(remaining);
-                file.read_exact(&mut buffer[..count])?;
-                stream.write_all(&buffer[..count]).await?;
-                remaining -= count as u64;
-            }
-        }
-        if let (Some((directory, facts)), Some(file)) = (checked, file) {
-            directory.check_file(relative, &file, facts)?;
+            let relative = item.path().strip_prefix(source).map_err(io::Error::other)?;
+            let folder = if item.file_type().is_dir() {
+                Some(item.metadata()?)
+            } else if item.file_type().is_file() {
+                None
+            } else {
+                continue;
+            };
+            send_entry(source, directory, relative, folder, stream, &mut buffer).await?;
         }
     }
     // The host prunes and commits this tree only after this final message.
@@ -427,6 +401,66 @@ async fn send_tree(
         directory.check_mounts()?;
     }
     stream.reply(&None::<Entry>).await
+}
+
+async fn send_entry(
+    source: &Path,
+    directory: Option<&MirrorDirectory>,
+    relative: &Path,
+    folder: Option<fs::Metadata>,
+    stream: &mut WslStream,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let mut checked = None;
+    let mut file = None;
+    let metadata = if let Some(folder) = folder {
+        folder
+    } else {
+        let opened = if let Some(directory) = directory {
+            let (file, facts) = directory.open(relative)?;
+            checked = Some((directory, facts));
+            file
+        } else {
+            let RegularFileOpen::Opened(file) = open_regular_file(source, relative)? else {
+                return Err(io::Error::other(
+                    "a distribution file changed during backup",
+                ));
+            };
+            file
+        };
+        let metadata = opened.metadata()?;
+        file = Some(opened);
+        metadata
+    };
+    let entry = Entry {
+        relative: relative
+            .to_str()
+            .ok_or_else(|| io::Error::other("a distribution file name is not UTF-8"))?
+            .to_owned(),
+        size: file.as_ref().map(|_| metadata.len()),
+        mode: file
+            .as_ref()
+            .map(file_mode_of)
+            .transpose()?
+            .unwrap_or_default(),
+        modified: metadata.modified()?,
+    };
+    stream.reply(&Some(entry)).await?;
+    if let Some(file) = &mut file
+        && stream.read_reply::<bool>().await?
+    {
+        let mut remaining = metadata.len();
+        while remaining > 0 {
+            let count = chunk_size(remaining);
+            file.read_exact(&mut buffer[..count])?;
+            stream.write_all(&buffer[..count]).await?;
+            remaining -= count as u64;
+        }
+    }
+    if let (Some((directory, facts)), Some(file)) = (checked, file) {
+        directory.check_file(relative, &file, facts)?;
+    }
+    Ok(())
 }
 
 async fn receive_tree(staging: &Path, stream: &mut WslStream) -> io::Result<()> {

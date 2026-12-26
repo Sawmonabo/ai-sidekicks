@@ -9,12 +9,13 @@
 //! removed leaves the mirror at the next run. A file is copied under a temporary name starting with
 //! `.`, which git never reads as a ref, flushed and renamed over its copy, so a copy whose size and
 //! time reached the disk holds its bytes too; a leveling never copies such a name and removes every
-//! one it finds on the side it writes. Links are not followed and not copied. A run may take a
+//! one it finds on the side it writes outside clone stores. Clone stores skip reserved staging
+//! names and use held publication and cleanup. Links are never copied. A run may take a
 //! root's copy from a folder other than its place, or keep the copy as the last run left it, while
 //! a restore always writes the copy to the place; a folder other than the place that is gone or
 //! cannot be read while its root is copied, a drive unplugged, never empties the copy.
 //!
-//! Outside selected conversation folders, each git folder is copied whole. The files that
+//! Outside selected conversations and clone stores, each git folder is copied whole. The files that
 //! name its objects read first, its objects copied next, under the hold its writer gives it, the
 //! files that name them placed last, so a copy cut short holds refs over a superset of their
 //! objects.
@@ -37,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 use crate::backup_mirror::git_folder::is_git_folder;
-use crate::backup_mirror::source::check_mirror_tree;
+use crate::backup_mirror::source::{CloneBranch, check_mirror_tree};
 
 mod git_folder;
 mod source;
@@ -86,10 +87,12 @@ pub struct MirrorRoot {
 pub enum MirrorCopySource {
     /// The root's own place under the home folder.
     Place,
-    /// A conversation folder under the same selected account throughout this run.
+    /// A selected folder at the root's own place.
     Selected(MirrorDirectory),
-    /// Another folder, absolute, which may lie outside the home folder.
-    Folder(PathBuf),
+    /// Another selected folder which may lie outside the home folder.
+    Folder(MirrorDirectory),
+    /// Each session has an isolated clone directory at this relative path.
+    Sessions(PathBuf),
     /// Nowhere: the copy stays as the last run left it.
     KeptAsIs,
 }
@@ -145,7 +148,7 @@ impl MirrorRoot {
         Self::new(name, source)
     }
 
-    /// Require this run's still-owned source before copying or pruning a conversation.
+    /// Require this run's still-owned source before copying or pruning a folder.
     #[must_use]
     pub fn selected(self, directory: MirrorDirectory) -> Self {
         Self {
@@ -157,9 +160,18 @@ impl MirrorRoot {
     /// This root with its copy taken from `folder`, an absolute path that may lie outside the home
     /// folder, while a restore still writes the copy to the root's place.
     #[must_use]
-    pub fn copied_from(self, folder: PathBuf) -> Self {
+    pub fn copied_from(self, folder: MirrorDirectory) -> Self {
         Self {
             copy_source: MirrorCopySource::Folder(folder),
+            ..self
+        }
+    }
+
+    /// Isolate the clone subtree below each session while preserving capture repositories.
+    #[must_use]
+    pub fn session_clones(self, relative: PathBuf) -> Self {
+        Self {
+            copy_source: MirrorCopySource::Sessions(relative),
             ..self
         }
     }
@@ -282,6 +294,7 @@ struct Leveling<'run> {
     // the copy as it stands.
     away_folder: Option<&'run Path>,
     selection: Option<&'run MirrorDirectory>,
+    session_clones: Option<&'run Path>,
     stop: &'run CancellationToken,
     report: &'run mut MirrorReport,
 }
@@ -315,7 +328,7 @@ pub fn prepare_mirror_folder(folder: &Path) -> io::Result<()> {
 /// Brings the mirror at `mirror_folder` level with `roots`, each a place under `home`: the folder
 /// made owner-only where it is missing and the precision of its times probed, then each changed
 /// file copied, each copy whose source is gone deleted, and every folder of a root no longer
-/// listed deleted. Selected conversation roots always use ordinary files. Elsewhere the refs and
+/// listed deleted. Selected conversations and clone stores use ordinary files. Elsewhere the refs and
 /// other files that name objects read first and staged beside their copies, then its objects
 /// copied under the hold `git_folders` gives it, then the staged files placed, and only then the
 /// copies its source no longer lists removed, so a run cut short anywhere leaves refs over a
@@ -350,11 +363,13 @@ pub fn mirror_roots(
     for root in roots {
         let place;
         let source = match &root.copy_source {
-            MirrorCopySource::Place | MirrorCopySource::Selected(_) => {
+            MirrorCopySource::Place
+            | MirrorCopySource::Selected(_)
+            | MirrorCopySource::Sessions(_) => {
                 place = root.place(home);
                 &place
             }
-            MirrorCopySource::Folder(folder) => folder,
+            MirrorCopySource::Folder(folder) => folder.path(),
             MirrorCopySource::KeptAsIs => continue,
         };
         level_with_git_folders(
@@ -391,21 +406,32 @@ pub fn mirror_roots(
 /// is gone deleted, each git folder by the routine [`mirror_roots`] copies one with, its objects
 /// before the files that name them; a source that is gone leaves no copy. Checks `stop` before
 /// each entry. Blocking. Rejects links or special files in the archive and flushes every
-/// copied directory before publication. Otherwise fails as [`mirror_roots`] does.
+/// copied directory before publication. The permitted destination determines
+/// `origin`, including any clone stores requiring isolated reads. The staging
+/// parent must exist. Otherwise fails as [`mirror_roots`] does.
 pub fn bring_level(
     source: &Path,
+    origin: &MirrorCopySource,
     copy: &Path,
     precision: Duration,
     stop: &CancellationToken,
 ) -> Result<MirrorReport, MirrorError> {
     let mut report = MirrorReport::default();
     let pending = check_mirror_tree(source, false, stop)?;
+    // Only conversation directories can park a previous file or tree during
+    // a change of kind. Never let a forged swap bypass clone selection.
+    if !pending.is_empty() && !matches!(origin, MirrorCopySource::Place) {
+        return Err(MirrorError::Io {
+            path: source.to_owned(),
+            source: io::ErrorKind::InvalidData.into(),
+        });
+    }
     level_with_git_folders(
         source,
         copy,
         precision,
         &UnwrittenGitFolders,
-        &MirrorCopySource::Place,
+        origin,
         stop,
         &mut report,
     )?;
@@ -476,22 +502,27 @@ fn level_with_git_folders(
     stop: &CancellationToken,
     report: &mut MirrorReport,
 ) -> Result<(), MirrorError> {
-    let selection = if let MirrorCopySource::Selected(selected) = origin {
-        if selected.path() != source {
-            return Err(MirrorError::Io {
-                path: source.to_owned(),
-                source: io::ErrorKind::InvalidInput.into(),
-            });
-        }
-        Some(selected)
-    } else {
-        None
-    };
+    let selection =
+        if let MirrorCopySource::Selected(selected) | MirrorCopySource::Folder(selected) = origin {
+            if selected.path() != source {
+                return Err(MirrorError::Io {
+                    path: source.to_owned(),
+                    source: io::ErrorKind::InvalidInput.into(),
+                });
+            }
+            Some(selected)
+        } else {
+            None
+        };
     let mut leveling = Leveling {
         precision,
         git_folders,
         away_folder: matches!(origin, MirrorCopySource::Folder(_)).then_some(source),
         selection,
+        session_clones: match origin {
+            MirrorCopySource::Sessions(relative) => Some(relative),
+            _ => None,
+        },
         stop,
         report: &mut *report,
     };
@@ -514,19 +545,12 @@ impl From<MirrorError> for LevelStop {
 impl Leveling<'_> {
     // Brings `copy` level with `source`.
     fn level(&mut self, source: &Path, copy: &Path) -> Result<(), LevelStop> {
-        self.check_away()?;
-        let check = |directory: Option<&MirrorDirectory>| {
-            if let Some(selected) = directory {
-                selected.check_mounts().map_err(|error| MirrorError::Io {
-                    path: source.to_owned(),
-                    source: error,
-                })?;
-            }
-            Ok::<_, MirrorError>(())
-        };
-        check(self.selection)?;
+        self.check_source()?;
+        if let Some(clones) = self.selection.filter(|selected| selected.is_clone_folder()) {
+            return self.copy_clone_files(clones, copy, copy);
+        }
         self.copy_changed(source, copy)?;
-        check(self.selection)?;
+        self.check_source()?;
         self.remove_gone(source, copy)?;
         self.check_away()
     }
@@ -537,21 +561,6 @@ impl Leveling<'_> {
             return Err(MirrorError::Stopped);
         }
         Ok(())
-    }
-
-    // Fails with `Away` when the folder the copy is taken from, other than the root's place, is
-    // gone or its stat fails, as a drive pulled mid-read answers before its mount goes.
-    fn check_away(&self) -> Result<(), LevelStop> {
-        if let Some(directory) = self.selection {
-            directory.check().map_err(|source| MirrorError::Io {
-                path: directory.path().to_owned(),
-                source,
-            })?;
-        }
-        match self.away_folder {
-            Some(folder) if fs::symlink_metadata(folder).is_err() => Err(LevelStop::Away),
-            _ => Ok(()),
-        }
     }
 
     // The failure `error` at `path`, or `Away` when the folder the copy is taken from is gone.
@@ -607,13 +616,24 @@ impl Leveling<'_> {
                 .expect("the walk stays under its root");
             let copy = path_under(copy_root, relative);
             let file_type = entry.file_type();
+            let (branch, clones) =
+                self.checked_branch(source, entry.path(), relative, Some(file_type))?;
+            if let Some(clones) = clones {
+                walk.skip_current_dir();
+                self.copy_clone_files(&clones, copy_root, &copy)?;
+                continue;
+            }
             if is_in_progress_name(entry.file_name()) {
                 if file_type.is_dir() {
                     walk.skip_current_dir();
                 }
                 continue;
             }
-            if self.selection.is_none() && file_type.is_dir() && is_git_folder(entry.path()) {
+            if branch == CloneBranch::Other
+                && file_type.is_dir()
+                && self.allows_git()
+                && is_git_folder(entry.path())
+            {
                 walk.skip_current_dir();
                 self.copy_git_folder(entry.path(), &copy)?;
                 continue;
@@ -698,14 +718,25 @@ impl Leveling<'_> {
                 Err(failure) if is_missing_entry(&failure) => None,
                 Err(failure) => return Err(self.failed(&original, failure)),
             };
+            let (branch, _) = self.checked_branch(
+                source,
+                &original,
+                relative,
+                original_metadata.as_ref().map(fs::Metadata::file_type),
+            )?;
+            if branch != CloneBranch::Other && !entry.file_type().is_dir() {
+                return Err(self.failed(entry.path(), io::ErrorKind::InvalidData.into()));
+            }
             let is_kept = original_metadata.is_some_and(|metadata| {
                 (metadata.is_dir() && entry.file_type().is_dir())
                     || (metadata.is_file() && entry.file_type().is_file())
             });
             if is_kept {
-                if self.selection.is_none()
-                    && entry.file_type().is_dir()
-                    && is_git_folder(&original)
+                if entry.file_type().is_dir()
+                    && (branch == CloneBranch::Folder
+                        || (branch == CloneBranch::Other
+                            && self.allows_git()
+                            && is_git_folder(&original)))
                 {
                     walk.skip_current_dir();
                 }

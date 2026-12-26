@@ -30,9 +30,7 @@ use super::shadows::ShadowPlaces;
 use super::store::files::FilePlan;
 use super::store::shadows::{Shadow, VolumeFolder};
 use super::sweep::orphans::{self, KeptNames, OrphanCandidate, SessionListing, SessionRemoval};
-use super::volume_folders::{
-    VolumeFolderRemoval, VolumeFolderState, read_volume_folder_state, remove_volume_folder,
-};
+use super::volume_folders::{VolumeFolderRemoval, remove_volume_folder};
 
 /// Checkpoint operations on a private distribution stream.
 #[derive(Serialize, Deserialize)]
@@ -49,7 +47,6 @@ enum Work {
     Restore,
     Inspect,
     AfterImages,
-    ReadVolume(VolumeFolder),
     ListClones(SessionId, KeptNames, SystemTime),
     RemoveClones(SessionId, KeptNames, Vec<OrphanCandidate>),
     RemoveVolume(VolumeFolder),
@@ -80,24 +77,6 @@ impl CopyStore {
             wsl::WritePolicy::AllowBoot,
         )
         .await
-    }
-}
-
-/// Reads the volume in the session's own place. An explicit backup can start the distribution.
-pub async fn read_volume_folder_in(
-    spawner: &Spawner,
-    folder: &VolumeFolder,
-) -> io::Result<VolumeFolderState> {
-    if let Some(distribution) = distribution_place(folder.place.as_ref()) {
-        wsl::request(
-            spawner,
-            distribution,
-            &Request(Work::ReadVolume(folder.clone())),
-        )
-        .await
-    } else {
-        let folder = folder.clone();
-        tokio::task::spawn_blocking(move || read_volume_folder_state(&folder)).await?
     }
 }
 
@@ -349,11 +328,6 @@ pub async fn serve(
             })
             .await??;
             stream.reply(&removal).await
-        }
-        Work::ReadVolume(folder) => {
-            let state =
-                tokio::task::spawn_blocking(move || read_volume_folder_state(&folder)).await??;
-            stream.reply(&state).await
         }
         Work::RemoveVolume(folder) => {
             let removal =

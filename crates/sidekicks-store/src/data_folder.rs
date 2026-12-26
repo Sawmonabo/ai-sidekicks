@@ -9,6 +9,9 @@ use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_platforms::{
+    HeldFolder, VolumeId, check_mount_path, is_owned_by_user, read_volume, real_path,
+};
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 pub mod lock;
@@ -88,6 +91,23 @@ pub fn session_storage_root(data_folder: &Path) -> PathBuf {
 /// keeps for that session alone and goes with the session's purge.
 pub fn session_storage_folder(data_folder: &Path, session_id: &SessionId) -> PathBuf {
     session_storage_root(data_folder).join(session_id.text().as_str())
+}
+
+/// Require a held clone folder to remain at its registered path on the
+/// recorded disk, with both it and its parent owned by the current user.
+pub fn check_clone_volume(path: &Path, volume: &VolumeId, held: &HeldFolder) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if real_path(path)? != path
+        || read_volume(path)?.id != *volume
+        || !is_owned_by_user(parent)?
+        || !is_owned_by_user(path)?
+    {
+        return Err(io::Error::other(
+            "the session's folder on a volume changed owners or paths",
+        ));
+    }
+    check_mount_path(parent, path)?;
+    held.require_named_entry(path)
 }
 
 /// The workflow's installed versions and the working folders of its runs.

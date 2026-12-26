@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
+use sidekicks_platforms::HeldFolder;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CopiedIndex, CopiedIndexCheck, LiveGitFolders, MirrorError, MirrorReport, MirrorRoot,
-    UnwrittenGitFolders, bring_level, copy_file, in_progress_path, mirror_roots,
-    probe_time_precision,
+    CopiedIndex, CopiedIndexCheck, LiveGitFolders, MirrorCopySource, MirrorDirectory, MirrorError,
+    MirrorReport, MirrorRoot, UnwrittenGitFolders, bring_level, copy_file, in_progress_path,
+    mirror_roots, probe_time_precision,
 };
 
 thread_local! {
@@ -195,7 +196,14 @@ fn a_root_copied_from_another_folder_is_restored_to_its_own_place() {
     let roots = [
         MirrorRoot::under_home("restored-clones-s-v".to_owned(), &home, &place)
             .expect("a root")
-            .copied_from(volume_folder.clone()),
+            .copied_from(
+                MirrorDirectory::clones(
+                    volume_folder.parent().expect("a volume"),
+                    &volume_folder,
+                    &HeldFolder::open(&volume_folder).expect("held"),
+                )
+                .expect("the clone folder"),
+            ),
     ];
     let stop = CancellationToken::new();
 
@@ -213,9 +221,18 @@ fn a_root_copied_from_another_folder_is_restored_to_its_own_place() {
         serde_json::to_value(&roots).expect("the list serializes"),
         json!([{ "name": "restored-clones-s-v", "source": "data/restored-clones/s/v" }])
     );
-    fs::create_dir_all(&home).expect("the home folder is made");
+    fs::create_dir_all(place.parent().expect("a staging parent")).expect("the parent is made");
     let precision = probe_time_precision(&home).expect("the home's precision is probed");
-    bring_level(&copy, &place, precision, &stop).expect("the restore writes the place");
+    let restored = MirrorDirectory::clones(&mirror, &copy, &HeldFolder::open(&copy).expect("held"))
+        .expect("the archived clones");
+    bring_level(
+        &copy,
+        &MirrorCopySource::Selected(restored),
+        &place,
+        precision,
+        &stop,
+    )
+    .expect("the restore writes the place");
     assert_eq!(fs::read(place.join("first")).expect("read"), b"first clone");
     assert_eq!(
         fs::read(place.join("second")).expect("read"),
@@ -282,8 +299,14 @@ fn a_restores_leftovers_are_never_read_as_refs_and_its_next_pass_removes_them() 
 
     let copied_refs = git_in(&copy, &refs);
     let precision = probe_time_precision(scratch.path()).expect("the precision is probed");
-    bring_level(&copy, &place, precision, &CancellationToken::new())
-        .expect("the restore writes the place");
+    bring_level(
+        &copy,
+        &MirrorCopySource::Place,
+        &place,
+        precision,
+        &CancellationToken::new(),
+    )
+    .expect("the restore writes the place");
 
     assert_eq!(copied_refs, "refs/heads/main\n");
     let placed_main = place.join(".git/refs/heads/main");
@@ -307,7 +330,11 @@ fn a_folder_taken_away_during_the_copy_keeps_its_copy() {
     let roots = [
         MirrorRoot::under_home("restored-clones-s-v".to_owned(), &home, &place)
             .expect("a root")
-            .copied_from(volume_folder.clone()),
+            .copied_from(
+                MirrorDirectory::select(scratch.path(), &volume_folder)
+                    .expect("the volume reads")
+                    .expect("the volume is present"),
+            ),
     ];
     let stop = CancellationToken::new();
     mirror_roots(&mirror, &home, &roots, &UnwrittenGitFolders, &stop)

@@ -24,7 +24,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_platforms::{RegularFileOpen, file_facts_of, open_regular_file};
+use sidekicks_platforms::{HeldFolder, RegularFileOpen, file_facts_of, open_regular_file};
 use sidekicks_provider::account::credential_home::marks::is_minted_id;
 use sidekicks_provider::account::credential_home::{HomePresence, home_path};
 use sidekicks_provider::account::homes::{
@@ -32,9 +32,10 @@ use sidekicks_provider::account::homes::{
     switching_homes,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_session::checkpoints::shadows::large_folder;
 use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, every_volume_folder};
 use sidekicks_session::checkpoints::volume_folders::{
-    VolumeFolderState, read_volume_folder_state, restored_clone_folder, restored_clones_folder,
+    VolumeFolderState, read_volume_folder, restored_clone_folder, restored_clones_folder,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::budget::run_blocking;
@@ -247,7 +248,15 @@ async fn read_mirror_roots(
         };
         let mut roots = places
             .into_iter()
-            .map(|(name, place)| root(name, place))
+            .map(|(name, place)| {
+                let sessions = place == session_storage_root(&data);
+                let location = root(name, place)?;
+                Ok(if sessions {
+                    location.session_clones(large_folder(Path::new("")))
+                } else {
+                    location
+                })
+            })
             .collect::<io::Result<Vec<_>>>()?;
         let mut unavailable = HashSet::new();
         for account in &inventory.accounts {
@@ -299,53 +308,27 @@ async fn read_mirror_roots(
     })
     .await
     .map_err(io::Error::other)??;
-    let read_data_folder = data_folder.clone();
+    let volume_home = home_folder.to_owned();
+    let volume_data = data_folder.clone();
     let volume_folders = run_blocking(move || {
         sources
             .volumes
             .iter()
             // Guest volumes are streamed with their distribution. Never stat Linux paths here.
             .filter(|folder| !matches!(folder.place, Some(Place::Wsl(_))))
-            .cloned()
-            .map(|volume_folder| {
-                let restored = restored_clone_folder(
-                    &read_data_folder,
-                    &volume_folder.session_id,
-                    &volume_folder.volume_id,
-                );
-                let state = read_volume_folder_state(&volume_folder).and_then(|state| {
-                    let is_restored_present =
-                        fs::symlink_metadata(&restored).none_if_missing()?.is_some();
-                    Ok((state, is_restored_present))
-                });
-                (volume_folder, restored, state)
+            .map(|folder| {
+                volume_clone_root(
+                    &volume_home,
+                    &volume_data,
+                    folder,
+                    read_volume_folder(folder),
+                )
             })
-            .collect::<Vec<_>>()
+            .collect::<io::Result<Vec<_>>>()
     })
     .await
-    .map_err(io::Error::other)?;
-    for (volume_folder, restored, state) in volume_folders {
-        let (state, is_restored_present) = match state {
-            Ok((state, is_restored_present)) => (Some(state), is_restored_present),
-            Err(error) => {
-                tracing::warn!(
-                    folder = volume_folder.folder.as_str(),
-                    error = &error as &(dyn Error + 'static),
-                    "a session's folder on another volume could not be read, so its copy is kept"
-                );
-                (None, false)
-            }
-        };
-        let root = volume_clone_root(
-            home_folder,
-            &data_folder,
-            &volume_folder,
-            state,
-            is_restored_present,
-        )
-        .map_err(|source| refused(restored, source))?;
-        roots.push(root);
-    }
+    .map_err(io::Error::other)??;
+    roots.extend(volume_folders);
     let workflows_home = home_folder.to_path_buf();
     let workflows_data_folder = data_folder.clone();
     let workflow_roots =
@@ -382,16 +365,35 @@ fn refused(place: PathBuf, source: MirrorRootError) -> io::Error {
     )
 }
 
-// The root of the clones kept in `volume_folder`, restored into the owning session's folder in
-// `data_folder`: copied from the volume folder while it is there, else from the restored copy
-// where one exists, else kept as the last run left it, as when `state` is `None`, a failed read.
+/// Select on the owning disk. A missing volume or folder permits the restored
+/// copy. A changed owner or an unreadable source never authorizes a fallback.
+pub(super) fn clone_source(
+    data: &Path,
+    restored: &Path,
+    volume: &VolumeFolder,
+    state: (VolumeFolderState, Option<HeldFolder>),
+) -> io::Result<Option<MirrorDirectory>> {
+    match state {
+        (VolumeFolderState::Mounted { is_present: true }, Some(held)) => {
+            let path = Path::new(volume.folder.as_str());
+            MirrorDirectory::volume_clones(path, &volume.volume_id, &held).map(Some)
+        }
+        (VolumeFolderState::Mounted { is_present: false } | VolumeFolderState::Absent, None) => {
+            let Some(held) = HeldFolder::open_stored(data, restored).none_if_missing()? else {
+                return Ok(None);
+            };
+            MirrorDirectory::clones(data, restored, &held).map(Some)
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
 fn volume_clone_root(
     home: &Path,
     data_folder: &Path,
     volume_folder: &VolumeFolder,
-    state: Option<VolumeFolderState>,
-    is_restored_present: bool,
-) -> Result<MirrorRoot, MirrorRootError> {
+    state: io::Result<(VolumeFolderState, Option<HeldFolder>)>,
+) -> io::Result<MirrorRoot> {
     let session_id = &volume_folder.session_id;
     let place = restored_clone_folder(data_folder, session_id, &volume_folder.volume_id);
     let volume_name = place
@@ -402,14 +404,21 @@ fn volume_clone_root(
         "restored-clones-{}-{volume_name}",
         session_id.text().as_str()
     );
-    let root = MirrorRoot::under_home(name, home, &place)?;
-    Ok(match state {
-        Some(VolumeFolderState::Mounted { is_present: true }) => {
-            root.copied_from(PathBuf::from(volume_folder.folder.as_str()))
+    let root = MirrorRoot::under_home(name, home, &place)
+        .map_err(|source| refused(place.clone(), source))?;
+    match state.and_then(|state| clone_source(data_folder, &place, volume_folder, state)) {
+        Ok(Some(directory)) if directory.path() == place => Ok(root.selected(directory)),
+        Ok(Some(directory)) => Ok(root.copied_from(directory)),
+        Ok(None) => Ok(root.kept_as_is()),
+        Err(error) => {
+            tracing::warn!(
+                folder = volume_folder.folder.as_str(),
+                error = &error as &(dyn Error + 'static),
+                "a session's folder on another volume could not be read, so its copy is kept"
+            );
+            Ok(root.kept_as_is())
         }
-        Some(_) if is_restored_present => root,
-        Some(_) | None => root.kept_as_is(),
-    })
+    }
 }
 
 #[cfg(test)]

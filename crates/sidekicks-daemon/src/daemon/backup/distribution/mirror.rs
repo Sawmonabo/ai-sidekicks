@@ -16,9 +16,7 @@ use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_platforms::wsl;
 use sidekicks_platforms::{Spawner, file_facts};
 use sidekicks_provider::account::credential_home::StagedFolder;
-use sidekicks_session::checkpoints::distribution::read_volume_folder_in;
 use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
-use sidekicks_session::checkpoints::volume_folders::VolumeFolderState;
 use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::backup_mirror::prepare_mirror_folder;
 use sidekicks_store::database::connection::setup::open_database_reader;
@@ -329,21 +327,10 @@ async fn update_root(
     } = source;
     let name = place.distro.as_str();
     let spec = serde_json::to_string(&root)?;
-    let source = match volume {
-        Some(folder)
-            if matches!(
-                read_volume_folder_in(spawner, &folder).await?,
-                VolumeFolderState::Mounted { is_present: true }
-            ) =>
-        {
-            Some(folder)
-        }
-        _ => None,
-    };
     let keep_if_missing = matches!(root, Root::Clones(..));
     let request = Request(Work::Read {
         root,
-        volume: source,
+        volume,
         owner,
     });
     let mut stream = wsl::open(spawner, place, &request).await?;

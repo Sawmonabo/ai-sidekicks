@@ -24,8 +24,12 @@ use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, Eve
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::list::UniqueList;
-use sidekicks_platforms::{PathRules, create_missing_private_folders, entry_identity, real_path};
+use sidekicks_platforms::{
+    HeldFolder, PathRules, create_missing_private_folders, entry_identity, real_path,
+};
 use sidekicks_provider::runtime_binding::store::metadata::discard_restored_routes;
+use sidekicks_session::checkpoints::shadows::large_folder;
+use sidekicks_session::checkpoints::volume_folders::RESTORED_CLONES_SEGMENT;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::clone_or_copy::clone_or_copy;
 use sidekicks_std::file::manifest::manifest_reader;
@@ -35,10 +39,11 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::standard_error::write_error_line;
 use sidekicks_std::standard_output::write_json_line;
 use sidekicks_store::backup_mirror::{
-    MIRROR_FOLDER_NAME, MIRROR_ROOTS_FILE_NAME, MirrorError, MirrorRoot, bring_level,
+    MIRROR_FOLDER_NAME, MIRROR_ROOTS_FILE_NAME, MirrorCopySource, MirrorDirectory, MirrorError,
+    MirrorRoot, bring_level,
 };
-use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::data_folder::lock::{DataFolderLock, DataFolderLockError, HeldDataFolder};
+use sidekicks_store::data_folder::{data_folder, session_storage_root};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::{
@@ -184,6 +189,8 @@ pub struct KeptPlace {
     pub copy: PathBuf,
     /// The destination under the home folder.
     pub place: PathBuf,
+    // Derived only from a permitted destination, never from the mirror's list alone.
+    origin: MirrorCopySource,
 }
 
 struct CheckedBackup {
@@ -646,6 +653,7 @@ fn read_kept_places<F: RestoreFiles>(
     let roots: Vec<MirrorRoot> = serde_json::from_slice(&list)
         .map_err(|failure| RestoreError::MirrorList(failure.into()))?;
     let mut kept = Vec::new();
+    let data = data_folder(home);
     for root in roots {
         if !F::permits(home, &root) {
             return Err(RestoreError::MirrorList(io::Error::other(format!(
@@ -663,7 +671,21 @@ fn read_kept_places<F: RestoreFiles>(
             continue;
         }
         let place = root.place(home);
-        kept.push(KeptPlace { copy, place });
+        let origin = if place == session_storage_root(&data) {
+            MirrorCopySource::Sessions(large_folder(Path::new("")))
+        } else if place.starts_with(data.join(RESTORED_CLONES_SEGMENT)) {
+            let selected = HeldFolder::open_stored(mirror_folder, &copy)
+                .and_then(|held| MirrorDirectory::clones(mirror_folder, &copy, &held))
+                .map_err(RestoreError::MirrorList)?;
+            MirrorCopySource::Selected(selected)
+        } else {
+            MirrorCopySource::Place
+        };
+        kept.push(KeptPlace {
+            copy,
+            place,
+            origin,
+        });
     }
     Ok(kept)
 }
@@ -788,11 +810,21 @@ fn is_protected_store_place(data_folder: &Path, place: &Path) -> bool {
 fn stage_mirror(kept: &[KeptPlace], folder: &Path) -> Result<(), RestoreError> {
     let stop = CancellationToken::new();
     let precision = probe_time_precision(folder).map_err(RestoreError::MirrorList)?;
-    for (index, KeptPlace { copy, place }) in kept.iter().enumerate() {
+    for (
+        index,
+        KeptPlace {
+            copy,
+            place,
+            origin,
+        },
+    ) in kept.iter().enumerate()
+    {
         let staged = native_copy(folder, index);
-        bring_level(copy, &staged, precision, &stop).map_err(|source| RestoreError::Place {
-            place: place.clone(),
-            source,
+        bring_level(copy, origin, &staged, precision, &stop).map_err(|source| {
+            RestoreError::Place {
+                place: place.clone(),
+                source,
+            }
         })?;
         if !staged.try_exists().map_err(RestoreError::MirrorList)? {
             return Err(RestoreError::MirrorList(io::Error::other(
