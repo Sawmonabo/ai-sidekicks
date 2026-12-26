@@ -5,14 +5,20 @@
 //! daemon by design, keeps its own record and never starts through it.
 
 use std::error::Error;
+use std::fmt;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::BoxFuture;
 use process_wrap::tokio::ChildWrapper;
 use secrecy::{ExposeSecret as _, SecretString};
-use sidekicks_platforms::{SecretPipe, Spawner, end_processes, wrap_leading_child_command};
+use sidekicks_platforms::{
+    ChildTree, SecretPipe, Spawner, end_processes, wrap_leading_child_command,
+};
 use tokio::process::Command;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 pub mod nonce_search;
 
@@ -56,6 +62,24 @@ pub struct ChildRecord {
     nonce: String,
 }
 
+// The caller can disappear even after the worker has returned a recorded child.
+struct Handoff(Option<RecordedChild>);
+
+/// A failed launch that could not confirm the child tree's end. Clones retry the
+/// same original tree and record. A lost worker cannot provide a receipt.
+#[derive(Clone, thiserror::Error)]
+#[error("the daemon could not confirm that its started child stopped")]
+pub struct UnconfirmedChild {
+    #[source]
+    cause: Arc<io::Error>,
+    pending: Option<Arc<Mutex<Option<ReapingChild>>>>,
+}
+
+struct ReapingChild {
+    tree: Option<ChildTree>,
+    retirement: BoxFuture<'static, ()>,
+}
+
 /// A secret a child is handed on a pipe it inherits, which no variable and no argument carries.
 pub struct ChildSecret {
     /// The system's pipe the secret is handed on.
@@ -75,29 +99,67 @@ pub struct UnrecordedChildren;
 /// daemon's own stop reaches the child alone, with `secret` handed on its pipe where given;
 /// recorded in `records` across the start. The final `prepare` sees the nonce and may reject
 /// the launch before spawn. Fails with the record's error, the pipe's, the spawn's
-/// or the spawner's; a child that could not be recorded is killed and reaped first.
+/// or the spawner's. An unconfirmed post-spawn failure carries [`UnconfirmedChild`].
 pub async fn spawn_recorded_child(
     spawner: &Spawner,
     records: &Arc<dyn DaemonChildRecords>,
+    command: Command,
+    secret: Option<ChildSecret>,
+    prepare: impl FnOnce(&mut Command, &str) -> io::Result<()> + Send + 'static,
+) -> io::Result<RecordedChild> {
+    // The intent write, queued dispatch and recording have one owner even if
+    // the waiter leaves. Only the waiter can claim the completed handoff.
+    let cancel = CancellationToken::new();
+    let _withdraw = cancel.clone().drop_guard();
+    let owner = tokio::spawn(record_child(
+        spawner.clone(),
+        Arc::clone(records),
+        command,
+        secret,
+        prepare,
+        cancel,
+    ));
+    let handoff = owner
+        .await
+        .map_err(|error| UnconfirmedChild::failure(io::Error::other(error), None))??;
+    Ok(handoff.claim())
+}
+
+async fn record_child(
+    spawner: Spawner,
+    records: Arc<dyn DaemonChildRecords>,
     mut command: Command,
     secret: Option<ChildSecret>,
-    prepare: impl FnOnce(&mut Command, &str) -> io::Result<()> + Send,
-) -> io::Result<RecordedChild> {
+    prepare: impl FnOnce(&mut Command, &str) -> io::Result<()> + Send + 'static,
+    cancel: CancellationToken,
+) -> io::Result<Handoff> {
     let nonce = records.prepare_spawn().await.map_err(io::Error::other)?;
-    let record = ChildRecord {
-        records: Arc::clone(records),
-        nonce,
-    };
+    let record = ChildRecord { records, nonce };
     // Set last, so no variable the command already carries replaces it.
     command.env(SPAWN_NONCE_ENVIRONMENT_NAME, &record.nonce);
-    if let Err(error) = prepare(&mut command, &record.nonce) {
-        record.retire().await;
-        return Err(error);
-    }
+    let nonce = record.nonce.clone();
     let daemon_pid = std::process::id();
+    // A wrapper can fail after the child starts, losing the only handle.
+    let started = Arc::new(AtomicBool::new(false));
+    let dispatched = Arc::clone(&started);
     let spawned = spawner
         .run(move || {
-            let spawn = |command| wrap_leading_child_command(command, daemon_pid).spawn();
+            // A pending job can outlive the requesting future. Run its gate
+            // after the queue wait, on the thread that starts the process.
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            prepare(&mut command, &nonce)?;
+            let spawn = |command| {
+                wrap_leading_child_command(command, daemon_pid).spawn_with(|native| {
+                    if cancel.is_cancelled() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    let child = native.spawn()?;
+                    dispatched.store(true, Ordering::Release);
+                    Ok(child)
+                })
+            };
             match secret {
                 // The one place the secret is read out, on the thread that starts its child.
                 Some(secret) => secret.pipe.spawn_with_secret(
@@ -111,24 +173,33 @@ pub async fn spawn_recorded_child(
         })
         .await
         .and_then(|spawned| spawned);
-    let mut child = match spawned {
-        Ok(child) => child,
+    let mut handoff = match spawned {
+        Ok(child) => Handoff(Some(RecordedChild { child, record })),
+        Err(error) if started.load(Ordering::Acquire) => {
+            return Err(UnconfirmedChild::failure(error, None));
+        }
         Err(error) => {
             record.retire().await;
             return Err(error);
         }
     };
+    let RecordedChild { child, record } = handoff.0.as_mut().expect("the child is unclaimed");
     let recorded = match child.id() {
-        Some(process_id) => records
+        Some(process_id) => record
+            .records
             .complete_spawn(&record.nonce, process_id)
             .await
             .map_err(io::Error::other),
         None => Err(io::Error::other("the child started with no process id")),
     };
     match recorded {
-        Ok(()) => Ok(RecordedChild { child, record }),
+        Ok(()) => Ok(handoff),
         Err(error) => {
-            end_unrecorded_child(&mut *child, record).await;
+            let mut reaping = ReapingChild::new(handoff.claim());
+            if let Err(end) = reaping.reap().await {
+                report_unreaped(&end);
+                return Err(UnconfirmedChild::failure(error, Some(reaping)));
+            }
             Err(error)
         }
     }
@@ -161,21 +232,94 @@ impl ChildRecord {
     }
 }
 
-// Kills a child that could not be recorded, reaps it and forgets its intent; one whose kill or
-// reap fails keeps its intent for the next start's sweep.
-async fn end_unrecorded_child(child: &mut dyn ChildWrapper, record: ChildRecord) {
-    let ended = match child.start_kill() {
-        Ok(()) => child.wait().await.map(drop),
-        Err(error) => Err(error),
-    };
-    match ended {
-        Ok(()) => record.retire().await,
-        Err(error) => tracing::warn!(
-            error = &error as &(dyn Error + 'static),
-            "a child that could not be recorded could not be killed and reaped, so its intent \
-             stays for the next start's sweep"
-        ),
+impl ReapingChild {
+    fn new(child: RecordedChild) -> Self {
+        Self {
+            tree: Some(ChildTree::from_process(child.child)),
+            retirement: Box::pin(child.record.retire()),
+        }
     }
+
+    // A stop deadline can cut either wait. Resume retirement without signaling
+    // again once the original process group has been reaped.
+    async fn reap(&mut self) -> io::Result<()> {
+        if let Some(tree) = &mut self.tree {
+            tree.end_tree().await?;
+            self.tree = None;
+        }
+        self.retirement.as_mut().await;
+        Ok(())
+    }
+}
+
+impl Handoff {
+    fn claim(mut self) -> RecordedChild {
+        self.0.take().expect("the child is claimed once")
+    }
+}
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        let Some(child) = self.0.take() else {
+            return;
+        };
+        let mut reaping = ReapingChild::new(child);
+        // Outside the runtime the tree's drop still kills and the sweep keeps the intent.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn(async move {
+                if let Err(error) = reaping.reap().await {
+                    report_unreaped(&error);
+                }
+            }));
+        }
+    }
+}
+
+impl UnconfirmedChild {
+    fn failure(cause: io::Error, pending: Option<ReapingChild>) -> io::Error {
+        io::Error::new(
+            cause.kind(),
+            Self {
+                cause: Arc::new(cause),
+                pending: pending.map(|child| Arc::new(Mutex::new(Some(child)))),
+            },
+        )
+    }
+
+    /// Recover the original receipt from a failed [`spawn_recorded_child`] call.
+    pub fn from_error(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().cloned()
+    }
+
+    /// End the original tree and retire its intent. Fail if the worker was lost
+    /// or the tree still cannot be reaped, retaining the same receipt for retry.
+    pub async fn retry(&self) -> io::Result<()> {
+        let Some(pending) = &self.pending else {
+            return Err(io::Error::other(Arc::clone(&self.cause)));
+        };
+        let mut held = pending.lock().await;
+        if let Some(child) = held.as_mut() {
+            child.reap().await?;
+            *held = None;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for UnconfirmedChild {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UnconfirmedChild")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
+}
+
+fn report_unreaped(error: &io::Error) {
+    tracing::warn!(
+        error = error as &(dyn Error + 'static),
+        "a child could not be reaped, keeping its intent for the next sweep"
+    );
 }
 
 #[cfg(any(test, feature = "test-support"))]

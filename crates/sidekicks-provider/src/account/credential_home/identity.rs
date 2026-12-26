@@ -149,17 +149,20 @@ impl ProviderAccountFolders {
     /// handing the credential store to a provider. Refuse missing and replaced folders.
     pub async fn verify(&self) -> Result<(), BlockingStepError> {
         let folders = self.clone();
-        run_on_blocking_thread(move || {
-            let selected = folders.identity.ok_or(io::ErrorKind::InvalidData)?;
-            let current = CredentialHomeIdentity::read(
-                &folders.configuration_folder,
-                &folders.credential_store_folder,
-            )?;
-            if current != selected {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok(())
-        })
-        .await
+        run_on_blocking_thread(move || folders.verify_entry()).await
+    }
+
+    /// Check both original folders on the thread about to launch the provider.
+    /// Blocks on disk and fails if either entry is missing or has changed.
+    pub fn verify_entry(&self) -> io::Result<()> {
+        let selected = self.identity.ok_or(io::ErrorKind::InvalidData)?;
+        let current = CredentialHomeIdentity::read(
+            &self.configuration_folder,
+            &self.credential_store_folder,
+        )?;
+        if current != selected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
     }
 }
