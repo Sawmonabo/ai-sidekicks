@@ -67,7 +67,7 @@ impl ProviderSessions {
             .append_notice(session_id, notice, Vec::new(), None)
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(_sequence) => Ok(()),
             Err(NoticeWriteError::Refused(refusal)) => {
                 tracing::warn!(
                     session_id = %session_id,

@@ -43,8 +43,9 @@ impl ClaudeSessionControls {
                 run_id: params.run_id,
                 binding_id: opening.binding_id.clone(),
             };
-            self.start_queued_staged_review(&live, run).await;
-            return Ok(());
+            return self
+                .start_queued_staged_review(&live, run, params.delivery.clone())
+                .await;
         }
         let text = review_text(target);
         self.run_review(

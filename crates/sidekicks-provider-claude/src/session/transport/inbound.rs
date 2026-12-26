@@ -13,10 +13,12 @@ use sidekicks_provider::driver::diagnostics::{
 };
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
 use crate::session::process::account::ClaudeProcessAccount;
+use crate::session::transport::control::ClaudePermissionMode;
 
 /// What arrives on a process's request stream: a request, or Claude Code withdrawing one. It
 /// crosses from the process's reader to the session's task by value, the reader never waiting.
@@ -224,6 +226,8 @@ pub(crate) struct ClaudeControlAnswer {
     pub(crate) response: Option<Box<RawValue>>,
     /// The ids of the dialogs the process is still blocked on, where the answer lists them.
     pub(crate) pending_user_dialog_requests: Option<Vec<String>>,
+    /// Position of the session's permission watch when the reader received this answer.
+    pub(crate) permission_reports: Option<watch::Receiver<Option<ClaudePermissionMode>>>,
 }
 
 #[derive(Deserialize)]
@@ -375,6 +379,7 @@ impl ClaudeControlFrameReader {
             (Some("error"), Some(Ok(error))) => ClaudeControlOutcome::Refused { error },
             (Some("success"), None) => ClaudeControlOutcome::Success(ClaudeControlAnswer {
                 response: body.response,
+                permission_reports: None,
                 pending_user_dialog_requests: body.pending_user_dialog_requests.map(|pending| {
                     pending
                         .0

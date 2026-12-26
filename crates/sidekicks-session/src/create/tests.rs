@@ -14,6 +14,7 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::declaration::{
     ProviderDeclarationId, ProviderOptionSetting, ProviderOptionSettings, ProviderValue,
 };
+use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::ExecutionMode;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
@@ -211,6 +212,23 @@ impl Fixture {
             std::time::SystemTime::now(),
         ));
         let mut driver = MockProviderDriver::new();
+        driver.expect_list_models().returning(|_| {
+            async {
+                let model = lead().model_id;
+                Ok(vec![ProviderModel {
+                    id: model.clone(),
+                    name: model,
+                    capabilities: Vec::new(),
+                    effort_levels: None,
+                    output_speed_levels: None,
+                    fast: false,
+                    larger_window: false,
+                    is_default: true,
+                    context_window: None,
+                }])
+            }
+            .boxed()
+        });
         driver
             .expect_session_advisor_pick()
             .returning(|app_values| (!app_values.as_map().is_empty()).then(|| Some(opus())));

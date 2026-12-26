@@ -33,7 +33,7 @@ pub(crate) enum CodexTurnWait {
     /// No turn the daemon is stopping still ending, none Codex started running with no run, and no
     /// compaction of the person's asked for or running.
     StoppedTurns,
-    /// A turn other than the person's compaction's to run, start or open its run.
+    /// A turn owned by a run, excluding the person's compaction and failed openings.
     TurnInFlight,
     /// No turn to run, start, still end or open its run, so the session is idle.
     Idle,
@@ -93,11 +93,10 @@ impl CodexTurnEndWaiters {
         wait: CodexTurnWait,
     ) -> oneshot::Receiver<CodexTurnWaitAnswer> {
         let (answer, answered) = oneshot::channel();
-        if wait.is_owed(record) {
-            self.waiters.push((wait, answer));
+        if let Some(result) = wait.settled(record) {
+            let _unheard = answer.send(result);
         } else {
-            // A caller that stopped waiting needs no answer.
-            let _unheard = answer.send(Ok(true));
+            self.waiters.push((wait, answer));
         }
         answered
     }
@@ -109,10 +108,10 @@ impl CodexTurnEndWaiters {
             if answer.is_closed() {
                 continue;
             }
-            if wait.is_owed(record) {
-                owed.push((wait, answer));
+            if let Some(result) = wait.settled(record) {
+                let _unheard = answer.send(result);
             } else {
-                let _unheard = answer.send(Ok(true));
+                owed.push((wait, answer));
             }
         }
         self.waiters = owed;
@@ -172,9 +171,9 @@ impl CodexTurnEndDeadline {
 }
 
 impl CodexTurnWait {
-    // Whether the wait still waits on `record`.
-    fn is_owed(&self, record: &CodexSessionRecord) -> bool {
-        match self {
+    // None while the record still owes the wait.
+    fn settled(&self, record: &CodexSessionRecord) -> Option<CodexTurnWaitAnswer> {
+        let owed = match self {
             Self::End { turn_id } => {
                 record.active_turn_run(turn_id).is_some()
                     || record.ending_turn_ids().contains(&turn_id.as_str())
@@ -186,7 +185,16 @@ impl CodexTurnWait {
                     || !record.delivery.unowned_turn_ids.is_empty()
                     || record.delivery.compaction.is_some()
             }
-            Self::TurnInFlight => !record.is_turn_besides_compaction_in_flight(None),
+            Self::TurnInFlight => {
+                // A turn the provider has announced is still opening until its
+                // run takes it. A refused opening is being interrupted.
+                if record.active_turns.is_empty() && !record.delivery.unowned_turn_ids.is_empty() {
+                    return Some(Err(CodexError::SessionTurnInFlight {
+                        session_id: record.session_id,
+                    }));
+                }
+                record.active_turns.is_empty()
+            }
             Self::Idle => record.is_turn_in_flight(None),
             Self::CompactionTurnTaken { compaction_id } => {
                 is_compaction_waiting_for_turn(record, *compaction_id)
@@ -203,7 +211,8 @@ impl CodexTurnWait {
                     }) if marked == compaction_id => Self::End {
                         turn_id: turn_id.clone(),
                     }
-                    .is_owed(record),
+                    .settled(record)
+                    .is_none(),
                     Some(
                         CodexCompaction::Requested { .. }
                         | CodexCompaction::Provisional { .. }
@@ -212,7 +221,8 @@ impl CodexTurnWait {
                     | None => false,
                 }
             }
-        }
+        };
+        (!owed).then_some(Ok(true))
     }
 }
 

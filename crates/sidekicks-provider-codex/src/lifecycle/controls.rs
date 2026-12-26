@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderRowValues};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -17,7 +18,7 @@ use sidekicks_contracts::provider::declaration::{
     ProviderDeclarationId, ProviderDeclarationText, ProviderPlaceSwitch, ProviderPlaceSwitches,
     ProviderRow, ProviderSettingControl, ProviderValue,
 };
-use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
+use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBindingGroup, ProviderCommandEntry,
 };
@@ -32,12 +33,13 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use sidekicks_provider::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, ListModelsParams,
-    ListProviderCommandsParams,
+    ListModesParams, ListProviderCommandsParams,
 };
 use sidekicks_provider::driver::contract::settings::ProviderSettings;
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
+use sidekicks_provider::driver::ports::require_run_folder;
 use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, RevokeRuleParams, SideQuestionPurpose,
@@ -53,6 +55,7 @@ use crate::capability_probe::probe_codex_service_capabilities;
 use crate::compaction::{CodexCompactionMark, CodexCompactionTarget, dispatch_codex_compaction};
 use crate::mcp::read_codex_mcp_servers;
 use crate::model_windows::join_codex_model_windows;
+use crate::permission_level::list_codex_modes;
 use crate::pricing::CODEX_REVIEWER_MODELS;
 use crate::rules::read_codex_rule_folders;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
@@ -65,7 +68,7 @@ use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
 use crate::session::recovery::build_move::CodexServiceRestart;
 use crate::session::side_questions::{CodexSideQuestionStart, wait_for_side_question_answer};
-use crate::session::starting_level::read_codex_starting_level;
+use crate::session::starting_level::{read_allowed_levels, read_codex_starting_level};
 
 /// The id of the switch that runs a Codex service on the person's own folder.
 const TERMINAL_REACH_ROW_ID: &str = "terminalReach";
@@ -120,20 +123,35 @@ impl CodexDriver {
         &self,
         params: UpdatePermissionLevelParams,
     ) -> Result<(), DriverError> {
+        self.parts()?.move_level(params).await
+    }
+}
+
+impl super::CodexDriverParts {
+    /// Uses this conversation's own slots and forks, including for retained agents.
+    pub(super) async fn move_level(
+        &self,
+        params: UpdatePermissionLevelParams,
+    ) -> Result<(), DriverError> {
         let deadline = CodexTurnEndDeadline::for_request();
         loop {
-            self.sessions.config_forks.join(params.session_id).await;
-            let (inbound, turn) = self
-                .sessions
-                .slots
-                .require_live_settled(params.session_id)
+            self.config_forks.join(params.session_id).await;
+            // A starting turn has chosen its reviewer but may still be waiting
+            // for the writer. Take the send hold before the slot as a fork does.
+            let (inbound, moved) = self
+                .run_start
+                .send_apart_from_turn_starts(params.session_id, async {
+                    let (inbound, _turn) =
+                        self.slots.require_live_settled(params.session_id).await?;
+                    let moved =
+                        call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::MoveLevel {
+                            params: params.clone(),
+                            reply,
+                        })
+                        .await?;
+                    Ok::<_, CodexError>((inbound, moved))
+                })
                 .await?;
-            let moved = call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::MoveLevel {
-                params: params.clone(),
-                reply,
-            })
-            .await?;
-            drop(turn);
             if !matches!(moved, Err(CodexError::SessionTurnInFlight { .. }))
                 || !wait_for_codex_turns(&inbound, CodexTurnWait::Idle, Some(&deadline)).await?
             {
@@ -141,7 +159,9 @@ impl CodexDriver {
             }
         }
     }
+}
 
+impl CodexDriver {
     /// Moves the live conversation between Build and Plan from its next turn. Fails as the level's
     /// move does.
     pub(crate) async fn update_session_mode(
@@ -155,7 +175,7 @@ impl CodexDriver {
             .require_live_settled(params.session_id)
             .await?;
         call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::MoveMode {
-            mode: params.mode,
+            params,
             reply,
         })
         .await??;
@@ -450,6 +470,43 @@ impl CodexDriver {
         )
     }
 
+    /// Resolve allowed profiles on the account and installation the session uses. Only
+    /// a provider-wide list without a session or account describes the full vocabulary.
+    /// Fails if the selection changes or either policy read fails.
+    pub(crate) async fn list_modes(
+        &self,
+        params: ListModesParams,
+    ) -> Result<Vec<ProviderMode>, DriverError> {
+        if params.session_id.is_none() && params.provider_account_id.is_none() {
+            return Ok(list_codex_modes(|_| true));
+        }
+        let account = match params.provider_account_id {
+            Some(account) => account,
+            None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
+        };
+        let (guest, folder) = match params.session_id {
+            Some(id) => (
+                self.registry.session_guest(id, &account).await?,
+                Some(require_run_folder(&self.spawn_contexts, id).await?),
+            ),
+            None => (self.registry.preferred_guest(Some(&account)).await?, None),
+        };
+        let account = &account;
+        self.registry
+            .read_on_account_home(account, guest.as_ref(), |service| async move {
+                let connection = service.connection()?;
+                let _hold = service.hold_payer(account, &connection)?;
+                let allowed = read_allowed_levels(
+                    &connection,
+                    folder.as_deref(),
+                    params.model.as_ref().map(|id| id.as_str()),
+                )
+                .await?;
+                Ok(list_codex_modes(|level| allowed.contains(&level)))
+            })
+            .await
+    }
+
     /// The person's requested level, limited by the account's permissions. Fails if either
     /// home cannot be reached or its replies cannot be read.
     pub(crate) async fn read_starting_level(
@@ -471,6 +528,7 @@ impl CodexDriver {
             .read_command_entries(
                 params.session_id,
                 params.binding.provider_account_id.clone(),
+                None,
             )
             .await?;
         Ok(ProviderCommandBindingGroup {
@@ -488,7 +546,11 @@ impl CodexDriver {
         params: KnownNamesParams,
     ) -> Result<ProviderKnownNames, DriverError> {
         let entries = self
-            .read_command_entries(params.session_id, params.binding.provider_account_id)
+            .read_command_entries(
+                params.session_id,
+                params.binding.provider_account_id,
+                params.independent_agent,
+            )
             .await?;
         Ok(ProviderKnownNames {
             entries,
@@ -503,16 +565,17 @@ impl CodexDriver {
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
+        independent: Option<AgentId>,
     ) -> Result<Vec<ProviderCommandEntry>, DriverError> {
         let listed = self
-            .read_with_command_source(session_id, provider_account_id, |source| async move {
-                Ok::<_, DriverError>(
-                    self.sessions
-                        .provider_commands
-                        .compose_provider_command_list(&source)
-                        .await?,
-                )
-            })
+            .read_with_command_source(
+                session_id,
+                provider_account_id,
+                independent,
+                |source, cache, live| async move {
+                    Ok::<_, DriverError>(cache.compose_provider_command_list(&source, live).await?)
+                },
+            )
             .await?;
         Ok(listed
             .bindings

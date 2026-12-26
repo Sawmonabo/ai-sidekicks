@@ -680,6 +680,8 @@ pub enum SessionAccountMoveOutcome {
     Landed {
         /// The account the session landed on.
         provider_account_id: ProviderAccountId,
+        /// The payer the driver replaced at the handoff, if known.
+        previous_provider_account_id: Option<ProviderAccountId>,
         /// Settles once the session's first request after the move is answered, refused for its
         /// login or no longer to come; fails with the driver's error where a hand-back could not
         /// be made, the session then left on the account it moved to.
@@ -693,24 +695,17 @@ pub enum SessionAccountMoveOutcome {
     },
 }
 
-/// Told once every move a switch asked has landed or waits in the driver for a turn to end, where
-/// a newer switch asked meanwhile replaces it; dropped unsent, it says the same.
+/// Sent once each move has landed or waits for the driver's next safe handoff. A newer switch
+/// can replace a waiting move. A dropped sender also ends the wait for acceptance.
 pub type SwitchMovesAccepted = oneshot::Sender<()>;
 
-/// A provider's move of its running sessions from one account to another between their turns,
-/// its bindings moving with it, and its record, before an account's removal, of the home its
-/// sessions' conversations stand in.
+/// Moves sessions and their bindings when the provider can change accounts safely.
 pub trait ProviderSwitchLegs: Send + Sync {
-    /// Moves each of `sessions` from account `from` onto `to` for `actor`, telling `accepted` once
-    /// every move has landed or waits for a turn to end, and answering once every move landed: when
-    /// the session runs on `to`, at once for a session running no process. A move a newer switch
-    /// replaced while it waited answers where the session landed by that switch. A session's move
-    /// fails with the driver's error, leaving it on `from`, where the provider refused it or the
-    /// session could not be moved; the other moves go on. A session the switch moves without
-    /// naming it is reported as moved by `actor`.
+    /// Move each session onto `to` for `actor`, telling `accepted` once every move has landed
+    /// or is waiting in the driver. Report the previous payer at handoff, distinguish replaced
+    /// moves and return failures per session. Report any unnamed sessions separately for `actor`.
     fn move_sessions(
         &self,
-        from: ProviderAccountId,
         to: ProviderAccountId,
         sessions: Vec<SessionToMove>,
         actor: DeviceId,
@@ -776,12 +771,14 @@ impl SessionAccountMove {
     pub fn landed(
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
+        previous_provider_account_id: Option<ProviderAccountId>,
         first_request: BoxFuture<'static, Result<FirstRequestAfterMove, DriverError>>,
     ) -> Self {
         Self {
             session_id,
             outcome: SessionAccountMoveOutcome::Landed {
                 provider_account_id,
+                previous_provider_account_id,
                 first_request,
             },
         }
@@ -789,10 +786,15 @@ impl SessionAccountMove {
 
     /// `session_id`'s move onto `provider_account_id`'s account whose first request the driver
     /// does not watch, which settles at once as [`FirstRequestAfterMove::Unobserved`].
-    pub fn unobserved(session_id: SessionId, provider_account_id: ProviderAccountId) -> Self {
+    pub fn unobserved(
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+        previous_provider_account_id: Option<ProviderAccountId>,
+    ) -> Self {
         Self::landed(
             session_id,
             provider_account_id,
+            previous_provider_account_id,
             futures::future::ready(Ok(FirstRequestAfterMove::Unobserved)).boxed(),
         )
     }
@@ -803,11 +805,13 @@ impl SessionAccountMove {
     pub fn watched(
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
+        previous_provider_account_id: Option<ProviderAccountId>,
         first_request: oneshot::Receiver<Result<FirstRequestAfterMove, DriverError>>,
     ) -> Self {
         Self::landed(
             session_id,
             provider_account_id,
+            previous_provider_account_id,
             first_request
                 .map(|answer| answer.unwrap_or(Ok(FirstRequestAfterMove::Unobserved)))
                 .boxed(),

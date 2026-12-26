@@ -569,6 +569,7 @@ impl ClaudeDriver {
             let one_turn_tasks = TaskTracker::new();
             let session_controls = Arc::new(ClaudeSessionControls::new(
                 run_start.clone(),
+                Arc::clone(&self.figures),
                 Arc::clone(&self.starts),
                 Arc::clone(&sources),
                 self.staged_changes.clone(),

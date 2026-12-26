@@ -15,7 +15,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResumeSessionParams,
+    CreateSessionParams, DriverResumeResult, PermissionCheck, ProviderSessionHandle,
+    ResumeSessionParams,
 };
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::tool_server_route::{ToolServerOpening, ToolServerRoute};
@@ -59,6 +60,7 @@ use crate::session::establishment::settings::{
     CodexSettingsRequest, compose_resume_settings_request, read_codex_personal_permissions,
     require_execution_posture,
 };
+use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::history::CodexListedTurn;
 use crate::session::inbound::{
     CodexSessionInboundReceiver, CodexSessionInboundSender, codex_session_inbound,
@@ -113,6 +115,8 @@ pub(crate) struct CodexSessionEstablishmentDependencies {
     >,
     /// The transition queue for this driver, distinct for each independent agent.
     pub(crate) slots: Arc<CodexSessionSlots>,
+    /// The same fork scheduler used by live turns when a continuation changes level.
+    pub(crate) config_forks: Arc<CodexConfigForks>,
     /// The fixed configuration of an agent working apart from the session's lead.
     pub(crate) agent:
         Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentRunSettings>>,
@@ -207,10 +211,10 @@ pub(crate) struct CodexInPlaceOutcome {
 /// A conversation resumed in place, its turns as Codex listed them, none when it failed, and the
 /// frames rebinding it released, which the session's task applies.
 pub(crate) struct CodexInPlaceResume {
-    /// The exact dial that delivered the successful resume.
-    pub(crate) connection: Option<Arc<crate::transport::connection::CodexAppServerConnection>>,
     /// The result, and why it failed where it did.
     pub(crate) outcome: CodexInPlaceOutcome,
+    /// The exact dial that delivered the successful resume.
+    pub(crate) connection: Option<Arc<crate::transport::connection::CodexAppServerConnection>>,
     /// The conversation's turns, oldest first.
     pub(crate) listed_turns: Vec<CodexListedTurn>,
     /// How Codex read the conversation at the resume, `None` when it failed.
@@ -279,7 +283,7 @@ impl CodexSessionRecord {
         }
         let resumed = resumed?;
         self.has_daemon_hook_rows = resumed.hooks.has_daemon;
-        self.note_resumed_profile(resumed.fallback, false);
+        self.note_resumed_profile(resumed.fallback, true);
         switch.finish_reopen();
         tracing::debug!(
             elapsed_ms = started.elapsed().as_millis(),
@@ -303,8 +307,19 @@ impl CodexSessionRecord {
     pub(crate) async fn fresh_thread_settings(
         &self,
         services: &CodexServiceRegistry,
+        destination: Option<&PermissionCheck>,
     ) -> Result<CodexThreadSettings, CodexError> {
         let mut settings = self.thread_settings.clone();
+        if let Some(check) = destination
+            && let Some(model) = check.selected_model()
+        {
+            let window = check.selected_window().map(|size| size.get());
+            if model != settings.model || window != settings.model_context_window {
+                model.clone_into(&mut settings.model);
+                settings.model_context_window = window;
+                settings.compaction.reported_window = None;
+            }
+        }
         settings.compaction = settings
             .profile_folders
             .refresh_permissions(

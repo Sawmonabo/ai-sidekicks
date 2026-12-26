@@ -18,7 +18,6 @@ use sidekicks_contracts::provider::declaration::ProviderSessionOption;
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
-use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::{
     SessionCommandAnswer, TerminalProviderSession,
@@ -40,7 +39,7 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use crate::driver::contract::params_and_results::{
     CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams, LeadReadParams,
-    ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
+    LeadReading, ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
     ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
     SessionProcessState, StandaloneTerminalSession, StartRunParams,
 };
@@ -458,10 +457,7 @@ pub trait ProviderDriver:
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Resolves the lead for a draft without a turn. Fails when the provider cannot be read.
-    fn read_lead(
-        &self,
-        params: LeadReadParams,
-    ) -> BoxFuture<'_, Result<ProviderLeadReadResponse, DriverError>>;
+    fn read_lead(&self, params: LeadReadParams) -> BoxFuture<'_, Result<LeadReading, DriverError>>;
 
     /// The provider's models for a session's model control, read against the account the params
     /// name, or the provider's current account where they name none.

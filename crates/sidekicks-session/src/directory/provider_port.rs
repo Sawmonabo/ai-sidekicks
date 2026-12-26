@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Map;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::settings::{
@@ -48,6 +48,7 @@ use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, place_value};
 use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use sidekicks_workspace::git::process::{
@@ -82,10 +83,10 @@ static RUN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     let archived = <&'static str>::from(WorkspaceState::Archived);
     let attached = <&'static str>::from(RepoMountState::Attached);
     format!(
-        "SELECT COALESCE(mount.place, sessions.place), mount.vcs_type,
+        "SELECT COALESCE(mount.place, sessions.place) AS place, mount.vcs_type,
                 COALESCE(workspace.fs_root,
                          json_extract(workspace.metadata, '{BOUND_ROOT_METADATA_PATH}'),
-                         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'))
+                         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}')) AS root
            FROM sessions
            JOIN workspaces AS workspace ON workspace.session_id = sessions.id
            JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
@@ -99,10 +100,61 @@ static RUN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-struct RunFolder {
+/// The run's execution place and folder, including before its first turn prepares a workspace.
+pub(crate) struct RunFolder {
     place: Option<Place>,
     vcs_type: VcsType,
-    path: PathBuf,
+    /// The prepared or bound root.
+    pub(crate) path: PathBuf,
+}
+
+impl RunFolder {
+    /// Require a session's non-workflow runs to still use this folder and place at commit.
+    pub(crate) fn guard(&self, session_id: SessionId) -> WriteStatement {
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT 1 FROM ({}) WHERE place IS ?3 AND root = ?4",
+                *RUN_FOLDER_SQL
+            )
+        });
+        WriteStatement {
+            sql: std::borrow::Cow::Borrowed(&SQL),
+            bindings: StatementBindings::Positional(vec![
+                session_id.to_string().into(),
+                rusqlite::types::Value::Null,
+                place_value(self.place.as_ref()),
+                self.path.to_string_lossy().into_owned().into(),
+            ]),
+            expected_row_count: Some(1),
+        }
+    }
+}
+
+/// Read the actual run folder in the caller's snapshot. Fails on a missing column or database error.
+pub(crate) fn read_run_folder_on(
+    reader: &Connection,
+    session_id: SessionId,
+    workflow: Option<WorkflowRunId>,
+) -> rusqlite::Result<Option<RunFolder>> {
+    let row = reader
+        .prepare_cached(&RUN_FOLDER_SQL)?
+        .query_row(
+            (
+                session_id.text().as_str(),
+                workflow.map(|id| id.text().as_str().to_owned()),
+            ),
+            |row| {
+                let place = place_column(row, 0)?;
+                let vcs_type = text_column(row, 1, closed_word)?;
+                Ok(row.get::<_, Option<String>>(2)?.map(|path| RunFolder {
+                    place,
+                    vcs_type,
+                    path: PathBuf::from(path),
+                }))
+            },
+        )
+        .optional()?;
+    Ok(row.flatten())
 }
 
 /// Why the port could not answer for a session.
@@ -437,25 +489,9 @@ impl SessionDirectoryProviderPort {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                let row = reader
-                    .prepare_cached(&RUN_FOLDER_SQL)?
-                    .query_row(
-                        (
-                            session_id.text().as_str(),
-                            workflow.map(|id| id.text().as_str().to_owned()),
-                        ),
-                        |row| {
-                            let place = place_column(row, 0)?;
-                            let vcs_type = text_column(row, 1, closed_word)?;
-                            Ok(row.get::<_, Option<String>>(2)?.map(|path| RunFolder {
-                                place,
-                                vcs_type,
-                                path: PathBuf::from(path),
-                            }))
-                        },
-                    )
-                    .optional()?;
-                Ok(row.flatten())
+                Ok::<_, SessionDirectoryProviderPortError>(read_run_folder_on(
+                    reader, session_id, workflow,
+                )?)
             })
             .await
     }

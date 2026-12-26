@@ -458,7 +458,6 @@ impl CodexAnswerSteers {
             output_speed: None,
             output_speed_for_turn: run_routes.output_speed_for_turn_of(steer.run_id),
             output_schema: None,
-            level: None,
         };
         self.dependencies
             .run_start

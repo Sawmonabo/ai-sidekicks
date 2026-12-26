@@ -17,8 +17,11 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::plan_verdict::PlanVerdictAnswer;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
-use sidekicks_provider::driver::test_registry::registry_of_first_provider;
+use sidekicks_provider::driver::test_registry::{
+    bind_run_to_first_provider, registry_of_first_provider,
+};
 use sidekicks_provider::port::plan::mint_plan_id;
+use sidekicks_session::run::engine::test_fixture::queue_on_test_account;
 use sidekicks_store::database::writer::test_file::{insert_lead, test_session_id};
 use tokio::sync::oneshot;
 
@@ -249,11 +252,19 @@ async fn keep_answers_the_plan_its_driver_left(
 /// the plan's events follow the lead's `session.created`.
 pub(in crate::plan_verdict) async fn fixture_with_lead() -> Fixture {
     let fixture = Fixture::new().await;
-    insert_lead(
+    let lead = insert_lead(
         &fixture.store.database,
         fixture.store.session_id,
         STAND_IN_PROVIDERS[0].id,
     );
+    queue_on_test_account(
+        &fixture.store.database,
+        fixture.store.session_id,
+        &lead,
+        fixture.store.run_id,
+        1,
+    );
+    bind_run_to_first_provider(&fixture.store.database, fixture.store.run_id);
     fixture
 }
 

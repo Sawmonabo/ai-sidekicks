@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandEntry,
@@ -66,6 +67,7 @@ impl WriterVocabularyReader {
         planning_session_id: SessionId,
         provider: &ProviderId,
         bound_account: Option<ProviderAccountId>,
+        independent_agent: Option<AgentId>,
         driver: &dyn ProviderDriver,
     ) -> Result<WriterVocabulary, WriterVocabularyError> {
         self.providers
@@ -75,6 +77,7 @@ impl WriterVocabularyReader {
         let known = driver
             .list_known_names(KnownNamesParams {
                 session_id: planning_session_id,
+                independent_agent,
                 binding: ProviderCommandBinding {
                     provider_name: provider.clone(),
                     provider_account_id,

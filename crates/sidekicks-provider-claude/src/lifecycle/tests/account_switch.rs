@@ -93,7 +93,6 @@ impl SwitchFixture {
         let mut moves = self
             .legs
             .move_sessions(
-                test_provider_account_id(),
                 to.clone(),
                 vec![SessionToMove {
                     session_id: self.session_id,
@@ -268,7 +267,6 @@ async fn a_held_restart_whose_binding_cannot_move_stays_on_the_old_account() {
     let moved = switch
         .legs
         .move_sessions(
-            test_provider_account_id(),
             switch.to.clone(),
             vec![SessionToMove {
                 session_id: switch.session_id,

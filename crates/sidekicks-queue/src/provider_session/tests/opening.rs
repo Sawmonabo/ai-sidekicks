@@ -90,7 +90,7 @@ async fn a_resume_or_a_restart_records_its_binding_under_its_own_hold(
         opening
             .sessions
             .binding_cursors()
-            .move_account(opening.predecessor_id.clone(), target.clone())
+            .move_account(opening.predecessor_id.clone().into(), target.clone())
             .await
             .expect("the binding moves while the original account is busy");
         let second = switch

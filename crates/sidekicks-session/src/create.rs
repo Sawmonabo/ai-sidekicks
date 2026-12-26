@@ -82,6 +82,8 @@ use sidekicks_contracts::agent::definition::AgentDefinitionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 
 mod definition;
+mod destination;
+pub use destination::SeedDestination;
 pub mod fork;
 pub mod hand_off;
 pub mod import;
@@ -554,56 +556,79 @@ impl SessionCreation {
         new_session: &NewSession<'_>,
         mut account: ResolvedAccount,
     ) -> Result<(AgentProviderBinding, ProviderAccountId), SessionCreateError> {
-        let target = &new_session.target;
-        let lead = target.lead;
         loop {
-            let (lead_binding, draft, linkage) = created_event(new_session, &account)?;
-            #[cfg(test)]
-            self.created_append_pause.pass().await;
-            let guard_count = linkage.transactional_prelude.len();
-            let appended = self.appender.append(draft, linkage).await;
-            let Err(error) = appended else {
-                return Ok((lead_binding, account.provider_account_id));
-            };
-            let refused_index = error.refused_statement_index();
-            let project_id = target.project_id;
-            return Err(match (refused_index, project_id, target.group_id) {
-                (Some(ACCOUNT_GUARD_INDEX), _, _) => {
-                    if new_session.agent.binding.provider_account_id.is_some() {
-                        return Err(DomainError::new(
-                            "The sidekick's account is no longer registered.",
-                            RefusalCode::ProviderAccountNotRegistered,
-                        )
-                        .into());
-                    }
-                    if new_session.agent.resolved_configuration.is_some() {
-                        return Err(SessionCreateError::LeadAccountChanged);
-                    }
-                    account = self.resolve_account(&lead.provider_name).await?;
-                    continue;
+            match self.append_created_once(new_session, account, None).await {
+                Err(SessionCreateError::LeadAccountChanged)
+                    if new_session.agent.resolved_configuration.is_none() =>
+                {
+                    account = self
+                        .resolve_account(&new_session.target.lead.provider_name)
+                        .await?;
                 }
-                (Some(PROJECT_GUARD_INDEX), Some(project_id), _) => {
-                    DomainError::from(RepoRefusal::ProjectNotFound { project_id }).into()
-                }
-                (Some(FOLDER_GUARD_INDEX), Some(project_id), _) => {
-                    project_folder_not_attached(project_id).into()
-                }
-                (Some(GROUP_GUARD_INDEX), Some(_), Some(group_id)) => DomainError::new(
-                    "The session cannot sit in that group.",
-                    RefusalCode::SessionGroupRefused,
-                )
-                .with_detail(json!({ "groupId": group_id }))
-                .into(),
-                (Some(index), _, _) if new_session.repair.is_some() && index + 1 == guard_count => {
-                    DomainError::new(
-                        "The failed step is no longer available.",
-                        RefusalCode::WorkflowStepNotFound,
-                    )
-                    .into()
-                }
-                _ => SessionCreateError::Append(error),
-            });
+                result => return result,
+            }
         }
+    }
+
+    // A hand-off also guards its catalog generation. Only its caller knows how to
+    // resolve the lead again when the default model comes from another account.
+    async fn append_created_once(
+        &self,
+        new_session: &NewSession<'_>,
+        account: ResolvedAccount,
+        credential: Option<WriteStatement>,
+    ) -> Result<(AgentProviderBinding, ProviderAccountId), SessionCreateError> {
+        let target = &new_session.target;
+        let (lead_binding, draft, mut linkage) = created_event(new_session, &account)?;
+        let credential_index = credential.map(|guard| {
+            let index = linkage.transactional_prelude.len();
+            linkage.transactional_prelude.push(guard);
+            index
+        });
+        #[cfg(test)]
+        self.created_append_pause.pass().await;
+        let guard_count = linkage.transactional_prelude.len();
+        let appended = self.appender.append(draft, linkage).await;
+        let Err(error) = appended else {
+            return Ok((lead_binding, account.provider_account_id));
+        };
+        let refused_index = error.refused_statement_index();
+        let project_id = target.project_id;
+        Err(match (refused_index, project_id, target.group_id) {
+            (Some(ACCOUNT_GUARD_INDEX), _, _) => {
+                if new_session.agent.binding.provider_account_id.is_some() {
+                    return Err(DomainError::new(
+                        "The sidekick's account is no longer registered.",
+                        RefusalCode::ProviderAccountNotRegistered,
+                    )
+                    .into());
+                }
+                SessionCreateError::LeadAccountChanged
+            }
+            (Some(index), _, _) if Some(index) == credential_index => {
+                SessionCreateError::LeadAccountChanged
+            }
+            (Some(PROJECT_GUARD_INDEX), Some(project_id), _) => {
+                DomainError::from(RepoRefusal::ProjectNotFound { project_id }).into()
+            }
+            (Some(FOLDER_GUARD_INDEX), Some(project_id), _) => {
+                project_folder_not_attached(project_id).into()
+            }
+            (Some(GROUP_GUARD_INDEX), Some(_), Some(group_id)) => DomainError::new(
+                "The session cannot sit in that group.",
+                RefusalCode::SessionGroupRefused,
+            )
+            .with_detail(json!({ "groupId": group_id }))
+            .into(),
+            (Some(index), _, _) if new_session.repair.is_some() && index + 1 == guard_count => {
+                DomainError::new(
+                    "The failed step is no longer available.",
+                    RefusalCode::WorkflowStepNotFound,
+                )
+                .into()
+            }
+            _ => SessionCreateError::Append(error),
+        })
     }
 
     // Where a project session runs. Refuses `project.notFound`, and `repoMount.notFound` for a

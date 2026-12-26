@@ -136,7 +136,10 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
     explicitControls: {
       ...(chosen.permissionLevel === undefined || permissionLevel === undefined
         ? {}
-        : { permissionLevel }),
+        : {
+            permissionLevel:
+              chosen.permissionLevel === "reviewed" ? chosen.permissionLevel : permissionLevel,
+          }),
       ...(chosen.sessionMode === undefined ? {} : { sessionMode: chosen.sessionMode }),
     },
     defaultCheckout: settings?.defaultCheckout,

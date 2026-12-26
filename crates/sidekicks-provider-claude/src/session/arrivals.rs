@@ -30,6 +30,7 @@ use crate::run::routes::continuation::ClaudeContinuationOpening;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeProcessEnd, ClaudeProcessListener, ClaudeStreamFrame};
 use crate::session::state::ClaudeSessionRoutingBand;
+use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 
 pub(crate) mod task;
@@ -378,6 +379,16 @@ impl ClaudeSessionListener {
 }
 
 impl ClaudeProcessListener for ClaudeSessionListener {
+    fn note_permission_mode(&self, word: &str, kind: &str) {
+        self.stream
+            .permission_mode()
+            .note_report(word, kind, &self.stream.provider_account_id());
+    }
+
+    fn permission_reports(&self) -> Option<watch::Receiver<Option<ClaudePermissionMode>>> {
+        Some(self.stream.permission_mode().report_changes())
+    }
+
     fn take_frame(&self, frame: ClaudeStreamFrame) {
         let ClaudeRoutedFrames {
             frame,

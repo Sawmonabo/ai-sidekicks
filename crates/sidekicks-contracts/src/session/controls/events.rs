@@ -340,9 +340,8 @@ pub enum SessionNotice {
         #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
         details: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
-    /// A level the session cannot run here: an account switch moved it onto an account that
-    /// cannot run the level it left, so it runs at `ask`, or the provider reported running a level
-    /// whose sandbox cannot start here, so its commands fail rather than run unsandboxed.
+    /// A real protection failed, such as a provider reporting Sandboxed without an
+    /// available sandbox. A temporary move from Reviewed to Ask or Read-only uses LevelMoved only.
     LevelUnavailable {
         /// The session.
         session_id: SessionId,

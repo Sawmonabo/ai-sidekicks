@@ -97,7 +97,7 @@ impl SessionCreation {
         })?;
         let account = self.resolve_account(&provider).await?;
         Ok((
-            self.default_session_lead(provider, account.provider_account_id)
+            self.default_session_lead(provider, account.provider_account_id, None)
                 .await?,
             None,
         ))

@@ -2,10 +2,10 @@
 //! before the process starts taking turns.
 
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::session_control::permission_level_not_offered;
+use sidekicks_provider::run::posture::compose_execution_posture;
 
 use super::errors::ClaudeEstablishmentError;
 use super::{ClaudeModelCheck, ClaudeSessionEstablishment};
@@ -13,21 +13,24 @@ use crate::compaction::bound::{
     ClaudeCompaction, ClaudeCompactionProcess, apply_claude_compaction_bound,
 };
 use crate::output_speed::apply_claude_output_speed;
-use crate::session::errors::record_unheard_claude_failure;
+use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::transport::channel::set_claude_model;
+use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::ultracode::{ClaudeUltracodeReading, apply_claude_ultracode};
 use crate::spawn::launch::installed_build::ClaudeStartedSession;
 
 impl ClaudeSessionEstablishment {
-    /// Returns the speed, Ultracode reading and compaction setting. Claude Code decides an unlisted model
-    /// through `set_model`, and a level the process cannot run fails with `LevelNotOffered`.
+    /// Verifies the model and applies Reviewed only when this process accepts it.
+    /// Returns the speed, Ultracode and compaction settings. Fails on an actual
+    /// protection or control failure, including an unavailable sandbox.
     pub(super) async fn check_started(
         &self,
         started: &ClaudeStartedSession,
-        legs: &ClaudeSpawnBoundLegs,
+        legs: &mut ClaudeSpawnBoundLegs,
+        permission_mode: &ClaudePermissionModeRecord,
         agent_id: AgentId,
-        provider_account_id: &ProviderAccountId,
         output_speed: Option<&str>,
         (model_check, ultracode): (ClaudeModelCheck, Option<bool>),
     ) -> Result<
@@ -47,6 +50,21 @@ impl ClaudeSessionEstablishment {
         }
         if let Some(posture) = &legs.execution_posture {
             let level = posture.permission_level();
+            let expected = permission_mode.running();
+            if let Some(actual) = started.initialize.current_permission_mode
+                && actual != expected
+            {
+                let mut send = permission_mode.begin_send(expected);
+                if !send
+                    .request(channel, actual == ClaudePermissionMode::Auto)
+                    .await?
+                {
+                    return Err(ClaudeEstablishmentError::LevelNotOffered(
+                        permission_level_not_offered(level),
+                    ));
+                }
+                send.acknowledge();
+            }
             if level == PermissionLevel::Sandboxed
                 && started.initialize.sandbox_enabled != Some(true)
             {
@@ -57,7 +75,7 @@ impl ClaudeSessionEstablishment {
                     .read_offered_levels(
                         &legs.spawn_environment,
                         legs.guest.clone(),
-                        provider_account_id.clone(),
+                        legs.payer.id.clone(),
                     )
                     .await;
                 if legs.continues_interrupted_turn {
@@ -67,12 +85,39 @@ impl ClaudeSessionEstablishment {
                     .check_sandbox()
                     .map_err(ClaudeEstablishmentError::LevelNotOffered)?;
             }
-            if level == PermissionLevel::Reviewed
-                && !started.initialize.auto_mode_models.contains(&legs.model)
-            {
-                return Err(ClaudeEstablishmentError::LevelNotOffered(
-                    permission_level_not_offered(level),
-                ));
+            if level == PermissionLevel::Reviewed {
+                let available = started.initialize.auto_mode_models.contains(&legs.model)
+                    && permission_mode.current_login(&legs.payer.id).await;
+                let runs_reviewed = if permission_mode.running() == ClaudePermissionMode::Plan {
+                    available
+                } else if available {
+                    let mut send = permission_mode.begin_send(ClaudePermissionMode::Auto);
+                    match send.request(channel, false).await {
+                        Ok(true) => {
+                            send.acknowledge();
+                            true
+                        }
+                        Ok(false) | Err(ClaudeSessionError::ControlRequestRefused { .. }) => false,
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    false
+                };
+                if !runs_reviewed {
+                    if permission_mode.running() != ClaudePermissionMode::Plan {
+                        let ask = ClaudePermissionMode::AcceptEdits;
+                        let mut send = permission_mode.begin_send(ask);
+                        if !send.request(channel, available).await? {
+                            return Err(ClaudeEstablishmentError::LevelNotOffered(
+                                permission_level_not_offered(PermissionLevel::Ask),
+                            ));
+                        }
+                        send.acknowledge();
+                    }
+                    legs.execution_posture =
+                        Some(compose_execution_posture(PermissionLevel::Ask, None));
+                    permission_mode.owe_ask();
+                }
             }
         }
         // A fresh process holds no flag setting until it is told again.
@@ -99,7 +144,7 @@ impl ClaudeSessionEstablishment {
                 &self.figures,
                 &process,
                 &legs.model,
-                provider_account_id,
+                &legs.payer.id,
                 setting,
                 ClaudeCompaction::default(),
             )

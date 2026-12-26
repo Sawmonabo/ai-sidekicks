@@ -53,21 +53,20 @@ struct ClaudeHandBack {
     previous: ProviderAccountId,
 }
 
-/// Moves each of `sessions` from `from` onto `to` through `legs`, every move at once, telling
+/// Moves each of `sessions` onto `to` through `legs`, every move at once, telling
 /// `accepted` once each has landed or waits, as
 /// [`sidekicks_provider::driver::contract::account::ProviderSwitchLegs::move_sessions`] says.
 pub(super) async fn move_claude_sessions(
     legs: &ClaudeAccountLegs,
-    from: ProviderAccountId,
     to: ProviderAccountId,
     sessions: Vec<SessionToMove>,
     accepted: SwitchMovesAccepted,
 ) -> Vec<Result<SessionAccountMove, (SessionId, DriverError)>> {
     let asked = join_all(sessions.into_iter().map(|session| {
         let session_id = session.session_id;
-        let (from, to) = (from.clone(), to.clone());
+        let to = to.clone();
         async move {
-            ask_claude_move(legs, from, to, session)
+            ask_claude_move(legs, to, session)
                 .await
                 .map_err(|error| (session_id, error))
         }
@@ -92,7 +91,6 @@ pub(super) async fn move_claude_sessions(
 // is asked of the restarts.
 async fn ask_claude_move(
     legs: &ClaudeAccountLegs,
-    from: ProviderAccountId,
     to: ProviderAccountId,
     session: SessionToMove,
 ) -> Result<ClaudeMoveAsked, DriverError> {
@@ -106,9 +104,10 @@ async fn ask_claude_move(
         match restarts.standing(session.session_id) {
             ClaudeSessionStanding::Live(_) => break,
             // Its restart composes its start from the moved account, as does its next open. The
-            // binding moves first, so a failure leaves the restart on `from` with it.
+            // binding moves first, so a failure leaves the restart on its original payer.
             ClaudeSessionStanding::Held { ended, .. } => {
-                let is_moved = move_held_binding(&*legs.bindings, &session, &from, &to, || {
+                let previous = ended.admitted_provider_account_id();
+                let is_moved = move_held_binding(&*legs.bindings, &session, &previous, &to, || {
                     restarts.move_held_account(&ended, to.clone())
                 })
                 .await?;
@@ -116,6 +115,7 @@ async fn ask_claude_move(
                     return Ok(ClaudeMoveAsked::Landed(SessionAccountMove::unobserved(
                         session.session_id,
                         to,
+                        Some(previous),
                     )));
                 }
             }
@@ -123,10 +123,11 @@ async fn ask_claude_move(
                 settled.wait().await;
             }
             ClaudeSessionStanding::Down => {
-                move_binding(&*legs.bindings, &session, &to).await?;
+                let previous = move_binding(&*legs.bindings, &session, &to).await?;
                 return Ok(ClaudeMoveAsked::Landed(SessionAccountMove::unobserved(
                     session.session_id,
                     to,
+                    previous,
                 )));
             }
         }
@@ -176,7 +177,7 @@ impl ClaudeMoveWaiting {
             bindings: self.bindings,
             session_id,
             binding_id: landing.binding_id,
-            previous: landing.previous,
+            previous: landing.previous.clone(),
         };
         // Its own task, so the hand-back is made whether or not anyone waits on the answer.
         let watching = tokio::spawn(async move {
@@ -190,6 +191,7 @@ impl ClaudeMoveWaiting {
         Ok(SessionAccountMove::landed(
             session_id,
             landing.provider_account_id,
+            Some(landing.previous),
             async move {
                 watching
                     .await
@@ -242,29 +244,29 @@ async fn move_binding(
     bindings: &dyn RuntimeBindingWriter,
     session: &SessionToMove,
     provider_account_id: &ProviderAccountId,
-) -> Result<(), DriverError> {
+) -> Result<Option<ProviderAccountId>, DriverError> {
     bindings
-        .move_account(session.binding_id.clone(), provider_account_id.clone())
+        .move_account(
+            session.binding_id.clone().into(),
+            provider_account_id.clone(),
+        )
         .await
         .map_err(DriverError::Internal)
 }
 
-// Moves the held session's lead binding onto `to`, then its held restart through
-// `move_held_account`; where that restart began meanwhile, the binding goes back to `from`, the
-// account the restart still runs on, so spend metered before the move is charged where it ran and
-// the live process's relaunch moves the binding once its turn settles. Answers whether the held
-// restart moved. Fails as the binding cannot move.
+// If the restart began while the binding moved, restore that binding's prior payer until
+// the live process can move between turns.
 async fn move_held_binding(
     bindings: &dyn RuntimeBindingWriter,
     session: &SessionToMove,
-    from: &ProviderAccountId,
+    held_payer: &ProviderAccountId,
     to: &ProviderAccountId,
     move_held_account: impl FnOnce() -> bool,
 ) -> Result<bool, DriverError> {
-    move_binding(bindings, session, to).await?;
+    let previous = move_binding(bindings, session, to).await?;
     if move_held_account() {
         return Ok(true);
     }
-    move_binding(bindings, session, from).await?;
+    move_binding(bindings, session, previous.as_ref().unwrap_or(held_payer)).await?;
     Ok(false)
 }

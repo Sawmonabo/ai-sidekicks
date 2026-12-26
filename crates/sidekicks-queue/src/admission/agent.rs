@@ -50,8 +50,10 @@ use tokio::sync::oneshot;
 
 use super::opening::{DriverOpening, read_step_bound};
 use super::{Placed, QueueAdmission, TIMED_OUT_DETAIL, opening_words};
+use crate::agent_switch::prepare_delivery;
 use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
+use crate::provider_session::errors::ProviderSessionError;
 
 /// The provider conversation that created a native helper, even if its original turn ended.
 pub(crate) enum HelperParent {
@@ -633,9 +635,9 @@ impl AgentStart {
                 workflow_run_id: self.workflow_run_id,
             }),
             execution_posture,
-            start_driver: Box::new(move |posture| {
+            start_driver: Box::new(move || {
                 let turn = Arc::clone(&turn);
-                async move { turn.open(posture).await }.boxed()
+                async move { turn.open().await }.boxed()
             }),
             interrupt_driver: Box::new(move || {
                 let driver = Arc::clone(&driver);
@@ -673,7 +675,7 @@ impl AgentStart {
         Ok(())
     }
 
-    async fn open(&self, posture: ExecutionPosture) -> Result<(), PortError> {
+    async fn open(&self) -> Result<ExecutionPosture, PortError> {
         let deps = &self.admission.deps;
         let prepared = &self.prepared;
         let binding_id = deps
@@ -684,7 +686,6 @@ impl AgentStart {
                 &self.agent,
                 prepared,
                 self.working_folder.clone(),
-                posture.clone(),
             )
             .await?;
         // Bind the new run before releasing the old one so the provider always has an owner.
@@ -707,30 +708,31 @@ impl AgentStart {
             .item;
         let session = &prepared.create_params;
         let step_bound = read_step_bound(&deps.pool, self.session_id).await?;
-        deps.provider_sessions.refuse_stopping(self.session_id)?;
-        self.driver
-            .start_run(StartRunParams {
-                run_id: self.run_id,
-                opening: RunOpening {
-                    session_id: self.session_id,
-                    binding_id,
-                    agent_id: self.agent.agent_id,
-                    message_id: self.message.id,
-                    item,
-                },
-                origin: self.origin,
-                model: Some(session.model.clone()),
-                larger_window: session.larger_window,
-                effort: session.effort.clone(),
-                conversation_history: None,
-                output_speed: session.output_speed.clone(),
-                options: session.options.clone(),
-                output_speed_for_turn: None,
-                execution_posture: Some(posture),
-                output_schema: session.output_schema.clone(),
-                step_bound,
-            })
-            .await?;
-        Ok(())
+        let mut params = StartRunParams {
+            run_id: self.run_id,
+            opening: RunOpening {
+                session_id: self.session_id,
+                binding_id,
+                agent_id: self.agent.agent_id,
+                message_id: self.message.id,
+                item,
+            },
+            origin: self.origin,
+            model: Some(session.model.clone()),
+            larger_window: session.larger_window,
+            effort: session.effort.clone(),
+            conversation_history: None,
+            output_speed: session.output_speed.clone(),
+            options: session.options.clone(),
+            output_speed_for_turn: None,
+            delivery: None,
+            output_schema: session.output_schema.clone(),
+            step_bound,
+        };
+        let delivery = prepare_delivery(&deps.provider_sessions, &mut params)?;
+        self.driver.start_run(params).await?;
+        Ok(delivery.sent().ok_or(ProviderSessionError::NoPosture {
+            session_id: self.session_id,
+        })?)
     }
 }

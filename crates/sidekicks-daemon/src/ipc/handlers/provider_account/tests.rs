@@ -516,7 +516,6 @@ impl MethodInputs {
             accounts_in_flight: Arc::clone(&accounts_in_flight),
             account_reader: Arc::clone(&account_reader),
             switch_legs: HashMap::new(),
-            providers: Arc::clone(&providers),
             level_moves: Arc::new(NoSessions),
             appender: Arc::new(SessionEventAppender::new(
                 Arc::clone(&log.service),

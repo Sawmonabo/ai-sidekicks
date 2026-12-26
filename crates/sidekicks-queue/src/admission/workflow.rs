@@ -36,6 +36,7 @@ use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
+use sidekicks_provider::driver::session_control::{StartingLevel, permission_level_not_offered};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::directory::provider_port::SessionProviderOpening;
 use sidekicks_session::driver_resolution::resolve_admitted_account;
@@ -155,9 +156,10 @@ impl AgentStepRunner for RunQueue {
                 binding.provider_account_id.clone(),
             )
             .await?;
-            let permission_level = if request.permission_level == PermissionLevel::Reviewed
-                && !driver
+            let permission_level = if request.permission_level == PermissionLevel::Reviewed {
+                let lead = driver
                     .read_lead(LeadReadParams {
+                        requested_level: Some(request.permission_level),
                         place: deps.pool.read(
                             sidekicks_store::database::connection::read_pool::ReadLength::Short,
                             move |reader| Ok::<_, PortError>(
@@ -171,10 +173,13 @@ impl AgentStepRunner for RunQueue {
                         auto_compact_percent: None,
                     })
                     .await?
-                    .modes
-                    .contains(&PermissionLevel::Reviewed)
-            {
-                PermissionLevel::Ask
+                    .response;
+                StartingLevel::confirmed_level(
+                    request.permission_level,
+                    &lead.modes,
+                    lead.sandbox_unavailable_reason.is_none(),
+                )
+                .ok_or_else(|| permission_level_not_offered(request.permission_level))?
             } else {
                 request.permission_level
             };

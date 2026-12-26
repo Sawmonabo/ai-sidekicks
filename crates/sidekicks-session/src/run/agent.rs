@@ -21,6 +21,7 @@ use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
@@ -139,9 +140,9 @@ static SELECT_SESSION_LEAD_SQL: LazyLock<String> = LazyLock::new(|| {
      WHERE born.session_id = @session_id AND born.type = '{session_created}'
        AND {readable_born}),
   {bindings}
-SELECT lead.agent_id,
-       (SELECT binding FROM bindings ORDER BY sequence DESC LIMIT 1)
-  FROM lead WHERE lead.agent_id IS NOT NULL"
+SELECT lead.agent_id, bindings.binding, bindings.sequence AS sequence
+  FROM lead CROSS JOIN bindings WHERE lead.agent_id IS NOT NULL
+ ORDER BY bindings.sequence DESC LIMIT 1"
     )
 });
 
@@ -191,6 +192,16 @@ pub fn read_session_lead(
     session_id: &SessionId,
     read_bound: i64,
 ) -> rusqlite::Result<Option<SessionLead>> {
+    Ok(read_lead_revision(reader, session_id, read_bound)?.map(|(lead, _)| lead))
+}
+
+/// Includes the binding event's sequence so a return to an earlier payer or model
+/// does not restore an old authorization. Fails as the lead read does.
+pub(crate) fn read_lead_revision(
+    reader: &Connection,
+    session_id: &SessionId,
+    read_bound: i64,
+) -> rusqlite::Result<Option<(SessionLead, i64)>> {
     reader
         .prepare_cached(&SELECT_SESSION_LEAD_SQL)?
         .query_row(
@@ -199,15 +210,41 @@ pub fn read_session_lead(
                 "@read_bound": read_bound,
             },
             |row| {
-                Ok(SessionLead {
-                    agent_id: text_column(row, 0, |text| AgentId::new(&text))?,
-                    binding: text_column(row, 1, |text| {
-                        serde_json::from_str(&text).map_err(StoredJsonFault::from)
-                    })?,
-                })
+                Ok((
+                    SessionLead {
+                        agent_id: text_column(row, 0, |text| AgentId::new(&text))?,
+                        binding: text_column(row, 1, |text| {
+                            serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                        })?,
+                    },
+                    row.get(2)?,
+                ))
             },
         )
         .optional()
+}
+
+/// Requires the same binding event on the writer, including earlier appends still in flight.
+pub fn lead_binding_guard(
+    session_id: &SessionId,
+    sequence: i64,
+    read_bound: i64,
+) -> WriteStatement {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT 1 FROM ({}) WHERE sequence = @sequence",
+            *SELECT_SESSION_LEAD_SQL
+        )
+    });
+    WriteStatement {
+        sql: std::borrow::Cow::Borrowed(&SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@session_id", session_id.text().as_str()),
+            ("@sequence".into(), sequence.into()),
+            ("@read_bound".into(), read_bound.into()),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 /// An active session whose lead follows a provider's current account: its lead as its log leaves

@@ -437,6 +437,23 @@ impl ClaudeProcessStarts for ScriptedStarts {
             (outcome, OneTurnWait::Nothing)
         });
         async move {
+            if let Some(opening) = request.staged {
+                let initialize = self.lock().initializes.pop_front().unwrap_or_default();
+                let channel = ScriptedChannel::default();
+                let _permission = match opening
+                    .admit(request.spawn.legs, &initialize, &channel)
+                    .await
+                {
+                    Ok(permission) => permission,
+                    Err(error) => {
+                        return ClaudeOneTurnOutcome {
+                            reply: Err(error),
+                            spend: None,
+                        };
+                    }
+                };
+                opening.written();
+            }
             match wait {
                 OneTurnWait::Nothing => {}
                 // A dropped sender releases the turn as a send does.

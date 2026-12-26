@@ -18,10 +18,16 @@ use std::sync::{Arc, LazyLock, Weak};
 
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plan::{PlanFreshSession, PlanHandOffStep, PlanId};
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::account::record::{
+    CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
+};
+use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
 use sidekicks_contracts::run::queue::{PlanMessageKind, QueueItemState};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
@@ -32,8 +38,13 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
-use sidekicks_provider::driver::contract::params_and_results::ListModesParams;
-use sidekicks_provider::driver::session_control::permission_level_not_offered;
+use sidekicks_provider::account::registry::RegisteredAccount;
+use sidekicks_provider::account::registry::record::query_registered_account;
+use sidekicks_provider::account::resolver::{
+    credential_guard, current_account_guard, select_current_account,
+};
+use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
+use sidekicks_provider::driver::session_control::{StartingLevel, permission_level_not_offered};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
@@ -47,7 +58,9 @@ use crate::changes::session_name_of;
 use crate::create::provisioning::{SessionFinishFailure, failed_at, finish_failure};
 use crate::create::{CreateTarget, SessionCreateError, SessionCreation};
 use crate::queue_store::plan_message::plan_message_item_sql;
-use crate::run::agent::read_session_lead;
+use crate::run::agent::{lead_binding_guard, read_lead_revision};
+
+use super::destination::level_guard;
 
 const INSERT_HAND_OFF_SQL: &str = "INSERT INTO session_hand_offs
   (session_id, client_idempotency_key, plan_id, planning_session_id, lead, permission_level,
@@ -145,14 +158,88 @@ pub struct SessionHandOff {
     pub plan_id: PlanId,
     /// The session the plan was made in.
     pub planning_session_id: SessionId,
-    /// The fresh session's lead, as a create request names one.
-    pub lead: SessionLead,
+    /// The model selection made at the pivot.
+    pub lead: HandOffLead,
     /// The level the fresh session starts at.
     pub permission_level: PermissionLevel,
     /// The plan's first heading, which names the fresh session.
     pub title: String,
     /// The device whose verdict handed the plan off.
     pub device_id: DeviceId,
+}
+
+/// A copied lead keeps its model. A provider default belongs to one account's catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum HandOffLead {
+    /// The planning lead's settings, without its account pin.
+    Inherited(SessionLead),
+    /// A model the destination provider selected for its then-current account.
+    Default {
+        /// The selected model.
+        lead: SessionLead,
+        /// The account whose catalog was read.
+        account: ProviderAccountId,
+        /// The credential revision at the time of the read.
+        generation: CredentialGeneration,
+    },
+}
+
+impl HandOffLead {
+    /// The provider and model fixed by this selection.
+    pub fn selected(&self) -> &SessionLead {
+        match self {
+            Self::Inherited(lead) | Self::Default { lead, .. } => lead,
+        }
+    }
+}
+
+/// The same choices the picker previews and the verdict checks before its pivot.
+pub struct HandOffDestination {
+    /// The lead to store for birth and recovery.
+    pub lead: HandOffLead,
+    /// The current account's levels in the destination folder.
+    pub settings: ProviderLeadReadResponse,
+    /// A chat shares its managed mount.
+    pub chat_mount: Option<RepoMountId>,
+    source: SessionId,
+    /// The source revision and account that produced the preview.
+    guards: Vec<WriteStatement>,
+    account: ProviderAccountId,
+    generation: CredentialGeneration,
+}
+
+impl HandOffDestination {
+    /// Refuse an unsupported choice. The returned statements must guard the pivot.
+    pub fn guards(&self, choice: &PlanFreshSession) -> Result<Vec<WriteStatement>, DomainError> {
+        let offered = |level| {
+            StartingLevel::is_available(
+                level,
+                &self.settings.modes,
+                self.settings.sandbox_unavailable_reason.is_none(),
+            )
+        };
+        if !offered(choice.level) {
+            return Err(permission_level_not_offered(choice.level));
+        }
+        if choice.fallback_for.is_some_and(offered) {
+            return Err(DomainError::new(
+                "The original level is available. Choose the fresh session again.",
+                RefusalCode::SessionChangeRefused,
+            ));
+        }
+        let mut guards = self.guards.clone();
+        guards.push(level_guard(
+            self.source,
+            choice.fallback_for.unwrap_or(choice.level),
+        ));
+        guards.push(credential_guard(
+            &self.account,
+            self.generation,
+            choice.level == PermissionLevel::Reviewed,
+        ));
+        Ok(guards)
+    }
 }
 
 /// The daemon's part of a hand-off's finish: the writes into the fresh session that need the
@@ -220,6 +307,7 @@ struct HandOffBirth {
     hand_off: SessionHandOff,
     planning_folder: SessionWorkingFolder,
     project_id: Option<ProjectId>,
+    payer: RegisteredAccount,
 }
 
 /// The insert of `hand_off`'s record, for the write that settles the plan's verdict.
@@ -306,45 +394,47 @@ impl SessionCreation {
 
     /// Checks the destination against the current account before any part of a hand-off is
     /// written. A chat also needs a hold on the existing managed folder.
-    pub async fn prepare_hand_off(
+    pub async fn hand_off_destination(
         &self,
         session_id: SessionId,
         read_bound: i64,
-        fresh: &PlanFreshSession,
-    ) -> Result<(SessionLead, Option<RepoMountId>), SessionCreateError> {
-        let (planning, folder) = self
+        provider: &ProviderId,
+    ) -> Result<HandOffDestination, SessionCreateError> {
+        let target = provider.clone();
+        let ((planning, sequence), folder, payer) = self
             .reads
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
-                let planning = read_session_lead(&snapshot, &session_id, read_bound)?
+                let planning = read_lead_revision(&snapshot, &session_id, read_bound)?
                     .ok_or_else(|| session_not_found(&session_id))?;
-                Ok::<_, SessionCreateError>((planning, planning_folder(&snapshot, session_id)?))
+                let payer = hand_off_account(&snapshot, &target)?;
+                Ok::<_, SessionCreateError>((
+                    planning,
+                    planning_folder(&snapshot, session_id)?,
+                    payer,
+                ))
             })
             .await?;
-        let driver = self.lead_driver(planning.agent_id, &fresh.provider_name)?;
-        let account = self
-            .resolve_account(&fresh.provider_name)
-            .await?
-            .provider_account_id;
-        let lead = if planning.binding.provider_name == fresh.provider_name {
-            super::session_lead(&planning.binding)
+        let account = payer.account_id;
+        let generation = payer.credential_generation;
+        let driver = self.lead_driver(planning.agent_id, provider)?;
+        let selection = if planning.binding.provider_name == *provider {
+            self.check_destination_model(driver.as_ref(), session_id, &planning, &account)
+                .await?;
+            HandOffLead::Inherited(super::session_lead(&planning.binding))
         } else {
-            self.default_session_lead(fresh.provider_name.clone(), account.clone())
-                .await?
+            let lead = self
+                .default_session_lead(provider.clone(), account.clone(), Some(session_id))
+                .await?;
+            HandOffLead::Default {
+                lead,
+                account: account.clone(),
+                generation,
+            }
         };
-        self.check_lead(planning.agent_id, &lead, driver.as_ref())
+        let lead = selection.selected();
+        self.check_lead(planning.agent_id, lead, driver.as_ref())
             .await?;
-        let modes = driver
-            .list_modes(ListModesParams {
-                session_id: None,
-                provider_account_id: Some(account),
-                model: Some(lead.model_id.clone()),
-            })
-            .await?;
-        let level = <&'static str>::from(fresh.level);
-        if !modes.iter().any(|mode| mode.id.as_str() == level) {
-            return Err(permission_level_not_offered(fresh.level).into());
-        }
         let (Some(repository), Some(root)) = (folder.repository, folder.working_folder) else {
             return Err(DomainError::new(
                 "The planning session's folder is no longer attached.",
@@ -356,10 +446,40 @@ impl SessionCreation {
         self.workspaces
             .check_binding(repository.repo_mount_id, &root)
             .await?;
-        Ok((
-            lead,
-            (folder.shape == SessionShape::Chat).then_some(repository.repo_mount_id),
-        ))
+        // The destination shares the folder, but the planning process may use another account.
+        let mut settings = driver
+            .read_lead(LeadReadParams {
+                requested_level: None,
+                place: folder.place,
+                provider_account_id: account.clone(),
+                working_folder: Some(root),
+                model_id: Some(lead.model_id.clone()),
+                larger_window: lead.larger_window,
+                auto_compact_percent: None,
+            })
+            .await?
+            .response;
+        self.enabled_settings(provider).await?;
+        if !payer
+            .health
+            .is_some_and(|health| health.state == ProviderAccountHealthState::Authenticated)
+        {
+            settings
+                .modes
+                .retain(|level| *level != PermissionLevel::Reviewed);
+        }
+        Ok(HandOffDestination {
+            lead: selection,
+            source: session_id,
+            settings,
+            chat_mount: (folder.shape == SessionShape::Chat).then_some(repository.repo_mount_id),
+            guards: vec![
+                lead_binding_guard(&session_id, sequence, read_bound),
+                current_account_guard(&account, provider),
+            ],
+            account,
+            generation,
+        })
     }
 
     /// Hands the creation the daemon's seeding port, once, while the daemon wires its services and
@@ -477,14 +597,13 @@ impl SessionCreation {
         let Some(hand_off) = hand_off else {
             return self.finish_at_starting_level(session).await;
         };
-        if self
+        let Some(working_folder) = self
             .bind_session(session)
             .await
             .map_err(failed_at(PlanHandOffStep::Bind))?
-            .is_none()
-        {
+        else {
             return Ok(SessionState::Provisioning);
-        }
+        };
         let seeding = self
             .hand_off_seeding()
             .map_err(failed_at(PlanHandOffStep::TranscriptFile))?;
@@ -498,9 +617,14 @@ impl SessionCreation {
             .await
             .map_err(SessionCreateError::HandOffSeeding)
             .map_err(failed_at(PlanHandOffStep::SeedPlan))?;
-        self.activate(session, hand_off.permission_level, SessionMode::Build, None)
-            .await
-            .map_err(failed_at(PlanHandOffStep::Activation))
+        self.activate_at_level(
+            session,
+            Some(hand_off.permission_level),
+            Some(SessionMode::Build),
+            working_folder,
+        )
+        .await
+        .map_err(failed_at(PlanHandOffStep::Activation))
     }
 
     /// Births the fresh session of the hand-off whose create runs under `key`: `session.created`
@@ -549,15 +673,35 @@ impl SessionCreation {
             hand_off,
             planning_folder,
             project_id,
+            payer,
         } = self
             .reads
             .read(ReadLength::Short, move |reader| {
                 read_hand_off_birth(reader, &read_key)
             })
             .await?;
+        let selected = hand_off.lead.selected();
+        let replacement;
+        let lead = match &hand_off.lead {
+            HandOffLead::Default {
+                account,
+                generation,
+                ..
+            } if account != &payer.account_id || *generation != payer.credential_generation => {
+                replacement = self
+                    .default_session_lead(
+                        selected.provider_name.clone(),
+                        payer.account_id.clone(),
+                        Some(hand_off.planning_session_id),
+                    )
+                    .await?;
+                &replacement
+            }
+            _ => selected,
+        };
         let target = CreateTarget {
             key,
-            lead: &hand_off.lead,
+            lead,
             permission_level: None,
             session_mode: None,
             shape: planning_folder.shape,
@@ -576,7 +720,16 @@ impl SessionCreation {
             Some(project_id) => self.read_project_place(project_id).await?,
             None => planning_folder.place,
         };
-        self.append_created(&new_session, account).await?;
+        if account.provider_account_id != payer.account_id {
+            return Err(SessionCreateError::LeadAccountChanged);
+        }
+        let guard = credential_guard(
+            &payer.account_id,
+            payer.credential_generation,
+            hand_off.permission_level == PermissionLevel::Reviewed,
+        );
+        self.append_created_once(&new_session, account, Some(guard))
+            .await?;
         Ok(())
     }
 }
@@ -599,10 +752,24 @@ fn hand_off_of_row(row: &Row<'_>) -> rusqlite::Result<SessionHandOff> {
         client_idempotency_key: text_column(row, 1, closed_word::<ClientUuid>)?,
         plan_id: text_column(row, 2, |text| PlanId::new(&text))?,
         planning_session_id: text_column(row, 3, |text| SessionId::new(&text))?,
-        lead: text_column(row, 4, |text| serde_json::from_str::<SessionLead>(&text))?,
+        lead: text_column(row, 4, |text| serde_json::from_str::<HandOffLead>(&text))?,
         permission_level: text_column(row, 5, closed_word::<PermissionLevel>)?,
         title: row.get(6)?,
         device_id: text_column(row, 7, closed_word::<DeviceId>)?,
+    })
+}
+
+fn hand_off_account(
+    reader: &Connection,
+    provider: &ProviderId,
+) -> Result<RegisteredAccount, SessionCreateError> {
+    let id = select_current_account(reader, provider)?.into_required()?;
+    query_registered_account(reader, &id)?.ok_or_else(|| {
+        DomainError::new(
+            "The provider account is not registered",
+            RefusalCode::ProviderAccountNotRegistered,
+        )
+        .into()
     })
 }
 
@@ -654,6 +821,7 @@ fn read_hand_off_birth(
         }
     };
     Ok(HandOffBirth {
+        payer: hand_off_account(&snapshot, &hand_off.lead.selected().provider_name)?,
         hand_off,
         planning_folder,
         project_id,

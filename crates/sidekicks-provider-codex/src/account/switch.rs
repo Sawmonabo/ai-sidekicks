@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::ProviderAccountFolders;
@@ -14,14 +13,15 @@ use sidekicks_provider::driver::contract::account::{
     SessionAccountMove, SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::runtime_binding::store::RuntimeBindingMove;
 use sidekicks_provider::wsl::session_distribution;
 use tokio::sync::oneshot;
 
 use super::CodexAccountLegs;
 use crate::service::home::{CodexConversationHome, CodexHomeKind};
 use crate::service::supervisor::{CodexService, CodexServiceId};
-use crate::service::switching::CodexNamedMove;
 use crate::service::switching::held::CodexSwitchLanding;
+use crate::service::switching::{CodexBindingMoveResult, CodexNamedMove};
 use crate::session::errors::CodexError;
 
 /// Moves each session on its own switching service. A failure in one place leaves the other
@@ -138,24 +138,24 @@ async fn move_on_service(
             let (watch, first_request) = oneshot::channel();
             let named = CodexNamedMove {
                 session_id: session.session_id,
-                binding_id: session.binding_id.clone(),
+                binding_id: session.binding_id,
                 moved,
                 first_request: watch,
             };
-            (named, (session, landed, first_request))
+            (named, (session.session_id, landed, first_request))
         })
         .unzip();
     let CodexSwitchLanding {
         landed_on,
         replaced,
-    } = match switch_service(legs, Arc::clone(&service), to, named, actor, accepted).await {
+    } = match switch_service(legs, service, to, named, actor, accepted).await {
         Ok(landing) => landing,
         Err(error) => {
             let error = Arc::new(DriverError::from(error));
             return landings
                 .into_iter()
-                .map(|(session, _landed, _first_request)| {
-                    Err((session.session_id, DriverError::shared(&error)))
+                .map(|(session_id, _landed, _first_request)| {
+                    Err((session_id, DriverError::shared(&error)))
                 })
                 .collect();
         }
@@ -163,28 +163,21 @@ async fn move_on_service(
     join_all(
         landings
             .into_iter()
-            .map(|(session, landed, first_request)| {
+            .map(|(session_id, landed, first_request)| {
                 let landed_on = landed_on.clone();
-                let is_replaced = replaced.contains(&session.session_id);
-                let owner = service.id();
+                let is_replaced = replaced.contains(&session_id);
                 async move {
-                    let session_id = session.session_id;
                     if is_replaced {
                         return Ok(SessionAccountMove::replaced(session_id, landed_on));
                     }
-                    wait_for_move(
-                        landed,
-                        legs,
-                        owner,
-                        session_id,
-                        session.binding_id,
-                        landed_on.clone(),
-                    )
-                    .await
-                    .map_err(|error| (session_id, error))?;
+                    let previous = landed
+                        .await
+                        .unwrap_or_else(|error| Err(DriverError::Internal(Box::new(error))))
+                        .map_err(|error| (session_id, error))?;
                     Ok(SessionAccountMove::watched(
                         session_id,
                         landed_on,
+                        previous,
                         first_request,
                     ))
                 }
@@ -193,30 +186,23 @@ async fn move_on_service(
     .await
 }
 
-/// Waits for a session's move queued among its frames to land on `landed`, its lead's binding
-/// `binding_id` with it; a queue that took no move holds no frame of it, so the binding moves onto
-/// `to` unless a different generation has the live session. Fails if the
-/// owner changed or the move could not be written.
-pub(crate) async fn wait_for_move(
-    landed: oneshot::Receiver<Result<(), DriverError>>,
+/// Move a binding no queue took while the login hand still orders the write. A replacement
+/// service must not be able to take the conversation during the write.
+pub(crate) async fn move_detached(
     legs: &CodexAccountLegs,
-    owner: CodexServiceId,
+    service: &Arc<CodexService>,
     session: SessionId,
-    binding_id: RuntimeBindingId,
+    bindings: RuntimeBindingMove,
     to: ProviderAccountId,
-) -> Result<(), DriverError> {
-    match landed.await {
-        Ok(moved) => moved,
-        Err(_untaken) => {
-            if attached_service(legs, &to, session)?.is_some_and(|current| current.id() != owner) {
-                return Err(changed_service());
-            }
-            legs.bindings
-                .move_account(binding_id, to)
-                .await
-                .map_err(DriverError::Internal)
-        }
+) -> CodexBindingMoveResult {
+    let _enrolled = legs.registry.enroll(service, session)?;
+    if attached_service(legs, &to, session)?.is_some_and(|current| current.id() != service.id()) {
+        return Err(changed_service());
     }
+    legs.bindings
+        .move_account(bindings, to)
+        .await
+        .map_err(DriverError::Internal)
 }
 
 /// Repeats a renewed login on the services carrying this account in memory. Stopped services

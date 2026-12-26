@@ -121,7 +121,7 @@ async fn only_the_sessions_own_provider_reads_its_account_and_model() {
             (
                 0,
                 ListModelsParams {
-                    session_id: None,
+                    session_id: Some(fixture.session_id),
                     provider_account_id: None,
                 }
             ),

@@ -41,7 +41,7 @@ pub(crate) fn read_session_run_ids(
 }
 
 // Each run of the session whose `agent.run.queued` row is for the agent.
-static SELECT_AGENT_RUN_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
+pub(super) static SELECT_AGENT_RUN_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT queued.run_id FROM session_events AS queued
   WHERE queued.session_id = @sessionId

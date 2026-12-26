@@ -1,5 +1,5 @@
 //! The controls on a live Claude Code session as a whole, each answered on Claude Code's own
-//! means: Build or Plan, the commands the daemon answers itself (the output style and the advisor
+//! means: the commands the daemon answers itself (the output style and the advisor
 //! for this one session), a side question in a one-turn process that keeps nothing, locked down
 //! when another session asks it, Claude Code's own review as the session's own run, and the follow
 //! of the command list, idle or busy.
@@ -10,8 +10,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::commands::ProviderCommandListResponse;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::events::{
@@ -19,7 +17,7 @@ use sidekicks_contracts::session::controls::events::{
 };
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::controls::methods::{
-    PermissionLevel, SessionMode, SideQuestionId, SideQuestionText,
+    PermissionLevel, SideQuestionId, SideQuestionText,
 };
 use sidekicks_contracts::session::events::{
     SessionAdvisorChangedPayload, SessionOutputStyleChangedPayload,
@@ -32,7 +30,7 @@ use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::error_causes::side_question_refusal;
-use sidekicks_provider::driver::session_control::{SideQuestionPurpose, UpdateSessionModeParams};
+use sidekicks_provider::driver::session_control::SideQuestionPurpose;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::in_process_tool_servers::InProcessToolServers;
 use sidekicks_provider::port::session_rules::SessionRulePort;
@@ -59,9 +57,9 @@ use crate::session::answered_commands::{
 use crate::session::arrivals::deliver_in_session_order;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::establishment::context::ClaudeSpawnContextError;
+use crate::session::establishment::figures::ClaudeHeldFigures;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeSideQuestionHold;
-use crate::session::permission_level::claude_permission_mode_for;
 use crate::session::permissions::{
     hold_claude_permission_sends, read_claude_session_rules, resend_claude_permissions,
 };
@@ -88,6 +86,7 @@ mod review;
 mod staged_review;
 
 pub(crate) use review::{require_review_skill, review_text};
+pub(crate) use staged_review::ClaudeStagedOpening;
 
 /// Reads a session's command list as the driver answers it now; `None` before it holds one.
 pub(crate) type ClaudeCommandListReader =
@@ -111,6 +110,7 @@ struct ClaudeControlTables {
 /// Build or Plan, style, advisor, side questions, reviews and the follow of the command list.
 pub(crate) struct ClaudeSessionControls {
     run_start: ClaudeRunStart,
+    figures: Arc<ClaudeHeldFigures>,
     starts: Arc<dyn ClaudeProcessStarts>,
     // Where a staged review's process reads the person's tool servers from.
     sources: Arc<ClaudeSpawnSources>,
@@ -138,11 +138,10 @@ pub(crate) type ClaudeCopyComposition =
 /// How far a one-turn process may act.
 #[derive(Clone)]
 pub(crate) enum ClaudeOneTurnReach {
-    /// As the session's own process: with its rules, the person's settings files and tool servers
-    /// and the daemon's tool servers, in `permission_mode` where given and else its level's own.
+    /// The staged review uses the session's rules, settings files and tool servers.
     Session {
-        /// The mode in place of the level's own.
-        permission_mode: Option<ClaudePermissionMode>,
+        /// Admission of the first message on the newly initialized process.
+        opening: Arc<ClaudeStagedOpening>,
         /// The callback-tool installation that answers its calls to the daemon's tool servers.
         callback_tools: Arc<CallbackToolSpawnBinding>,
     },
@@ -194,6 +193,7 @@ impl ClaudeSessionControls {
     )]
     pub(crate) fn new(
         run_start: ClaudeRunStart,
+        figures: Arc<ClaudeHeldFigures>,
         starts: Arc<dyn ClaudeProcessStarts>,
         sources: Arc<ClaudeSpawnSources>,
         staged_changes: StagedChangesWorktrees,
@@ -208,6 +208,7 @@ impl ClaudeSessionControls {
     ) -> Self {
         Self {
             run_start,
+            figures,
             starts,
             sources,
             staged_changes,
@@ -252,51 +253,6 @@ impl ClaudeSessionControls {
     pub(crate) async fn wait_for_recorded_turns(&self) {
         self.recorded_turns.close();
         self.recorded_turns.wait().await;
-    }
-
-    /// Moves the session between Build and Plan from its next turn: Plan is Claude Code's `plan`
-    /// mode and Build its level's own mode, stored once Claude Code takes it. A move that follows
-    /// a mode Claude Code reported running sends nothing and takes that mode as the one the
-    /// process runs, the level unchanged. Refused `session.mode.notOffered` in Claude Code's words
-    /// when it refuses the mode; fails as the request fails.
-    pub(crate) async fn update_session_mode(
-        &self,
-        live: &LiveClaudeSession,
-        params: &UpdateSessionModeParams,
-    ) -> Result<(), DriverError> {
-        let mode = params.mode;
-        let level = lock(&live.settings)
-            .execution_posture
-            .as_ref()
-            .map(ExecutionPosture::permission_level);
-        let permission_mode = match mode {
-            SessionMode::Plan => ClaudePermissionMode::Plan,
-            SessionMode::Build => claude_permission_mode_for(level),
-        };
-        if params.is_provider_reported {
-            lock(&live.settings).session_mode = mode;
-            live.permission_mode.adopt_report(permission_mode);
-            return Ok(());
-        }
-        // Held until the reply, so the report the send causes is known as the daemon's own.
-        let send = live.permission_mode.begin_send(permission_mode);
-        live.channel
-            .send_control_request(ClaudeControlRequest::SetPermissionMode {
-                mode: permission_mode,
-            })
-            .await
-            .map_err(|error| {
-                match error.into_refusal_as(
-                    RefusalCode::SessionModeNotOffered,
-                    "Claude Code refused the mode",
-                ) {
-                    Ok(refusal) => DriverError::from(refusal),
-                    Err(error) => error.into(),
-                }
-            })?;
-        send.acknowledge();
-        lock(&live.settings).session_mode = mode;
-        Ok(())
     }
 
     /// Tells the person when Claude Code reports a turn at Sandboxed without its sandbox.
@@ -679,30 +635,33 @@ impl ClaudeSessionControls {
             // Only a copy that acts as the session loads the person's tool servers; a question's
             // copy starts none of them.
             // Another session's question runs unseen, so none of the person's hooks run in it.
-            let (permission_mode, pre_approvals, config_sources, visibility) = match &reach {
-                ClaudeOneTurnReach::Session {
-                    permission_mode, ..
-                } => (
-                    *permission_mode,
+            let (permission_mode, pre_approvals, config_sources, visibility, staged) = match &reach
+            {
+                ClaudeOneTurnReach::Session { opening, .. } => (
+                    None,
                     ClaudePreApprovals::Kept,
                     Some(sources.as_ref()),
                     ClaudeRunVisibility::Seen,
+                    Some(opening.as_ref()),
                 ),
                 ClaudeOneTurnReach::Plan => (
                     Some(ClaudePermissionMode::Plan),
                     ClaudePreApprovals::Kept,
                     None,
                     ClaudeRunVisibility::Seen,
+                    None,
                 ),
                 ClaudeOneTurnReach::LockedDown { person_deny_rules } => (
                     Some(ClaudePermissionMode::DontAsk),
                     ClaudePreApprovals::DenyRulesOnly(person_deny_rules),
                     None,
                     ClaudeRunVisibility::Hidden { offers_tools: true },
+                    None,
                 ),
             };
             starts
                 .run_one_turn(ClaudeOneTurnRequest {
+                    staged,
                     hook: None,
                     spawn: ClaudeSessionSpawn {
                         agent_pack: &[],

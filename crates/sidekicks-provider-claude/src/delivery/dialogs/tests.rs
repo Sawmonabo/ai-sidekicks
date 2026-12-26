@@ -128,6 +128,7 @@ async fn an_answer_cut_mid_write_is_written_again_only_while_its_id_is_pending(
         .returning(move |_| {
             async move {
                 Ok(ClaudeControlAnswer {
+                    permission_reports: None,
                     response: None,
                     pending_user_dialog_requests: Some(
                         pending.iter().map(|&id| id.to_owned()).collect(),

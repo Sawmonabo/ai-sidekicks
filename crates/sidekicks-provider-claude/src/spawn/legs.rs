@@ -28,6 +28,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_provider::run::posture::{
     CURATED_CREDENTIAL_POLICY_REF, CredentialPolicyResolveError, ExecutionPostureService,
+    RunDelivery,
 };
 use sidekicks_provider::spawn_environment::{
     ReservedEnvironmentNames, SessionEnvironment, SpawnEnvironmentError,
@@ -487,7 +488,10 @@ pub(crate) fn assert_claude_session_realization(
         session_id: Some(live.session_id),
         run_id: Some(params.run_id),
     };
-    if let Some(run_posture) = &params.execution_posture {
+    if let Some(delivery) = &params.delivery {
+        let run_posture = delivery.current(params.run_id).ok_or_else(|| {
+            unavailable(ClaudeSessionUnavailableReason::ExecutionPostureAbsent, None)
+        })?;
         let session_posture = lock(&live.settings).execution_posture.clone();
         let Some(session_posture) = session_posture else {
             return Err(unavailable(
@@ -498,7 +502,9 @@ pub(crate) fn assert_claude_session_realization(
                 ),
             ));
         };
-        if let Some(axis) = find_posture_divergence(run_posture, &session_posture) {
+        if !RunDelivery::is_manual_fallback(&run_posture, &session_posture)
+            && let Some(axis) = find_posture_divergence(&run_posture, &session_posture)
+        {
             return Err(unavailable(
                 ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
                 Some(format!("Execution posture diverges on {axis}.")),

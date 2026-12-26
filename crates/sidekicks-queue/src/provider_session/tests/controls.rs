@@ -18,6 +18,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::params_and_results::{
     ProviderReportedLevel, SessionProcessState,
 };
+use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::run::posture::compose_execution_posture;
 use sidekicks_session::permission_level::read_session_permission_level;
 use sidekicks_session::run::session_posture::SessionPostureSource as _;
@@ -30,7 +31,6 @@ use tokio::sync::Notify;
 use super::Opening;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::resume::StoredResume;
-use sidekicks_provider::driver::test_registry::new_run_id;
 
 mod recorded_mode;
 
@@ -209,6 +209,7 @@ async fn a_report_during_a_move_is_followed_after_it() {
         driver
             .expect_reported_level()
             .return_const(Some(ProviderReportedLevel {
+                process: sidekicks_provider::process_identity::TEST_PROVIDER_PROCESS,
                 level: Some(PermissionLevel::Ask),
                 session_mode: SessionMode::Build,
             }));

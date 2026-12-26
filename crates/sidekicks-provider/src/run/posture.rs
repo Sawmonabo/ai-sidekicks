@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use futures::future::{BoxFuture, try_join_all};
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -190,6 +190,89 @@ struct ResolvedPostures {
     // may have read before the store, and a gate that read the stored level before a store reads
     // it again. A session absent here gates at the posture its run was requested at.
     stores_by_session: HashMap<SessionId, u64>,
+}
+
+/// The live authority and single dispatch receipt for one attempt. A retry gets
+/// another receipt, so a late reply cannot change the posture of the next send.
+#[derive(Clone)]
+pub struct RunDelivery {
+    authority: Arc<ExecutionPostureService>,
+    sent: Arc<OnceLock<ExecutionPosture>>,
+}
+
+impl RunDelivery {
+    /// Starts an attempt on the service that gated the run.
+    pub fn new(authority: Arc<ExecutionPostureService>) -> Self {
+        Self {
+            authority,
+            sent: Arc::default(),
+        }
+    }
+
+    /// Continues a live run under its current gate. A startup recovery can
+    /// precede restoration of the run and its admission.
+    pub fn for_existing(authority: &Arc<ExecutionPostureService>, run_id: RunId) -> Option<Self> {
+        authority
+            .postures()
+            .by_run
+            .contains_key(&run_id)
+            .then(|| Self::new(Arc::clone(authority)))
+    }
+
+    /// The current gate after any intervening level changes.
+    pub fn current(&self, run_id: RunId) -> Option<ExecutionPosture> {
+        self.authority.resolved_posture_for(&run_id)
+    }
+
+    /// A provider can require manual approval instead of automatic review
+    /// while keeping the same credential and filesystem access.
+    pub fn is_manual_fallback(granted: &ExecutionPosture, actual: &ExecutionPosture) -> bool {
+        granted.permission_level() == PermissionLevel::Reviewed
+            && actual.permission_level() == PermissionLevel::Ask
+            && actual.credential_policy_ref() == granted.credential_policy_ref()
+            && actual.writable_roots() == granted.writable_roots()
+    }
+
+    /// Binds the attempt to the provider's actual posture at dispatch. A provider
+    /// falling back to Ask revokes automatic review for this run immediately,
+    /// without moving the session or changing the saved choice. A stale or
+    /// otherwise mismatched posture cannot authorize delivery.
+    pub fn confirm(&self, run_id: RunId, actual: &ExecutionPosture) -> bool {
+        let mut postures = self.authority.postures();
+        let Some(live) = postures.by_run.get_mut(&run_id) else {
+            return false;
+        };
+        if self.sent.get().is_some() {
+            return false;
+        }
+        if live.posture != *actual {
+            if !Self::is_manual_fallback(&live.posture, actual) {
+                return false;
+            }
+            live.revoke_shell_access();
+            live.posture.clone_from(actual);
+        }
+        self.sent.set(actual.clone()).is_ok()
+    }
+
+    /// The dispatch posture, even if the reply was lost and delivery was proved later.
+    pub fn sent(&self) -> Option<ExecutionPosture> {
+        self.sent.get().cloned()
+    }
+}
+
+impl ResolvedPostures {
+    // A start can already have passed its gate when the opening changes the effective
+    // level. Independent workflow steps keep their own posture.
+    fn apply_level(&mut self, session_id: &SessionId, resolved: &ExecutionPosture) {
+        for live in self.by_run.values_mut() {
+            if live.follows_session == Some(*session_id) && live.posture != *resolved {
+                live.revoke_shell_access();
+                live.posture.clone_from(resolved);
+            }
+        }
+        *self.stores_by_session.entry(*session_id).or_default() += 1;
+    }
 }
 
 struct LiveRunPosture {
@@ -456,23 +539,16 @@ impl ExecutionPostureService {
     /// gate resolves it again, whatever posture the run was requested at.
     pub fn move_session(&self, session_id: &SessionId, resolved: ExecutionPosture) {
         let mut postures = self.postures();
-        for live in postures.by_run.values_mut() {
-            if live.follows_session == Some(*session_id) && live.posture != resolved {
-                live.revoke_shell_access();
-                live.posture = resolved.clone();
-            }
-        }
+        postures.apply_level(session_id, &resolved);
         postures.moved_by_session.insert(*session_id, resolved);
-        *postures.stores_by_session.entry(*session_id).or_default() += 1;
     }
 
-    /// Notes that the session's level was stored while no process of it ran: its moved posture is
-    /// dropped, its runs gate at the stored level from now, and a gate of its that read the stored
-    /// level before this store reads it again.
-    pub fn note_level_stored(&self, session_id: &SessionId) {
+    /// Updates any admitted runs when the level changes with no live process. Future
+    /// gates read the stored level against the folders their new process will use.
+    pub fn note_level_stored(&self, session_id: &SessionId, resolved: &ExecutionPosture) {
         let mut postures = self.postures();
+        postures.apply_level(session_id, resolved);
         postures.moved_by_session.remove(session_id);
-        *postures.stores_by_session.entry(*session_id).or_default() += 1;
     }
 
     /// Drops the moved posture of a session whose process is gone; its runs gate at its stored

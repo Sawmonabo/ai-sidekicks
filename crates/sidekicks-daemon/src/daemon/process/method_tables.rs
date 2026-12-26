@@ -321,8 +321,10 @@ pub(crate) fn register_method_tables(
     register_lead_read(
         builder,
         &services.driver_methods,
+        &services.session_creation,
         &services.machine_settings_file,
         &services.context_readings,
+        &services.session_controls.provider_sessions,
     )?;
     register_provider_settings(
         builder,

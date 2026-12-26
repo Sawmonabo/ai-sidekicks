@@ -364,9 +364,11 @@ impl Fixture {
             session_id: self.session_id,
             provider: first_provider(),
             admitted_provider_account_id: test_provider_account_id(),
-            execution_posture,
+            execution_posture: execution_posture.clone(),
             is_provider_started: true,
-            start_turn: Box::new(|_run_id: RunId| -> DriverStep { future::ready(Ok(())).boxed() }),
+            start_turn: Box::new(move |_run_id: RunId| {
+                future::ready(Ok(execution_posture.clone())).boxed()
+            }),
             interrupt_turn: Box::new(|_run_id: RunId| -> DriverStep {
                 future::ready(Ok(())).boxed()
             }),

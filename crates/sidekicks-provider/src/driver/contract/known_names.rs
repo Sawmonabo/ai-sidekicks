@@ -2,6 +2,7 @@
 //! of: the provider's commands, skills and prompts, the agents the session offers, and the names
 //! its tool-server tools are delivered under.
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandEntry,
 };
@@ -16,6 +17,8 @@ use crate::driver::session_control::SubagentDefinition;
 pub struct KnownNamesParams {
     /// The session.
     pub session_id: SessionId,
+    /// The proposing agent when it ran in its own process.
+    pub independent_agent: Option<AgentId>,
     /// The driver and account the session runs on, which each entry carries.
     pub binding: ProviderCommandBinding,
     /// The helper definitions the session's spawn hands its provider.

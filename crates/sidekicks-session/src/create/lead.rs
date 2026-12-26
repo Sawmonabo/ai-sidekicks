@@ -7,7 +7,7 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::machine::settings::ProviderRowValues;
+use sidekicks_contracts::machine::settings::{MachineSettings, ProviderRowValues};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::directory::SessionLead;
@@ -105,13 +105,11 @@ impl SessionCreation {
             .await
     }
 
-    /// Checks a new lead before committing a create or a hand-off.
-    pub(super) async fn check_lead(
+    /// Check the new-session switch before looking up any destination models.
+    pub(super) async fn enabled_settings(
         &self,
-        agent_id: AgentId,
-        lead: &SessionLead,
-        driver: &dyn ProviderDriver,
-    ) -> Result<ProviderRowValues, SessionCreateError> {
+        provider: &ProviderId,
+    ) -> Result<MachineSettings, SessionCreateError> {
         let settings = self
             .settings
             .read_machine_settings()
@@ -119,11 +117,22 @@ impl SessionCreation {
             .map_err(SessionCreateError::Settings)?;
         if !settings
             .provider_knobs
-            .knobs_of(&lead.provider_name)
+            .knobs_of(provider)
             .is_available_for_new_sessions()
         {
-            return Err(provider_turned_off(&lead.provider_name).into());
+            return Err(provider_turned_off(provider).into());
         }
+        Ok(settings)
+    }
+
+    /// Checks a new lead before committing a create or a hand-off.
+    pub(super) async fn check_lead(
+        &self,
+        agent_id: AgentId,
+        lead: &SessionLead,
+        driver: &dyn ProviderDriver,
+    ) -> Result<ProviderRowValues, SessionCreateError> {
+        let settings = self.enabled_settings(&lead.provider_name).await?;
         driver.check_lead_binding(LeadBindingCheckParams {
             agent_id,
             options: lead.options.clone(),
@@ -137,17 +146,20 @@ impl SessionCreation {
         Ok(app_values)
     }
 
-    /// The default model the provider reports for this account. Fails for a catalog with none.
+    /// Reads the account's default model where the source session runs, or at the provider's
+    /// preferred installation without a source. Fails for a catalog with no default.
     pub(super) async fn default_session_lead(
         &self,
         provider: ProviderId,
         account: ProviderAccountId,
+        session_id: Option<SessionId>,
     ) -> Result<SessionLead, SessionCreateError> {
+        self.enabled_settings(&provider).await?;
         let models = self
             .providers
             .lookup(&provider)?
             .list_models(ListModelsParams {
-                session_id: None,
+                session_id,
                 provider_account_id: Some(account),
             })
             .await?;

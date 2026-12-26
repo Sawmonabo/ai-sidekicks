@@ -32,7 +32,7 @@ const ABANDONED: u8 = 2;
 pub(super) enum LineGuard {
     /// A process-wide request must still name the same work on a blocked pipe.
     Control(ClaudeControlGuard, CancellationToken),
-    /// Held answers retain their original hand beyond caller cancellation.
+    /// A guarded turn message can be withdrawn until the pipe accepts it.
     Continue(ClaudeContinueWrite, tokio::time::Instant),
     /// The provider withdrew its control request. Even a partial reply must stop.
     Inbound(CancellationToken),
@@ -123,10 +123,9 @@ impl ClaudeInputWriter {
         }
     }
 
-    /// Writes `bytes`, a whole line, in its place in the queue, waiting at most `deadline`. A line
-    /// still queued at the deadline is taken back and answers `Unsent`. For a guarded
-    /// control already claimed, withdraw it and let the writer report the actual bytes accepted.
-    /// Other in-flight writes remain `Indeterminate`.
+    /// Writes one line in order. At the deadline, take back a queued line or withdraw a
+    /// claimed control or turn message and await the writer's byte count. Other claimed
+    /// writes remain `Indeterminate`.
     pub(crate) async fn write_line(
         &self,
         bytes: Vec<u8>,
@@ -138,7 +137,7 @@ impl ClaudeInputWriter {
             Some(LineGuard::Control(_, token)) => Some(token.clone().drop_guard()),
             _ => None,
         };
-        let _taken_back_on_drop = TakeBackOnDrop {
+        let take_back_on_drop = TakeBackOnDrop {
             state: Arc::clone(&state),
             continuation: match &guard {
                 Some(LineGuard::Continue(hand, _)) => Some(hand.clone()),
@@ -157,11 +156,15 @@ impl ClaudeInputWriter {
         }
         let settled = match tokio::time::timeout(deadline, &mut answered).await {
             Ok(answer) => answer,
-            Err(_) if !take_back(&state) && withdraw.is_some() => {
+            Err(_)
+                if !take_back(&state)
+                    && (withdraw.is_some() || take_back_on_drop.continuation.is_some()) =>
+            {
                 // WRITING can still mean a full pipe before the first byte. The
                 // writer selects withdrawal ahead of the pipe and closes it only
                 // if it has already accepted a partial frame.
                 drop(withdraw);
+                drop(take_back_on_drop);
                 answered.await
             }
             Err(_) => {

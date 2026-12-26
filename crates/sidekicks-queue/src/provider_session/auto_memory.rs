@@ -23,7 +23,7 @@ use sidekicks_session::console_state::{auto_memory_change_statement, read_sessio
 use sidekicks_session::conversations::read_session_conversations;
 use sidekicks_session::directory::lookups::write_while_session_exists;
 use sidekicks_session::driver_resolution::{resolve_admitted_account, resolve_session_driver};
-use sidekicks_session::run::stored_leg::read_lead_binding;
+use sidekicks_session::run::stored_leg::{LeadBinding, read_lead_binding};
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -170,7 +170,11 @@ impl SessionInspector {
         let selected = opened
             .as_ref()
             .map(|process| process.opened.provider.clone());
-        let (lead, latest) = read_lead_binding(
+        let LeadBinding {
+            lead,
+            binding: latest,
+            ..
+        } = read_lead_binding(
             &deps.pool,
             deps.read_damaged_from_sequence.as_ref(),
             session_id,

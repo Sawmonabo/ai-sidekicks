@@ -13,8 +13,8 @@ use sidekicks_contracts::provider::declaration::{
     ObservedProviderOptions, ProviderDeclarationId, ProviderOptionSetting, ProviderOptionSettings,
     ProviderValue,
 };
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
+use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::ProviderToolMetadata;
@@ -57,6 +57,8 @@ pub enum SessionProcessState {
 /// the reported mode runs none, as a planning mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderReportedLevel {
+    /// A replacement process cannot inherit the report.
+    pub process: crate::process_identity::ProviderProcessIdentity,
     /// The level the reported mode runs, if it runs one.
     pub level: Option<PermissionLevel>,
     /// Plan where the reported mode plans, else Build.
@@ -95,7 +97,7 @@ pub struct ApplyRowValueParams {
 
 /// What the daemon hands a driver to start one run: its id, the message that opens it and the
 /// run's own options.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct StartRunParams {
     /// The run.
     pub run_id: RunId,
@@ -124,9 +126,8 @@ pub struct StartRunParams {
     pub options: Vec<ProviderOptionSetting>,
     /// A level for this run's turn alone; the next run carries the agent's own level again.
     pub output_speed_for_turn: Option<ProviderToken>,
-    /// The run's effective posture. A provider that binds posture at spawn meets a change by
-    /// relaunching the session, never by applying part of it.
-    pub execution_posture: Option<ExecutionPosture>,
+    /// Each attempt checks the run's live authority and records the posture it sends.
+    pub delivery: Option<crate::run::posture::RunDelivery>,
     /// A JSON Schema this turn's final output must meet (gated on `structuredOutput`), for a
     /// provider that binds it per turn.
     pub output_schema: Option<Map<String, Value>>,
@@ -278,9 +279,20 @@ pub struct ListProviderCommandsParams {
     pub run_id: Option<RunId>,
 }
 
+/// The provider's choice before policy and the control values the client may show.
+#[derive(Clone, Debug)]
+pub struct LeadReading {
+    /// The provider's chosen level, even if its model or policy requires a fallback.
+    pub requested_level: PermissionLevel,
+    /// The effective choice, available levels and other controls.
+    pub response: ProviderLeadReadResponse,
+}
+
 /// Where a draft's lead will run and the picks the provider must take into account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeadReadParams {
+    /// The existing lead's choice, absent for a draft or a fresh destination.
+    pub requested_level: Option<PermissionLevel>,
     /// Where the project or session runs, absent for a draft without a place.
     pub place: Option<Place>,
     /// The session's bound account or the provider's current one.
@@ -299,12 +311,11 @@ pub struct LeadReadParams {
 /// to read it against, `None` for the provider's current account, which the driver resolves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListModelsParams {
-    /// The session, only where this is the session's own provider; `None` for any other, and for
-    /// a list no session asks for.
+    /// The session whose installation to use, including for another provider's catalog.
+    /// Without a session the driver uses its preferred installation.
     pub session_id: Option<SessionId>,
-    /// The session's own bound account for its own provider; `None` for any other and for a list
-    /// no session asks for, each read on the provider's current account, refused
-    /// as no account is registered.
+    /// The account for this provider, or its current account when absent. A session's
+    /// account pin applies only to its own provider.
     pub provider_account_id: Option<ProviderAccountId>,
 }
 

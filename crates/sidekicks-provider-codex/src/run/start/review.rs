@@ -49,6 +49,7 @@ impl CodexRunStart {
             step_bound: params.step_bound,
         };
         let begin = CodexTurnBegin {
+            delivery: params.delivery.clone(),
             run_id,
             turn: CodexTurnKind::Review {
                 target,

@@ -289,7 +289,6 @@ impl ProviderSignInLegs for CodexAccountLegs {
 impl ProviderSwitchLegs for CodexAccountLegs {
     fn move_sessions(
         &self,
-        _from: ProviderAccountId,
         to: ProviderAccountId,
         sessions: Vec<SessionToMove>,
         actor: DeviceId,

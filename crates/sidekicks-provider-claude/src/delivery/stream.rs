@@ -266,15 +266,6 @@ impl ClaudeDeliveryStream {
         }
         let released = session.lock().buffer.flush_expired(Instant::now());
         self.send_rows(session, released, None).await;
-        if matches!(
-            kind,
-            ClaudeWireFrameKind::SystemInit | ClaudeWireFrameKind::SystemStatus
-        ) && let Some(mode) = read_non_empty_string(&members, "permissionMode")
-        {
-            session
-                .permission_mode()
-                .note_report(mode, frame_kind, &session.provider_account_id());
-        }
         if kind == ClaudeWireFrameKind::CommandLifecycle {
             after.is_command_hold_released =
                 self.read_compaction_command_lifecycle(session, &members);
@@ -596,7 +587,14 @@ impl ClaudeDeliveryStream {
                         session.settle_first_request(ClaudeFirstRequest::LoginRefused);
                     }
                     let usage = frame.observation.message_usage.as_ref();
-                    self.assistant(session, &lead, &mut message, usage, &frame.observation.mcp_tool_calls).await;
+                    self.assistant(
+                        session,
+                        &lead,
+                        &mut message,
+                        usage,
+                        &frame.observation.mcp_tool_calls,
+                    )
+                    .await;
                 }
             }
             ClaudeWireFrameKind::User => {

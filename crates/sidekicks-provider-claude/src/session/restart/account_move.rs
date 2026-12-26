@@ -133,8 +133,9 @@ impl ClaudeLegBinding {
     // Moves the binding onto `provider_account_id`'s account. Fails when nothing was recorded.
     async fn move_to(&self, provider_account_id: ProviderAccountId) -> Result<(), DriverError> {
         self.bindings
-            .move_account(self.binding_id.clone(), provider_account_id)
+            .move_account(self.binding_id.clone().into(), provider_account_id)
             .await
+            .map(drop)
             .map_err(DriverError::Internal)
     }
 }

@@ -244,14 +244,19 @@ pub fn stored_run_state(database: &TestDatabase, run_id: &RunId) -> (String, i64
 /// A read-only turn in a plain project, started by `start_driver` and interrupted at once.
 pub fn turn_start(
     run_id: RunId,
-    start_driver: impl Fn(ExecutionPosture) -> DriverStep + Send + Sync + 'static,
+    start_driver: impl Fn() -> DriverStep + Send + Sync + 'static,
 ) -> RunTurnStart {
+    let posture = compose_execution_posture(PermissionLevel::Readonly, None);
     RunTurnStart {
         run_id,
         workspace_id: None,
         parent_run: None,
-        execution_posture: compose_execution_posture(PermissionLevel::Readonly, None),
-        start_driver: Box::new(start_driver),
+        execution_posture: posture.clone(),
+        start_driver: Box::new(move || {
+            let posture = posture.clone();
+            let started = start_driver();
+            async move { started.await.map(|()| posture) }.boxed()
+        }),
         interrupt_driver: Box::new(|| async { Ok(()) }.boxed()),
     }
 }
@@ -259,14 +264,14 @@ pub fn turn_start(
 /// A driver start that is held once it begins: the start, which reports on the receiver that it
 /// began and then waits until the sender releases it. It starts one turn.
 pub fn held_driver() -> (
-    impl Fn(ExecutionPosture) -> DriverStep + Send + Sync + 'static,
+    impl Fn() -> DriverStep + Send + Sync + 'static,
     oneshot::Receiver<()>,
     oneshot::Sender<()>,
 ) {
     let (driver_started, driver_has_started) = oneshot::channel::<()>();
     let (release_driver, driver_released) = oneshot::channel::<()>();
     let held = Mutex::new(Some((driver_started, driver_released)));
-    let start_driver = move |_resolved_posture: ExecutionPosture| {
+    let start_driver = move || {
         let (started, released) = held
             .lock()
             .expect("the test's driver is not poisoned")

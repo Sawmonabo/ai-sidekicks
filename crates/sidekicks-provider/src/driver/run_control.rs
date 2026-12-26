@@ -449,8 +449,10 @@ pub struct ReattachedHelper {
 }
 
 /// The binding a turn the daemon starts on a session itself runs on, and the session's agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DaemonTurnBinding {
+    /// The authority the provider must check after opening this conversation.
+    pub delivery: crate::run::posture::RunDelivery,
     /// The runtime binding.
     pub binding_id: RuntimeBindingId,
     /// The session's lead agent.
@@ -468,6 +470,9 @@ pub enum DaemonTurnProcess {
     /// Only a process this daemon has open, read under the binding's own lock: with none, the
     /// binding fails `NoProviderSession` and opens nothing.
     LiveOnly,
+    /// A provider task is already handling the new turn inline. It cannot
+    /// wait behind a transition that may itself be queued on that task.
+    ProviderStarted,
 }
 
 /// The account a turn the daemon starts on a session with no live process is admitted against,

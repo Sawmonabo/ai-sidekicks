@@ -30,6 +30,7 @@ async fn a_mode_the_provider_moved_to_is_stored_once_without_a_driver_move(
         driver
             .expect_reported_level()
             .return_const(Some(ProviderReportedLevel {
+                process: sidekicks_provider::process_identity::TEST_PROVIDER_PROCESS,
                 level: None,
                 session_mode: SessionMode::Build,
             }));
@@ -58,9 +59,12 @@ async fn a_mode_the_provider_moved_to_is_stored_once_without_a_driver_move(
             .expect("the reported mode is followed");
     }
 
-    opening
+    let _transition = opening
         .sessions
-        .record_mode(opening.session_id, SessionMode::Build)
+        .hold_build(opening.session_id)
+        .await
+        .expect("the session can build")
+        .record_mode()
         .await
         .expect("the mode is stored");
 

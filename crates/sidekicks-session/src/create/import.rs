@@ -9,8 +9,10 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
+use sidekicks_contracts::provider::account::record::CredentialGeneration;
+use sidekicks_contracts::provider::account::record::{
+    ProviderAccountHealthState, ProviderAccountId,
+};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
 use sidekicks_contracts::run::queue::UserMessageSentPayload;
@@ -18,18 +20,22 @@ use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, RunQueuedSessionAgentPayload,
 };
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
+use sidekicks_provider::account::registry::record::query_registered_account;
+use sidekicks_provider::account::resolver::credential_guard;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
+use sidekicks_provider::driver::contract::params_and_results::{LeadReadParams, LeadReading};
 use sidekicks_provider::driver::import::{
     ConversationRead, ConversationSource, ImportedRow, ImportedTurn,
 };
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventDraftError, SessionEventLinkage,
@@ -87,11 +93,19 @@ pub enum SessionImportError {
     Create(#[from] SessionCreateError),
 }
 
-/// The provider's lead settings for each distinct folder and account within one import.
+type ImportScope = (
+    ProviderId,
+    ProviderAccountId,
+    CredentialGeneration,
+    bool,
+    Option<Place>,
+    PathBuf,
+);
+
+/// The provider's lead settings for each distinct folder and sign-in within one import.
 #[derive(Default)]
 pub struct ImportLeads {
-    readings:
-        HashMap<(ProviderId, ProviderAccountId, Option<Place>, PathBuf), ProviderLeadReadResponse>,
+    readings: HashMap<ImportScope, LeadReading>,
 }
 
 /// The new session's lead identifies each turn.
@@ -127,9 +141,28 @@ impl SessionCreation {
             .await
             .map_err(SessionCreateError::Workspace)?;
         let place = self.read_project_place(import.project_id).await?;
+        let selected = account.clone();
+        let (generation, authenticated) = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, SessionCreateError>(query_registered_account(reader, &selected)?.map(
+                    |row| {
+                        (
+                            row.credential_generation,
+                            row.health.is_some_and(|h| {
+                                h.state == ProviderAccountHealthState::Authenticated
+                            }),
+                        )
+                    },
+                ))
+            })
+            .await?
+            .ok_or(SessionImportError::AccountChanged)?;
         let folder_key = (
             provider.clone(),
             account.clone(),
+            generation,
+            authenticated,
             place.clone(),
             import.directory.clone(),
         );
@@ -144,6 +177,7 @@ impl SessionCreation {
             let knobs = settings.provider_knobs.knobs_of(provider);
             let reading = driver
                 .read_lead(LeadReadParams {
+                    requested_level: None,
                     place: place.clone(),
                     provider_account_id: account.clone(),
                     working_folder: Some(import.directory.clone()),
@@ -155,6 +189,10 @@ impl SessionCreation {
             leads.readings.insert(folder_key, reading.clone());
             reading
         };
+        let LeadReading {
+            requested_level,
+            response: reading,
+        } = reading;
         let lead = SessionLead {
             provider_name: provider.clone(),
             model_id: reading.model_id,
@@ -203,6 +241,16 @@ impl SessionCreation {
         session.name = title.as_deref().map(session_name_of).transpose()?.flatten();
         session.place = place;
         let (_, draft, mut linkage) = created_event(&session, &resolved)?;
+        let permission = crate::permission_level::SessionPermission::starting(
+            requested_level,
+            reading.permission_level,
+            authenticated,
+        );
+        linkage.transactional_prelude.push(credential_guard(
+            &account,
+            generation,
+            permission.effective == PermissionLevel::Reviewed,
+        ));
         linkage.transactional_prelude.push(WriteStatement {
             sql: Cow::Borrowed(
                 "INSERT INTO session_imports
@@ -219,7 +267,7 @@ impl SessionCreation {
         appends.extend(activation_events(
             session_id,
             None,
-            reading.permission_level,
+            permission,
             reading.session_mode,
             None,
         )?);

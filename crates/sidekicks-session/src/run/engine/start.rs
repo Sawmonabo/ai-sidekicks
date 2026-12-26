@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use jiff::Timestamp;
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -79,8 +78,8 @@ impl RunEngine {
         lock(&self.live).starts_in_flight.contains_key(&run_id)
     }
 
-    /// Starts a queued run: `starting`, every setup gate in order, the driver's start with the
-    /// posture the posture gate resolved, then `running` stamped with that posture. A gate's
+    /// Starts a queued run: `starting`, every setup gate in order, the driver's start,
+    /// then `running` stamped with the posture sent. A gate's
     /// failure ends the run `failed` with the gate's failure as its cause, unless an interrupt
     /// claimed or ended it first, and is returned; a run interrupted in its gates is never handed
     /// to the driver; a driver step the daemon's stop refused ([`DaemonStopRefusal`]) writes no
@@ -193,31 +192,38 @@ impl RunEngine {
                 "starting a run that ended during its gates failed, and a terminal hook failed",
             ));
         }
-        // The driver runs at, and the run records, the posture the gate checked and resolved.
-        let Some(resolved_posture) = self.execution_postures.resolved_posture_for(&run_id) else {
+        // The gate resolves the initial posture. Opening the conversation can still move it.
+        if self
+            .execution_postures
+            .resolved_posture_for(&run_id)
+            .is_none()
+        {
             return Err(self
                 .fail_setup(run_id, RunEngineError::NoResolvedPosture { run_id })
                 .await);
-        };
+        }
 
         // Held before the driver starts, since the driver may report the settled state at once.
         if let Some(speed) = carried_output_speed {
             lock(&self.live).carried_output_speeds.insert(run_id, speed);
         }
-        if let Err(source) = start_driver(resolved_posture.clone()).await {
-            // The stop is no failure of the run, so no end is written; the run stays `starting`
-            // for the stop's settle of the runs it finds live, or the next start's.
-            if DaemonStopRefusal::is_among_causes(&*source as &(dyn Error + 'static)) {
-                return Err(RunEngineError::Driver { run_id, source });
+        let delivered = match start_driver().await {
+            Ok(posture) => posture,
+            Err(source) => {
+                // The stop is no failure of the run, so no end is written; the run stays `starting`
+                // for the stop's settle of the runs it finds live, or the next start's.
+                if DaemonStopRefusal::is_among_causes(&*source as &(dyn Error + 'static)) {
+                    return Err(RunEngineError::Driver { run_id, source });
+                }
+                let driver_error = self
+                    .driver_step_failure(starting.session_id, run_id, source)
+                    .await;
+                if let RunEngineError::Refused(RunRefusal::TurnTaken { .. }) = driver_error {
+                    return Err(self.yield_start(run_id, driver_error).await);
+                }
+                return Err(self.fail_start(run_id, driver_error).await);
             }
-            let driver_error = self
-                .driver_step_failure(starting.session_id, run_id, source)
-                .await;
-            if let RunEngineError::Refused(RunRefusal::TurnTaken { .. }) = driver_error {
-                return Err(self.yield_start(run_id, driver_error).await);
-            }
-            return Err(self.fail_start(run_id, driver_error).await);
-        }
+        };
         guard.has_driver_run = true;
         drop(start_in_flight);
         // Written before a waiting interrupt is released, so a stop the driver applies never ends
@@ -229,7 +235,7 @@ impl RunEngine {
                     ..RunStateChange::new(
                         run_id,
                         RunStateEntry::Running {
-                            execution_posture: Some(resolved_posture),
+                            execution_posture: Some(delivered),
                         },
                     )
                 },
@@ -314,9 +320,7 @@ impl RunEngine {
                 workspace_id: None,
                 parent_run: None,
                 execution_posture,
-                start_driver: Box::new(move |_resolved_posture: ExecutionPosture| {
-                    start_turn(run_id)
-                }),
+                start_driver: Box::new(move || start_turn(run_id)),
                 interrupt_driver: Box::new(move || interrupt_turn(run_id)),
             },
             opening_words: None,
@@ -330,10 +334,10 @@ impl RunEngine {
 
     /// Continues the interrupted run `request.turn.run_id` on its next turn, admitted from the item
     /// whose words `request.opening_words` carries: every setup gate again, as at a start, the
-    /// driver's start of the turn with the posture the posture gate resolved, then `running`
-    /// stamped with it; what the provider reports meanwhile waits for that write. A gate's or the
-    /// driver's failure leaves the run interrupted, every terminal hook releasing what the gates
-    /// took for the continue, and is returned, as [`RunRefusal::TurnTaken`] where the driver was
+    /// driver's start of the turn, then `running` stamped with the posture sent. Provider reports
+    /// wait for that write. A gate or driver failure leaves the run interrupted.
+    /// Every terminal hook releases what the gates took for the continue. Returns
+    /// [`RunRefusal::TurnTaken`] where the driver was
     /// refused for a turn in flight while a newer lead run of its session counts as current; a
     /// `running` write that fails once the driver started the turn does so after the turn is
     /// interrupted. Fails with [`RunRefusal::InvalidTransition`] for a run that does not read
@@ -381,15 +385,17 @@ impl RunEngine {
                     run_id,
                     source: Box::new(source),
                 })?;
-            let resolved_posture = self
-                .execution_postures
+            self.execution_postures
                 .resolved_posture_for(&run_id)
                 .ok_or(RunEngineError::NoResolvedPosture { run_id })?;
-            if let Err(source) = start_driver(resolved_posture.clone()).await {
-                return Err(self
-                    .driver_step_failure(run.session_id, run_id, source)
-                    .await);
-            }
+            let delivered = match start_driver().await {
+                Ok(posture) => posture,
+                Err(source) => {
+                    return Err(self
+                        .driver_step_failure(run.session_id, run_id, source)
+                        .await);
+                }
+            };
             entry.is_turn_started.store(true, Ordering::Release);
             self.change(
                 RunStateChange {
@@ -397,7 +403,7 @@ impl RunEngine {
                     ..RunStateChange::new(
                         run_id,
                         RunStateEntry::Running {
-                            execution_posture: Some(resolved_posture),
+                            execution_posture: Some(delivered),
                         },
                     )
                 },

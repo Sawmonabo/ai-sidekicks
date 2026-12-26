@@ -15,7 +15,6 @@ use sidekicks_contracts::provider::declaration::ProviderSessionOption;
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
-use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
@@ -39,7 +38,7 @@ use sidekicks_provider::driver::contract::generation::{
 use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use sidekicks_provider::driver::contract::params_and_results::{
     CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams, LeadReadParams,
-    ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
+    LeadReading, ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
     ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
     SessionProcessState, StandaloneTerminalSession, StartRunParams,
 };
@@ -406,10 +405,7 @@ impl ProviderDriver for ClaudeDriver {
         .boxed()
     }
 
-    fn read_lead(
-        &self,
-        params: LeadReadParams,
-    ) -> BoxFuture<'_, Result<ProviderLeadReadResponse, DriverError>> {
+    fn read_lead(&self, params: LeadReadParams) -> BoxFuture<'_, Result<LeadReading, DriverError>> {
         self.read_lead(params).boxed()
     }
 

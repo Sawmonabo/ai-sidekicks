@@ -188,27 +188,35 @@ async fn open_run(
     let connection = record.service.connection()?;
     let thread_id = record.thread_id.clone();
     let interrupted_turn_id = turn_id.to_owned();
+    // This turn already runs on the conversation. Its reported fallback can still be
+    // waiting for the daemon to store it when the first frame arrives.
+    let posture = record.running_posture();
     let run_id = dependencies
         .engine
         .start_daemon_turn(DaemonTurnStartRequest {
             session_id,
             provider: DESCRIPTOR.provider_id(),
             admitted_provider_account_id: record.provider_account_id.clone(),
-            execution_posture: record.execution_posture.clone(),
+            execution_posture: posture.clone(),
             is_provider_started: true,
             start_turn: Box::new(move |run_id| {
                 let resolver = Arc::clone(&resolver);
                 let binding_slot = Arc::clone(&binding_slot);
+                let posture = posture.clone();
                 async move {
                     let binding = resolver
                         .open_daemon_turn_binding(
                             run_id,
                             session_id,
-                            DaemonTurnProcess::OpenWhenAbsent,
+                            DaemonTurnProcess::ProviderStarted,
                         )
                         .await?;
+                    if !binding.delivery.confirm(run_id, &posture) {
+                        return Err(Box::new(CodexError::TurnWithdrawn { run_id })
+                            as Box<dyn Error + Send + Sync>);
+                    }
                     *lock(&binding_slot) = Some(binding);
-                    Ok(())
+                    Ok(posture)
                 }
                 .boxed()
             }),

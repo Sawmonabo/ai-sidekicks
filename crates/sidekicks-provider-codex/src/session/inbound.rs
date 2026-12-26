@@ -27,6 +27,7 @@ use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::driver::session_control::{
     MoveSessionToForkParams, MoveSessionToForkResult,
 };
+use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -37,7 +38,8 @@ use crate::run::control::record::CodexRunControlCall;
 use crate::run::faster_model_retry::CodexRetryStopAnswer;
 use crate::run::helper_move::CodexHelperMove;
 use crate::run::start::record::{
-    CodexAcceptedTurn, CodexTurnBegin, CodexTurnBeginAnswer, CodexTurnStartOutcome,
+    CodexAcceptedTurn, CodexTurnAuthority, CodexTurnBegin, CodexTurnBeginAnswer,
+    CodexTurnStartOutcome,
 };
 use crate::run::steer::CodexSteerSend;
 use crate::run::turn_end_waiters::{CodexTurnWait, CodexTurnWaitAnswer};
@@ -55,7 +57,7 @@ use crate::session::recovery::in_place_resume::CodexInPlaceResumeCall;
 use crate::session::rewind::CodexMessageTurn;
 use crate::session::state::CodexSteerContent;
 use crate::telemetry::exported_response::CodexExportedResponse;
-use crate::transport::connection::CodexForgottenRequest;
+use crate::transport::connection::{CodexAppServerConnection, CodexForgottenRequest};
 
 /// The depth past which a session's queue is logged, then again at each doubling.
 const CODEX_SESSION_INBOUND_DEPTH_MARK: usize = 512;
@@ -119,12 +121,10 @@ pub(crate) struct CodexAccountMove {
     pub(crate) is_agent: bool,
     /// The account the session moved onto.
     pub(crate) provider_account_id: ProviderAccountId,
-    /// The binding its lead runs on, which moves with it, where a switch named the session; the
-    /// session's own binding moves either way.
-    pub(crate) binding_id: Option<RuntimeBindingId>,
-    /// Where the bindings' move, or its failure, goes once the spend before it is recorded, where
-    /// a switch waits on it.
-    pub(crate) moved: Option<oneshot::Sender<Result<(), DriverError>>>,
+    /// The bindings this login moves or hands back alongside the session's current record.
+    pub(crate) bindings: crate::lifecycle::account_move::CodexMoveBindings,
+    /// Where the binding move answers a waiting switch after the prior spend is recorded.
+    pub(crate) moved: Option<oneshot::Sender<crate::service::switching::CodexBindingMoveResult>>,
     /// The person whose switch moved the session without naming it; `None` where no switch did.
     pub(crate) actor: Option<DeviceId>,
     /// Where the first request of a session a switch moved without naming it settles, where the
@@ -227,6 +227,19 @@ pub(crate) enum CodexSessionCall {
         params: MoveSessionToForkParams,
         /// Where the move's result, or its failure, goes.
         reply: oneshot::Sender<Result<MoveSessionToForkResult, CodexError>>,
+    },
+    /// Checks a goal before changing its conversation or sending an active objective.
+    PrepareGoal {
+        /// The original conversation.
+        thread_id: String,
+        /// The paid connection kept through the replacement.
+        connection: Arc<CodexAppServerConnection>,
+        /// The run admitted for the goal, if the daemon opened one.
+        opening: Option<(RunId, RunDelivery)>,
+        /// Only dispatch can consume the opening's receipt.
+        is_dispatch: bool,
+        /// Whether the goal can run here or needs a fresh thread.
+        reply: oneshot::Sender<Result<CodexTurnAuthority, CodexError>>,
     },
     /// Takes a turn's start on the record, before its request goes.
     BeginTurnStart {

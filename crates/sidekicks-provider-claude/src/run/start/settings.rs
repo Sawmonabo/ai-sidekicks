@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_std::mutex_lock::lock;
 
 use super::ClaudeRunStart;
 use crate::session::controls::claude_full_model_id;
-use crate::session::errors::ClaudeSessionError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::channel::set_claude_model;
 use crate::session::transport::control::{
@@ -23,7 +23,7 @@ impl ClaudeRunStart {
         &self,
         live: &Arc<LiveClaudeSession>,
         params: &StartRunParams,
-    ) -> Result<(), ClaudeSessionError> {
+    ) -> Result<(), DriverError> {
         let (model, effort, ultracode) = {
             let settings = lock(&live.settings);
             let model = params.model.as_ref().filter(|model| {
@@ -48,13 +48,22 @@ impl ClaudeRunStart {
             let full_id = claude_full_model_id(&live.initialize, model.as_str());
             set_claude_model(channel, live.agent_id, &full_id).await?;
             self.refuse_unless_live(live, params.run_id)?;
+            lock(&live.settings).running_model = full_id;
+            // Only a lead has this port. Check the model Claude actually accepted
+            // before the turn takes the permission-send hold.
+            if let Some(follower) = self.restarts.ports.session_level_followers.port() {
+                follower
+                    .reconcile_reviewed(live.session_id)
+                    .await
+                    .map_err(DriverError::Internal)?;
+                self.refuse_unless_live(live, params.run_id)?;
+            }
             channel
                 .send_control_request(ClaudeControlRequest::SetMaxThinkingTokens {
                     thinking_display: ClaudeThinkingDisplay::Summarized,
                 })
                 .await?;
             self.refuse_unless_live(live, params.run_id)?;
-            lock(&live.settings).running_model = full_id;
         }
         if effort.is_some() || ultracode.is_some() {
             channel

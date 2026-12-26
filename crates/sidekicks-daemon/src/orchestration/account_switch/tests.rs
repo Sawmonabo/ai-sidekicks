@@ -1,29 +1,27 @@
 //! The current-account switch over a test database, the real account registry and folder reader,
-//! a driver whose level list the test names, switch legs and a level control that record what they
-//! were asked and answer as the test scripts, and an observer over no provider's limits read, so a
+//! switch legs and a level control that record what they were asked and answer as scripted,
+//! and an observer over no provider's limits read, so a
 //! read of an account's sign-in fails and its stored reading stands; beside it, the record of a
 //! move no switch waits on, landing through the same switch.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::FutureExt as _;
 use rstest::rstest;
 use rusqlite::params;
 use serde_json::{Value, json};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, ProviderAccountHealthState, ProviderAccountId,
 };
-use sidekicks_contracts::provider::driver::capabilities::ProviderMode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::WallClock;
 use sidekicks_provider::account::home_lock::AccountHomeLock;
@@ -36,14 +34,14 @@ use sidekicks_provider::account::resolver::ProviderAccounts;
 use sidekicks_provider::account::sign_in::AccountsInFlight;
 use sidekicks_provider::account::token_custody::ProviderTokenCustody;
 use sidekicks_provider::driver::ProviderAccountReader;
-use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::account::{FirstRequestAfterMove, ProviderSwitchLegs};
 use sidekicks_provider::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
-use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
+use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::runtime_binding::store::{CreateRuntimeBindingInput, RuntimeBindingStore};
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, spawn_config_on, spawned_build,
 };
+use sidekicks_session::agents::projection::test_fixture::write_log_row;
 use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -177,11 +175,10 @@ async fn a_dead_switch_target_is_refused_before_anything_moves(
 // another through its legs, from the account each leaves, and settles each lead at its
 // acknowledgment: in place where it landed, failed `accountUnavailable` where the provider refused
 // it, the others still moving, and one more failed settlement where its first request on the new
-// account handed the old one back, or asked for a hand-back that could not be made. A session at
-// `reviewed` whose new account's model lists no `reviewed` moves to `ask` through the level control
-// once, then one `levelUnavailable` names the level it left. A session that never ran, one already
-// on the target and one on another provider get nothing. Killed by the notice dropped, by the level
-// control skipped, by a refused move dropping the others, by the settlement held until the first
+// account handed the old one back, or asked for a hand-back that could not be made. Each
+// landing and successful hand-back rechecks the level without a capability notice. A session
+// that never ran, one already on the target and one on another provider get nothing. Killed by
+// a skipped level check, a refusal dropping other moves, or settlement held until the first
 // request (the hand-back then records no `changed`), by a hand-back settled as a success, by a
 // hand-back that could not be made only logged, and by a session never run, on another provider
 // or on the target moved.
@@ -250,33 +247,30 @@ async fn a_switch_moves_each_session_off_the_target_and_settles_each_lead_at_its
     assert_eq!(fixture.current().await, std::slice::from_ref(&to));
 
     let calls = lock(&fixture.legs.calls).clone();
-    assert_eq!(calls.len(), 1, "one call for the one account left");
-    let (from, called_to, sessions) = &calls[0];
-    assert_eq!((from, called_to), (&old, &to));
+    assert_eq!(calls.len(), 1, "one batch for the provider");
+    let (called_to, sessions) = &calls[0];
+    assert_eq!(called_to, &to);
     let mut sent: Vec<SessionId> = sessions.iter().map(|session| session.session_id).collect();
     sent.sort_by_key(|session| session.text().as_str().to_owned());
     assert_eq!(sent, moved);
 
-    assert_eq!(
-        *lock(&fixture.level_moves.0),
-        [(reviewed, PermissionLevel::Ask)]
-    );
+    let mut rechecked = lock(&fixture.level_moves.0).clone();
+    rechecked.sort_by_key(|id| id.to_string());
+    let mut expected = vec![reviewed, handed_back, handed_back, hand_back_failed];
+    expected.sort_by_key(|id| id.to_string());
+    assert_eq!(rechecked, expected);
     let reviewed_events = fixture.appended(reviewed);
     let kinds: Vec<&str> = reviewed_events
         .iter()
         .map(|(kind, _)| kind.as_str())
         .collect();
-    assert_eq!(
-        kinds,
-        ["agent.providerBinding.changed", "session.notice.posted"]
-    );
+    assert_eq!(kinds, ["agent.providerBinding.changed"]);
     let changed = &reviewed_events[0].1;
     assert_eq!(changed["continuity"], "inPlace");
     assert_eq!(changed["landedProviderAccountId"], to.as_str());
+    assert_eq!(changed["previousLandedProviderAccountId"], old.as_str());
     assert_eq!(changed["from"]["providerAccountId"], Value::Null);
     assert_eq!(changed["to"]["providerAccountId"], Value::Null);
-    assert_eq!(reviewed_events[1].1["kind"], "levelUnavailable");
-    assert_eq!(reviewed_events[1].1["level"], "reviewed");
 
     let refused_events = fixture.appended(refused);
     let handed_back_events = fixture.appended(handed_back);
@@ -377,9 +371,13 @@ async fn a_switch_to_the_current_account_moves_a_session_left_on_another() {
     assert_eq!(fixture.current().await, std::slice::from_ref(&current));
     let calls = lock(&fixture.legs.calls).clone();
     assert_eq!(calls.len(), 1);
-    assert_eq!((&calls[0].0, &calls[0].1), (&other, &current));
+    assert_eq!(calls[0].0, current);
     let events = fixture.appended(left_behind);
     assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].1["previousLandedProviderAccountId"],
+        other.as_str()
+    );
     assert_eq!(events[0].1["landedProviderAccountId"], current.as_str());
 }
 
@@ -396,7 +394,7 @@ enum MarkLeft {
 // A session following the current account whose conversation stands on another account moves onto
 // the current one, settled in place, though a session beside it has a lead that does not read: at
 // the start, which waits on no first request, and after its account's removal, whether or not the
-// removal moved the mark. Killed by any of the moves dropped, by its leg called on the current
+// removal moved the mark. Killed by any of the moves dropped, by recording the current
 // account as the one left, by the start waiting on the first request (it never ends), and by one
 // unreadable session failing the move.
 #[rstest]
@@ -492,21 +490,22 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
 
     let calls = lock(&fixture.legs.calls).clone();
     assert_eq!(calls.len(), 1);
-    assert_eq!((&calls[0].0, &calls[0].1), (&old, &current));
-    assert_eq!(calls[0].2[0].session_id, left_behind);
+    assert_eq!(calls[0].0, current);
+    assert_eq!(calls[0].1[0].session_id, left_behind);
     let events = fixture.appended(left_behind);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, "agent.providerBinding.changed");
+    assert_eq!(events[0].1["previousLandedProviderAccountId"], old.as_str());
     assert_eq!(events[0].1["landedProviderAccountId"], current.as_str());
 }
 
-// Over a driver whose level list for any account and model leaves out `reviewed`.
+// Scripted switches move the stored conversation before reporting the landing.
 async fn fixture() -> Fixture {
     fixture_switching_through(None).await
 }
 
-// As `fixture`, the first provider's sessions moved through `switch_legs` where given.
-async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLegs>>) -> Fixture {
+// A held switch lets a newer one join the move before it lands.
+async fn fixture_switching_through(holding: Option<replaced::HoldingSwitchLegs>) -> Fixture {
     let database = TestDatabase::new(schema_parts());
     let log = open_log(&database, None).await;
     let data_folder = tempfile::tempdir().expect("the test makes a data folder");
@@ -520,20 +519,7 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         data_folder.path().to_path_buf(),
         Arc::new(stand_in_descriptor_of),
     ));
-    let mut driver = MockProviderDriver::new();
-    driver.expect_list_modes().returning(|_params| {
-        let ask = FreeFormText::new("ask".to_owned()).expect("a mode id");
-        futures::future::ready(Ok(vec![ProviderMode {
-            id: ask.clone(),
-            name: ask,
-        }]))
-        .boxed()
-    });
     let accounts_in_flight = Arc::new(AccountsInFlight::default());
-    let legs = Arc::new(RecordedSwitchLegs {
-        accounts_in_flight: Arc::clone(&accounts_in_flight),
-        ..RecordedSwitchLegs::default()
-    });
     let level_moves = Arc::new(RecordedLevelMoves::default());
     let appender = Arc::new(SessionEventAppender::new(
         Arc::clone(&log.service),
@@ -544,6 +530,15 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         Arc::clone(&reads),
         Arc::clone(&log.writer),
     ));
+    let legs = Arc::new(RecordedSwitchLegs {
+        accounts_in_flight: Arc::clone(&accounts_in_flight),
+        bindings: Arc::clone(&bindings),
+        holding,
+        script: Mutex::default(),
+        calls: Mutex::default(),
+        is_target_in_flight: Mutex::default(),
+        gate: Mutex::default(),
+    });
     let account_reader: Arc<dyn ProviderAccountReader> =
         Arc::new(ProviderAccounts::new(&accounts, Arc::new(NoTokens)));
     let clock: Arc<dyn WallClock> = Arc::new(TestWallClock::default());
@@ -584,9 +579,8 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         account_reader,
         switch_legs: HashMap::from([(
             first_provider(),
-            switch_legs.unwrap_or_else(|| Arc::clone(&legs) as Arc<dyn ProviderSwitchLegs>),
+            Arc::clone(&legs) as Arc<dyn ProviderSwitchLegs>,
         )]),
-        providers: Arc::new(registry_of_first_provider(Arc::new(driver))),
         level_moves: Arc::clone(&level_moves) as Arc<dyn SessionLevelMoves>,
         appender,
         reads: Arc::clone(&reads),
@@ -694,23 +688,35 @@ impl Fixture {
                 params![<&str>::from(level), session_id.text().as_str()],
             )
             .expect("the test sets the level");
-        connection
-            .execute(
-                "INSERT INTO session_events
-                   (id, session_id, sequence, occurred_at, monotonic_ns, category, type, payload)
-                 VALUES (?1, ?2, 0, '2026-11-01T09:00:00.000Z', 0, 'sessionLifecycle',
-                         'session.created', ?3)",
-                params![
-                    mint_uuid_v7().to_string(),
-                    session_id.text().as_str(),
-                    json!({ "mainAgent": lead }).to_string(),
-                ],
-            )
-            .expect("the test creates the session's lead");
-        drop(connection);
+        write_log_row(
+            &connection,
+            session_id,
+            0,
+            (
+                SessionEventType::SessionCreated,
+                &json!({ "mainAgent": lead }),
+            ),
+            None,
+            "2026-11-01T09:00:00.000Z",
+        );
         if has_run {
             let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
             insert_run(&self.database, session_id, run_id, "running");
+            write_log_row(
+                &connection,
+                session_id,
+                1,
+                (
+                    SessionEventType::AgentRunQueued,
+                    &json!({
+                        "agentId": lead["agentId"],
+                        "admittedProviderAccountId": runs_on,
+                    }),
+                ),
+                Some(run_id),
+                "2026-11-01T09:00:00.001Z",
+            );
+            drop(connection);
             self.bindings
                 .create(CreateRuntimeBindingInput {
                     run_id,
@@ -725,14 +731,15 @@ impl Fixture {
         session_id
     }
 
-    // Each event the switch appended to `session_id`'s log after its creation: its type and
+    // Each event the switch appended to `session_id`'s log after setup: its type and
     // payload, in order.
     fn appended(&self, session_id: SessionId) -> Vec<(String, Value)> {
         let connection = self.database.reader();
         let mut statement = connection
             .prepare(
                 "SELECT type, payload FROM session_events
-                  WHERE session_id = ?1 AND type != 'session.created' ORDER BY sequence",
+                  WHERE session_id = ?1 AND type NOT IN ('session.created', 'agent.run.queued')
+                  ORDER BY sequence",
             )
             .expect("the read prepares");
         statement

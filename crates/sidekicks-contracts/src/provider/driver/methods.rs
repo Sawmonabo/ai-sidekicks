@@ -48,6 +48,15 @@ ts_constants! {
 pub struct ProviderLeadReadRequest {
     /// The provider the picker is reading.
     pub provider: ProviderId,
+    /// Preview a fresh session from this plan's session. Its folder and the provider's
+    /// current account determine the destination, ignoring draft and live-session picks.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub fresh_from_session_id: Option<SessionId>,
     /// The account chosen for a draft, absent to follow the current account. A session uses its own.
     #[serde(
         default,
@@ -337,6 +346,14 @@ methods! {
                 ProviderAccountNotRegistered,
                 ProviderAccountNotFound,
                 ProviderAccountCredentialHomeUnavailable,
+                RepoMountNotFound,
+                RepoMountOutsideTrustEnvelope,
+                RepoMountRootResolutionFailed,
+                SessionWorkingFolderMissing,
+                SessionWorkingFolderIdentityMismatch,
+                SessionWorktreeBranchGone,
+                AgentProviderAxisInvalid,
+                SessionChangeRefused,
                 ProviderCapabilityUnsupported,
                 ProviderUnavailable,
                 ProviderTimeout,

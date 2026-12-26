@@ -57,8 +57,9 @@ use crate::session::control_requests::ClaudeControlRequests;
 use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
-use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
-use crate::session::transport::declarations;
+use crate::session::transport::control::{
+    ClaudeControlRequest, ClaudeControlSubtype, ClaudePermissionMode,
+};
 use crate::session::transport::inbound::{
     ClaudeControlAnswer, ClaudeInboundRequestEvent, ClaudeInboundRequestId,
 };
@@ -76,7 +77,9 @@ mod child;
 mod stdin;
 mod stdout;
 
-pub(crate) use self::stdout::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader};
+pub(crate) use self::stdout::{
+    CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader, ClaudeStreamFrame,
+};
 
 /// How long `initialize` waits for its answer outside the start-up hooks Claude Code runs.
 const CLAUDE_INITIALIZE_DEADLINE: Duration = Duration::from_secs(60);
@@ -117,15 +120,6 @@ pub(crate) struct ClaudeProcessLaunch {
     pub(crate) telemetry_target: Option<Arc<TelemetryTarget>>,
 }
 
-/// One stream frame the process wrote, with the facts it is routed by.
-#[derive(Clone, Debug)]
-pub(crate) struct ClaudeStreamFrame {
-    /// The frame's text, as read.
-    pub(crate) text: String,
-    /// What routes it.
-    pub(crate) observation: declarations::ClaudeInboundFrameObservation,
-}
-
 /// Which arrivals a listener consumes. The reader always settles control replies directly.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClaudeProcessOutput {
@@ -143,6 +137,14 @@ pub(crate) trait ClaudeProcessListener: Send + Sync {
     /// Sessions always receive every frame and request, including permission checks.
     fn output(&self) -> ClaudeProcessOutput {
         ClaudeProcessOutput::OrderedStream
+    }
+
+    /// A mode observed on the reader, before any wait to deliver the frame.
+    fn note_permission_mode(&self, _word: &str, _kind: &str) {}
+
+    /// A session's permission watch at the instant the reader accepts an answer.
+    fn permission_reports(&self) -> Option<watch::Receiver<Option<ClaudePermissionMode>>> {
+        None
     }
 
     /// Accounts for the next frame or request and the IDs the reader still holds. A short

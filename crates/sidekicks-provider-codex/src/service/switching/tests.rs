@@ -538,7 +538,6 @@ impl TurnFixture {
             output_speed: None,
             output_speed_for_turn: None,
             output_schema: None,
-            level: None,
         };
         async move {
             let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);

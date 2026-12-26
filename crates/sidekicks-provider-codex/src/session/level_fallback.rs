@@ -8,10 +8,9 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use serde::Deserialize;
-use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_provider::driver::session_control::permission_level_not_offered;
 
 use crate::config_read::permission_profiles::CodexPermissionConfig;
 use crate::config_read::read_codex_config;
@@ -19,7 +18,9 @@ use crate::lifecycle::CodexDriverParts;
 use crate::permission_level::compose_codex_profile_name;
 use crate::session::errors::CodexError;
 use crate::session::state::CodexSessionRecord;
-use crate::thread::permission_profiles::{CodexSettingsPosture, CodexThreadPermissionProfiles};
+use crate::thread::permission_profiles::{
+    CodexReportedSettings, CodexSettingsPosture, CodexThreadPermissionProfiles,
+};
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::view::{read_thread_permission_profile, read_thread_sandbox_type};
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
@@ -32,12 +33,24 @@ pub(crate) struct CodexProfileFallback {
     pub(crate) level: Option<PermissionLevel>,
 }
 
-// The asks and their reviewer a start, resume or fork reply names the conversation running under.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ApprovalsReply {
-    approval_policy: Option<Value>,
-    approvals_reviewer: Option<String>,
+/// A loaded conversation may have ignored the resume overrides entirely.
+/// Observe its actual profile, but never feed stale access into the resumed mode.
+pub(crate) fn loaded_profile_fallback(
+    reply: &RawValue,
+    settings: &CodexThreadSettings,
+) -> Option<CodexProfileFallback> {
+    let profile = read_thread_permission_profile(reply);
+    let approvals = read_codex_object::<CodexReportedSettings>(reply.get());
+    if profile.as_deref()
+        == Some(compose_codex_profile_name(settings.level, &settings.profile_folders).as_str())
+        && approvals.is_some_and(|report| report.matches_approval(settings.level))
+    {
+        return None;
+    }
+    Some(CodexProfileFallback {
+        profile: profile.unwrap_or_else(|| "none".to_owned()),
+        level: None,
+    })
 }
 
 /// Reads whether the start, resume or fork reply `reply` runs its conversation under the profile
@@ -53,15 +66,46 @@ pub(crate) async fn read_codex_profile_fallback(
 ) -> Result<Option<CodexProfileFallback>, CodexError> {
     let profile = read_thread_permission_profile(reply);
     let asked = compose_codex_profile_name(settings.level, &settings.profile_folders);
+    let approvals = read_codex_object::<CodexReportedSettings>(reply.get());
+    let auto = approvals
+        .as_ref()
+        .and_then(|reply| reply.approvals_reviewer.as_deref())
+        == Some("auto_review");
+    if auto && settings.level != PermissionLevel::Reviewed {
+        return Err(CodexError::Driver(
+            permission_level_not_offered(settings.level).into(),
+        ));
+    }
     if profile.as_deref() == Some(asked.as_str()) {
-        return Ok(None);
+        let matches = |level| {
+            approvals
+                .as_ref()
+                .is_some_and(|report| report.matches_approval(level))
+        };
+        if matches(settings.level) {
+            return Ok(None);
+        }
+        // Automatic review may be withdrawn on the same workspace profile.
+        // A managed no-asks policy cannot grant a more permissive fallback.
+        if matches!(
+            settings.level,
+            PermissionLevel::Reviewed | PermissionLevel::Sandboxed
+        ) && matches(PermissionLevel::Ask)
+        {
+            return Ok(Some(CodexProfileFallback {
+                profile: asked,
+                level: Some(PermissionLevel::Ask),
+            }));
+        }
+        return Err(CodexError::Driver(
+            permission_level_not_offered(settings.level).into(),
+        ));
     }
     let sandbox_type = read_thread_sandbox_type(reply);
     let posture = CodexSettingsPosture {
         profile: profile.as_deref(),
         sandbox_type: sandbox_type.as_deref(),
     };
-    let approvals = read_codex_object::<ApprovalsReply>(reply.get());
     let read = read_codex_config::<CodexPermissionConfig>(
         connection,
         Some(&settings.working_directory),

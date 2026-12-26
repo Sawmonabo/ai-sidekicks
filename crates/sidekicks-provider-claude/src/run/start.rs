@@ -7,13 +7,14 @@
 //! one Claude Code started by itself gives way to it, and what it opens with goes to that turn's
 //! run.
 
-use std::error::Error;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt;
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
@@ -22,12 +23,14 @@ use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, S
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::ports::{LeadFreeRunner, MessageDispatch};
 use sidekicks_provider::driver::run_control::{
-    DaemonTurnBindingError, DaemonTurnBindingResolver, DaemonTurnProcess, DriverRunRefusal,
+    DaemonTurnBindingError, DaemonTurnBindingResolver, DriverRunRefusal,
 };
+use sidekicks_provider::driver::session_control::permission_level_not_offered;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::{DaemonTurnHeld, RunHost};
 use sidekicks_provider::port::session_wake::SessionWaker;
+use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -47,17 +50,30 @@ use crate::session::errors::{
     record_unheard_claude_failure,
 };
 use crate::session::idle_sleep::ClaudeIdleSleep;
+use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::restart::ClaudeSessionRestarts;
 use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
+use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::transport::user_message::{
     CLAUDE_RESET_REFUSAL_SENTENCE, ClaudeContinueWrite, ClaudeUserContentBlock, ClaudeWriteAttempt,
     ClaudeWriteDelivery, compose_claude_user_frame, is_reset_request, reset_refusal,
 };
 use crate::spawn::legs::assert_claude_session_realization;
 
+mod daemon;
 mod settings;
+
+/// The process whose permission applies at delivery.
+pub(crate) enum ClaudeTurnAuthority<'a> {
+    /// A new frame to the live process.
+    Live,
+    /// A turn the provider already started.
+    Started(ExecutionPosture),
+    /// A separate launch that must still match its session.
+    Staged(&'a ClaudeSpawnBoundLegs),
+}
 
 /// What a turn the daemon starts on a session itself opens with: words, with the blocks of the
 /// files a person's message carries, written to the session's own process under the message id a
@@ -138,8 +154,8 @@ impl ClaudeNarrationTarget {
 
 enum OpeningSource<'a> {
     Message(&'a StartRunParams, MessageDispatch),
-    Daemon,
-    Narration(ClaudeNarrationTarget),
+    Daemon(&'a RunDelivery),
+    Narration(ClaudeNarrationTarget, &'a RunDelivery),
 }
 
 /// Starts runs on live Claude Code sessions; clones share everything.
@@ -356,6 +372,7 @@ impl ClaudeRunStart {
         let opening = Arc::new(Mutex::new(Some(opening)));
         let start = self.clone();
         let interrupt = self.clone();
+        let started = is_provider_started.then(|| execution_posture.clone());
         let request = DaemonTurnStartRequest {
             session_id,
             provider: DESCRIPTOR.provider_id(),
@@ -365,7 +382,8 @@ impl ClaudeRunStart {
             start_turn: Box::new(move |run_id| {
                 let start = start.clone();
                 let opening = lock(&opening).take();
-                async move { start.start_turn(session_id, run_id, opening).await }.boxed()
+                let started = started.clone();
+                async move { start.start_turn(session_id, run_id, opening, started).await }.boxed()
             }),
             interrupt_turn: Box::new(move |run_id| {
                 let interrupt = interrupt.clone();
@@ -502,127 +520,90 @@ impl ClaudeRunStart {
         }
     }
 
-    // The engine's start of a daemon turn under its new run: the run's binding opened, which opens
-    // a session's process where none is live but for a narration, the relaunch the process owes
-    // made where due, then the opening carried out once.
-    async fn start_turn(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        opening: Option<ClaudeDaemonTurnOpening>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let process = if matches!(opening, Some(ClaudeDaemonTurnOpening::Narration { .. })) {
-            DaemonTurnProcess::LiveOnly
-        } else {
-            DaemonTurnProcess::OpenWhenAbsent
-        };
-        let binding = self
-            .bindings
-            .open_daemon_turn_binding(run_id, session_id, process)
-            .await?;
-        let run = ClaudeBoundRun {
-            run_id,
-            binding_id: binding.binding_id,
-        };
-        let mut source = OpeningSource::Daemon;
-        let (text, message_id, attachment_blocks, command_name) = match opening {
-            Some(
-                opening
-                @ (ClaudeDaemonTurnOpening::Provider | ClaudeDaemonTurnOpening::Peer { .. }),
-            ) => {
-                self.routes
-                    .hold_turn(
-                        run_id,
-                        session_id,
-                        run.binding_id.clone(),
-                        ClaudeTurnOpener::ClaudeCode,
-                    )
-                    .map_err(|_held| {
-                        DriverError::from(claude_session_unavailable(
-                            ClaudeSessionUnavailableReason::SessionTurnInFlight,
-                            session_id,
-                            Some(run_id),
-                        ))
-                    })?;
-                if let Some(live) = self.slots.live_session(session_id) {
-                    live.record_served_binding(run.binding_id);
-                }
-                if let ClaudeDaemonTurnOpening::Peer { inbox, frame } = opening {
-                    crate::inbox::deliver::write_frame(&inbox, &frame)
-                        .await
-                        .inspect_err(|_| self.routes.unbind_run(run_id))?;
-                }
-                return Ok(());
-            }
-            Some(ClaudeDaemonTurnOpening::Text {
-                text,
-                message_id,
-                attachment_blocks,
-            }) => (text, message_id, attachment_blocks, None),
-            Some(ClaudeDaemonTurnOpening::Command {
-                name,
-                text,
-                message_id,
-            }) => (text, message_id, Vec::new(), Some(name)),
-            Some(ClaudeDaemonTurnOpening::Narration {
-                text,
-                message_id,
-                target,
-            }) => {
-                source = OpeningSource::Narration(target);
-                (text, message_id, Vec::new(), None)
-            }
-            // The engine starts each run's turn once.
-            None => return Ok(()),
-        };
-        // A relaunch the process's launch-held rules owe goes first where it is due, so the turn
-        // starts on the process that replaced it.
-        self.restarts.relaunch_owed_before_turn(session_id).await?;
-        // Read again: the session may have closed or moved to another process meanwhile, or its
-        // process was opened by the binding just now. A narration's process gone before the queue
-        // let it go ends the run as the live-only binding would, so the start reads it typed.
-        let Some(live) = self
-            .slots
-            .live_session(session_id)
-            .filter(|live| match &source {
-                OpeningSource::Narration(target) => target.owns(live),
-                OpeningSource::Message(..) | OpeningSource::Daemon => true,
-            })
-        else {
-            if process == DaemonTurnProcess::LiveOnly {
-                return Err(Box::new(DaemonTurnBindingError::NoProviderSession {
-                    session_id,
-                }));
-            }
-            return Err(claude_session_unavailable(
-                ClaudeSessionUnavailableReason::NoLiveSession,
-                session_id,
-                Some(run_id),
-            )
-            .into());
-        };
-        if let Some(name) = command_name
-            && !self.lists_command(&live, name)
-        {
-            return Err(ClaudeSessionError::Unavailable {
-                reason: ClaudeSessionUnavailableReason::CommandAbsent,
-                detail: Some(format!("/{name}")),
-                session_id: Some(session_id),
-                run_id: Some(run_id),
-            }
-            .into());
-        }
-        self.open_turn(&live, run, &text, message_id, attachment_blocks, source)
-            .await?;
-        Ok(())
-    }
-
     /// Whether the handshake of the process `live` runs lists the command `name`, bare; `false`
     /// before the process declared one.
     pub(crate) fn lists_command(&self, live: &LiveClaudeSession, name: &str) -> bool {
         self.handshakes
             .held_handshake_for(live.session_id, &live.provider_session_id)
             .is_some_and(|held| held.invocable_command_names.contains(name))
+    }
+
+    /// A mode report or a failed correction can arrive while the writer is queued.
+    pub(crate) fn accepts_frame(&self, live: &Arc<LiveClaudeSession>) -> bool {
+        self.is_live(live)
+            && !live.permission_mode.has_unapproved_auto()
+            && !live.launch_held.requires_relaunch_before_next_turn()
+    }
+
+    /// Recheck the actual account and running model after waiting for permission sends.
+    pub(crate) async fn allows_frame(live: &LiveClaudeSession, level: PermissionLevel) -> bool {
+        level != PermissionLevel::Reviewed
+            || live
+                .offers_reviewed(&live.admitted_provider_account_id())
+                .await
+    }
+
+    /// Confirms the authority of the process that will take this frame. A turn
+    /// Claude already started carries the permission it had on arrival.
+    pub(crate) async fn confirm_delivery(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+        run_id: RunId,
+        delivery: Option<&RunDelivery>,
+        authority: ClaudeTurnAuthority<'_>,
+    ) -> Result<ExecutionPosture, DriverError> {
+        let posture = match &authority {
+            ClaudeTurnAuthority::Started(actual) => Some(actual.clone()),
+            ClaudeTurnAuthority::Live => lock(&live.settings).execution_posture.clone(),
+            ClaudeTurnAuthority::Staged(legs) => legs.execution_posture.clone(),
+        }
+        .ok_or_else(|| {
+            claude_session_unavailable(
+                ClaudeSessionUnavailableReason::ExecutionPostureAbsent,
+                live.session_id,
+                Some(run_id),
+            )
+        })?;
+        // A saved choice or a pre-model-change capability cannot grant Auto
+        // on a new frame. Provider-started turns have already been sent.
+        if !matches!(authority, ClaudeTurnAuthority::Started(_))
+            && !Self::allows_frame(live, posture.permission_level()).await
+        {
+            return Err(permission_level_not_offered(PermissionLevel::Reviewed).into());
+        }
+        self.refuse_unless_live(live, run_id)?;
+        if let ClaudeTurnAuthority::Staged(legs) = authority {
+            if live.admitted_provider_account_id() != legs.payer.id {
+                return Err(claude_session_unavailable(
+                    ClaudeSessionUnavailableReason::ProviderAccountAmbiguous,
+                    live.session_id,
+                    Some(run_id),
+                )
+                .into());
+            }
+            let settings = lock(&live.settings);
+            if settings.execution_posture.as_ref() != Some(&posture)
+                || claude_full_model_id(&live.initialize, &settings.running_model) != legs.model
+            {
+                return Err(claude_session_unavailable(
+                    ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
+                    live.session_id,
+                    Some(run_id),
+                )
+                .into());
+            }
+        }
+        if (matches!(authority, ClaudeTurnAuthority::Live) && !self.accepts_frame(live))
+            || delivery.is_some_and(|delivery| !delivery.confirm(run_id, &posture))
+        {
+            return Err(claude_session_unavailable(
+                ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
+                live.session_id,
+                Some(run_id),
+            )
+            .into());
+        }
+        Ok(posture)
     }
 
     // Hold the turn through the settings requests and the opening write so a concurrent
@@ -635,7 +616,7 @@ impl ClaudeRunStart {
         message_id: String,
         attachment_blocks: Vec<ClaudeUserContentBlock>,
         source: OpeningSource<'_>,
-    ) -> Result<(), DriverError> {
+    ) -> Result<ExecutionPosture, DriverError> {
         if text.origin != OutboundTextOrigin::SystemNarration
             && is_reset_request(&text.text, || self.lists_command(live, "new"))
         {
@@ -675,7 +656,7 @@ impl ClaudeRunStart {
                     self.routes.unbind_run(run_id);
                     self.restarts.start_moves_waiting_for_turn(live);
                 }
-                return Err(error.into());
+                return Err(error);
             }
             if let Some(level) = params
                 .output_speed_for_turn
@@ -686,6 +667,20 @@ impl ClaudeRunStart {
                     .await?;
             }
         }
+        let _permissions = hold_claude_permission_sends(session_id).await;
+        let delivery = match &source {
+            OpeningSource::Message(params, _) => params.delivery.as_ref(),
+            OpeningSource::Daemon(delivery) | OpeningSource::Narration(_, delivery) => {
+                Some(*delivery)
+            }
+        };
+        let sent = self
+            .confirm_delivery(live, run_id, delivery, ClaudeTurnAuthority::Live)
+            .await
+            .inspect_err(|_| {
+                self.routes.unbind_run(run_id);
+                self.restarts.start_moves_waiting_for_turn(live);
+            })?;
         // Armed before the write, so the turn's handshake cannot outrun it; recorded before the
         // write, since Claude Code may report the message taken before the write returns.
         self.handshakes
@@ -700,23 +695,33 @@ impl ClaudeRunStart {
                 OpeningSource::Message(params, _) => {
                     matches!(params.opening.item, RunOpeningItem::Review { .. })
                 }
-                OpeningSource::Daemon | OpeningSource::Narration(_) => true,
+                OpeningSource::Daemon(_) | OpeningSource::Narration(..) => true,
             };
             if daemon_opening {
                 prompts.record_daemon_opening(session_id, &message_id);
             }
         }
         let mut frame = compose_claude_user_frame(text, message_id.clone(), attachment_blocks);
-        if let OpeningSource::Narration(target) = source {
-            let start = self.clone();
-            frame.continuation = Some(ClaudeContinueWrite::new(
-                None,
-                move || target.owns_turn(&start, session_id, run_id),
-                |_| {},
-            ));
-        }
+        let target = match source {
+            OpeningSource::Narration(target, _) => Some(target),
+            _ => None,
+        };
+        let start = self.clone();
+        let process = Arc::downgrade(live);
+        frame.continuation = Some(ClaudeContinueWrite::new(
+            None,
+            move || {
+                process
+                    .upgrade()
+                    .is_some_and(|live| start.accepts_frame(&live))
+                    && target
+                        .as_ref()
+                        .is_none_or(|target| target.owns_turn(&start, session_id, run_id))
+            },
+            |_| {},
+        ));
         match live.channel.write_user_frame(frame).await {
-            ClaudeWriteAttempt::Written => Ok(()),
+            ClaudeWriteAttempt::Written => Ok(sent),
             // A write that never left releases the hold now, as a settled turn would, a move
             // parked for the turn starting.
             ClaudeWriteAttempt::Failed {
@@ -742,7 +747,7 @@ impl ClaudeRunStart {
                     "a run's opening words, which Claude Code may still take,",
                     &cause,
                 );
-                Ok(())
+                Ok(sent)
             }
         }
     }

@@ -275,6 +275,9 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
                     session_id: params.opening.session_id,
                 });
             }
+            let delivery = params.delivery.as_ref().expect("the run passed its gate");
+            let posture = delivery.current(params.run_id).expect("the run is live");
+            assert!(delivery.confirm(params.run_id, &posture));
             lock(&calls.starts).push(params);
             if take_one(&calls.start_failures_left) {
                 return Err(DriverError::from(provider_failure_refusal(

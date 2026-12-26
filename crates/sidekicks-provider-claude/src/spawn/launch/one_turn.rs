@@ -64,6 +64,8 @@ const CLAUDE_UNWATCHED_ASK_DENIAL: &str = "No one is here to approve a tool on t
 
 /// One unkept turn to run.
 pub(crate) struct ClaudeOneTurnRequest<'a> {
+    /// A queued staged review admits its first frame on this process.
+    pub(crate) staged: Option<&'a crate::session::controls::ClaudeStagedOpening>,
     /// What the session's processes are spawned from.
     pub(crate) spawn: ClaudeSessionSpawn<'a>,
     /// The account the turn runs on.
@@ -192,8 +194,9 @@ pub(crate) async fn run_claude_one_turn(
         )
         .await;
     }
-    let session_id = request.spawn.legs.session_id;
-    let background_work = &request.spawn.legs.background_work;
+    let legs = request.spawn.legs;
+    let session_id = legs.session_id;
+    let background_work = &legs.background_work;
     let servers = request.spawn.in_process_servers.cloned();
     let provider_account_id = request.provider_account_id;
     let command_channel = request.spawn.legs.command_channel.clone();
@@ -245,7 +248,19 @@ pub(crate) async fn run_claude_one_turn(
         ..ClaudeOneTurnSpend::default()
     };
     let turn = async {
+        let permission = match request.staged {
+            Some(opening) => Some(
+                opening
+                    .admit(legs, &brought_up.initialize, &*process)
+                    .await?,
+            ),
+            None => None,
+        };
         send_turn(&process, &request.text, request.hook, &request.stop).await?;
+        drop(permission);
+        if let Some(opening) = request.staged {
+            opening.written();
+        }
         let mut reading = OneTurnReading::default();
         while let Some((arrival, _)) = arrivals.recv().await {
             match arrival {

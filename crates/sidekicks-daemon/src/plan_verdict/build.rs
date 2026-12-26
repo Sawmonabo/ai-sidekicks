@@ -1,7 +1,7 @@
 //! Building a plan in its own planning session, under the plan's lock the verdict's entry took.
 //!
 //! A plan whose provider holds a request open has the driver answer it, then settles `accepted`,
-//! then stores mode Build. A plan holding no request has the driver move the session to Build,
+//! then stores mode Build for a lead only. A plan holding no request moves the session to Build,
 //! stores the mode before the build message is queued, since a resting process opens in the stored
 //! mode, and settles `accepted` in the same write as the message. A refusal restores Plan.
 
@@ -10,23 +10,34 @@ use std::error::Error;
 use sidekicks_artifact::plans::verdict::{
     PlanSettleOutcome, PlanSettleVerdict, PlanVerdicts, StoredPlan,
 };
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::plan::{PlanId, PlanState};
 use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, PlanMessageKind};
-use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::contract::plan_verdict::{
-    AnswerPlanParams, PlanVerdict, PlanVerdictAnswer,
+    AnswerPlanParams, BuildAuthority, PlanVerdict, PlanVerdictAnswer,
 };
 use sidekicks_provider::driver::session_control::UpdateSessionModeParams;
 use sidekicks_queue::error::QueueError;
 use sidekicks_queue::provider_session::ProviderSessions;
+use sidekicks_queue::provider_session::controls::BuildPermission;
+use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_std::keyed_lock::KeyHold;
 
 use crate::plan_verdict::resolve::PlanResolveError;
+
+/// The checked session transition or the independent owner of a held request.
+pub(super) enum HeldBuild<'a> {
+    /// The lead's checked transition stays locked through its mode write.
+    Lead(BuildPermission<'a>),
+    /// A held request on this agent's own process.
+    Agent(AgentId),
+}
 
 /// A waiting plan being built in its planning session: what the build reads and writes through,
 /// with the plan's lock held for the whole build.
@@ -41,8 +52,6 @@ pub(super) struct PlanBuild<'build, 'lock> {
     pub(super) hold: &'build KeyHold<'lock, PlanId>,
     /// The plan as the entry read it under the lock.
     pub(super) plan: &'build StoredPlan,
-    /// The level the planning session runs at, which the build goes on at.
-    pub(super) level: PermissionLevel,
     /// The device whose verdict it is.
     pub(super) device_id: DeviceId,
 }
@@ -50,10 +59,28 @@ pub(super) struct PlanBuild<'build, 'lock> {
 impl PlanBuild<'_, '_> {
     /// Builds a plan whose provider holds a request open: the driver answers it with the build,
     /// whose answer moves the provider's own mode; then the plan settles `accepted` with
-    /// `plan.accepted`; then the session's mode is stored Build, a store already reading Build
-    /// taking no write. A request withdrawn meanwhile closes the card without accepting it.
-    pub(super) async fn build_held(&self) -> Result<PlanSettleOutcome, PlanResolveError> {
-        match self.answer_driver().await? {
+    /// `plan.accepted`. Only a lead changes the session's stored mode. A request withdrawn
+    /// meanwhile closes the card without accepting it.
+    pub(super) async fn build_held(
+        &self,
+        mut permission: HeldBuild<'_>,
+    ) -> Result<PlanSettleOutcome, PlanResolveError> {
+        let answer = match &mut permission {
+            HeldBuild::Lead(lead) => self.answer_driver(lead).await?,
+            HeldBuild::Agent(agent) => {
+                self.driver
+                    .answer_plan(AnswerPlanParams {
+                        session_id: self.plan.session_id,
+                        plan_id: *self.hold.key(),
+                        holds_request: true,
+                        verdict: PlanVerdict::Build {
+                            authority: BuildAuthority::HeldAgent(*agent),
+                        },
+                    })
+                    .await?
+            }
+        };
+        match answer {
             PlanVerdictAnswer::Answered { .. } => {}
             PlanVerdictAnswer::NotHeld {} => {
                 return Ok(self
@@ -62,23 +89,30 @@ impl PlanBuild<'_, '_> {
                     .await?);
             }
         }
-        let settled = self.settle().await?;
-        if settled == PlanSettleOutcome::Settled {
-            self.sessions
-                .record_mode(self.plan.session_id, SessionMode::Build)
-                .await?;
+        // Ending the run can settle the card before this write. The request was
+        // already answered and the lead process has already left Plan either way.
+        let settled = self.settle().await;
+        if let HeldBuild::Lead(lead) = permission {
+            lead.record_confirmed_mode().await?;
         }
-        Ok(settled)
+        settled
     }
 
     /// Moves to Build and commits the follow-up and acceptance together under the plan's id.
     /// A failure before the commit returns the session to Plan and leaves the decision open.
     pub(super) async fn build_holding_no_request(
         &self,
+        mut permission: BuildPermission<'_>,
         queue: &RunQueue,
     ) -> Result<PlanSettleOutcome, PlanResolveError> {
         let plan_id = *self.hold.key();
-        let text = match self.answer_driver().await? {
+        let moving = permission.was_planning();
+        let answer = if moving {
+            self.answer_driver(&mut permission).await?
+        } else {
+            PlanVerdictAnswer::start_build()
+        };
+        let text = match answer {
             PlanVerdictAnswer::Answered {
                 follow_up_message: Some(text),
             } => text,
@@ -86,28 +120,33 @@ impl PlanBuild<'_, '_> {
                 follow_up_message: None,
             }
             | PlanVerdictAnswer::NotHeld {} => {
-                self.return_process_to_plan().await;
+                if moving {
+                    self.return_process_to_plan().await;
+                }
                 return Err(PlanResolveError::FollowUpMissing { plan_id });
             }
         };
         let content = match MessageContent::new(text) {
             Ok(content) => content,
             Err(refused) => {
-                self.return_process_to_plan().await;
+                if moving {
+                    self.return_process_to_plan().await;
+                }
                 return Err(PlanResolveError::FollowUpInvalid(refused));
             }
         };
         let session_id = self.plan.session_id;
-        // A send can open a resting process, which starts in the stored mode.
-        if let Err(failure) = self
-            .sessions
-            .record_mode(session_id, SessionMode::Build)
-            .await
-        {
-            // The store still reads Plan, so only the driver's own update moves the process back.
-            self.return_process_to_plan().await;
-            return Err(failure.into());
-        }
+        // A send can open a resting process. Store Build and release the transition lock first.
+        let transition = match permission.record_mode().await {
+            Ok(transition) => transition,
+            Err(failure) => {
+                if moving {
+                    self.return_process_to_plan().await;
+                }
+                return Err(failure.into());
+            }
+        };
+        drop(permission);
         let sent = queue
             .send_plan_message(
                 session_id,
@@ -143,7 +182,15 @@ impl PlanBuild<'_, '_> {
                 );
                 return Ok(PlanSettleOutcome::Settled);
             }
-            self.move_back_to_plan().await;
+            if let Some(transition) = transition
+                && let Err(error) = transition.rollback(self.sessions, plan_id).await
+            {
+                tracing::warn!(
+                    %plan_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the session of a plan whose build was not queued did not move back to Plan"
+                );
+            }
             if stored.state != PlanState::Waiting {
                 return Ok(PlanSettleOutcome::Unchanged(stored));
             }
@@ -155,17 +202,18 @@ impl PlanBuild<'_, '_> {
         Ok(PlanSettleOutcome::Settled)
     }
 
-    // Hands the build to the planning session's driver.
-    async fn answer_driver(&self) -> Result<PlanVerdictAnswer, PlanResolveError> {
-        Ok(self
-            .driver
-            .answer_plan(AnswerPlanParams {
-                session_id: self.plan.session_id,
-                plan_id: *self.hold.key(),
-                holds_request: self.plan.holds_request,
-                verdict: PlanVerdict::Build { level: self.level },
+    // Keep driver failures on the same refusal path as the other verdicts.
+    async fn answer_driver(
+        &self,
+        permission: &mut BuildPermission<'_>,
+    ) -> Result<PlanVerdictAnswer, PlanResolveError> {
+        permission
+            .answer_plan(self.driver, *self.hold.key(), self.plan.holds_request)
+            .await
+            .map_err(|error| match error {
+                ProviderSessionError::Driver(driver) => PlanResolveError::Driver(driver),
+                other => PlanResolveError::ProviderSession(other),
             })
-            .await?)
     }
 
     // Settles the plan `accepted` with `plan.accepted` naming the verdict's device.
@@ -180,22 +228,6 @@ impl PlanBuild<'_, '_> {
                 Vec::new(),
             )
             .await?)
-    }
-
-    // Moves the session back to Plan after a failed send; a move that fails is logged with the
-    // plan, since the send's own failure is what the verdict answers.
-    async fn move_back_to_plan(&self) {
-        if let Err(error) = self
-            .sessions
-            .change_mode(self.plan.session_id, SessionMode::Plan)
-            .await
-        {
-            tracing::warn!(
-                plan_id = self.hold.key().text().as_str(),
-                error = &error as &(dyn Error + 'static),
-                "the session of a plan whose build was not queued did not move back to Plan"
-            );
-        }
     }
 
     // Returns a running process the driver moved to Build back to Plan through the driver's own
@@ -214,6 +246,7 @@ impl PlanBuild<'_, '_> {
                 session_id,
                 mode: SessionMode::Plan,
                 is_provider_reported: false,
+                check: None,
             })
             .await
         {
@@ -237,7 +270,9 @@ mod tests {
     use sidekicks_contracts::approval::ApprovalRequestId;
     use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
     use sidekicks_contracts::wire::instant::WireInstant;
-    use sidekicks_provider::driver::contract::plan_verdict::{PlanVerdict, PlanVerdictAnswer};
+    use sidekicks_provider::driver::contract::plan_verdict::{
+        BuildAuthority, PlanVerdict, PlanVerdictAnswer,
+    };
     use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
     use sidekicks_provider::driver::test_registry::registry_of_first_provider;
     use sidekicks_queue::provider_session::test_opening::{
@@ -245,7 +280,7 @@ mod tests {
     };
     use sidekicks_session::console_state::{read_session_mode, session_mode_change_statement};
 
-    use super::PlanBuild;
+    use super::{HeldBuild, PlanBuild};
     use crate::plan_verdict::resolve::tests::{device, fixture_with_lead, plan_state};
 
     // A held build: the driver's answer is the only call it makes (the mock has no mode
@@ -280,7 +315,10 @@ mod tests {
                 params.holds_request
                     && params.verdict
                         == PlanVerdict::Build {
-                            level: PermissionLevel::Ask,
+                            authority: BuildAuthority::Lead {
+                                level: PermissionLevel::Ask,
+                                check: None,
+                            },
                         }
             })
             .times(1)
@@ -321,10 +359,14 @@ mod tests {
             driver: driver.as_ref(),
             hold: &hold,
             plan: &plan,
-            level: PermissionLevel::Ask,
             device_id: device("device-a"),
         }
-        .build_held()
+        .build_held(HeldBuild::Lead(
+            sessions
+                .hold_build(session_id)
+                .await
+                .expect("the session allows a build"),
+        ))
         .await
         .expect("the held build settles");
 

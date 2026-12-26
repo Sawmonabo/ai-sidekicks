@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -32,8 +33,10 @@ use sidekicks_provider::driver::session_control::{
     DriverGoalResult, SessionGoalTarget, SetSessionGoalParams,
 };
 use sidekicks_provider::port::run_host::RunHost;
+use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::oneshot;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
@@ -43,13 +46,14 @@ use crate::app_server_protocol::{
 };
 use crate::run::control::interrupt_codex_run;
 use crate::run::routes::{CodexGoalReplace, CodexGoalReplaceEnd, CodexRunBinding, CodexRunRoutes};
+use crate::run::start::record::CodexTurnAuthority;
 use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{CodexSessionReading, call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
-use crate::session::slots::CodexSessionSlots;
+use crate::session::slots::{CodexSessionSlots, no_live_session_refusal};
 use crate::transport::connection::{CodexAnswerHook, CodexAppServerConnection, read_codex_object};
 
 /// Sets and clears each session's goal on its conversation.
@@ -63,15 +67,10 @@ pub(crate) struct CodexSessionGoals {
     daemon_turn_bindings: Arc<dyn DaemonTurnBindingResolver>,
 }
 
-// Codex's answer to `thread/goal/get`: the conversation's goal, or none.
+// Read and write answers carry the same goal. Keep all fields, including
+// timestamps and usage, for comparison before any rollback.
 #[derive(Deserialize)]
-struct ThreadGoalGetAnswer {
-    goal: Option<HeldGoal>,
-}
-
-// Codex's answer to `thread/goal/set`: the goal as set, the value its update carries.
-#[derive(Deserialize)]
-struct ThreadGoalSetAnswer {
+struct ThreadGoalAnswer {
     goal: Option<Value>,
 }
 
@@ -149,6 +148,7 @@ impl CodexSessionGoals {
                     inbound,
                     reading,
                     params.goal_text,
+                    None,
                     |has_turn| has_turn,
                 )
             })
@@ -209,10 +209,7 @@ impl CodexSessionGoals {
                 let set_answer = Arc::clone(&start_answer);
                 let goal_text = lock(&goal_text).take();
                 async move {
-                    // The engine starts each run's turn once.
-                    let Some(goal_text) = goal_text else {
-                        return Ok(());
-                    };
+                    let goal_text = goal_text.ok_or(CodexError::TurnWithdrawn { run_id })?;
                     let binding = goals
                         .daemon_turn_bindings
                         .open_daemon_turn_binding(
@@ -221,6 +218,7 @@ impl CodexSessionGoals {
                             DaemonTurnProcess::OpenWhenAbsent,
                         )
                         .await?;
+                    let delivery = binding.delivery.clone();
                     let set = goals
                         .set_for_run(session_id, run_id, binding, goal_text)
                         .await;
@@ -269,7 +267,9 @@ impl CodexSessionGoals {
                     };
                     *lock(&set_answer) = Some(answer);
                     started?;
-                    Ok(())
+                    Ok(delivery
+                        .sent()
+                        .ok_or(CodexError::TurnWithdrawn { run_id })?)
                 }
                 .boxed()
             }),
@@ -325,12 +325,19 @@ impl CodexSessionGoals {
                 let take_back = || run_routes.take_goal_turn_claim(session_id).is_some();
                 let mut is_claim_held = false;
                 let set = self
-                    .set_goal(session_id, inbound, reading, goal_text, |has_turn| {
-                        is_claim_held = take_back();
-                        // A turn running past a claim still held started before it, and Codex
-                        // steers the goal into that turn as into any running one.
-                        has_turn || !is_claim_held
-                    })
+                    .set_goal(
+                        session_id,
+                        inbound,
+                        reading,
+                        goal_text,
+                        Some((run_id, binding.delivery)),
+                        |has_turn| {
+                            is_claim_held = take_back();
+                            // A turn running past a claim still held started before it, and Codex
+                            // steers the goal into that turn as into any running one.
+                            has_turn || !is_claim_held
+                        },
+                    )
                     .await;
                 // A set that failed before its turn wait ended still holds the claim.
                 take_back();
@@ -347,28 +354,72 @@ impl CodexSessionGoals {
         set
     }
 
-    // Sets the goal on the conversation `reading` read and waits for a turn to run, within the
-    // turn-start deadline; `turn_started` settles from the wait whether one did, before anything
-    // more is asked. A goal already there is cleared first, as Codex's own terminal replaces one,
-    // so the new goal starts with fresh usage and none of the old one's budget. The change draws
-    // one row, the new goal's as the set answered it, and only once its turn started: the clear
-    // and every update of the new objective before that fold. A set Codex refuses after that
-    // clear, or a clear it never answered, puts the old goal back, drawing no row either, and
-    // answers the failure. With no turn, Codex's goal is put back with its objective, status and
-    // budget, or cleared where none was held, the put-back drawing no row, and the answer is
-    // `false`. Fails as a request fails, the put-back's included. A failed turn wait puts the
-    // goal back too, where the connection still takes requests, and answers the wait's failure.
+    // Replace as Codex's terminal does, clearing first to reset the budget.
+    // Keep this thread and payer through rollback. Only a goal taken by a
+    // running turn draws its row.
     async fn set_goal(
         &self,
         session_id: SessionId,
         inbound: CodexSessionInboundSender,
-        reading: CodexSessionReading,
+        mut reading: CodexSessionReading,
         goal_text: String,
+        opening: Option<(RunId, RunDelivery)>,
         turn_started: impl FnOnce(bool) -> bool,
     ) -> Result<bool, CodexError> {
-        let connection = reading.connection?;
-        let thread_id = reading.thread_id;
-        let previous = read_goal(&connection, &thread_id).await?;
+        // The authorization check can withdraw automatic review and itself
+        // require a fresh thread. Resolve that before touching the old goal.
+        let mut repaired = false;
+        let (connection, thread_id, _payer, _slot) = loop {
+            let (current, slot) = self.slots.require_live_settled(session_id).await?;
+            if !inbound.same_receiver(&current) {
+                return Err(no_live_session_refusal(session_id));
+            }
+            let connection = reading.connection?;
+            let payer = reading
+                .service
+                .hold_payer(&reading.provider_account_id, &connection)?;
+            if !reading.needs_repair
+                && matches!(
+                    prepare_goal(
+                        &inbound,
+                        &connection,
+                        &reading.thread_id,
+                        opening.clone(),
+                        false
+                    )
+                    .await?,
+                    CodexTurnAuthority::Ready
+                )
+            {
+                break (connection, reading.thread_id, payer, slot);
+            }
+            drop(slot);
+            drop(payer);
+            if repaired {
+                return Err(no_live_session_refusal(session_id));
+            }
+            repaired = true;
+            self.run_start
+                .fork_before_turn(&inbound, &CodexTurnEndDeadline::for_request())
+                .await?;
+            let settled = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+                thread_id: None,
+                reply,
+            })
+            .await?;
+            if settled.provider_account_id != reading.provider_account_id {
+                return Err(no_live_session_refusal(session_id));
+            }
+            reading = settled;
+        };
+        let previous: Option<HeldGoal> = read_goal(&connection, &thread_id)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| CodexError::Transport {
+                detail: "Codex's previous goal is unreadable.".to_owned(),
+                cause: Some(Box::new(error)),
+            })?;
         let objective = goal_text.trim().to_owned();
         let params = new_goal_params(thread_id.clone(), goal_text);
         self.run_routes.begin_goal_replace(
@@ -379,17 +430,20 @@ impl CodexSessionGoals {
                 end: CodexGoalReplaceEnd::HeldForTurn,
             },
         );
-        if let Some(replaced) = &previous
+        if previous.is_some()
             && let Err(error) = clear_goal(&connection, thread_id.clone()).await
         {
+            // A put-back that resumes work needs a run of its own.
+            turn_started(false);
             // A clear written with no answer may have gone through.
             if matches!(error, CodexError::Unanswered { .. }) {
-                self.put_refused_replace_back(
-                    session_id,
+                self.undo_replacement(
+                    &inbound,
                     &connection,
                     thread_id,
-                    replaced,
+                    previous.as_ref(),
                     &objective,
+                    None,
                 )
                 .await?;
             } else {
@@ -406,64 +460,68 @@ impl CodexSessionGoals {
             Some(refused) => run_routes.begin_goal_replace(session_id, refused),
             None => run_routes.end_goal_replace(session_id),
         };
-        let sent = connection
-            .request_ordered(
-                THREAD_GOAL_SET_METHOD,
-                &params,
-                self.goal_replace_hook(session_id, on_refused),
-            )
-            .await;
+        // Codex sends the response before starting work. Register the wait
+        // in that order, even if both turn frames arrive before we wake.
+        let (reply, registered) = oneshot::channel();
+        let queued = inbound.clone();
+        let hook = self.goal_replace_hook(session_id, on_refused);
+        let sent = async {
+            if let CodexTurnAuthority::ForkOwed =
+                prepare_goal(&inbound, &connection, &thread_id, opening, true).await?
+            {
+                return Err(no_live_session_refusal(session_id));
+            }
+            connection
+                .request_ordered(
+                    THREAD_GOAL_SET_METHOD,
+                    &params,
+                    Box::new(move |answer| {
+                        hook(answer);
+                        if answer.is_some() {
+                            let _unheard = queued.push(CodexSessionInbound::Call(
+                                CodexSessionCall::WaitForTurns {
+                                    wait: CodexTurnWait::TurnInFlight,
+                                    reply,
+                                },
+                            ));
+                        }
+                    }),
+                )
+                .await
+        }
+        .await;
         let answer = match sent {
             Ok(answer) => answer,
             Err(error) => {
-                match &previous {
-                    Some(replaced) => {
-                        self.put_refused_replace_back(
-                            session_id,
-                            &connection,
-                            thread_id,
-                            replaced,
-                            &objective,
-                        )
-                        .await?;
-                    }
-                    // An unanswered set ran no hook.
-                    None => self.run_routes.end_goal_replace(session_id),
+                turn_started(false);
+                if previous.is_some() {
+                    self.undo_replacement(
+                        &inbound,
+                        &connection,
+                        thread_id,
+                        previous.as_ref(),
+                        &objective,
+                        None,
+                    )
+                    .await?;
+                } else {
+                    self.run_routes.end_goal_replace(session_id);
                 }
                 return Err(error);
             }
         };
         let answered_goal =
-            read_codex_object::<ThreadGoalSetAnswer>(answer.get()).and_then(|answer| answer.goal);
-        // A turn sent before the goal's own turn starts would fold into it or race it; a turn
-        // already running answers at once, but not the compaction's, which takes no goal, so the
-        // goal's own turn starts once it ends.
-        let waited = wait_for_codex_turns(
-            &inbound,
-            CodexTurnWait::TurnInFlight,
-            Some(&CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT)),
-        )
-        .await;
-        let has_turn = match waited {
-            Ok(has_turn) => turn_started(has_turn),
-            Err(error) => {
-                // The session's task ended the wait; the goal still goes back while the
-                // connection takes requests, and the wait's failure is the answer.
-                turn_started(false);
-                if let Err(restore_error) =
-                    restore_goal(&connection, thread_id, previous.as_ref()).await
-                {
-                    tracing::warn!(
-                        error = &restore_error as &(dyn Error + 'static),
-                        session_id = %session_id,
-                        "the codex goal a failed turn wait refused could not be put back"
-                    );
-                }
-                self.run_routes.end_goal_replace(session_id);
-                return Err(error);
+            read_codex_object::<ThreadGoalAnswer>(answer.get()).and_then(|answer| answer.goal);
+        let waited = match registered.await {
+            Ok(answer) => {
+                CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT)
+                    .bound(answer)
+                    .await
             }
+            Err(_) => Err(no_live_session_refusal(session_id)),
         };
-        if has_turn {
+        let has_turn = turn_started(matches!(&waited, Ok(true)));
+        if has_turn && waited.is_ok() {
             // An answer with no readable goal ended the change at its hook, so the next update
             // draws.
             if let Some(goal) = answered_goal {
@@ -471,23 +529,16 @@ impl CodexSessionGoals {
             }
             return Ok(true);
         }
-        match &previous {
-            Some(replaced) => {
-                self.put_refused_replace_back(
-                    session_id,
-                    &connection,
-                    thread_id,
-                    replaced,
-                    &objective,
-                )
-                .await?;
-            }
-            None => {
-                self.clear_refused_set(session_id, &connection, thread_id, &objective)
-                    .await?;
-            }
-        }
-        Ok(false)
+        self.undo_replacement(
+            &inbound,
+            &connection,
+            thread_id,
+            previous.as_ref(),
+            &objective,
+            answered_goal.as_ref(),
+        )
+        .await?;
+        waited
     }
 
     // Draws the row of `goal`, the goal a set whose turn started answered: Codex's own update of it
@@ -517,74 +568,83 @@ impl CodexSessionGoals {
             .is_ok();
     }
 
-    // Clears the goal a set of `refused_objective` made where no goal was held before, drawing no
-    // row, since the goal the daemon refused never held: its updates and the clear fold until the
-    // clear's answer. Fails as the clear fails.
-    async fn clear_refused_set(
+    // Roll back only the state this attempt left. The native API carries
+    // no conditional-write token. Our other writes wait on the turn hold.
+    async fn undo_replacement(
         &self,
-        session_id: SessionId,
-        connection: &CodexAppServerConnection,
+        inbound: &CodexSessionInboundSender,
+        connection: &Arc<CodexAppServerConnection>,
         thread_id: String,
-        refused_objective: &str,
+        previous: Option<&HeldGoal>,
+        objective: &str,
+        expected: Option<&Value>,
     ) -> Result<(), CodexError> {
-        self.run_routes.begin_goal_replace(
-            session_id,
-            CodexGoalReplace {
-                absorbed_objectives: vec![refused_objective.to_owned()],
-                awaited_goal: None,
-                end: CodexGoalReplaceEnd::Undrawn,
-            },
-        );
-        let cleared = connection
-            .request_ordered(
-                THREAD_GOAL_CLEAR_METHOD,
-                &ThreadGoalClearParams {
-                    thread_id,
-                    origin: Some(ThreadGoalMutationOrigin::User),
-                },
-                Box::new({
-                    let run_routes = Arc::clone(&self.run_routes);
-                    move |_answer| run_routes.end_goal_replace(session_id)
-                }),
-            )
-            .await;
-        // An unanswered clear ran no hook.
-        if cleared.is_err() {
-            self.run_routes.end_goal_replace(session_id);
+        let session_id = inbound.session_id();
+        let restored = async {
+            if read_goal(connection, &thread_id).await?.as_ref() != expected {
+                return Err(CodexError::Transport {
+                    detail: "Codex's goal changed before it could be put back.".to_owned(),
+                    cause: None,
+                });
+            }
+            let routes = Arc::clone(&self.run_routes);
+            let end = move |_answer: Option<&serde_json::value::RawValue>| {
+                routes.end_goal_replace(session_id)
+            };
+            if let Some(goal) = previous {
+                let (params, pause_reason) =
+                    held_goal_params(inbound, connection, &thread_id, goal).await?;
+                if let Some(reason) = pause_reason {
+                    // An active restore would start work before this thread is ready.
+                    // Let the provider's paused update through and fail the request.
+                    connection
+                        .request_ordered(THREAD_GOAL_SET_METHOD, &params, Box::new(end))
+                        .await?;
+                    return Err(CodexError::Transport {
+                        detail: reason.to_owned(),
+                        cause: None,
+                    });
+                }
+                self.run_routes
+                    .begin_goal_replace(session_id, absorbed_refused_replace(goal, objective));
+                connection
+                    .request_ordered(
+                        THREAD_GOAL_SET_METHOD,
+                        &params,
+                        self.goal_replace_hook(session_id, move |routes| {
+                            routes.end_goal_replace(session_id)
+                        }),
+                    )
+                    .await?;
+            } else if expected.is_some() {
+                self.run_routes.begin_goal_replace(
+                    session_id,
+                    CodexGoalReplace {
+                        absorbed_objectives: vec![objective.to_owned()],
+                        awaited_goal: None,
+                        end: CodexGoalReplaceEnd::Undrawn,
+                    },
+                );
+                connection
+                    .request_ordered(
+                        THREAD_GOAL_CLEAR_METHOD,
+                        &ThreadGoalClearParams {
+                            thread_id,
+                            origin: Some(ThreadGoalMutationOrigin::User),
+                        },
+                        Box::new(end),
+                    )
+                    .await?;
+            } else {
+                self.run_routes.end_goal_replace(session_id);
+            }
+            Ok(())
         }
-        cleared.map(drop)
-    }
-
-    // Puts back `previous`, the goal a replace to `refused_objective` cleared, drawing no row,
-    // since the goal did not change but for its usage, where the clear went through: the updates
-    // of either objective fold until the one carrying the goal the put-back answered. Fails as the
-    // put-back fails.
-    async fn put_refused_replace_back(
-        &self,
-        session_id: SessionId,
-        connection: &CodexAppServerConnection,
-        thread_id: String,
-        previous: &HeldGoal,
-        refused_objective: &str,
-    ) -> Result<(), CodexError> {
-        self.run_routes.begin_goal_replace(
-            session_id,
-            absorbed_refused_replace(previous, refused_objective),
-        );
-        let restored = connection
-            .request_ordered(
-                THREAD_GOAL_SET_METHOD,
-                &held_goal_params(thread_id, previous),
-                self.goal_replace_hook(session_id, move |run_routes: &CodexRunRoutes| {
-                    run_routes.end_goal_replace(session_id);
-                }),
-            )
-            .await;
-        // An unanswered put-back ran no hook, so no update can be awaited.
+        .await;
         if restored.is_err() {
             self.run_routes.end_goal_replace(session_id);
         }
-        restored.map(drop)
+        restored
     }
 
     // The hook a replace's set or put-back answers through, at the answer's place among Codex's
@@ -601,8 +661,8 @@ impl CodexSessionGoals {
                 on_refused(&run_routes);
                 return;
             };
-            match read_codex_object::<ThreadGoalSetAnswer>(answer.get()) {
-                Some(ThreadGoalSetAnswer { goal: Some(goal) }) => {
+            match read_codex_object::<ThreadGoalAnswer>(answer.get()) {
+                Some(ThreadGoalAnswer { goal: Some(goal) }) => {
                     run_routes.await_goal_replace_update(session_id, goal);
                 }
                 _ => run_routes.end_goal_replace(session_id),
@@ -684,7 +744,7 @@ fn new_goal_params(thread_id: String, goal_text: String) -> ThreadGoalSetParams 
 async fn read_goal(
     connection: &CodexAppServerConnection,
     thread_id: &str,
-) -> Result<Option<HeldGoal>, CodexError> {
+) -> Result<Option<Value>, CodexError> {
     let answer = connection
         .request(
             THREAD_GOAL_GET_METHOD,
@@ -693,7 +753,7 @@ async fn read_goal(
             },
         )
         .await?;
-    read_codex_object::<ThreadGoalGetAnswer>(answer.get())
+    read_codex_object::<ThreadGoalAnswer>(answer.get())
         .map(|answer| answer.goal)
         .ok_or_else(|| CodexError::Transport {
             detail: "Codex's answer to a goal read is unreadable.".to_owned(),
@@ -701,34 +761,62 @@ async fn read_goal(
         })
 }
 
-// Puts the conversation's goal back to `previous`, clearing it where there was none. Fails as the
-// request fails.
-async fn restore_goal(
-    connection: &CodexAppServerConnection,
-    thread_id: String,
-    previous: Option<&HeldGoal>,
-) -> Result<(), CodexError> {
-    let Some(goal) = previous else {
-        return clear_goal(connection, thread_id).await;
+// An active put-back can dispatch. Preserve a previous objective and budget
+// paused only if the current thread cannot safely start a new turn.
+async fn held_goal_params(
+    inbound: &CodexSessionInboundSender,
+    connection: &Arc<CodexAppServerConnection>,
+    thread_id: &str,
+    goal: &HeldGoal,
+) -> Result<(ThreadGoalSetParams, Option<&'static str>), CodexError> {
+    let pause_reason = if matches!(goal.status, ThreadGoalStatus::Active) {
+        match prepare_goal(inbound, connection, thread_id, None, true).await {
+            Ok(CodexTurnAuthority::Ready) => None,
+            Ok(CodexTurnAuthority::ForkOwed) => {
+                Some("Previous goal paused · Session settings pending")
+            }
+            Err(CodexError::Driver(DriverError::Refused(refusal)))
+                if refusal.code == RefusalCode::SessionPermissionLevelNotOffered =>
+            {
+                Some("Previous goal paused · Permission level unavailable")
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
     };
-    connection
-        .request(THREAD_GOAL_SET_METHOD, &held_goal_params(thread_id, goal))
-        .await
-        .map(drop)
+    Ok((
+        ThreadGoalSetParams {
+            thread_id: thread_id.to_owned(),
+            origin: Some(ThreadGoalMutationOrigin::User),
+            objective: Some(goal.objective.clone()),
+            status: Some(if pause_reason.is_some() {
+                ThreadGoalStatus::Paused
+            } else {
+                goal.status
+            }),
+            token_budget: goal.token_budget,
+        },
+        pause_reason,
+    ))
 }
 
-// `goal` set back, its usage starting afresh, as Codex's own replace does. It goes as the person's
-// own act, as the set did, so the model's history ends on the goal the conversation holds. A goal
-// with no token budget sends none, keeping the new goal's: Codex gives a goal set with none, or
-// with a cleared one, its configured default.
-fn held_goal_params(thread_id: String, goal: &HeldGoal) -> ThreadGoalSetParams {
-    ThreadGoalSetParams {
-        thread_id,
-        origin: Some(ThreadGoalMutationOrigin::User),
-        objective: Some(goal.objective.clone()),
-        status: Some(goal.status),
-        token_budget: goal.token_budget,
-    }
+// Check the exact conversation that would take the next active objective.
+async fn prepare_goal(
+    inbound: &CodexSessionInboundSender,
+    connection: &Arc<CodexAppServerConnection>,
+    thread_id: &str,
+    opening: Option<(RunId, RunDelivery)>,
+    is_dispatch: bool,
+) -> Result<CodexTurnAuthority, CodexError> {
+    call_codex_session(inbound, |reply| CodexSessionCall::PrepareGoal {
+        thread_id: thread_id.to_owned(),
+        connection: Arc::clone(connection),
+        opening,
+        is_dispatch,
+        reply,
+    })
+    .await?
 }
 
 // Clears the conversation's goal as the person's own act. Fails as the request fails.

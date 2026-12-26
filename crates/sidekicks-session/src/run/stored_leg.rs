@@ -2,21 +2,28 @@
 //! for one agent's runs, every binding of its runs, and the tool servers its processes last
 //! reported, read by session id with no live record.
 
+use std::sync::LazyLock;
+
 use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
 use sidekicks_provider::runtime_binding::store::reported_tool_servers::read_newest_reported_tool_servers_of_runs;
 use sidekicks_provider::runtime_binding::store::{
-    RuntimeBinding, RuntimeBindingStoreError, read_bindings_of_runs,
+    PROVIDER_ACCOUNT_MEMBER, RuntimeBinding, RuntimeBindingStoreError, read_bindings_of_runs,
     read_newest_binding_on_provider,
 };
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
-use crate::run::agent::{SessionLead, read_session_lead};
-use crate::run::ids::{read_agent_run_ids, read_session_run_ids};
+use crate::run::agent::{SessionLead, read_lead_revision, read_session_lead};
+use crate::run::ids::{SELECT_AGENT_RUN_IDS_SQL, read_agent_run_ids, read_session_run_ids};
 
 /// The latest complete report by the lead on the requested provider. A provider change
 /// must not carry the previous provider's tool servers along. Fails on a read error.
@@ -78,8 +85,18 @@ pub async fn read_lead_leg(
     Ok(
         read_lead_binding(pool, read_damaged_from_sequence, session_id, opened, true)
             .await?
-            .and_then(|(_, binding)| binding),
+            .and_then(|snapshot| snapshot.binding),
     )
+}
+
+/// A lead and its conversation, read at the same binding revision.
+pub struct LeadBinding {
+    /// The committed lead.
+    pub lead: SessionLead,
+    /// The sequence of the event that supplied its binding.
+    pub sequence: i64,
+    /// The latest conversation on the selected provider.
+    pub binding: Option<RuntimeBinding>,
 }
 
 /// Reads the lead and its binding in one snapshot. A live process can be on a destination
@@ -90,24 +107,81 @@ pub async fn read_lead_binding(
     session_id: SessionId,
     opened: Option<ProviderId>,
     requires_resume: bool,
-) -> Result<Option<(SessionLead, Option<RuntimeBinding>)>, RuntimeBindingStoreError> {
+) -> Result<Option<LeadBinding>, RuntimeBindingStoreError> {
     let bound = session_read_bound(read_damaged_from_sequence, &session_id, None);
     pool.read(ReadLength::Short, move |reader| {
         let snapshot = reader.unchecked_transaction()?;
-        let Some(lead) = read_session_lead(&snapshot, &session_id, bound)? else {
-            return Ok(None);
-        };
-        let binding = read_agent_runtime_binding(
+        Ok(read_lead_binding_on(
             &snapshot,
             &session_id,
-            &lead.agent_id,
             bound,
-            opened.as_ref().unwrap_or(&lead.binding.provider_name),
+            opened.as_ref(),
             requires_resume,
-        )?;
-        Ok(Some((lead, binding)))
+        )?)
     })
     .await
+}
+
+/// The lead, revision and newest binding in a caller's transaction. Fails on a read error.
+pub fn read_lead_binding_on(
+    snapshot: &Connection,
+    session_id: &SessionId,
+    bound: i64,
+    opened: Option<&ProviderId>,
+    requires_resume: bool,
+) -> rusqlite::Result<Option<LeadBinding>> {
+    let Some((lead, sequence)) = read_lead_revision(snapshot, session_id, bound)? else {
+        return Ok(None);
+    };
+    let binding = read_agent_runtime_binding(
+        snapshot,
+        session_id,
+        &lead.agent_id,
+        bound,
+        opened.unwrap_or(&lead.binding.provider_name),
+        requires_resume,
+    )?;
+    Ok(Some(LeadBinding {
+        lead,
+        sequence,
+        binding,
+    }))
+}
+
+/// Require the same payer while allowing the same conversation to replace its
+/// resume handle or recovery metadata during the provider operation.
+pub fn runtime_payer_guard(
+    session_id: &SessionId,
+    lead: &SessionLead,
+    bound: i64,
+    requires_resume: bool,
+    binding: Option<(&RuntimeBindingId, &ProviderAccountId)>,
+) -> WriteStatement {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "WITH latest AS (
+                SELECT id, json_extract(spawn_config, '$.{PROVIDER_ACCOUNT_MEMBER}') AS payer
+                FROM runtime_bindings WHERE run_id IN ({}) AND provider_name = @provider
+                  AND (@resumable = 0 OR resume_handle IS NOT NULL)
+                ORDER BY created_at DESC, id DESC LIMIT 1)
+                SELECT 1 WHERE (SELECT id FROM latest) IS @binding
+                   AND (SELECT payer FROM latest) IS @account",
+            *SELECT_AGENT_RUN_IDS_SQL
+        )
+    });
+    WriteStatement {
+        sql: std::borrow::Cow::Borrowed(&SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            text_binding("@agentId", lead.agent_id.text().as_str()),
+            text_binding("@provider", lead.binding.provider_name.as_str()),
+            ("@read_bound".into(), bound.into()),
+            ("@resumable".into(), i64::from(requires_resume).into()),
+            nullable_text_binding("@binding", binding.map(|(id, _)| id.as_str())),
+            nullable_text_binding("@account", binding.map(|(_, payer)| payer.as_str())),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 /// Selects the newest binding for an agent on one provider within the caller's snapshot.

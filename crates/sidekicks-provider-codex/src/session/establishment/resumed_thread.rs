@@ -31,7 +31,9 @@ use crate::session::history::{
     CodexListedTurn, compose_codex_newest_turn_page, read_codex_resumed_newest_turn,
     read_codex_turns,
 };
-use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
+use crate::session::level_fallback::{
+    CodexProfileFallback, loaded_profile_fallback, read_codex_profile_fallback,
+};
 use crate::session::slots::unsubscribe_codex_thread;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::memories::compose_codex_memory_config;
@@ -126,7 +128,14 @@ impl CodexSessionEstablishment {
         )
         .await?;
         let checked = async {
-            let fallback = read_codex_profile_fallback(connection, &reply, settings).await?;
+            let fallback = match kind {
+                ResumeKind::Cold => {
+                    read_codex_profile_fallback(connection, &reply, settings).await?
+                }
+                ResumeKind::Held | ResumeKind::LoadedAdoption { .. } => {
+                    loaded_profile_fallback(&reply, settings)
+                }
+            };
             if !matches!(kind, ResumeKind::LoadedAdoption { .. }) {
                 hooks.confirm(connection, thread_id, &reply).await?;
             }
@@ -219,7 +228,7 @@ impl CodexSessionRecord {
         register_helper: bool,
     ) -> Result<Box<RawValue>, CodexError> {
         let call = CodexCall::new(&self.service, &self.provider_account_id, connection)?;
-        let settings = self.fresh_thread_settings(services).await?;
+        let settings = self.fresh_thread_settings(services, None).await?;
         let servers = self.daemon_tool_servers.as_ref();
         let page = compose_codex_newest_turn_page(items_view);
         let settings = &settings;
@@ -418,6 +427,11 @@ pub(super) async fn prepare_adoption(
                 record.thread_settings.effort.as_ref(),
                 resumed.reasoning_effort.as_deref(),
             ),
+            resumed
+                .profile_fallback
+                .as_ref()
+                .and_then(|fallback| fallback.level)
+                .unwrap_or(record.thread_settings.level),
         )
         .await?;
         None

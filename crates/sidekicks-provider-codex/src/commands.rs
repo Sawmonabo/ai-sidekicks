@@ -246,12 +246,19 @@ impl CodexProviderCommandCache {
     pub(crate) async fn compose_provider_command_list(
         &self,
         source: &CodexCommandSource,
+        live: bool,
     ) -> Result<ProviderCommandListResponse, CodexError> {
         let binding = ProviderCommandBinding {
             provider_name: DESCRIPTOR.provider_id(),
             provider_account_id: source.provider_account_id.clone(),
         };
-        let mut entries = self.listing_for(source).await?.entries;
+        let mut entries = if live {
+            self.held_listing_for(source).await?
+        } else {
+            let pack = source.service.load_skill_pack(source.session_id).await?;
+            self.read_listing(source, &pack, false).await?
+        }
+        .entries;
         entries.extend(crate::daybreak::command(source, &binding).await?);
         if let Some(port) = self.server_prompts.port() {
             entries.extend(port.read_prompts(source.session_id, binding.clone()).await);
@@ -422,19 +429,6 @@ impl CodexProviderCommandCache {
         state.generation_by_session.remove(&session_id);
     }
 
-    // A live session's held listing; for a session with no live process a read from `source`'s
-    // service over its folder, stored nowhere, so a session that never comes back holds nothing.
-    async fn listing_for(
-        &self,
-        source: &CodexCommandSource,
-    ) -> Result<CodexSkillListing, CodexError> {
-        if let Some(live) = (self.source_for)(source.session_id) {
-            return self.held_listing_for(&live).await;
-        }
-        let pack = source.service.load_skill_pack(source.session_id).await?;
-        self.read_listing(source, &pack, false).await
-    }
-
     // The held listing, read from the provider if absent. The generation taken before the request
     // is checked again before storing, so a discard mid-flight leaves the reading unheld.
     async fn held_listing_for(
@@ -492,7 +486,7 @@ impl CodexProviderCommandCache {
         if let Some(source) = (self.source_for)(session_id) {
             let cache = Arc::clone(self);
             tokio::spawn(async move {
-                let read = cache.compose_provider_command_list(&source).await;
+                let read = cache.compose_provider_command_list(&source, true).await;
                 if let Some(list) = cache.settle_list_read(session_id, read.map_err(Into::into)) {
                     cache.deliver(session_id, listener_id, ticket, list);
                 }
@@ -612,7 +606,7 @@ impl CodexProviderCommandCache {
         // The `skills/list` and the compose, everything the read sends to the service.
         let read = |service: Arc<CodexService>| async move {
             let source = CodexCommandSource::at_rest(session_id, service, account.clone(), folder);
-            Ok::<_, DriverError>(self.compose_provider_command_list(&source).await?)
+            Ok::<_, DriverError>(self.compose_provider_command_list(&source, false).await?)
         };
         if follows_current
             && let Some(service) = self.registry.serving_switching_service(guest.as_deref())

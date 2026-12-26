@@ -339,7 +339,6 @@ pub(crate) async fn build_provider_account_plane(
         accounts_in_flight: Arc::clone(&accounts_in_flight),
         account_reader: Arc::clone(&reader),
         switch_legs,
-        providers: Arc::clone(&providers),
         level_moves: Arc::clone(&provider_sessions) as _,
         appender,
         reads: Arc::clone(&reads),

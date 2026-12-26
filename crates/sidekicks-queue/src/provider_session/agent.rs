@@ -9,7 +9,6 @@ use sidekicks_agent::definition::run_start_resolution::{
 };
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::{ProviderWarningSource, SessionNotice};
@@ -179,7 +178,6 @@ impl ProviderSessions {
         agent: &AgentSubscribeEntry,
         opening: &SessionProviderOpening,
         working_folder: PathBuf,
-        posture: ExecutionPosture,
     ) -> Result<RuntimeBindingId, PortError> {
         let mut session = opening.create_params.clone();
         let session_id = session.session_id;
@@ -216,6 +214,13 @@ impl ProviderSessions {
                 runtime_metadata: leg.runtime_metadata,
             })
         });
+        // The level may have changed while the account was busy. The transition
+        // hold now keeps this opening stable while its process is selected.
+        let posture = self
+            .deps
+            .execution_postures
+            .resolved_posture_for(&run_id)
+            .ok_or(ProviderSessionError::NoPosture { session_id })?;
         let configuration = agent.resolved_configuration.as_ref();
         let binding_id = mint_runtime_binding_id();
         let cursors = &self.deps.binding_cursors;

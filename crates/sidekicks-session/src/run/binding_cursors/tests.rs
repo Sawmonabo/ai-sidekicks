@@ -297,7 +297,7 @@ async fn a_moved_binding_carries_the_bindings_its_helpers_ride_in_the_same_write
 
     harness
         .cursors
-        .move_account(current_binding.clone(), to.clone())
+        .move_account(current_binding.clone().into(), to.clone())
         .await
         .expect("the binding moves");
 
@@ -353,7 +353,7 @@ async fn a_run_pinned_to_another_account_stays_on_it_when_its_lead_moves() {
 
     harness
         .cursors
-        .move_account(lead_binding.clone(), to.clone())
+        .move_account(lead_binding.clone().into(), to.clone())
         .await
         .expect("the binding moves");
 

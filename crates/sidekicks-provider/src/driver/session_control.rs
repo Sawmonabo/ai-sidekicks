@@ -43,7 +43,6 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_policy::ask_rule::ProviderAskRule;
-use strum::VariantArray;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -58,11 +57,15 @@ mod effort;
 mod fork;
 mod held_calls;
 pub mod held_run_continue;
+mod permission_check;
+mod starting_level;
 mod subagent_policy;
 
 pub use self::effort::RequestedEffort;
 pub use self::fork::{ForkSessionParams, MoveSessionToForkParams, MoveSessionToForkResult};
 pub use self::held_calls::{HeldCallsSettle, SettleHeldToolCallsParams};
+pub use self::permission_check::PermissionCheck;
+pub use self::starting_level::{StartingLevel, StartingLevelParams};
 pub use self::subagent_policy::{SubagentDefinition, SubagentPolicy};
 
 /// The most of the first reply a naming pass reads, in UTF-8 bytes, as much as a short title
@@ -389,6 +392,8 @@ pub struct UpdatePermissionLevelParams {
     /// True when the move follows a mode the provider itself reported running, which the
     /// provider runs already.
     pub is_provider_reported: bool,
+    /// The authority for Reviewed or the process reporting its own change.
+    pub check: Option<PermissionCheck>,
 }
 
 /// Which part of a project rule edit the driver should perform.
@@ -419,36 +424,6 @@ pub struct RevokeRuleParams {
     pub file_change: RuleFileChange,
     /// The working folder whose project rule file holds it, for a project rule.
     pub project_folder: Option<PathBuf>,
-}
-
-/// What a new session's starting level is read for: the folder it starts in, and the model and
-/// account it runs on, which may not run every level.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StartingLevelParams {
-    /// The provisioned session, whose place is already recorded.
-    pub session_id: SessionId,
-    /// The folder the session starts in, its worktree's root or the project's checkout, absolute.
-    pub working_folder: PathBuf,
-    /// The session's model.
-    pub model: ProviderToken,
-    /// A person's explicit choice, still subject to the provider's current allowed levels.
-    pub requested_level: Option<PermissionLevel>,
-    /// The account the session runs on, for a driver that reads the levels the account runs or
-    /// reads the level's settings through the account's own environment.
-    pub provider_account_id: ProviderAccountId,
-}
-
-/// The level and mode a new session starts at.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StartingLevel {
-    /// The level.
-    pub level: PermissionLevel,
-    /// Plan where the provider itself would start planning, else Build.
-    pub session_mode: SessionMode,
-    /// The provider's own words where it refused the settings the level is read from, which the
-    /// daemon posts once as the session's provider warning; `None` where it refused none, and
-    /// where its refusal held no words, which posts no warning.
-    pub provider_warning: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
 /// What a goal operation did: the provider took it for the target agent, or it did not and the
@@ -535,6 +510,8 @@ pub struct UpdateSessionModeParams {
     /// True when the move follows a mode the provider itself reported running, which the
     /// provider runs already.
     pub is_provider_reported: bool,
+    /// The authority for Reviewed or the process reporting its own change.
+    pub check: Option<PermissionCheck>,
 }
 
 /// Who asks a side question, which sets how its copy is locked down and where its answer goes.
@@ -819,44 +796,6 @@ where
         () = tokio::time::sleep_until(deadline) => {
             stop.cancel();
             pass.await
-        }
-    }
-}
-
-impl StartingLevel {
-    /// Chooses from the menu while keeping an unavailable sandbox visible but disabled.
-    pub fn nearest_available(
-        requested: PermissionLevel,
-        modes: &[PermissionLevel],
-        sandbox_ready: bool,
-    ) -> PermissionLevel {
-        Self::nearest_allowed(requested, |level| {
-            modes.contains(&level) && (level != PermissionLevel::Sandboxed || sandbox_ready)
-        })
-    }
-
-    /// The requested level if available, or the nearest more careful one the provider offers.
-    pub fn nearest_allowed(
-        requested: PermissionLevel,
-        offers: impl Fn(PermissionLevel) -> bool,
-    ) -> PermissionLevel {
-        PermissionLevel::VARIANTS
-            .iter()
-            .rev()
-            .copied()
-            .skip_while(|level| *level != requested)
-            .find(|&level| offers(level))
-            .unwrap_or(PermissionLevel::Readonly)
-    }
-
-    /// A session starting at `level` in `session_mode` with no provider warning, as a test's
-    /// driver answers it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new(level: PermissionLevel, session_mode: SessionMode) -> Self {
-        Self {
-            level,
-            session_mode,
-            provider_warning: None,
         }
     }
 }

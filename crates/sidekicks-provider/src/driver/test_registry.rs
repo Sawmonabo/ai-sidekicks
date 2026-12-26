@@ -75,7 +75,9 @@ use crate::port::session_message_reading_publisher::{
 };
 use crate::process_registry::ProviderProcessRegistry;
 use crate::run::posture::ExecutionPostureService;
-use crate::runtime_binding::store::{RuntimeBindingRebind, compose_spawn_config_text};
+use crate::runtime_binding::store::{
+    RuntimeBindingMove, RuntimeBindingRebind, compose_spawn_config_text,
+};
 use crate::runtime_binding::test_store::{spawn_config_on, test_provider_account_id};
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 use crate::spawn_environment::ReservedEnvironmentNames;
@@ -139,9 +141,9 @@ impl RuntimeBindingWriter for NothingServed {
 
     fn move_account(
         &self,
-        _binding_id: RuntimeBindingId,
+        _bindings: RuntimeBindingMove,
         _provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Option<ProviderAccountId>, Box<dyn Error + Send + Sync>>> {
         async { Err(NotServedInTest("runtime binding").into()) }.boxed()
     }
 

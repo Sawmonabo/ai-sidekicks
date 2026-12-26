@@ -125,9 +125,8 @@ async fn a_run_that_ended_during_its_gate_lets_go_its_resolved_posture() {
     let git_folder = home.path().join("repo.git");
     std::fs::create_dir(&git_folder).expect("the git folder is made");
     let engine = test_engine(&database, log.service, home.path());
-    let never_started = |_posture| -> DriverStep {
-        panic!("a run that ended during its gate never reaches its driver")
-    };
+    let never_started =
+        || -> DriverStep { panic!("a run that ended during its gate never reaches its driver") };
     let mut turn = turn_start(run_id, never_started);
     turn.execution_posture = compose_execution_posture(
         PermissionLevel::Sandboxed,

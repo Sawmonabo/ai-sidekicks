@@ -35,6 +35,7 @@ use crate::event_normalizer::{
     compose_claude_wire_frame_kind, is_claude_result_frame_kind,
 };
 use crate::hooks::registration::CLAUDE_MESSAGE_TOOL_NAME;
+use crate::session::process::ClaudeProcessListener;
 use crate::session::transport::declarations::{
     ClaudeCompactionBoundaryObservation, ClaudeCumulativeUsageObservation,
     ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration, ClaudeHelperTaskRuns,
@@ -67,6 +68,8 @@ pub(crate) struct ClaudeStreamFrameRead {
     frame_type: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     subtype: Option<String>,
+    #[serde(rename = "permissionMode", default, deserialize_with = "read_lenient")]
+    permission_mode: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     agent_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -334,15 +337,32 @@ impl ClaudeStreamFrameRead {
     /// Reads one output line's text; `None` when it is not a JSON object, which is no frame.
     pub(crate) fn read(text: &str) -> Option<Self> {
         let mut deserializer = serde_json::Deserializer::from_str(text);
-        <Self as Lenient>::read(&mut deserializer)
-            .ok()
-            .flatten()
-            .filter(|_| deserializer.end().is_ok())
+        let mut frame = <Self as Lenient>::read(&mut deserializer).ok()??;
+        deserializer.end().ok()?;
+        // Use the same helper identity for immediate observations and later routing.
+        frame.agent_id = filter_non_empty(frame.agent_id);
+        frame.parent_tool_use_id = filter_non_empty(frame.parent_tool_use_id);
+        Some(frame)
     }
 
     /// The frame's `type`, empty when it names none.
     pub(crate) fn frame_type(&self) -> &str {
         self.frame_type.as_deref().unwrap_or_default()
+    }
+
+    /// Observe this process's mode before raw recording or delivery can wait.
+    pub(crate) fn report_permission_mode(&self, listener: &dyn ClaudeProcessListener) {
+        if self.agent_id.is_none()
+            && self.parent_tool_use_id.is_none()
+            && matches!(
+                (self.frame_type(), self.subtype.as_deref()),
+                ("system", Some("init" | "status"))
+            )
+            && let Some(word) = filter_non_empty(self.permission_mode.as_deref())
+        {
+            let kind = compose_claude_wire_frame_kind(self.frame_type(), self.subtype.as_deref());
+            listener.note_permission_mode(word, &kind);
+        }
     }
 
     /// The start-up hook run the frame reports, if it reports one.
@@ -459,11 +479,9 @@ impl ClaudeStreamFrameRead {
         let result_input_uuid = is_claude_result_frame_kind(&frame_kind)
             .then(|| Uuid::parse_str(self.user_message_uuid.as_deref()?).ok())
             .flatten();
-        let agent = filter_non_empty(self.agent_id);
-        let parent = filter_non_empty(self.parent_tool_use_id);
         ClaudeInboundFrameObservation {
-            unresolved_parent: agent.is_none() && parent.is_some(),
-            subagent_id: agent.or(parent),
+            unresolved_parent: self.agent_id.is_none() && self.parent_tool_use_id.is_some(),
+            subagent_id: self.agent_id.or(self.parent_tool_use_id),
             frame_kind,
             cumulative_usage,
             message_usage,

@@ -10,10 +10,13 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_contracts::session::controls::methods::SessionMode;
+use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::run_control::OverrideDenialParams;
-use sidekicks_provider::driver::session_control::UpdatePermissionLevelParams;
+use sidekicks_provider::driver::session_control::{
+    PermissionCheck, UpdatePermissionLevelParams, UpdateSessionModeParams,
+    permission_level_not_offered,
+};
 
 use crate::app_server_protocol::{
     THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, THREAD_SETTINGS_UPDATE_METHOD,
@@ -22,17 +25,21 @@ use crate::app_server_protocol::{
 use crate::lifecycle::CodexDriverParts;
 use crate::notification_routing::CodexRoutedFrames;
 use crate::permission_level::{
-    CodexApprovalPolicy, compose_codex_approval_policy, compose_codex_level_settings,
+    CodexApprovalPolicy, compose_codex_approval_policy, compose_codex_approvals_reviewer,
+    compose_codex_level_settings,
 };
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{CodexSessionTask, call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
+use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::fork::fork_onto_settings;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
+use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
-    CodexThreadSettingsUpdateParams, compose_codex_collaboration_mode, compose_codex_level_config,
+    CodexThreadSettingsUpdateParams, choose_codex_mode_effort, compose_codex_collaboration_mode,
+    compose_codex_level_config,
 };
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
@@ -63,6 +70,7 @@ pub(crate) async fn update_codex_session_mode(
     mode: SessionMode,
     model: &str,
     reasoning_effort: Option<&str>,
+    level: PermissionLevel,
 ) -> Result<(), CodexError> {
     connection
         .request(
@@ -76,7 +84,7 @@ pub(crate) async fn update_codex_session_mode(
                 )),
                 permissions: None,
                 approval_policy: None,
-                approvals_reviewer: None,
+                approvals_reviewer: Some(compose_codex_approvals_reviewer(level).into()),
                 service_tier: None,
             },
         )
@@ -85,9 +93,14 @@ pub(crate) async fn update_codex_session_mode(
 }
 
 impl CodexSessionRecord {
+    /// The level Codex reports for this conversation, including a managed profile fallback.
+    pub(crate) fn effective_level(&self) -> PermissionLevel {
+        self.fallback_level.unwrap_or(self.thread_settings.level)
+    }
+
     /// The approval policy a new turn inherits, including a managed profile fallback.
     pub(crate) fn approval_policy(&self) -> CodexApprovalPolicy {
-        compose_codex_approval_policy(self.fallback_level.unwrap_or(self.thread_settings.level))
+        compose_codex_approval_policy(self.effective_level())
     }
 
     /// Leaving requested or reported full access requires new profile names.
@@ -96,6 +109,107 @@ impl CodexSessionRecord {
             && (self.thread_settings.level == PermissionLevel::Yolo
                 || self.fallback_level == Some(PermissionLevel::Yolo))
     }
+
+    /// Move Plan or Build on the checked model. Skip a send only while a
+    /// replacement will receive the settings at resume. Fails on stale authority
+    /// or if Codex refuses the paired reviewer and model.
+    pub(crate) async fn move_session_mode(
+        &mut self,
+        params: &UpdateSessionModeParams,
+    ) -> Result<(), CodexError> {
+        let destination = params
+            .check
+            .as_ref()
+            .filter(|_| !params.is_provider_reported);
+        let level = self.effective_level();
+        if let Some(check) = &params.check {
+            self.verify_permission(check, params.is_provider_reported)
+                .await?;
+            if !params.is_provider_reported && !check.matches_level(level) {
+                return Err(CodexError::Driver(PermissionCheck::expired().into()));
+            }
+        }
+        if !self.service.is_coming_back() {
+            let model = destination
+                .and_then(PermissionCheck::selected_model)
+                .unwrap_or(&self.thread_settings.model);
+            let connection = self.service.connection()?;
+            let _payer = self
+                .service
+                .hold_payer(&self.provider_account_id, &connection)?;
+            update_codex_session_mode(
+                &connection,
+                &self.thread_id,
+                params.mode,
+                model,
+                choose_codex_mode_effort(
+                    self.thread_settings.effort.as_ref(),
+                    self.reasoning_effort.as_deref(),
+                ),
+                level,
+            )
+            .await
+            .map_err(|error| {
+                error.refused_as(RefusalCode::SessionModeNotOffered, "Codex refused the mode")
+            })?;
+        }
+        self.session_mode = params.mode;
+        if let Some(check) = destination {
+            self.accept_permission_model(check);
+        }
+        Ok(())
+    }
+
+    /// Check the stored selection at the actual settings call. A rollback may
+    /// restore a different model only on the process that accepted the move.
+    async fn verify_permission(
+        &self,
+        check: &PermissionCheck,
+        reported: bool,
+    ) -> Result<(), CodexError> {
+        let current = &self.thread_settings.model;
+        let model = if reported || check.rolling_back() {
+            current.as_str()
+        } else {
+            check.selected_model().unwrap_or(current)
+        };
+        check
+            .verify(&self.provider_account_id, model)
+            .await
+            .map_err(CodexError::Driver)?;
+        check
+            .verify_report(
+                self.service.process_identity(),
+                self.fallback_level
+                    .map(|level| (Some(level), self.session_mode)),
+                (Some(self.effective_level()), self.session_mode),
+            )
+            .map_err(CodexError::Driver)
+    }
+
+    /// Apply the model acknowledged with the reviewer, retaining any window
+    /// and compaction work until the usual pre-turn fork.
+    fn accept_permission_model(&mut self, check: &PermissionCheck) {
+        let Some(model) = check.selected_model() else {
+            return;
+        };
+        if check.rolling_back() {
+            self.model_for_config_fork = None;
+        }
+        self.stage_model_change(Some(model), check.selected_window());
+        if model != self.thread_settings.model {
+            self.accept_model(model);
+        }
+    }
+}
+
+// Only an actual permission move may install the checked model. A report always
+// describes the model that already runs in this process.
+fn review_destination(params: &UpdatePermissionLevelParams) -> Option<&PermissionCheck> {
+    params
+        .check
+        .as_ref()
+        .filter(|check| !params.is_provider_reported && check.selected_model().is_some())
 }
 
 /// Changes the level from the next turn. Leaving full access waits for an idle conversation and
@@ -107,6 +221,58 @@ pub(crate) async fn move_codex_permission_level(
 ) -> Result<CodexRoutedFrames, CodexError> {
     let level = params.execution_posture.permission_level();
     let record = &mut *task.record;
+    let destination = review_destination(params);
+    let model = destination
+        .and_then(PermissionCheck::selected_model)
+        .unwrap_or(&record.thread_settings.model);
+    // A level move can wait for another turn or a service replacement. The thread's
+    // own serving connection must still allow automatic review at dispatch.
+    let _payer = if !params.is_provider_reported
+        && (level == PermissionLevel::Reviewed
+            || (level == PermissionLevel::Ask
+                && record.effective_level() != PermissionLevel::Reviewed
+                && !record.service.is_coming_back()))
+    {
+        let refuse = || CodexError::Driver(permission_level_not_offered(level).into());
+        if record.service.is_coming_back() {
+            return Err(refuse());
+        }
+        let connection = record.service.connection()?;
+        let payer = record
+            .service
+            .hold_payer(&record.provider_account_id, &connection)?;
+        let allowed = read_allowed_levels(
+            &connection,
+            Some(&record.thread_settings.working_directory),
+            Some(model),
+        )
+        .await?;
+        if !allowed.contains(&level) {
+            return Err(refuse());
+        }
+        Some(payer)
+    } else {
+        None
+    };
+    if let Some(check) = &params.check {
+        record
+            .verify_permission(check, params.is_provider_reported)
+            .await?;
+        if destination.is_some() && !check.rolling_back() && !record.service.is_coming_back() {
+            let process = record
+                .service
+                .process_identity()
+                .ok_or_else(|| CodexError::Driver(PermissionCheck::expired().into()))?;
+            check.remember_model(
+                process,
+                &record.thread_settings.model,
+                record
+                    .thread_settings
+                    .model_context_window
+                    .and_then(SafeInt::new),
+            );
+        }
+    }
     if !params.is_provider_reported && record.leaves_full_access(level) {
         // A settings update would select a name the project could have written while at YOLO.
         if record.is_turn_in_flight(None) {
@@ -115,33 +281,75 @@ pub(crate) async fn move_codex_permission_level(
             });
         }
         let binding = record.binding_id.clone();
-        let routed = fork_onto_settings(task, &parts.calls.forks, None, binding, level)
-            .await
-            .map_err(|error| {
-                error.refused_as(
-                    RefusalCode::SessionPermissionLevelNotOffered,
-                    "Codex refused the permission level",
-                )
-            })?;
+        let routed =
+            fork_onto_settings(task, &parts.calls.forks, None, binding, level, destination)
+                .await
+                .map_err(|error| {
+                    error.refused_as(
+                        RefusalCode::SessionPermissionLevelNotOffered,
+                        "Codex refused the permission level",
+                    )
+                })?;
         task.record.execution_posture = params.execution_posture.clone();
         task.record.is_config_fork_owed = false;
         return Ok(routed);
     }
+    let moved = move_codex_level_in_place(record, &parts.config_forks, params).await;
+    if moved.is_err()
+        && let Some(check) = destination.filter(|check| check.rolling_back())
+    {
+        // Never resume the uncommitted grant after a rejected rollback. The old
+        // conversation cannot take another turn until the safety fork succeeds.
+        record.accept_permission_model(check);
+        record.thread_settings.level = level;
+        record.fallback_level = None;
+        record.is_fallback_level_owed = false;
+        record.execution_posture = params.execution_posture.clone();
+        parts.config_forks.owe(record);
+    }
+    moved?;
+    Ok(CodexRoutedFrames::default())
+}
+
+/// Apply a move after the actor checked authority and ruled out a full-access fork.
+/// Fails if the active service cannot apply it.
+pub(crate) async fn move_codex_level_in_place(
+    record: &mut CodexSessionRecord,
+    config_forks: &Arc<CodexConfigForks>,
+    params: &UpdatePermissionLevelParams,
+) -> Result<(), CodexError> {
+    let level = params.execution_posture.permission_level();
     let folders = &record.thread_settings.profile_folders;
     let posture = compose_codex_level_settings(level, folders);
     let config_before = compose_codex_level_config(record.thread_settings.level, folders);
     let config_after = compose_codex_level_config(level, folders);
     let is_coming_back = record.service.is_coming_back();
     if !is_coming_back && !params.is_provider_reported {
-        record.permission_profiles.note_asked(&posture.permissions);
-        record
+        let destination = review_destination(params);
+        let next_model = destination
+            .and_then(PermissionCheck::selected_model)
+            .filter(|model| *model != record.thread_settings.model);
+        let collaboration_mode = next_model.map(|model| {
+            compose_codex_collaboration_mode(
+                record.session_mode,
+                model.to_owned(),
+                choose_codex_mode_effort(
+                    record.thread_settings.effort.as_ref(),
+                    record.reasoning_effort.as_deref(),
+                ),
+            )
+        });
+        let connection = record.service.connection()?;
+        let _payer = record
             .service
-            .connection()?
+            .hold_payer(&record.provider_account_id, &connection)?;
+        record.permission_profiles.note_asked(&posture.permissions);
+        connection
             .request(
                 THREAD_SETTINGS_UPDATE_METHOD,
                 &CodexThreadSettingsUpdateParams {
                     thread_id: record.thread_id.clone(),
-                    collaboration_mode: None,
+                    collaboration_mode,
                     permissions: Some(posture.permissions),
                     approval_policy: Some(posture.approval_policy.into()),
                     approvals_reviewer: Some(posture.approvals_reviewer.into()),
@@ -155,6 +363,9 @@ pub(crate) async fn move_codex_permission_level(
                     "Codex refused the permission level",
                 )
             })?;
+        if let Some(check) = destination {
+            record.accept_permission_model(check);
+        }
     }
     // A resume after a crash sends the level the record holds, and a turn the daemon starts runs
     // at its posture. A move made settles a fallback: the daemon stored it, or the person chose
@@ -167,10 +378,10 @@ pub(crate) async fn move_codex_permission_level(
         if is_coming_back {
             record.is_config_fork_owed = true;
         } else {
-            parts.config_forks.owe(record);
+            config_forks.owe(record);
         }
     }
-    Ok(CodexRoutedFrames::default())
+    Ok(())
 }
 
 /// Keeps the reasoning effort a `thread/settings/updated` of the session's own conversation names,

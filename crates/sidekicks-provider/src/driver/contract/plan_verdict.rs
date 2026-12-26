@@ -1,6 +1,7 @@
 //! The person's verdict on a plan as the daemon hands it to the driver, the driver's answer, and
 //! the answer every provider gives a plan that holds no request open.
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
@@ -8,20 +9,34 @@ use sidekicks_contracts::session::id::SessionId;
 use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::SessionProcessState;
-use crate::driver::session_control::UpdateSessionModeParams;
+use crate::driver::session_control::{PermissionCheck, UpdateSessionModeParams};
 
 // The message that starts the build of a plan that held no request open.
 const IMPLEMENT_THE_PLAN: &str = "Implement the plan.";
 
+/// Which process can supply a plan's Build level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildAuthority {
+    /// The lead builds at the session's checked level.
+    Lead {
+        /// The effective level of the session.
+        level: PermissionLevel,
+        /// The authorization to verify on the live process before applying Reviewed.
+        check: Option<PermissionCheck>,
+    },
+    /// Only this independent agent may resume, at its own admitted level.
+    HeldAgent(AgentId),
+}
+
 /// The person's verdict on a plan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanVerdict {
     /// Keep planning.
     Keep {},
-    /// Build the plan in this session at `level`.
+    /// Build the plan in this session.
     Build {
-        /// The level the session builds at.
-        level: PermissionLevel,
+        /// The authority for this build.
+        authority: BuildAuthority,
     },
     /// Build the plan in a fresh session, which the daemon starts.
     HandOff {},
@@ -54,18 +69,38 @@ pub enum PlanVerdictAnswer {
     NotHeld {},
 }
 
+impl PlanVerdictAnswer {
+    /// The turn that starts the plan once the lead is in Build mode.
+    pub fn start_build() -> Self {
+        Self::Answered {
+            follow_up_message: Some(IMPLEMENT_THE_PLAN.to_owned()),
+        }
+    }
+}
+
 /// Answers a verdict on a plan that holds no request open, on any provider: keep and hand-off
 /// send nothing; build moves a live or restarting process to Build through the driver's own
 /// `update_session_mode`, nothing for a process that is down, and answers the follow-up
 /// `Implement the plan.`. Fails as the mode's move fails while the process still reads up; a move
-/// that failed because the process went down meanwhile needs nothing.
+/// that failed because the process went down meanwhile needs nothing. Returns `NotHeld`
+/// for any request that requires a live hold.
 pub async fn answer_plan_holding_no_request<D: ProviderDriver + ?Sized>(
     driver: &D,
     params: AnswerPlanParams,
 ) -> Result<PlanVerdictAnswer, DriverError> {
-    let follow_up_message = match params.verdict {
-        PlanVerdict::Keep {} | PlanVerdict::HandOff {} => None,
-        PlanVerdict::Build { .. } => {
+    if params.holds_request {
+        return Ok(PlanVerdictAnswer::NotHeld {});
+    }
+    match params.verdict {
+        PlanVerdict::Keep {} | PlanVerdict::HandOff {} => Ok(PlanVerdictAnswer::Answered {
+            follow_up_message: None,
+        }),
+        PlanVerdict::Build {
+            authority: BuildAuthority::HeldAgent(_),
+        } => Ok(PlanVerdictAnswer::NotHeld {}),
+        PlanVerdict::Build {
+            authority: BuildAuthority::Lead { check, .. },
+        } => {
             match driver.session_process_state(&params.session_id) {
                 // A move while the process comes back reaches the process the driver brings back.
                 SessionProcessState::Live | SessionProcessState::Restarting => {
@@ -74,6 +109,7 @@ pub async fn answer_plan_holding_no_request<D: ProviderDriver + ?Sized>(
                             session_id: params.session_id,
                             mode: SessionMode::Build,
                             is_provider_reported: false,
+                            check,
                         })
                         .await;
                     // The state was read outside the driver's lock, so a process that went down
@@ -90,10 +126,9 @@ pub async fn answer_plan_holding_no_request<D: ProviderDriver + ?Sized>(
                 // A process that is down opens in the mode the daemon stores.
                 SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop => {}
             }
-            Some(IMPLEMENT_THE_PLAN.to_owned())
+            Ok(PlanVerdictAnswer::start_build())
         }
-    };
-    Ok(PlanVerdictAnswer::Answered { follow_up_message })
+    }
 }
 
 #[cfg(test)]
@@ -105,7 +140,7 @@ mod tests {
     use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 
     use super::{
-        AnswerPlanParams, IMPLEMENT_THE_PLAN, PlanVerdict, PlanVerdictAnswer,
+        AnswerPlanParams, BuildAuthority, IMPLEMENT_THE_PLAN, PlanVerdict, PlanVerdictAnswer,
         answer_plan_holding_no_request,
     };
     use crate::driver::contract::MockProviderDriver;
@@ -121,13 +156,13 @@ mod tests {
     #[rstest]
     #[case::build_restarting(
         SessionProcessState::Restarting,
-        PlanVerdict::Build { level: PermissionLevel::Ask },
+        PlanVerdict::Build { authority: BuildAuthority::Lead { level: PermissionLevel::Ask, check: None } },
         true,
         true
     )]
     #[case::build_down(
         SessionProcessState::Down,
-        PlanVerdict::Build { level: PermissionLevel::Ask },
+        PlanVerdict::Build { authority: BuildAuthority::Lead { level: PermissionLevel::Ask, check: None } },
         false,
         true
     )]
@@ -212,7 +247,10 @@ mod tests {
                 plan_id: mint_plan_id(),
                 holds_request: false,
                 verdict: PlanVerdict::Build {
-                    level: PermissionLevel::Ask,
+                    authority: BuildAuthority::Lead {
+                        level: PermissionLevel::Ask,
+                        check: None,
+                    },
                 },
             },
         )

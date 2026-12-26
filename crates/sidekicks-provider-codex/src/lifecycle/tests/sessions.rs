@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::session_control::{CloseSessionParams, SessionCloseCause};
@@ -335,6 +334,5 @@ pub(super) fn turn_request() -> CodexTurnRequest {
         output_speed: None,
         output_speed_for_turn: None,
         output_schema: None,
-        level: Some(PermissionLevel::Ask),
     }
 }

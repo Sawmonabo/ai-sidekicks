@@ -249,6 +249,7 @@ async fn run_a_busy_session(
                     service: Arc::clone(&reading.service),
                     connection: reading.service.connection(),
                     thread_id: BUSY_THREAD.to_owned(),
+                    needs_repair: false,
                     is_turn_in_flight,
                     live_turn_runs: Vec::new(),
                     is_thread_loaded: true,

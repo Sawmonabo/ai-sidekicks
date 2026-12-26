@@ -123,6 +123,35 @@ pub fn select_current_account_with_health(
         .optional()
 }
 
+/// Retains the selected credential through publication. An import can read defaults
+/// without signing in. Granting Reviewed requires a settled authenticated account.
+pub fn credential_guard(
+    account: &ProviderAccountId,
+    generation: CredentialGeneration,
+    require_authenticated: bool,
+) -> WriteStatement {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT 1 FROM provider_accounts WHERE account_id = @account
+            AND credential_generation = @generation AND removal_intent = 0
+            AND (@check = 0 OR {ACCOUNT_HEALTH_SQL} = @authenticated)"
+        )
+    });
+    WriteStatement {
+        sql: Cow::Borrowed(&SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@account", account.as_str()),
+            crate::account::usage_turns::credential_generation_binding("@generation", generation),
+            ("@check".into(), i64::from(require_authenticated).into()),
+            text_binding(
+                "@authenticated",
+                <&'static str>::from(ProviderAccountHealthState::Authenticated),
+            ),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
 /// The statement that refuses a write once `provider_account_id` is no longer `provider`'s
 /// current account: it expects one row.
 pub fn current_account_guard(

@@ -19,7 +19,8 @@ use sidekicks_provider::driver::session_control::UpdatePermissionLevelParams;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
 use sidekicks_provider::port::session_rules::{SessionRuleCheck, SessionRulePort};
-use sidekicks_provider::run::posture::compose_execution_posture;
+use sidekicks_provider::run::posture::{RunDelivery, compose_execution_posture};
+use sidekicks_workspace::run_setup_gates::{RunSetupContext, RunSetupGate};
 
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::scripted::channel::{ScriptedAnswer, ScriptedChannel};
@@ -82,13 +83,28 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
         .slots()
         .live_session(session_id)
         .expect("the session is live");
-    let run_at = |posture| StartRunParams {
-        execution_posture: Some(posture),
-        ..super::start_params(session_id, new_run_id())
+    let run_at = async |posture| {
+        let run_id = new_run_id();
+        let authority = &fixture.services.execution_postures;
+        authority
+            .assert_run_ready(&RunSetupContext {
+                run_id,
+                session_id,
+                opening_words: None,
+                workspace_id: None,
+                parent_run: None,
+                execution_posture: posture,
+            })
+            .await
+            .expect("the test run is admitted");
+        StartRunParams {
+            delivery: Some(RunDelivery::new(Arc::clone(authority))),
+            ..super::start_params(session_id, run_id)
+        }
     };
     let plain_sandbox = compose_execution_posture(PermissionLevel::Sandboxed, None);
     assert!(matches!(
-        assert_claude_session_realization(&run_at(plain_sandbox), &live),
+        assert_claude_session_realization(&run_at(plain_sandbox).await, &live),
         Err(ClaudeSessionError::Unavailable {
             reason: ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
             ..
@@ -115,6 +131,7 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
                 PermissionLevel::Sandboxed,
                 Some(git_folder.clone()),
             ),
+            check: None,
             is_provider_reported: true,
         })
         .await
@@ -186,9 +203,9 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
     );
     // A run declaring the moved posture runs on the process; one declaring the spawn's does not.
     let moved = compose_execution_posture(PermissionLevel::Sandboxed, Some(git_folder));
-    assert!(assert_claude_session_realization(&run_at(moved), &live).is_ok());
+    assert!(assert_claude_session_realization(&run_at(moved).await, &live).is_ok());
     assert!(matches!(
-        assert_claude_session_realization(&run_at(scripted_posture()), &live),
+        assert_claude_session_realization(&run_at(scripted_posture()).await, &live),
         Err(ClaudeSessionError::Unavailable {
             reason: ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
             ..
@@ -205,6 +222,7 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
         .update_permission_level(UpdatePermissionLevelParams {
             session_id,
             execution_posture: compose_execution_posture(PermissionLevel::Ask, None),
+            check: None,
             is_provider_reported: false,
         })
         .await;

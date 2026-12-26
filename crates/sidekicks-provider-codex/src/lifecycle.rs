@@ -608,6 +608,7 @@ impl CodexDriver {
             CodexSessionEstablishmentDependencies {
                 continue_given_back: Arc::clone(&ports.continue_given_back),
                 slots: Arc::clone(&sessions.slots),
+                config_forks: Arc::clone(&sessions.config_forks),
                 agent,
                 services: Arc::clone(&self.registry),
                 spawn_contexts: Arc::clone(&self.spawn_contexts),
@@ -736,6 +737,7 @@ impl CodexDriver {
                     session_relaunched: Arc::clone(&ports.session_relaunched),
                 },
                 runs: CodexRunCallDependencies {
+                    execution_postures: Arc::clone(&self.execution_postures),
                     run_routes: Arc::clone(&sessions.run_routes),
                     config_forks: Arc::clone(&sessions.config_forks),
                     adoptions: Arc::clone(&adoptions),

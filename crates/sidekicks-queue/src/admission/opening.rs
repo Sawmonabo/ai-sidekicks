@@ -53,7 +53,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use super::{Placed, QueueAdmission};
-use crate::agent_switch::{RunTarget, SettledRunBinding, deliver_brief};
+use crate::agent_switch::{RunTarget, SettledRunBinding, deliver_brief, prepare_delivery};
 use crate::changes::{QueueChangeSignals, QueueKey};
 use crate::delivery::OpeningMessages;
 use crate::error::QueueError;
@@ -392,7 +392,6 @@ impl QueueAdmission {
         let opening = DriverOpening::for_brief();
         let start_driver = Arc::clone(&driver);
         let admission = Arc::clone(self);
-        let posture = execution_posture.clone();
         RunHost::start_daemon_turn(
             self.deps.engine.as_ref(),
             DaemonTurnStartRequest {
@@ -406,7 +405,6 @@ impl QueueAdmission {
                     let driver = Arc::clone(&start_driver);
                     let target = target.clone();
                     let brief = Arc::clone(&brief);
-                    let posture = posture.clone();
                     let opening = opening.clone();
                     async move {
                         match admission
@@ -432,7 +430,6 @@ impl QueueAdmission {
                                 run_id,
                                 driver,
                                 opening,
-                                posture,
                                 Some((&target, Some(&brief))),
                             )
                             .await
@@ -476,7 +473,7 @@ impl QueueAdmission {
         let start_driver = {
             let admission = Arc::clone(self);
             let driver = Arc::clone(driver);
-            move |resolved_posture: ExecutionPosture| {
+            move || {
                 let admission = Arc::clone(&admission);
                 let driver = Arc::clone(&driver);
                 let opening = opening.clone();
@@ -488,7 +485,6 @@ impl QueueAdmission {
                             run_id,
                             driver,
                             opening,
-                            resolved_posture,
                             binding.as_deref().map(|binding| {
                                 (
                                     &binding.target,
@@ -564,9 +560,8 @@ impl QueueAdmission {
         run_id: RunId,
         driver: Arc<dyn ProviderDriver>,
         opening: DriverOpening,
-        execution_posture: ExecutionPosture,
         binding: Option<(&RunTarget, Option<&ComposedBrief>)>,
-    ) -> Result<(), QueueError> {
+    ) -> Result<ExecutionPosture, QueueError> {
         let DriverOpening {
             id: opening_id,
             item,
@@ -598,7 +593,7 @@ impl QueueAdmission {
         let binding_id = self
             .deps
             .provider_sessions
-            .open_run_binding(run_id, session_id)
+            .open_run_binding(run_id, session_id, DaemonTurnProcess::LiveOnly)
             .await?;
         let agent_id = match target {
             Some(target) => target.lead.agent_id,
@@ -606,7 +601,7 @@ impl QueueAdmission {
         };
         let step_bound = read_step_bound(&self.deps.pool, session_id).await?;
         let selection = target.map(|target| &target.lead.binding);
-        let params = StartRunParams {
+        let mut params = StartRunParams {
             run_id,
             opening: RunOpening {
                 session_id,
@@ -627,7 +622,7 @@ impl QueueAdmission {
                 .and_then(|binding| binding.options.as_ref())
                 .map_or_else(Vec::new, |options| options.as_slice().to_vec()),
             output_speed_for_turn,
-            execution_posture: Some(execution_posture),
+            delivery: None,
             output_schema: None,
             step_bound,
         };
@@ -640,9 +635,11 @@ impl QueueAdmission {
             )
             .await
         } else {
-            self.deps.provider_sessions.refuse_stopping(session_id)?;
+            let delivery = prepare_delivery(&self.deps.provider_sessions, &mut params)?;
             driver.start_run(params).await?;
-            Ok(())
+            Ok(delivery
+                .sent()
+                .ok_or(ProviderSessionError::NoPosture { session_id })?)
         }
     }
 }
@@ -768,7 +765,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
             let binding_id = self
                 .deps
                 .provider_sessions
-                .open_run_binding(run_id, session_id)
+                .open_run_binding(run_id, session_id, process)
                 .await
                 .map_err(|error| binding_not_opened(session_id, error))?;
             let agent_id = self
@@ -778,13 +775,19 @@ impl DaemonTurnBindingResolver for QueueAdmission {
             let step_bound = read_step_bound(&self.deps.pool, session_id)
                 .await
                 .map_err(not_recorded)?;
-            if process == DaemonTurnProcess::OpenWhenAbsent {
+            if process != DaemonTurnProcess::LiveOnly {
                 self.deps
                     .provider_sessions
                     .refuse_stopping(session_id)
                     .map_err(|error| not_recorded(error.into()))?;
             }
+            let delivery = self
+                .deps
+                .provider_sessions
+                .posture_for_delivery(session_id, run_id)
+                .map_err(|error| not_recorded(error.into()))?;
             Ok(DaemonTurnBinding {
+                delivery,
                 binding_id,
                 agent_id,
                 step_bound,

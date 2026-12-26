@@ -5,7 +5,7 @@
 //! key over handed tokens; either is held in memory alone. The sign-in is handed
 //! at each start or rejoin of the service, before it answers, so before any resume or admission
 //! there; at a switch, and at any hand onto another account than the one carried, its answer the
-//! place among the service's frames where every session on it moves with it, between model requests;
+//! place among its frames where every session on it moves with it, between model requests;
 //! and when a limits read in the
 //! carried account's home finds its access token renewed, and when the API key of the account it
 //! carries on its key is re-supplied. Never on a timer, since each such login refreshes the tool
@@ -32,6 +32,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::{ProviderAccountReader, read_current_account};
+use sidekicks_provider::runtime_binding::store::RuntimeBindingMove;
 use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -43,7 +44,9 @@ use self::held::{CodexSwitchAsker, CodexSwitchLanding, HeldSwitch};
 use crate::DESCRIPTOR;
 use crate::account::auth_file::CodexAuthTokens;
 use crate::account::login::CodexLoginAccountParams;
+use crate::account::switch::{changed_service, move_detached};
 use crate::account::token_refresh::CodexTokenRenewer;
+use crate::lifecycle::account_move::{CodexMoveBindings, CommittedMove};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::service::switching::hand_back::{FirstRequestWatch, HandBackWindows, WatchedSession};
@@ -69,6 +72,16 @@ pub(crate) mod test_sign_in;
 /// after a switch is still charged to the account it ran on.
 const ACCOUNT_SWITCHES_KEPT: usize = 16;
 
+/// The session's previous payer at the ordered binding move, or its write failure.
+pub(crate) type CodexBindingMoveResult = Result<Option<ProviderAccountId>, DriverError>;
+
+// An attached session reports its own move with the first-request answer. The window keeps
+// the other side of that channel and the same receipt for its binding write.
+type AttachedWatch = (
+    oneshot::Receiver<Result<FirstRequestAfterMove, DriverError>>,
+    Arc<OnceLock<CommittedMove>>,
+);
+
 /// A session a switch names, moved at the switch's acknowledgment with its lead's binding, and
 /// where the switch waits on that move.
 pub(crate) struct CodexNamedMove {
@@ -76,8 +89,8 @@ pub(crate) struct CodexNamedMove {
     pub(crate) session_id: SessionId,
     /// The binding its lead runs on, which moves with it.
     pub(crate) binding_id: RuntimeBindingId,
-    /// Where the bindings' move, or its failure, goes once the spend before it is recorded.
-    pub(crate) moved: oneshot::Sender<Result<(), DriverError>>,
+    /// Where the move reports its previous payer after recording the spend before it.
+    pub(crate) moved: oneshot::Sender<CodexBindingMoveResult>,
     /// Where its first request on the account moved to settles, kept by the hand-back window.
     pub(crate) first_request: FirstRequestWatch,
 }
@@ -543,6 +556,7 @@ impl CodexSwitchingAccount {
         let origin = Arc::downgrade(connection);
         self.windows.close();
         let revision = self.windows.revision();
+        let (unqueued, detached) = oneshot::channel();
         let answer = params
             .hand(
                 connection,
@@ -568,17 +582,55 @@ impl CodexSwitchingAccount {
                     service.restart_rate_limits(|| {
                         previous = carry(&carried, &switches, to.clone(), sign_in);
                     });
-                    let watched = move_attached_sessions(&service, &to, named, actor.as_ref());
+                    let (watched, pending) =
+                        move_attached_sessions(&service, &to, named, actor.as_ref());
                     if let Some(previous) = previous.filter(|previous| *previous != to) {
-                        windows.open(previous, to, &service, origin, watched);
+                        windows.open(previous, to.clone(), &service, origin, watched);
                     }
+                    let _gone = unqueued.send((to, pending));
                     true
                 })),
             )
             .await;
         self.settle_handed_login(answer, is_signed_out)?;
-        // The hook ran before the answer came back, so the window it opened is the one open.
-        Ok(self.windows.open_serial())
+        // Refresh and subsequent logins both take this same hand. Finish unqueued writes and
+        // capture their actual payers before either can observe or replace this login.
+        let serial = self.windows.open_serial();
+        let (to, pending) = detached
+            .await
+            .expect("only the callback returning the unqueued moves confirms a login");
+        let legs = self.renewer.get().and_then(CodexTokenRenewer::account_legs);
+        for session in pending {
+            let bindings = RuntimeBindingMove::from(session.binding_id);
+            let result = match &legs {
+                Some(legs) => {
+                    move_detached(
+                        legs,
+                        service,
+                        session.session_id,
+                        bindings.clone(),
+                        to.clone(),
+                    )
+                    .await
+                }
+                None => Err(changed_service()),
+            };
+            if let (Some(serial), Ok(previous)) = (serial, &result) {
+                self.windows.watch_detached(
+                    serial,
+                    WatchedSession {
+                        session_id: session.session_id,
+                        committed: Arc::new(OnceLock::from(CommittedMove {
+                            bindings: Some(bindings),
+                            previous: previous.clone(),
+                        })),
+                        watch: session.first_request,
+                    },
+                );
+            }
+            let _gone = session.moved.send(result);
+        }
+        Ok(serial)
     }
 }
 
@@ -672,50 +724,88 @@ fn carry(
 
 // Queues each session attached to `service` its move onto `to` at this place among its frames:
 // each of `named` with its lead's binding and its switch's wait, every other one with its own
-// binding alone, reported as moved by `actor`. A named session no longer attached drops its wait,
-// which moves it at once. Answers every moved session with the watch of its first request.
+// binding alone, reported as moved by `actor`. Return unqueued moves to the login task.
 fn move_attached_sessions(
     service: &CodexService,
     to: &ProviderAccountId,
     named: Vec<CodexNamedMove>,
     actor: Option<&DeviceId>,
-) -> Vec<WatchedSession> {
+) -> (Vec<WatchedSession>, Vec<CodexNamedMove>) {
     let mut unnamed = attached_by_session(service);
     let mut watched = Vec::new();
-    for session in named {
+    let mut detached = Vec::new();
+    for mut session in named {
         unnamed.remove(&session.session_id);
-        // A queue that takes nothing drops the wait, which moves the session at once.
-        let _taken = service
-            .push_session_item(
-                &session.session_id,
-                CodexSessionInbound::AccountMoved(CodexAccountMove {
-                    service: service.id(),
-                    is_agent: false,
-                    provider_account_id: to.clone(),
-                    binding_id: Some(session.binding_id.clone()),
-                    moved: Some(session.moved),
-                    actor: None,
-                    first_request: None,
-                }),
-            )
-            .is_ok();
+        let committed = Arc::default();
+        if let Err(moved) = queue_watched_move(
+            service,
+            session.session_id,
+            to,
+            CodexMoveBindings::Switch {
+                named: Some(session.binding_id.clone()),
+                committed: Arc::clone(&committed),
+            },
+            session.moved,
+        ) {
+            session.moved = moved;
+            detached.push(session);
+            continue;
+        }
         watched.push(WatchedSession {
             session_id: session.session_id,
-            binding_id: Some(session.binding_id),
+            committed,
             watch: session.first_request,
         });
     }
     for session in unnamed.into_values() {
         let (watch, first_request) = oneshot::channel();
-        queue_attached_move(service, &session, to, actor, Some(first_request), false);
+        let committed = Arc::default();
+        queue_attached_move(
+            service,
+            &session,
+            to,
+            actor,
+            Some((first_request, Arc::clone(&committed))),
+            false,
+        );
         watched.push(WatchedSession {
             session_id: session.session_id(),
-            binding_id: None,
+            committed,
             watch,
         });
     }
     queue_agent_moves(service, to);
-    watched
+    (watched, detached)
+}
+
+// The acknowledgment owns the disposition. Only a move refused here may bypass the queue.
+fn queue_watched_move(
+    service: &CodexService,
+    session_id: SessionId,
+    to: &ProviderAccountId,
+    bindings: CodexMoveBindings,
+    moved: oneshot::Sender<CodexBindingMoveResult>,
+) -> Result<(), oneshot::Sender<CodexBindingMoveResult>> {
+    let item = CodexSessionInbound::AccountMoved(CodexAccountMove {
+        service: service.id(),
+        is_agent: false,
+        provider_account_id: to.clone(),
+        bindings,
+        moved: Some(moved),
+        actor: None,
+        first_request: None,
+    });
+    service
+        .push_session_item(&session_id, item)
+        .map_err(|refused| {
+            let CodexSessionInbound::AccountMoved(CodexAccountMove {
+                moved: Some(moved), ..
+            }) = *refused
+            else {
+                unreachable!("a closed queue returns the offered move")
+            };
+            moved
+        })
 }
 
 // Every session attached to `service`, by its id.
@@ -735,22 +825,32 @@ fn queue_agent_moves(service: &CodexService, to: &ProviderAccountId) {
 }
 
 // Queues `session` its move onto `to` with its own binding alone, reported as moved by `actor`,
-// its first request settling on `first_request` where it is watched.
+// its first request settling on `watch` where the switch watches it.
 fn queue_attached_move(
     service: &CodexService,
     session: &CodexSessionInboundSender,
     to: &ProviderAccountId,
     actor: Option<&DeviceId>,
-    first_request: Option<oneshot::Receiver<Result<FirstRequestAfterMove, DriverError>>>,
+    watch: Option<AttachedWatch>,
     is_agent: bool,
 ) {
+    let (bindings, first_request) = match watch {
+        Some((first_request, committed)) => (
+            CodexMoveBindings::Switch {
+                named: None,
+                committed,
+            },
+            Some(first_request),
+        ),
+        None => (CodexMoveBindings::Current, None),
+    };
     // A queue whose task ended takes nothing more; its session is closing.
     let _taken = session
         .push(CodexSessionInbound::AccountMoved(CodexAccountMove {
             service: service.id(),
             is_agent,
             provider_account_id: to.clone(),
-            binding_id: None,
+            bindings,
             moved: None,
             actor: actor.cloned(),
             first_request,

@@ -3,7 +3,9 @@
 
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
@@ -16,7 +18,7 @@ use sidekicks_provider::driver::ports::resolve_run_folder;
 use sidekicks_provider::driver::run_control::{InterruptRunRequest, PickedSkill};
 
 use super::CodexDriver;
-use crate::commands::CodexCommandSource;
+use crate::commands::{CodexCommandSource, CodexProviderCommandCache};
 use crate::session::errors::CodexError;
 
 impl CodexDriver {
@@ -91,13 +93,33 @@ impl CodexDriver {
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
-        read: impl FnOnce(CodexCommandSource) -> Reading,
+        independent: Option<AgentId>,
+        read: impl FnOnce(CodexCommandSource, Arc<CodexProviderCommandCache>, bool) -> Reading,
     ) -> Result<Answer, DriverError>
     where
         Reading: Future<Output = Result<Answer, DriverError>>,
     {
-        if let Some(source) = self.sessions.views.command_source(session_id) {
-            return read(source).await;
+        let live = match independent {
+            Some(agent) => self
+                .agents
+                .live(agent)
+                .filter(|(id, _)| *id == session_id)
+                .and_then(|(_, parts)| {
+                    Some((
+                        parts.views.command_source(session_id)?,
+                        Arc::clone(&parts.provider_commands),
+                    ))
+                }),
+            None => self
+                .sessions
+                .views
+                .command_source(session_id)
+                .map(|source| (source, Arc::clone(&self.sessions.provider_commands))),
+        };
+        if let Some((source, cache)) =
+            live.filter(|(source, _)| source.provider_account_id == provider_account_id)
+        {
+            return read(source, cache, true).await;
         }
         let run_folder = resolve_run_folder(&self.spawn_contexts, session_id).await?;
         let guest = self
@@ -108,12 +130,16 @@ impl CodexDriver {
             &provider_account_id,
             guest.as_ref(),
             |service| {
-                read(CodexCommandSource::at_rest(
-                    session_id,
-                    service,
-                    provider_account_id.clone(),
-                    run_folder.as_deref(),
-                ))
+                read(
+                    CodexCommandSource::at_rest(
+                        session_id,
+                        service,
+                        provider_account_id.clone(),
+                        run_folder.as_deref(),
+                    ),
+                    Arc::clone(&self.sessions.provider_commands),
+                    false,
+                )
             },
         ))
         .await
@@ -130,15 +156,16 @@ impl CodexDriver {
         picks: Vec<QueuedSkillPick>,
     ) -> Result<Vec<PickedSkill>, DriverError> {
         let (pack, listed) = self
-            .read_with_command_source(session_id, provider_account_id, |source| async move {
-                let pack = source.service.load_skill_pack(session_id).await?;
-                let listing = self
-                    .sessions
-                    .provider_commands
-                    .read_listing(&source, &pack, true)
-                    .await?;
-                Ok::<_, DriverError>((pack, listing.skill_files))
-            })
+            .read_with_command_source(
+                session_id,
+                provider_account_id,
+                None,
+                |source, cache, _| async move {
+                    let pack = source.service.load_skill_pack(session_id).await?;
+                    let listing = cache.read_listing(&source, &pack, true).await?;
+                    Ok::<_, DriverError>((pack, listing.skill_files))
+                },
+            )
             .await?;
         picks
             .iter()

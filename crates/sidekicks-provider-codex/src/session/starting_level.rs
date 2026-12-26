@@ -10,7 +10,9 @@ use serde_json::json;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_provider::driver::contract::error::read_provider_words;
-use sidekicks_provider::driver::session_control::{StartingLevel, StartingLevelParams};
+use sidekicks_provider::driver::session_control::{
+    StartingLevel, StartingLevelParams, permission_level_not_offered,
+};
 use sidekicks_provider::wsl::GuestHome;
 use strum::VariantArray;
 
@@ -80,7 +82,8 @@ pub(crate) async fn read_codex_session_config(
 }
 
 /// The requested starting level in Build, limited to the nearest more careful allowed level.
-/// A settings refusal gives Read-only and Codex's words. Other failures reach the caller.
+/// An ordinary draft can start at Read-only with Codex's warning. A hand-off
+/// needs a confirmed level, so any failed read reaches its caller.
 pub(crate) async fn read_codex_starting_level(
     registry: &CodexServiceRegistry,
     params: StartingLevelParams,
@@ -94,32 +97,38 @@ pub(crate) async fn read_codex_starting_level(
         Ok(read) => params
             .requested_level
             .unwrap_or(compose_starting_level(&read)?),
-        Err(error) => return settle_refusal(error),
+        Err(error) if params.require_exact => return Err(error),
+        Err(error) => {
+            let mut refused = settle_refusal(error)?;
+            refused.requested_level = params.requested_level.unwrap_or(refused.level);
+            return Ok(refused);
+        }
     };
+    let account = &params.provider_account_id;
     let level = registry
-        .read_on_account_home(
-            &params.provider_account_id,
-            guest.as_ref(),
-            |service| async move {
-                let connection = service.connection()?;
-                let allowed = read_allowed_levels(&connection, folder).await?;
-                let sandbox_ready = !allowed.contains(&PermissionLevel::Sandboxed)
-                    || service.sandbox_unavailable_reason().await?.is_none();
-                Ok(StartingLevel::nearest_available(
-                    requested,
-                    &allowed,
-                    sandbox_ready,
-                ))
-            },
-        )
+        .read_on_account_home(account, guest.as_ref(), |service| async move {
+            let connection = service.connection()?;
+            let _hold = service.hold_payer(account, &connection)?;
+            let allowed =
+                read_allowed_levels(&connection, folder, Some(params.model.as_str())).await?;
+            let sandbox_ready = !allowed.contains(&PermissionLevel::Sandboxed)
+                || service.sandbox_unavailable_reason().await?.is_none();
+            StartingLevel::confirmed_level(requested, &allowed, sandbox_ready)
+                .ok_or_else(|| CodexError::Driver(permission_level_not_offered(requested).into()))
+        })
         .await;
     match level {
         Ok(level) => Ok(StartingLevel {
+            requested_level: requested,
             level,
             session_mode: SessionMode::Build,
             provider_warning: None,
         }),
-        Err(error) => settle_refusal(error),
+        Err(error) if params.require_exact => Err(error),
+        Err(error) => Ok(StartingLevel {
+            requested_level: requested,
+            ..settle_refusal(error)?
+        }),
     }
 }
 
@@ -128,16 +137,19 @@ pub(crate) async fn read_codex_starting_level(
 pub(crate) async fn read_allowed_levels(
     connection: &CodexAppServerConnection,
     folder: Option<&Path>,
+    model: Option<&str>,
 ) -> Result<Vec<PermissionLevel>, CodexError> {
     let requirements = read_codex_requirements::<CodexPermissionRequirements>(connection)
         .await?
         .unwrap_or_default();
+    let required = model.is_some_and(|name| requirements.requires_review(name));
     let mut cursors = CodexPageCursors::default();
     let mut cursor = None;
     // Keep the fixed set of levels rather than the whole catalog of custom profiles.
     let mut candidates = PermissionLevel::VARIANTS
         .iter()
         .copied()
+        .filter(|&level| !required || level == PermissionLevel::Reviewed)
         .filter(|&level| {
             requirements
                 .allowed_approval_policies
@@ -195,6 +207,7 @@ pub(crate) fn settle_refusal(error: CodexError) -> Result<StartingLevel, CodexEr
         return Err(error);
     };
     Ok(StartingLevel {
+        requested_level: PermissionLevel::Readonly,
         level: PermissionLevel::Readonly,
         session_mode: SessionMode::Build,
         provider_warning: read_provider_words(words),
@@ -246,11 +259,11 @@ mod tests {
     use serde_json::{Value, json};
     use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
     use sidekicks_contracts::wire::text::FreeFormText;
+    use sidekicks_provider::driver::session_control::StartingLevel;
 
     use super::{CodexSessionConfig, compose_starting_level, read_allowed_levels, settle_refusal};
     use crate::config_read::{CodexConfigRead, read_codex_config};
     use crate::transport::connection::scripted_service::scripted_connection;
-    use sidekicks_provider::driver::session_control::StartingLevel;
 
     // The words Codex answers `config/read` with for a `config.toml` keeping the legacy `profile`
     // key, a `-32603` answer.
@@ -389,7 +402,7 @@ mod tests {
         assert_eq!(requested, level);
 
         let (connection, mut service, _frames) = scripted_connection();
-        let reading = read_allowed_levels(&connection, Some(Path::new("/work/project")));
+        let reading = read_allowed_levels(&connection, Some(Path::new("/work/project")), None);
         let answered = async {
             let requirements = service.next_sent().await;
             assert_eq!(requirements["method"], "configRequirements/read");

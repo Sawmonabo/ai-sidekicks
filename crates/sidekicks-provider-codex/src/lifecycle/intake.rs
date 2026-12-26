@@ -87,8 +87,8 @@ pub(crate) struct CodexSessionIntake {
 
 // What the session's usage recorder takes, in metering order: spend, with the account its bindings
 // charge then, the service and folder whose region prices it and the sink it is recorded through;
-// what the session cannot file, charged at that region; or a move of the session's bindings onto
-// another account, made once the spend before it is recorded.
+// what the session cannot file, charged at that region; or a receipt for all spend before a
+// change of payer.
 enum UsageRecorderItem {
     Usage {
         batch: Vec<MeteredUsage>,
@@ -101,7 +101,7 @@ enum UsageRecorderItem {
         sighted: Vec<CodexSightedResponse>,
         place: CodexUnfiledPlace,
     },
-    AccountMove(CodexBindingMove),
+    BeforeMove(oneshot::Sender<()>),
 }
 
 // The service and folder whose region what the session cannot file is charged at, held weakly so
@@ -266,7 +266,7 @@ impl CodexSessionIntake {
             let lost = match refused.0 {
                 UsageRecorderItem::Usage { batch, .. } => batch.len(),
                 UsageRecorderItem::Unfiled { sighted, .. } => sighted.len(),
-                UsageRecorderItem::AccountMove(_) => 0,
+                UsageRecorderItem::BeforeMove(_) => 0,
             };
             report(Box::new(UsageRecorderEnded { lost }));
         }
@@ -294,15 +294,13 @@ impl CodexSessionIntake {
     }
 
     // Opens the session's recorder on the driver's tasks: it records each batch, charges what the
-    // session cannot file and lands each account move, in the order they were sent.
+    // session cannot file and acknowledges each payer boundary, in the order they were sent.
     fn open_recorder(
         parts: &CodexDriverParts,
         sessionless: &Arc<CodexSessionlessSpend>,
         report: impl Fn(Box<dyn Error + Send + Sync>) + Send + Sync + 'static,
     ) -> mpsc::Sender<UsageRecorderItem> {
         let (sender, mut items) = mpsc::channel::<UsageRecorderItem>(USAGE_RECORDER_QUEUE);
-        let bindings = Arc::clone(&parts.runtime_bindings);
-        let account_moves = Arc::clone(&parts.ports.session_account_moves);
         let sessionless = Arc::clone(sessionless);
         let mut pricing = CodexRecorderPricing::new(Arc::clone(&parts.pricing));
         parts.tasks.spawn(async move {
@@ -330,8 +328,8 @@ impl CodexSessionIntake {
                             .await;
                         sessionless.charge(sighted, region.as_ref(), &place.accounts);
                     }
-                    UsageRecorderItem::AccountMove(binding_move) => {
-                        binding_move.land(&*bindings, &account_moves).await;
+                    UsageRecorderItem::BeforeMove(recorded) => {
+                        let _gone = recorded.send(());
                     }
                 }
             }
@@ -361,25 +359,23 @@ impl CodexSessionIntake {
             .record
             .as_mut()
             .map(|record| (&mut record.provider_account_id, record.binding_id.as_ref()));
-        let item = UsageRecorderItem::AccountMove(CodexBindingMove::plan(
-            self.session_id,
-            record,
-            account_move,
-        ));
+        let binding_move = CodexBindingMove::plan(self.session_id, record, account_move);
         self.refresh_account_tools(changed);
-        let unsent = match &self.usage_recorder {
-            Some(recorder) => recorder.send(item).await.err().map(|refused| refused.0),
-            None => Some(item),
-        };
-        // No recorder runs, so no spend waits before the move.
-        if let Some(UsageRecorderItem::AccountMove(binding_move)) = unsent {
-            binding_move
-                .land(
-                    &*self.parts.runtime_bindings,
-                    &self.parts.ports.session_account_moves,
-                )
+        // Keep the write on this task. LetGo closes the receiver before releasing the record,
+        // so a detached move can bypass this queue as soon as the next item starts.
+        if self.usage_recorder.is_some() {
+            let (recorded, before_move) = oneshot::channel();
+            self.send_to_recorder(UsageRecorderItem::BeforeMove(recorded))
                 .await;
+            // An ended recorder has no remaining writes to order ahead of this move.
+            let _ended = before_move.await;
         }
+        binding_move
+            .land(
+                &*self.parts.runtime_bindings,
+                &self.parts.ports.session_account_moves,
+            )
+            .await;
     }
 
     // A confirmed login on the same account can replace a retired grant. An intervening
@@ -726,13 +722,16 @@ pub(crate) fn observe_codex_session_frame(
         }
         THREAD_SETTINGS_UPDATED_METHOD => {
             observe_codex_reasoning_effort(record, method, params);
-            permission_profiles::correct_codex_permission_profile_drift(
+            let level = record.effective_level();
+            if permission_profiles::has_permission_drift(
                 &mut record.permission_profiles,
-                &record.service,
                 &record.thread_id,
+                level,
                 &record.thread_settings,
                 params,
-            );
+            ) {
+                record.is_config_fork_owed = true;
+            }
         }
         _ => {}
     }

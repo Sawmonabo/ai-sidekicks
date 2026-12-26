@@ -11,7 +11,6 @@ use sidekicks_contracts::provider::account::record::{ProviderAccountId, Provider
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm,
 };
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::web_address::HttpsAddress;
@@ -56,10 +55,9 @@ impl ProviderTokenStatusLegs for AcceptingStatusRead {
 }
 
 impl SessionLevelMoves for NoSessions {
-    fn change_level(
+    fn reconcile_reviewed(
         &self,
         _session_id: SessionId,
-        _level: PermissionLevel,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async { Err("no session runs here".into()) }.boxed()
     }

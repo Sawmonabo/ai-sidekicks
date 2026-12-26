@@ -252,6 +252,9 @@ impl ClaudeProcessChannel for ScriptedChannel {
                             .expect("a scripted response serializes"),
                     ),
                     pending_user_dialog_requests: None,
+                    permission_reports: lock(&self.listener)
+                        .as_ref()
+                        .and_then(|listener| listener.permission_reports()),
                 }),
                 Some(ScriptedAnswer::Refused) => Err(ClaudeSessionError::ControlRequestRefused {
                     subtype: control_subtype,

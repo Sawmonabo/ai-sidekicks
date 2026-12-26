@@ -570,6 +570,17 @@ impl SessionResumeReader for WeakProviderSessions {
 }
 
 impl SessionLevelFollower for WeakProviderSessions {
+    fn reconcile_reviewed(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        let sessions = self.0.upgrade();
+        async move {
+            let sessions = sessions.ok_or("the provider sessions are gone")?;
+            SessionLevelFollower::reconcile_reviewed(sessions.as_ref(), session_id).await
+        }
+        .boxed()
+    }
     /// Follows the report through the provider sessions; fails once they are gone, as while the
     /// daemon stops.
     fn follow_reported_level(

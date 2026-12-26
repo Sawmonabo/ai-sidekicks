@@ -118,7 +118,10 @@ impl ResumeHarness {
         assert!(
             ports
                 .daemon_turn_bindings
-                .register(Arc::new(TestDaemonTurnBindings::new(agent_id)))
+                .register(Arc::new(TestDaemonTurnBindings::new(
+                    agent_id,
+                    Arc::clone(&services.execution_postures)
+                )))
                 .is_ok()
         );
         assert!(

@@ -25,7 +25,7 @@ use sidekicks_provider::port::question::QuestionPort;
 use sidekicks_provider::port::run_host::test_host::RecordingRunEngine;
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::store::{
-    CreateRuntimeBindingInput, RuntimeBindingRebind, RuntimeBindingStore,
+    CreateRuntimeBindingInput, RuntimeBindingMove, RuntimeBindingRebind, RuntimeBindingStore,
 };
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, open_store, spawn_config_on, spawned_build, test_provider_account_id,
@@ -155,7 +155,10 @@ impl LiveCodexSession {
         assert!(
             ports
                 .daemon_turn_bindings
-                .register(Arc::new(TestDaemonTurnBindings::new(agent_id)))
+                .register(Arc::new(TestDaemonTurnBindings::new(
+                    agent_id,
+                    Arc::clone(&services.execution_postures)
+                )))
                 .is_ok()
         );
         assert!(ports.message_taken.register(queue.clone()).is_ok());
@@ -284,10 +287,10 @@ impl RuntimeBindingWriter for DatabaseHeldBindings {
 
     fn move_account(
         &self,
-        binding_id: RuntimeBindingId,
+        bindings: RuntimeBindingMove,
         provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        RuntimeBindingWriter::move_account(&*self.store, binding_id, provider_account_id)
+    ) -> BoxFuture<'_, Result<Option<ProviderAccountId>, Box<dyn Error + Send + Sync>>> {
+        RuntimeBindingWriter::move_account(&*self.store, bindings, provider_account_id)
     }
 
     fn replace_tool_servers(
@@ -377,7 +380,10 @@ pub(super) fn driver_holding(scripted: &ScriptedCodexService, folder: &Path) -> 
     assert!(
         ports
             .daemon_turn_bindings
-            .register(Arc::new(TestDaemonTurnBindings::new(agent_id)))
+            .register(Arc::new(TestDaemonTurnBindings::new(
+                agent_id,
+                Arc::clone(&services.execution_postures)
+            )))
             .is_ok()
     );
     let mut driver = CodexDriver::new(&services);

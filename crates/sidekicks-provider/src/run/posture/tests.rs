@@ -92,7 +92,7 @@ impl StoredSessionPosture for MovingLevel {
         _requested: &'a ExecutionPosture,
     ) -> BoxFuture<'a, Result<Option<ExecutionPosture>, Box<dyn Error + Send + Sync>>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.service.note_level_stored(&session_id);
+        self.service.note_level_stored(&session_id, &readonly());
         Box::pin(std::future::ready(Ok(None)))
     }
 }
@@ -348,7 +348,7 @@ async fn a_gate_reads_a_level_stored_while_it_resolved() {
         "the gate waits on the requested root's held read"
     );
     *lock(&stored.0) = Some(yolo.clone());
-    service.note_level_stored(&session);
+    service.note_level_stored(&session, &yolo);
     drop(held);
     gate.await.expect("the run's posture resolves");
 
@@ -377,7 +377,7 @@ async fn a_gate_reads_the_stored_level_only_once_stored_and_at_most_its_rounds()
     pass_gate(&service, &never_stored).await;
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
 
-    service.note_level_stored(&session);
+    service.note_level_stored(&session, &readonly());
     let moving = run_context(session, readonly());
     let refused = service
         .assert_run_ready(&moving)
@@ -401,7 +401,7 @@ async fn a_gate_fails_once_the_stored_levels_are_gone() {
     let service =
         ExecutionPostureService::new(Path::new("/home"), PathBuf::from("/home/daemon.token"));
     let session = new_session_id();
-    service.note_level_stored(&session);
+    service.note_level_stored(&session, &readonly());
     let unset = run_context(session, readonly());
     let unset_refusal = service
         .assert_run_ready(&unset)

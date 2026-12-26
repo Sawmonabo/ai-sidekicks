@@ -30,10 +30,10 @@ use sidekicks_provider::driver::contract::params_and_results::{
     SessionProcessState, SpawnedVersionBindingCarriers,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::run_control::DaemonTurnProcess;
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, SessionAccountPin, SessionCloseCause,
 };
-use sidekicks_provider::port::session_level_follower::SessionLevelFollower;
 use sidekicks_provider::run::posture::{
     ExecutionPostureRejection, ExecutionPostureService, StoredSessionPosture,
     compose_execution_posture, compose_folderless_posture,
@@ -290,7 +290,7 @@ impl ProviderSessions {
             let opened_provider = self.opened_provider(session_id);
             let is_fresh = target.is_some_and(|target| target.is_fresh);
             if !is_fresh && opened_provider.as_ref() == Some(provider) {
-                return Ok(());
+                return self.check_reviewed(session_id, None).await;
             }
             let leg = if is_fresh {
                 None
@@ -345,12 +345,21 @@ impl ProviderSessions {
 
     /// Binds the run to the open provider's conversation, reusing its binding on that run.
     /// Fails if this daemon has no open process or the process has no conversation.
+    /// A provider task cannot wait on a transition that might be calling it.
     pub(crate) async fn open_run_binding(
         &self,
         run_id: RunId,
         session_id: SessionId,
+        process: DaemonTurnProcess,
     ) -> Result<RuntimeBindingId, ProviderSessionError> {
-        let hold = self.deps.transition_lock.acquire(session_id).await;
+        let hold = if process == DaemonTurnProcess::ProviderStarted {
+            self.deps
+                .transition_lock
+                .try_acquire(session_id)
+                .map_err(|_| DriverError::SessionTurnInFlight { session_id })?
+        } else {
+            self.deps.transition_lock.acquire(session_id).await
+        };
         self.refuse_ended(session_id).await?;
         self.bind_run(&hold, run_id, None).await
     }
@@ -551,6 +560,8 @@ impl ProviderSessions {
         lead: SessionLead,
         provider_account_id: ProviderAccountId,
     ) -> Result<OpenedSession, ProviderSessionError> {
+        self.check_reviewed(session_id, Some((&lead, &provider_account_id)))
+            .await?;
         let agent_id = lead.agent_id;
         let mut opening = self
             .compose(
@@ -758,20 +769,6 @@ impl ProviderSessions {
     }
 }
 
-impl SessionLevelFollower for ProviderSessions {
-    fn follow_reported_level(
-        &self,
-        session_id: SessionId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async move {
-            self.follow_reported_level(session_id)
-                .await
-                .map_err(|failure| Box::new(failure) as Box<dyn Error + Send + Sync>)
-        }
-        .boxed()
-    }
-}
-
 impl StoredSessionPosture for ProviderSessions {
     /// The stored level's posture, over the opened process's git folder or the session's as read
     /// now where it names one. A folder that is unavailable fails with the posture's own
@@ -782,7 +779,8 @@ impl StoredSessionPosture for ProviderSessions {
         requested: &'a ExecutionPosture,
     ) -> BoxFuture<'a, Result<Option<ExecutionPosture>, Box<dyn Error + Send + Sync>>> {
         async move {
-            let (level, _mode) = self.read_controls(session_id).await?;
+            let (stored, _mode) = self.read_controls(session_id).await?;
+            let level = stored.effective;
             if level == requested.permission_level() {
                 return Ok(None);
             }

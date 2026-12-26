@@ -240,8 +240,17 @@ async function reconcileStart(
       return updated;
     }
   }
-  if (permissionLevel !== undefined && current.permissionLevel !== permissionLevel) {
-    if (original === undefined || original.permissionLevel === permissionLevel) {
+  // Reviewed can be subject to a more restrictive account or model policy at activation.
+  // Send a deliberate edit on a retry even if the effective fallback already shows it.
+  const constrained =
+    permissionLevel === "reviewed" &&
+    (current.permissionLevel === "ask" || current.permissionLevel === "readonly");
+  const edited = original !== undefined && original.permissionLevel !== permissionLevel;
+  if (
+    permissionLevel !== undefined &&
+    (edited || (!constrained && current.permissionLevel !== permissionLevel))
+  ) {
+    if (!edited) {
       return refusedStart("permission-changed", "Permission level changed");
     }
     const updated = await callDaemon(bridge, "session.permissionLevel.update", {

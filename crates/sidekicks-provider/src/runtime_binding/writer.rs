@@ -13,7 +13,8 @@ use sidekicks_contracts::run::id::RunId;
 
 use crate::driver::session_control::SessionToolServer;
 use crate::runtime_binding::store::{
-    RuntimeBindingPatch, RuntimeBindingRebind, RuntimeBindingStore, RuntimeBindingStoreError,
+    RuntimeBindingMove, RuntimeBindingPatch, RuntimeBindingRebind, RuntimeBindingStore,
+    RuntimeBindingStoreError,
 };
 
 /// Writes a session's binding: the conversation it moved onto, the provider's recovery data, the
@@ -34,16 +35,14 @@ pub trait RuntimeBindingWriter: Send + Sync {
         runtime_metadata: Map<String, Value>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 
-    /// Moves binding `binding_id` onto `provider_account_id`'s account, so every usage recorded
-    /// on it after the move and a resume of it are that account's; the daemon's writer moves, in
-    /// the same write, each binding on the account the moved one leaves that a live or interrupted
-    /// helper, a bridged run or a copy in flight of its session rides, leaving a run whose account
-    /// was chosen for it where it is. Fails when nothing was recorded.
+    /// Moves the explicit bindings and their unpinned helpers, bridged runs and copies together.
+    /// Returns the first binding's prior payer when known. A missing binding, changed required
+    /// payer or failed write leaves every binding untouched.
     fn move_account(
         &self,
-        binding_id: RuntimeBindingId,
+        bindings: RuntimeBindingMove,
         provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
+    ) -> BoxFuture<'_, Result<Option<ProviderAccountId>, Box<dyn Error + Send + Sync>>>;
 
     /// Replaces the tool servers stored on run `run_id`'s newest resumable binding with
     /// `tool_servers`, each with the person's switch, so a relaunch of the session starts with the
@@ -102,21 +101,18 @@ impl RuntimeBindingWriter for RuntimeBindingStore {
         .boxed()
     }
 
-    /// Fails with [`RuntimeBindingStoreError::NoRowToWrite`] when the binding has no row, and as
+    /// Fails with [`RuntimeBindingStoreError::NoRowToWrite`] for a missing unguarded lead, and as
     /// [`RuntimeBindingStore::move_account`] does.
     fn move_account(
         &self,
-        binding_id: RuntimeBindingId,
+        bindings: RuntimeBindingMove,
         provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Option<ProviderAccountId>, Box<dyn Error + Send + Sync>>> {
         async move {
-            if RuntimeBindingStore::move_account(self, &binding_id, &[], &provider_account_id)
-                .await?
-            {
-                Ok(())
-            } else {
-                Err(RuntimeBindingStoreError::NoRowToWrite { binding_id }.into())
-            }
+            Ok(
+                RuntimeBindingStore::move_account(self, &bindings, &[], &provider_account_id)
+                    .await?,
+            )
         }
         .boxed()
     }

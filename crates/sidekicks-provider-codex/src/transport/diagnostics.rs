@@ -254,8 +254,7 @@ pub(crate) enum CodexTransportDiagnostic {
         /// The fork's failure.
         error: DiagnosticCause,
     },
-    /// Codex reported a conversation running under a profile the daemon never asked for, or
-    /// none; the daemon asked for the session's own again.
+    /// A settings update no longer matches the session’s approved posture.
     PermissionProfileDrifted {
         /// The conversation.
         thread_id: String,
@@ -263,13 +262,6 @@ pub(crate) enum CodexTransportDiagnostic {
         active_profile: String,
         /// The profile the session runs under.
         expected_profile: String,
-    },
-    /// The ask that sets a drifted conversation back to the session's profile failed.
-    PermissionProfileRestoreFailed {
-        /// The conversation.
-        thread_id: String,
-        /// The ask's failure.
-        error: DiagnosticCause,
     },
     /// An item's final text does not continue the pieces already streamed for it; those pieces
     /// stand and nothing more of it is written.
@@ -515,12 +507,7 @@ impl CodexTransportDiagnostic {
                 thread_id = thread_id.as_str(),
                 active_profile = active_profile.as_str(),
                 expected_profile = expected_profile.as_str(),
-                "a Codex conversation ran under a profile the daemon never asked for"
-            ),
-            Self::PermissionProfileRestoreFailed { thread_id, error } => tracing::warn!(
-                thread_id = thread_id.as_str(),
-                error = &**error as &(dyn Error + 'static),
-                "a Codex conversation's profile could not be set back"
+                "Codex reported changed permissions for a conversation"
             ),
             Self::StreamedTextDiverged {
                 provider_account_id,

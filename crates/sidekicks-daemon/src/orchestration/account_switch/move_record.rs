@@ -11,7 +11,6 @@ use sidekicks_provider::driver::contract::account::{
     SessionAccountMove, SessionAccountMoveOutcome,
 };
 use sidekicks_provider::port::session_account_move::SessionAccountMoveRecorder;
-use sidekicks_session::permission_level::read_session_permission_level;
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -21,7 +20,7 @@ use super::{AccountSwitch, LandingLead, SessionLeadsReadError, skip_unreadable};
 
 /// The record of each session a driver moved onto another account with no switch waiting on the
 /// move: it lands as a switch's lead lands, through the switch's own landing. It holds the switch
-/// weakly, since the switch holds the provider registry whose drivers hold this record, so a strong
+/// weakly, since the switch holds the level control whose drivers hold this record, so a strong
 /// hold would keep them all alive for good.
 pub(crate) struct SessionAccountMoveRecord {
     switch: Weak<AccountSwitch>,
@@ -38,10 +37,10 @@ impl SessionAccountMoveRecord {
         }
     }
 
-    /// Reads `moved`'s session's lead and level, then lands it on the account its move names on a
+    /// Reads `moved`'s session's lead, then lands it on the account its move names on a
     /// task of its own, by `actor` or else this machine's own device, answering that task; `None`
     /// for a move a newer one replaced, which that one records, and, logged, where the switch is
-    /// gone, as while the daemon stops, the lead or level cannot be read or the log names no lead.
+    /// gone, as while the daemon stops, the lead cannot be read or the log names no lead.
     pub(crate) async fn land(
         &self,
         moved: SessionAccountMove,
@@ -50,6 +49,7 @@ impl SessionAccountMoveRecord {
         let session_id = moved.session_id;
         let SessionAccountMoveOutcome::Landed {
             provider_account_id: to,
+            previous_provider_account_id,
             first_request,
         } = moved.outcome
         else {
@@ -62,6 +62,8 @@ impl SessionAccountMoveRecord {
             );
             return None;
         };
+        // Capture the lead that received the report. The detached task checks its identity
+        // again and uses the binding and payer current at the write.
         let damaged_from = Arc::clone(&switch.deps.read_damaged_from_sequence);
         let read = switch
             .deps
@@ -73,16 +75,11 @@ impl SessionAccountMoveRecord {
                     let Some(lead) = read_session_lead(reader, &session_id, read_bound)? else {
                         return Ok(None);
                     };
-                    let level = read_session_permission_level(reader, &session_id)?;
-                    Ok(Some(LandingLead {
-                        session_id,
-                        lead,
-                        level,
-                    }))
+                    Ok(Some(LandingLead { session_id, lead }))
                 },
             )
             .await;
-        let lead = match read {
+        let mut lead = match read {
             Ok(Some(lead)) => lead,
             Ok(None) => {
                 tracing::warn!(
@@ -98,7 +95,10 @@ impl SessionAccountMoveRecord {
         };
         let actor = actor.unwrap_or_else(|| self.machine_device_id.clone());
         Some(tokio::spawn(async move {
-            let watch = switch.land(lead, None, to, actor, first_request).await;
+            switch
+                .land(&mut lead, previous_provider_account_id, &to, &actor)
+                .await;
+            let watch = switch.after_landing(lead, to, actor, first_request).await;
             watch.await;
         }))
     }

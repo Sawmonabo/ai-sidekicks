@@ -170,6 +170,12 @@ async fn a_goal_set_whose_turn_never_starts_is_not_applied_and_puts_the_goal_bac
         script.answer(&sent, &json!({ "goal": new_goal("ship the checkout fix") }));
         script.send(&goal_updated(&new_goal("ship the checkout fix")));
         // Codex starts no turn; the put-back comes once the turn-start deadline passed.
+        let check = script.next_sent().await;
+        assert_eq!(check["method"], "thread/goal/get");
+        script.answer(
+            &check,
+            &json!({ "goal": new_goal("ship the checkout fix") }),
+        );
         let restore = script.next_sent().await;
         let mark = goals.run_routes.goal_replace(session_id);
         script.answer(&restore, &json!({}));
@@ -266,6 +272,9 @@ async fn a_replace_whose_set_is_refused_puts_the_old_goal_back_and_draws_no_row(
             "method": "thread/goal/updated",
             "params": {"threadId": TEST_THREAD, "goal": previous_goal()},
         }));
+        let check = script.next_sent().await;
+        assert_eq!(check["method"], "thread/goal/get");
+        script.answer(&check, &json!({ "goal": null }));
         let put_back = script.next_sent().await;
         script.answer(&put_back, &json!({ "goal": put_back_goal }));
         script.send(&json!({

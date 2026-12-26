@@ -23,6 +23,7 @@ use sidekicks_contracts::plan::{
     PlanAcceptedPayload, PlanHandedOffPayload, PlanHoldEndedReason, PlanId, PlanKeptPayload,
     PlanState,
 };
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::AnyValue;
@@ -56,7 +57,8 @@ pub(crate) mod pending;
 pub const FIRST_CALLER_STATEMENT_INDEX: usize = 1;
 
 // One plan's row, by its id.
-const PLAN_BY_ID_SQL: &str = "SELECT session_id, state, holds_request, fresh_session_id, title
+const PLAN_BY_ID_SQL: &str =
+    "SELECT session_id, state, holds_request, fresh_session_id, title, run_id
   FROM plans WHERE id = @planId";
 
 // The stored bytes' hash of a plan's own artifact, by the plan's id; never by the manifests'
@@ -76,6 +78,8 @@ const ONE_SEED_PER_SESSION_SQL: &str = "SELECT 1 WHERE (
 pub struct StoredPlan {
     /// The planning session.
     pub session_id: SessionId,
+    /// The run that submitted the plan, including a native helper or an independent agent.
+    pub run_id: RunId,
     /// The plan's state word.
     pub state: PlanState,
     /// Whether a held provider request waits on the verdict.
@@ -174,6 +178,7 @@ impl PlanVerdicts {
                                     SessionId::new(&text)
                                 })?,
                                 title: row.get(4)?,
+                                run_id: text_column(row, 5, |text| RunId::new(&text))?,
                             })
                         },
                     )

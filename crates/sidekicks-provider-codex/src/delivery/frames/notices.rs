@@ -4,6 +4,7 @@
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::session::controls::events::SessionNoticePostedPayload;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::InboundDelivery;
 
@@ -30,6 +31,17 @@ const CODEX_LOGGED_ONLY_METHODS: [&str; 5] = [
     WINDOWS_WORLD_WRITABLE_WARNING_METHOD,
 ];
 
+// Codex reports its requirements fallback again as a conversation warning.
+// Ask already shows that the person is reviewing. Keep every other settings warning.
+fn is_manual_review_fallback(record: &CodexSessionRecord, message: &str) -> bool {
+    record.effective_level() == PermissionLevel::Ask
+        && !message.contains(['\n', '\r'])
+        && message.starts_with(
+            "Configured value for `approvals_reviewer` is disallowed by requirements; \
+             falling back to required value User. Details: ",
+        )
+}
+
 impl CodexFrameDelivery {
     pub(super) async fn deliver_notice(
         &self,
@@ -42,7 +54,8 @@ impl CodexFrameDelivery {
                 // Codex sends each of its start's config warnings to the conversation again.
                 let is_config_warning =
                     read_non_empty_string(members, "message").is_some_and(|message| {
-                        record.delivery.config_warning_summaries.contains(message)
+                        is_manual_review_fallback(record, message)
+                            || record.delivery.config_warning_summaries.contains(message)
                     });
                 if is_config_warning {
                     return;
@@ -64,6 +77,9 @@ impl CodexFrameDelivery {
             }
             CONFIG_WARNING_METHOD => {
                 if let Some(summary) = read_non_empty_string(members, "summary") {
+                    if is_manual_review_fallback(record, summary) {
+                        return;
+                    }
                     record
                         .delivery
                         .config_warning_summaries

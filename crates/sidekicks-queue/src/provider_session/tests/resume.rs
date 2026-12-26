@@ -18,6 +18,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::idle_sleep::{KeptSchedule, SessionSleepState};
 use sidekicks_provider::driver::registry::test_token;
+use sidekicks_provider::driver::run_control::DaemonTurnProcess;
 use sidekicks_provider::driver::session_control::{
     ProviderTurnAnswer, RequestedEffort, ResumedRunAnswer, SessionToolServer,
 };
@@ -159,9 +160,11 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
     .expect("the next run opens on the resumed process");
     let next_binding = timeout(
         WAIT,
-        opening
-            .sessions
-            .open_run_binding(next_run_id, opening.session_id),
+        opening.sessions.open_run_binding(
+            next_run_id,
+            opening.session_id,
+            DaemonTurnProcess::LiveOnly,
+        ),
     )
     .await
     .expect("the binding takes its own lock once");

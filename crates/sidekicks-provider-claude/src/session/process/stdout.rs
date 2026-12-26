@@ -33,12 +33,22 @@ use crate::session::control_requests::{ClaudeControlRequests, ClaudeControlSettl
 use crate::session::frame_observation::{ClaudeStartupHookChange, ClaudeStreamFrameRead};
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
-    ClaudeProcessListener, ClaudeProcessOutput, ClaudeStreamFrame, ClaudeTurnHolds,
-    release_ended_turn,
+    ClaudeProcessListener, ClaudeProcessOutput, ClaudeTurnHolds, release_ended_turn,
 };
+use crate::session::transport::declarations;
 use crate::session::transport::inbound::{
-    ClaudeControlFrameReader, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
+    ClaudeControlFrameReader, ClaudeControlOutcome, ClaudeInboundRequestBody,
+    ClaudeInboundRequestEvent,
 };
+
+/// One stream frame the process wrote, with the facts it is routed by.
+#[derive(Clone, Debug)]
+pub(crate) struct ClaudeStreamFrame {
+    /// The frame's text, as read.
+    pub(crate) text: String,
+    /// What routes it.
+    pub(crate) observation: declarations::ClaudeInboundFrameObservation,
+}
 
 /// The ceiling on one output line, in bytes; Claude Code publishes no limit. It stops a process
 /// from growing one line until the daemon runs out of memory.
@@ -195,6 +205,9 @@ impl ClaudeOutputReader {
         }
         let text = decode_inbound_json(stripped);
         let frame = ClaudeStreamFrameRead::read(&text);
+        if let Some(frame) = &frame {
+            frame.report_permission_mode(&*self.listener);
+        }
         let output = self.listener.output();
         // Invalidate old answers before either raw recording or ordered delivery can wait.
         let mut request = match (
@@ -298,12 +311,17 @@ impl ClaudeOutputReader {
     }
 
     fn settle_answer(&mut self, text: &str) {
-        let Some(answer) = self.control_frames.read_response(text) else {
+        let Some(mut answer) = self.control_frames.read_response(text) else {
             return;
         };
         // The replay of the daemon's own answer to one of the process's requests settles nothing.
         if self.asked_ids.remove(&answer.request_id).is_some() {
             return;
+        }
+        // Only the matched waiter knows whether this was a mode request. Give it
+        // the watch position now, before the next line can report another change.
+        if let ClaudeControlOutcome::Success(reply) = &mut answer.outcome {
+            reply.permission_reports = self.listener.permission_reports();
         }
         match self.requests.settle(&answer.request_id, answer.outcome) {
             ClaudeControlSettlement::Settled

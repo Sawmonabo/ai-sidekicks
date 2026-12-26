@@ -10,8 +10,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 
-/// What a driver's start or interrupt settles to: done, or why it failed.
-pub type DriverStep = BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>>;
+/// A start returns the posture used for delivery. An interrupt just confirms it finished.
+pub type DriverStep<Answer = ()> = BoxFuture<'static, Result<Answer, Box<dyn Error + Send + Sync>>>;
 
 /// What the engine's `start_daemon_turn` needs: the session whose own run the turn is, the
 /// account its process was admitted against, the posture it runs at, and the driver's start of
@@ -31,8 +31,8 @@ pub struct DaemonTurnStartRequest {
     /// run and for the continue of an interrupted run the session holds its turn for.
     pub is_provider_started: bool,
     /// The driver's start of the turn under the new run's id: it binds the run and writes the
-    /// turn's opening, and settles once it is written. A failure ends the run `failed`.
-    pub start_turn: Box<dyn Fn(RunId) -> DriverStep + Send + Sync>,
+    /// turn's opening, returning the posture sent. A failure ends the run `failed`.
+    pub start_turn: Box<dyn Fn(RunId) -> DriverStep<ExecutionPosture> + Send + Sync>,
     /// Ends the turn `start_turn` started under the run's id through the driver's interrupt, when
     /// the run's `running` write fails after it.
     pub interrupt_turn: Box<dyn Fn(RunId) -> DriverStep + Send + Sync>,

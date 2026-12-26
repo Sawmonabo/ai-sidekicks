@@ -263,6 +263,10 @@ impl TestCodexSession {
                 session_relaunched: Arc::new(PortRegistration::new("session relaunched")),
             },
             runs: CodexRunCallDependencies {
+                execution_postures: Arc::new(ExecutionPostureService::new(
+                    &scripted.service.home().codex_home,
+                    scripted.service.home().codex_home.join("session-token"),
+                )),
                 run_routes: Arc::clone(&run_routes),
                 config_forks: Arc::clone(&config_forks),
                 adoptions: Arc::new(CodexBindingAdoptions::default()),
@@ -270,7 +274,10 @@ impl TestCodexSession {
                 disposal: Arc::new(NoDisposal),
             },
         };
-        let daemon_turn_bindings = Arc::new(TestDaemonTurnBindings::new(lead_agent_id));
+        let daemon_turn_bindings = Arc::new(TestDaemonTurnBindings::new(
+            lead_agent_id,
+            Arc::clone(&calls.runs.execution_postures),
+        ));
         let run_start = Arc::new(CodexRunStart::new(CodexRunStartDependencies {
             tasks: scripted.dependencies.tasks.clone(),
             readings: Some(Arc::clone(&ports.session_message_readings)),
@@ -409,13 +416,11 @@ impl TestCodexSession {
         CodexSessionEstablishment::new(CodexSessionEstablishmentDependencies {
             continue_given_back: Arc::clone(&self.task.ports.continue_given_back),
             slots: Arc::clone(&self.slots),
+            config_forks: Arc::clone(&self.task.calls.runs.config_forks),
             agent: None,
             services,
             spawn_contexts,
-            execution_postures: Arc::new(ExecutionPostureService::new(
-                folder,
-                folder.join("session-token"),
-            )),
+            execution_postures: Arc::clone(&self.task.calls.runs.execution_postures),
             base_environment: sidekicks_platforms::LoginEnvironment::fixed([]),
             reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR])),
             helper_roles_folder: folder.join("roles"),
@@ -864,7 +869,7 @@ impl CodexFrameEffects for NoEffects {
     fn question_asked(&self, _question: ProviderQuestion) {}
 }
 
-/// The posture a test session's record runs at: read-only over the whole disk.
+/// The same Ask level as the test conversation and its opening.
 fn test_record_posture() -> ExecutionPosture {
-    compose_execution_posture(PermissionLevel::Readonly, None)
+    compose_execution_posture(PermissionLevel::Ask, None)
 }

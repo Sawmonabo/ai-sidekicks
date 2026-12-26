@@ -3,12 +3,16 @@
 use std::borrow::Cow;
 
 use sidekicks_artifact::plans::service::PlanError;
-use sidekicks_artifact::plans::verdict::{PlanSettleOutcome, PlanSettleVerdict};
+use sidekicks_artifact::plans::verdict::{
+    FIRST_CALLER_STATEMENT_INDEX, PlanSettleOutcome, PlanSettleVerdict,
+};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plan::{PlanFreshSession, PlanId, PlanResolveResponse};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_session::create::hand_off::{SessionHandOff, record_hand_off_statement};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::events::session::read::session_read_bound;
@@ -44,10 +48,12 @@ impl PlanResolution {
             HeldPlan::Waiting { hold, plan } => (hold, plan),
         };
         let bound = session_read_bound(self.read_damaged_from_sequence.as_ref(), &session_id, None);
-        let (lead, chat_mount) = hand_off
+        let destination = hand_off
             .creation
-            .prepare_hand_off(session_id, bound, &fresh)
+            .hand_off_destination(session_id, bound, &fresh.provider_name)
             .await?;
+        let mut statements = destination.guards(&fresh)?;
+        let guarded = FIRST_CALLER_STATEMENT_INDEX..FIRST_CALLER_STATEMENT_INDEX + statements.len();
         let fresh_session_id =
             SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
         let record = SessionHandOff {
@@ -56,12 +62,12 @@ impl PlanResolution {
                 .expect("a session id is a client UUID"),
             plan_id,
             planning_session_id: session_id,
-            lead,
+            lead: destination.lead,
             permission_level: fresh.level,
             title: plan.title,
             device_id: device_id.clone(),
         };
-        let mut statements = vec![
+        statements.extend([
             record_hand_off_statement(&record),
             WriteStatement {
                 sql: Cow::Borrowed(
@@ -73,8 +79,8 @@ impl PlanResolution {
                 ]),
                 expected_row_count: Some(1),
             },
-        ];
-        if let Some(mount) = chat_mount {
+        ]);
+        if let Some(mount) = destination.chat_mount {
             statements.push(managed_folder_hold_statement(
                 mount,
                 session_id,
@@ -93,6 +99,17 @@ impl PlanResolution {
             .await
         {
             Ok(outcome) => outcome,
+            Err(PlanError::Append(error))
+                if error
+                    .refused_statement_index()
+                    .is_some_and(|index| guarded.contains(&index)) =>
+            {
+                return Err(DomainError::new(
+                    "The session settings changed. Choose the fresh session again.",
+                    RefusalCode::SessionChangeRefused,
+                )
+                .into());
+            }
             Err(PlanError::Append(error)) if error.refused_statement_index().is_some() => {
                 return Err(plan_not_found(plan_id).into());
             }

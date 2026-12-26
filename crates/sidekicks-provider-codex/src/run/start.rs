@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -192,12 +191,9 @@ impl CodexRunStart {
                 .output_speed_for_turn
                 .map(|level| level.as_str().to_owned()),
             output_schema: params.output_schema.map(serde_json::Value::Object),
-            level: params
-                .execution_posture
-                .as_ref()
-                .map(ExecutionPosture::permission_level),
         };
         let begin = CodexTurnBegin {
+            delivery: params.delivery,
             run_id,
             binding_id: opening.binding_id.clone(),
             turn: CodexTurnKind::Message(turn),
@@ -226,6 +222,7 @@ impl CodexRunStart {
         deadline: &CodexTurnEndDeadline,
     ) -> Result<(), CodexError> {
         let begin = CodexTurnBegin {
+            delivery: None,
             run_id,
             turn: CodexTurnKind::Message(turn),
             binding_id,
@@ -537,9 +534,9 @@ impl CodexRunStart {
         Ok(())
     }
 
-    // The fork the conversation owes, once no turn runs, starts or ends on it within `deadline`,
-    // else the turn is refused.
-    async fn fork_before_turn(
+    /// Run the fork the conversation owes once no turn runs, starts or ends on it.
+    /// Fails if the deadline passes before idle or the fork cannot be completed.
+    pub(crate) async fn fork_before_turn(
         &self,
         inbound: &CodexSessionInboundSender,
         deadline: &CodexTurnEndDeadline,

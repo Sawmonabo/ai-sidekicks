@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use serde_json::json;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::registry::test_token;
 use sidekicks_provider::driver::session_control::RequestedEffort;
@@ -269,6 +268,5 @@ fn turn_request() -> CodexTurnRequest {
         output_speed: None,
         output_speed_for_turn: None,
         output_schema: None,
-        level: Some(PermissionLevel::Ask),
     }
 }

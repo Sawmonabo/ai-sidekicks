@@ -6,8 +6,10 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::agent_run::{
     AgentConversationStart, AgentRunDriver, OpenAgentRunParams, require_agent_goal,
     resumed_agent_handle,
@@ -17,10 +19,14 @@ use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, ProviderSessionHandle, SessionGoalTarget, SetSessionGoalParams,
+    UpdatePermissionLevelParams,
 };
+use sidekicks_provider::run::posture::compose_execution_posture;
 
 use super::{CodexDriver, CodexDriverLink, CodexDriverParts, CodexSessions, internal};
 use crate::run::turn_end_waiters::CodexRecordExit;
+use crate::session::calls::call_codex_session;
+use crate::session::inbound::CodexSessionCall;
 use crate::session::lifecycle_call::let_go_codex_session_record;
 
 impl AgentRunDriver for CodexDriver {
@@ -67,7 +73,50 @@ impl CodexDriver {
             .open(params, |agent, start, existing| async move {
                 // The thread accepts the new schema on turn/start.
                 if let (Some(parts), AgentConversationStart::Resume(resume)) = (existing, &start) {
-                    return Ok((parts, resume.1.clone()));
+                    let (params, handle) = &**resume;
+                    let mut handle = handle.clone();
+                    let session_id = params.session_id;
+                    let desired = params
+                        .execution_posture
+                        .clone()
+                        .ok_or_else(|| session_process_unavailable(session_id))?;
+                    let read = async || {
+                        parts.config_forks.join(session_id).await;
+                        let (inbound, _hold) = parts.slots.require_live_settled(session_id).await?;
+                        call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+                            thread_id: None,
+                            reply,
+                        })
+                        .await
+                    };
+                    let mut reading = read().await?;
+                    if reading.execution_posture != desired {
+                        let mut change = UpdatePermissionLevelParams {
+                            session_id,
+                            execution_posture: desired,
+                            is_provider_reported: false,
+                            check: None,
+                        };
+                        match parts.move_level(change.clone()).await {
+                            Err(DriverError::Refused(refusal))
+                                if change.execution_posture.permission_level()
+                                    == PermissionLevel::Reviewed
+                                    && refusal.code
+                                        == RefusalCode::SessionPermissionLevelNotOffered =>
+                            {
+                                change.execution_posture =
+                                    compose_execution_posture(PermissionLevel::Ask, None);
+                                if reading.execution_posture != change.execution_posture {
+                                    parts.move_level(change).await?;
+                                }
+                            }
+                            result => result?,
+                        }
+                        // Leaving full access can have forked to a fresh conversation.
+                        reading = read().await?;
+                    }
+                    handle.resume_handle = reading.thread_id;
+                    return Ok((parts, handle));
                 }
                 let ports = self.ports.for_agent();
                 if agent

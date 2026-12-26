@@ -67,8 +67,9 @@ impl ClaudeDriver {
         &self,
         params: StartingLevelParams,
     ) -> Result<StartingLevel, DriverError> {
-        let lead = self
+        let reading = self
             .read_lead(LeadReadParams {
+                requested_level: None,
                 place: sidekicks_provider::wsl::session_distribution(
                     &self.sources.spawner,
                     &self.sources.pool,
@@ -84,6 +85,7 @@ impl ClaudeDriver {
                 auto_compact_percent: None,
             })
             .await?;
+        let lead = reading.response;
         let level = params
             .requested_level
             .map_or(lead.permission_level, |requested| {
@@ -94,6 +96,7 @@ impl ClaudeDriver {
                 )
             });
         Ok(StartingLevel {
+            requested_level: params.requested_level.unwrap_or(reading.requested_level),
             level,
             session_mode: lead.session_mode,
             provider_warning: lead.provider_warning,
@@ -116,23 +119,35 @@ impl ClaudeDriver {
             params.session_id,
             |live| async move {
                 let turn = hold_claude_permission_sends(params.session_id).await;
-                if !params.is_provider_reported && level == PermissionLevel::Sandboxed {
-                    self.live_levels(&live).await.check_sandbox()?;
+                let moved = async {
+                    if !params.is_provider_reported && level == PermissionLevel::Sandboxed {
+                        self.live_levels(&live).await.check_sandbox()?;
+                    }
+                    let session_rules = read_claude_session_rules(
+                        &self.sources.ports.session_rules,
+                        params.session_id,
+                    )
+                    .await
+                    .map_err(DriverError::Internal)?;
+                    move_claude_permission_level(
+                        &turn,
+                        &live,
+                        params,
+                        &session_rules,
+                        live.spawn_bound_legs.path_rules(),
+                    )
+                    .await
+                    .map_err(DriverError::from)
                 }
-                let session_rules =
-                    read_claude_session_rules(&self.sources.ports.session_rules, params.session_id)
-                        .await
-                        .map_err(DriverError::Internal)?;
-                let moved = move_claude_permission_level(
-                    &turn,
-                    &live,
-                    params,
-                    &session_rules,
-                    live.spawn_bound_legs.path_rules(),
-                )
                 .await;
                 if moved.is_err() {
-                    if params.is_provider_reported {
+                    if params.is_provider_reported
+                        || live.permission_mode.has_unapproved_auto()
+                        || params
+                            .check
+                            .as_ref()
+                            .is_some_and(|check| check.reverts_report(live.process_identity))
+                    {
                         // Only a relaunch can settle a provider mode the session does not show.
                         live.launch_held.require_relaunch_before_next_turn();
                     }
@@ -145,20 +160,26 @@ impl ClaudeDriver {
                 Ok(())
             },
             |ended| async move {
-                // The process reported running the level, so a later process starts in it.
                 if !params.is_provider_reported {
                     if level == PermissionLevel::Sandboxed {
                         self.live_levels(&ended).await.check_sandbox()?;
                     } else if level == PermissionLevel::Reviewed
                         && !ended
-                            .initialize
-                            .auto_mode_models
-                            .contains(&lock(&ended.settings).running_model)
+                            .offers_reviewed(&ended.admitted_provider_account_id())
+                            .await
                     {
                         return Err(DriverError::from(permission_level_not_offered(level)));
                     }
                 }
+                ended.verify_permission(params.check.as_ref()).await?;
                 Ok(parts.restarts.write_held_settings(&ended, |settings| {
+                    if let Some(mode) = params
+                        .check
+                        .as_ref()
+                        .and_then(|check| check.report_mode(params.is_provider_reported))
+                    {
+                        settings.session_mode = mode;
+                    }
                     settings.execution_posture = Some(params.execution_posture.clone());
                 }))
             },
@@ -348,7 +369,17 @@ impl ClaudeDriver {
                 .is_some_and(|account| live.account.is_launched_on(account))
         });
         let offered = if let Some(live) = live {
-            self.live_levels(&live).await
+            let mut offered = self.live_levels(&live).await;
+            if !live
+                .permission_mode
+                .current_login(&live.admitted_provider_account_id())
+                .await
+                || live.launch_held.requires_relaunch_before_next_turn()
+                || live.account.read().as_ref() != listed_account.as_ref()
+            {
+                offered.auto_mode_models.clear();
+            }
+            offered
         } else {
             let provider_account_id = match listed_account {
                 Some(provider_account_id) => provider_account_id,
@@ -368,9 +399,33 @@ impl ClaudeDriver {
                 .sources
                 .account_read_environment(&provider_account_id, guest.as_deref())
                 .await?;
-            self.figures
-                .read_offered_levels(&environment, guest, provider_account_id)
-                .await
+            if let Some(id) = params.session_id {
+                // A cold session may be returning to the same account after a sign-in or
+                // policy change. Only a new reading can authorize restoration.
+                let reading = self
+                    .starts
+                    .read_model_catalog(
+                        guest,
+                        environment,
+                        provider_account_id,
+                        ClaudeCatalogRead::Draft {
+                            folder: Some(
+                                sidekicks_provider::driver::ports::require_run_folder(
+                                    &self.sources.ports.spawn_contexts,
+                                    id,
+                                )
+                                .await?,
+                            ),
+                            model: params.model.clone(),
+                        },
+                    )
+                    .await?;
+                ClaudeOfferedLevels::from_catalog(&reading)
+            } else {
+                self.figures
+                    .read_offered_levels(&environment, guest, provider_account_id)
+                    .await
+            }
         };
         Ok(list_claude_modes(|level| {
             offered.offers(
@@ -520,11 +575,13 @@ impl ClaudeDriver {
     /// The level and session mode Claude Code itself moved the live process to, from its newest
     /// report; `None` with no live process or while the report is the daemon's own.
     pub(crate) fn reported_level(&self, session_id: SessionId) -> Option<ProviderReportedLevel> {
-        self.composed_parts()?
-            .slots()
-            .live_session(session_id)?
-            .permission_mode
-            .reported_level()
+        let live = self.composed_parts()?.slots().live_session(session_id)?;
+        let (level, session_mode) = live.permission_mode.reported_level()?;
+        Some(ProviderReportedLevel {
+            process: live.process_identity,
+            level,
+            session_mode,
+        })
     }
 
     /// Changes the live window cap or the setting a process coming back will start with.
@@ -578,13 +635,9 @@ impl ClaudeDriver {
         let params = &params;
         self.move_session_setting(
             params.session_id,
-            |live| async move {
-                parts
-                    .session_controls
-                    .update_session_mode(&live, params)
-                    .await
-            },
+            |live| async move { live.update_session_mode(params).await },
             |ended| async move {
+                ended.verify_permission(params.check.as_ref()).await?;
                 Ok(parts.restarts.write_held_settings(&ended, |settings| {
                     settings.session_mode = mode;
                 }))

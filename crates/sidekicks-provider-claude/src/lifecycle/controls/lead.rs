@@ -6,7 +6,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
+use sidekicks_provider::driver::contract::params_and_results::{LeadReadParams, LeadReading};
 use sidekicks_provider::driver::error_causes::ModelCatalogUnreadable;
 use strum::VariantArray as _;
 
@@ -26,7 +26,7 @@ impl ClaudeDriver {
     pub(crate) async fn read_lead(
         &self,
         params: LeadReadParams,
-    ) -> Result<ProviderLeadReadResponse, DriverError> {
+    ) -> Result<LeadReading, DriverError> {
         let guest = match &params.place {
             Some(Place::Wsl(place)) => Some(
                 sidekicks_provider::wsl::account_guest(
@@ -159,19 +159,22 @@ impl ClaudeDriver {
             .map(|added| added.folder.path)
             .collect();
         let bound = context.and_then(|value| value.compaction);
-        Ok(ProviderLeadReadResponse {
-            model_id,
-            larger_window,
-            effort,
-            permission_level: starting.level,
-            session_mode: starting.session_mode,
-            modes,
-            provider_warning: None,
-            sandbox_unavailable_on_windows: rules == sidekicks_platforms::PathRules::Windows
-                && !offered.sandbox_enabled,
-            sandbox_unavailable_reason: offered.sandbox_unavailable_reason,
-            compaction: bound,
-            additional_writable_folders,
+        Ok(LeadReading {
+            requested_level: starting.requested_level,
+            response: ProviderLeadReadResponse {
+                model_id,
+                larger_window,
+                effort,
+                permission_level: starting.level,
+                session_mode: starting.session_mode,
+                modes,
+                provider_warning: None,
+                sandbox_unavailable_on_windows: rules == sidekicks_platforms::PathRules::Windows
+                    && !offered.sandbox_enabled,
+                sandbox_unavailable_reason: offered.sandbox_unavailable_reason,
+                compaction: bound,
+                additional_writable_folders,
+            },
         })
     }
 }

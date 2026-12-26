@@ -334,7 +334,7 @@ async fn record_hand_off(
         client_idempotency_key: hand_off_key(fresh),
         plan_id: PlanId::try_from(mint_uuid_v7()).expect("a minted UUID is a plan id"),
         planning_session_id: planning,
-        lead: lead(),
+        lead: super::HandOffLead::Inherited(lead()),
         permission_level: PermissionLevel::Ask,
         title: TITLE.to_owned(),
         device_id: DeviceId::new("device-1".to_owned()).expect("a device id"),

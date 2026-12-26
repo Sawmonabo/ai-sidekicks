@@ -147,9 +147,10 @@ async fn a_switch_onto_an_account_signing_in_moves_the_mark_at_once() {
         .expect("the switch's task ends");
     let calls = lock(&fixture.legs.calls).clone();
     assert_eq!(calls.len(), 1);
-    assert_eq!((&calls[0].0, &calls[0].1), (&old, &to));
+    assert_eq!(calls[0].0, to);
     assert_eq!(*lock(&fixture.legs.is_target_in_flight), [true]);
     let events = fixture.appended(session);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].1["landedProviderAccountId"], to.as_str());
+    assert_eq!(events[0].1["previousLandedProviderAccountId"], old.as_str());
 }

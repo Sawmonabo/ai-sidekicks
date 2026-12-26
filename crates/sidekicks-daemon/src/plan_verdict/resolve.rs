@@ -27,6 +27,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdict, PlanVerdictAnswer,
 };
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_queue::error::QueueError;
 use sidekicks_queue::provider_session::ProviderSessions;
@@ -34,8 +35,8 @@ use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::create::SessionCreateError;
-use sidekicks_session::driver_resolution::read_session_driver;
-use sidekicks_session::permission_level::read_session_permission_level;
+use sidekicks_session::driver_resolution::{LiveRunDriverError, read_session_provider};
+use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -43,7 +44,8 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
-use crate::plan_verdict::build::PlanBuild;
+use crate::plan_verdict::build::{HeldBuild, PlanBuild};
+use crate::plan_verdict::owner::PlanningDriver;
 
 mod fresh;
 
@@ -66,13 +68,19 @@ pub(crate) enum PlanResolveError {
     /// The plan's read or settle failed.
     #[error(transparent)]
     Plan(#[from] PlanError),
+    /// The proposing run has no readable agent or admitted payer.
+    #[error(transparent)]
+    Owner(#[from] RunAgentReadError),
+    /// The process that submitted a held plan could not be resolved.
+    #[error(transparent)]
+    Binding(#[from] LiveRunDriverError),
     /// The planning session's driver did not take the verdict; nothing was written.
     #[error("the provider's driver did not take the plan's verdict")]
     Driver(#[from] DriverError),
     /// A fresh session was refused before the plan changed hands.
     #[error(transparent)]
     Creation(#[from] SessionCreateError),
-    /// A build's store of the session's mode failed, or refused a session closed meanwhile.
+    /// A build could not confirm the session's permissions or record its mode.
     #[error(transparent)]
     ProviderSession(#[from] ProviderSessionError),
     /// The run queue failed a build message's send with a fault; a refusal reads `Refused`.
@@ -155,14 +163,15 @@ impl PlanResolution {
             HeldPlan::Settled(answer) => return Ok(answer),
             HeldPlan::Waiting { hold, plan } => (hold, plan),
         };
-        let (_provider, _account, driver) = read_session_driver::<PlanResolveError>(
+        let owner = PlanningDriver::read(
+            &plan,
             &self.reads,
             &self.providers,
             self.read_damaged_from_sequence.as_ref(),
-            plan.session_id,
         )
         .await?;
-        match driver
+        match owner
+            .driver
             .answer_plan(AnswerPlanParams {
                 session_id: plan.session_id,
                 plan_id,
@@ -188,7 +197,8 @@ impl PlanResolution {
         answer_settle(plan_id, outcome, PlanResolveResponse::Open { plan_id })
     }
 
-    /// Builds here at the planning session's level. A refused follow-up restores Plan mode.
+    /// Builds on the process holding the request, or starts a lead turn at the checked
+    /// session level. A refused follow-up restores Plan mode.
     pub(crate) async fn build(
         &self,
         session_id: SessionId,
@@ -201,32 +211,51 @@ impl PlanResolution {
             HeldPlan::Settled(answer) => return Ok(answer),
             HeldPlan::Waiting { hold, plan } => (hold, plan),
         };
-        let (_provider, _account, driver) = read_session_driver::<PlanResolveError>(
-            &self.reads,
-            &self.providers,
-            self.read_damaged_from_sequence.as_ref(),
-            plan.session_id,
-        )
-        .await?;
-        let level = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, PlanResolveError>(read_session_permission_level(reader, &session_id)?)
-            })
-            .await?;
+        let read_owner = || {
+            PlanningDriver::read(
+                &plan,
+                &self.reads,
+                &self.providers,
+                self.read_damaged_from_sequence.as_ref(),
+            )
+        };
+        // Only a lead build moves the session's mode. Resolve an unheld plan's lead
+        // under the transition, and verify a held lead still uses its original driver.
+        let (owner, permission) = if plan.holds_request {
+            let owner = read_owner().await?;
+            let permission = if let Some(agent) = owner.independent {
+                HeldBuild::Agent(agent)
+            } else {
+                let permission = sessions.hold_build(session_id).await?;
+                let current = read_session_provider::<PlanResolveError>(
+                    &self.reads,
+                    self.read_damaged_from_sequence.as_ref(),
+                    session_id,
+                )
+                .await?;
+                if current.is_none_or(|(provider, _)| provider != owner.provider) {
+                    return Err(session_process_unavailable(session_id).into());
+                }
+                HeldBuild::Lead(permission)
+            };
+            (owner, permission)
+        } else {
+            let permission = sessions.hold_build(session_id).await?;
+            (read_owner().await?, HeldBuild::Lead(permission))
+        };
         let build = PlanBuild {
             verdicts: &self.verdicts,
             sessions,
-            driver: driver.as_ref(),
+            driver: owner.driver.as_ref(),
             hold: &hold,
             plan: &plan,
-            level,
             device_id,
         };
-        let outcome = if plan.holds_request {
-            build.build_held().await?
-        } else {
-            build.build_holding_no_request(queue).await?
+        let outcome = match permission {
+            HeldBuild::Lead(permission) if !plan.holds_request => {
+                build.build_holding_no_request(permission, queue).await?
+            }
+            held => build.build_held(held).await?,
         };
         answer_settle(plan_id, outcome, PlanResolveResponse::Accepted { plan_id })
     }

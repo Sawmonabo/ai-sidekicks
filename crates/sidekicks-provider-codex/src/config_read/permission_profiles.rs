@@ -242,6 +242,8 @@ pub(crate) fn resolve_filesystem_entries(
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CodexPermissionRequirements {
+    /// Managed models that always require Codex's automatic reviewer.
+    pub(crate) auto_review: Option<AutoReviewRequirements>,
     /// Approval policies the account accepts, including granular policies.
     pub(crate) allowed_approval_policies: Option<Vec<Value>>,
     /// Reviewers the account accepts.
@@ -250,6 +252,36 @@ pub(crate) struct CodexPermissionRequirements {
     pub(crate) allowed_permission_profiles: Option<BTreeMap<String, bool>>,
     /// The profile to use if the configured one is absent or disallowed.
     pub(crate) default_permissions: Option<String>,
+}
+
+/// The managed reviewer requirement in configRequirements/read.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AutoReviewRequirements {
+    required_on_models: Option<Vec<String>>,
+}
+
+impl CodexPermissionRequirements {
+    /// Codex matches exact model names, optionally behind a single provider namespace.
+    pub(crate) fn requires_review(&self, model: &str) -> bool {
+        let model = match model.split_once('/') {
+            Some((namespace, name))
+                if !namespace.is_empty()
+                    && !name.contains('/')
+                    && namespace
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
+            {
+                name
+            }
+            Some(_) => return false,
+            None => model,
+        };
+        self.auto_review
+            .as_ref()
+            .and_then(|review| review.required_on_models.as_ref())
+            .is_some_and(|names| names.iter().any(|name| name == model))
+    }
 }
 
 impl<Config> CodexConfigRead<Config> {

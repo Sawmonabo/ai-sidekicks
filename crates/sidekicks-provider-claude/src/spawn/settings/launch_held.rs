@@ -78,6 +78,14 @@ enum RuleRelaunch {
     None,
     AfterBackgroundWork,
     BeforeNextTurn,
+    // The replacement task already owns the restart. This process remains unsafe.
+    Replacing,
+}
+
+impl RuleRelaunch {
+    fn blocks_turn(&self) -> bool {
+        matches!(self, Self::BeforeNextTurn | Self::Replacing)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -171,7 +179,7 @@ impl ClaudeLaunchHeld {
             .is_some();
         let blocks_below_sandboxed =
             owed.blocks_writes_outside && level != Some(PermissionLevel::Sandboxed);
-        if owed.rules != RuleRelaunch::BeforeNextTurn {
+        if !owed.rules.blocks_turn() {
             owed.rules = if !missing.is_empty()
                 || keeps_out_below_sandboxed
                 || blocks_below_sandboxed
@@ -283,7 +291,15 @@ impl ClaudeLaunchHeld {
     /// Replaces a process whose permissions or server switches can no longer match the session
     /// in place, before it accepts another turn even if background work is still running.
     pub(crate) fn require_relaunch_before_next_turn(&self) {
-        lock(&self.owed).rules = RuleRelaunch::BeforeNextTurn;
+        let mut owed = lock(&self.owed);
+        if !owed.rules.blocks_turn() {
+            owed.rules = RuleRelaunch::BeforeNextTurn;
+        }
+    }
+
+    /// A mandatory restart fences the old process even after the restart task takes it.
+    pub(crate) fn requires_relaunch_before_next_turn(&self) -> bool {
+        lock(&self.owed).rules.blocks_turn()
     }
 
     /// Replaces a pending pack, dropping the need to relaunch if the last edit was undone.
@@ -332,11 +348,16 @@ impl ClaudeLaunchHeld {
         has_background_work: impl FnOnce() -> bool,
     ) -> bool {
         let mut owed = lock(&self.owed);
-        let is_due = (owed.rules != RuleRelaunch::None || owed.is_agent_refresh_owed)
+        let is_due = owed.rules != RuleRelaunch::Replacing
+            && (owed.rules != RuleRelaunch::None || owed.is_agent_refresh_owed)
             && !is_turn_held()
             && (owed.rules == RuleRelaunch::BeforeNextTurn || !has_background_work());
         if is_due {
-            owed.rules = RuleRelaunch::None;
+            owed.rules = if owed.rules.blocks_turn() {
+                RuleRelaunch::Replacing
+            } else {
+                RuleRelaunch::None
+            };
             owed.is_agent_refresh_owed = false;
         }
         is_due

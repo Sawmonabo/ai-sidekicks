@@ -14,7 +14,7 @@ use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
-use sidekicks_session::create::hand_off::{SessionHandOff, record_hand_off_statement};
+use sidekicks_session::create::hand_off::{HandOffLead, SessionHandOff, record_hand_off_statement};
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::statement::WriteStatement;
 
@@ -69,6 +69,7 @@ async fn a_verdict_settles_a_waiting_plan_once_with_the_callers_statements() {
         refused,
         PlanSettleOutcome::Unchanged(StoredPlan {
             session_id: fixture.store.session_id,
+            run_id: fixture.store.run_id,
             state: PlanState::Open,
             holds_request: false,
             fresh_session_id: None,
@@ -373,14 +374,14 @@ fn hand_off_row(fixture: &Fixture, plan_id: PlanId, fresh: SessionId) -> WriteSt
             .expect("a session id is a client UUID"),
         plan_id,
         planning_session_id: fixture.store.session_id,
-        lead: SessionLead {
+        lead: HandOffLead::Inherited(SessionLead {
             provider_name: ProviderId::new("provider-a".to_owned()).expect("a provider id"),
             model_id: ProviderToken::new("model-a".to_owned()).expect("the model fits"),
             effort: None,
             output_speed: None,
             options: None,
             larger_window: None,
-        },
+        }),
         permission_level: PermissionLevel::Ask,
         title: TITLE.to_owned(),
         device_id: device(),

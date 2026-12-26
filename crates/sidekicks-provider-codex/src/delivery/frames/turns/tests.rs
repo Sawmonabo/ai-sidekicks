@@ -5,7 +5,6 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::run::failure_cause::{ProviderFailureOrigin, RunFailureCause};
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::test_registry::new_run_id;
@@ -148,7 +147,6 @@ async fn a_turn_too_long_for_the_window_is_reverted_before_its_failure() {
             output_speed: None,
             output_speed_for_turn: None,
             output_schema: None,
-            level: Some(PermissionLevel::Ask),
         },
         None,
         &deadline,

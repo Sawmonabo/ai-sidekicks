@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
@@ -13,7 +12,7 @@ use crate::compaction::turn::CodexCompaction;
 use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::mcp::live_switch::switch_codex_session_servers;
 use crate::session::calls::CodexSessionTask;
-use crate::session::controls::{move_codex_permission_level, update_codex_session_mode};
+use crate::session::controls::move_codex_permission_level;
 use crate::session::establishment::continuation::settle_owed_codex_continuation;
 use crate::session::lifecycle_call::{
     CodexConversationReading, CodexLifecycleCall, CodexRunningCommandReading,
@@ -22,7 +21,6 @@ use crate::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, resume_codex_session_in_place,
 };
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::choose_codex_mode_effort;
 
 impl CodexSessionIntake {
     /// Applies each driver call in order with this session’s frames.
@@ -151,37 +149,8 @@ impl CodexSessionIntake {
                 }
                 let _unheard = reply.send(());
             }
-            CodexLifecycleCall::MoveMode { mode, reply } => {
-                // A service on its way back resumes the conversation in the mode the record holds.
-                let moved = if record.service.is_coming_back() {
-                    Ok(())
-                } else {
-                    match record.service.connection() {
-                        Ok(connection) => update_codex_session_mode(
-                            &connection,
-                            &record.thread_id,
-                            mode,
-                            &record.thread_settings.model,
-                            choose_codex_mode_effort(
-                                record.thread_settings.effort.as_ref(),
-                                record.reasoning_effort.as_deref(),
-                            ),
-                        )
-                        .await
-                        .map_err(|error| {
-                            error.refused_as(
-                                RefusalCode::SessionModeNotOffered,
-                                "Codex refused the mode",
-                            )
-                        }),
-                        Err(error) => Err(error),
-                    }
-                };
-                if moved.is_ok() {
-                    // A resume and a move send the mode again.
-                    record.session_mode = mode;
-                }
-                let _unheard = reply.send(moved);
+            CodexLifecycleCall::MoveMode { params, reply } => {
+                let _unheard = reply.send(record.move_session_mode(&params).await);
             }
             CodexLifecycleCall::AskSideQuestion {
                 params,

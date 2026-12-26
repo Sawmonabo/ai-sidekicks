@@ -27,14 +27,12 @@ interface SessionNoticeProviderWarning {
   details?: string; // a deprecation's details; absent on a warning
 }
 
-// session.notice.posted of kind `levelUnavailable`: a level the session cannot run here. Either an
-// account switch moved the session onto an account that cannot run the level it was at, so it runs
-// at `Ask`, or the provider reported running `Sandboxed` where its sandbox cannot start here, so the
-// level moves and its commands fail rather than run unsandboxed. One flow row naming the level, such
-// as `Reviewed isn't available on this Claude Code account`.
+// A provider reported Sandboxed but its sandbox could not start. Commands fail safely.
+// A temporary move from Reviewed to Ask or Read-only updates the control through levelMoved only.
 interface SessionNoticeLevelUnavailable {
   sessionId: SessionId;
   kind: "levelUnavailable";
+  provider: ProviderId;
   level: PermissionLevel; // the level that cannot run
 }
 

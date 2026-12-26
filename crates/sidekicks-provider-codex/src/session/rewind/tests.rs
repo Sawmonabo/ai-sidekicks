@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetPresence,
@@ -514,7 +513,6 @@ async fn a_turn_start_racing_a_rewind_waits_until_the_revert_is_done() {
                     output_speed: None,
                     output_speed_for_turn: None,
                     output_schema: None,
-                    level: Some(PermissionLevel::Ask),
                 },
                 None,
                 &deadline,

@@ -50,9 +50,12 @@ use crate::output_validation::{
     ProviderOutputValidationError, check_contract_version, check_resume_handle,
 };
 
+mod account;
 pub mod metadata;
 pub mod reported_tool_servers;
 mod spawn_config;
+
+pub use account::RuntimeBindingMove;
 
 /// The statements the binding reads prepare on a read connection: one binding, many runs', the
 /// newest one on a provider, every resumable one, the latest tool server report, and
@@ -148,7 +151,8 @@ const SET_SPAWN_CONFIG_MEMBER_SQL: &str = "
                                  THEN json_patch(runtime_metadata, @route_patch)
                                  ELSE runtime_metadata END,
          updated_at   = @updated_at
-   WHERE id = @id";
+   WHERE id = @id
+     AND (@expected IS NULL OR json_extract(spawn_config, @member) IN (@expected, @value))";
 
 /// The spawn record's member naming the account, as the record is serialized.
 pub const PROVIDER_ACCOUNT_MEMBER: &str = "providerAccountId";
@@ -543,31 +547,6 @@ impl RuntimeBindingStore {
         Ok(())
     }
 
-    /// Moves each of `riders`, then binding `id`, onto `provider_account_id`'s account in one
-    /// write, so the usage recorded on any of them from then on and a resume of them are that
-    /// account's; returns whether `id` had a row. A move onto the account a binding already names
-    /// writes the same record. Fails when the write fails, nothing moved.
-    pub async fn move_account(
-        &self,
-        id: &RuntimeBindingId,
-        riders: &[RuntimeBindingId],
-        provider_account_id: &ProviderAccountId,
-    ) -> Result<bool, RuntimeBindingStoreError> {
-        let statements = riders
-            .iter()
-            .chain([id])
-            .map(|moved| {
-                set_spawn_config_member(
-                    moved,
-                    PROVIDER_ACCOUNT_MEMBER,
-                    provider_account_id.as_str(),
-                )
-            })
-            .collect();
-        let results = self.writer.write(statements).await?;
-        Ok(results.last().is_some_and(|result| result.row_count > 0))
-    }
-
     /// Replaces the tool servers stored on run `run_id`'s newest resumable binding with
     /// `tool_servers`, so a relaunch of its session starts with that set; returns whether the run
     /// had such a row. Fails when the write fails.
@@ -637,7 +616,7 @@ pub fn read_bindings_of_runs(
     rows.collect()
 }
 
-/// Reads the latest binding on a provider, optionally requiring a resume handle. Fails on a bad row.
+/// Read the latest binding on a provider, optionally requiring a resume handle. Fail on a bad row.
 pub fn read_newest_binding_on_provider(
     reader: &Connection,
     run_ids: &[RunId],
@@ -733,7 +712,7 @@ pub fn compose_relaunch_statements(
 /// The statement that sets binding `id`'s requested output speed to `output_speed`, for a caller
 /// committing it in its own write; it changes no row when the binding has none.
 pub fn write_output_speed(id: &RuntimeBindingId, output_speed: &ProviderToken) -> WriteStatement {
-    set_spawn_config_member(id, OUTPUT_SPEED_MEMBER, output_speed.as_str())
+    set_spawn_config_member(id, OUTPUT_SPEED_MEMBER, output_speed.as_str(), None)
 }
 
 /// The stored text of a spawn record: the legs and the build's path as one JSON object, which the
@@ -754,8 +733,13 @@ pub(crate) fn compose_spawn_config_text(
     record.to_string()
 }
 
-// Sets the spawn record's `member` of binding `id` to `value`.
-fn set_spawn_config_member(id: &RuntimeBindingId, member: &str, value: &str) -> WriteStatement {
+// A guarded update accepts the expected value or an earlier restoration to the same target.
+fn set_spawn_config_member(
+    id: &RuntimeBindingId,
+    member: &str,
+    value: &str,
+    expected: Option<&str>,
+) -> WriteStatement {
     let route_patch = if member == PROVIDER_ACCOUNT_MEMBER {
         Value::Object(metadata::LiveRoutePatch::default().changes()).to_string()
     } else {
@@ -767,6 +751,7 @@ fn set_spawn_config_member(id: &RuntimeBindingId, member: &str, value: &str) -> 
             text_binding("@id", id.as_str()),
             text_binding("@member", &format!("$.{member}")),
             text_binding("@value", value),
+            nullable_text_binding("@expected", expected),
             text_binding("@route_patch", &route_patch),
             text_binding("@updated_at", WireInstant::now().as_str()),
         ]),

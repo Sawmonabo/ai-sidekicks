@@ -6,7 +6,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sidekicks_contracts::session::controls::methods::SessionMode;
+use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
@@ -59,7 +59,7 @@ impl ClaudeSessionEstablishment {
             provider_session_id,
             conversation,
             saved_title,
-            legs,
+            mut legs,
             callback_tools,
             provider_account_id,
             session_mode,
@@ -86,12 +86,27 @@ impl ClaudeSessionEstablishment {
                     return Err(ClaudeEstablishmentError::SessionRules(error));
                 }
             };
-        // A process starts in its level's own mode, so only Plan is named.
-        let requested_mode =
-            (session_mode == SessionMode::Plan).then_some(ClaudePermissionMode::Plan);
-        let permission_mode = Arc::new(ClaudePermissionModeRecord::new(
-            claude_spawn_permission_mode(requested_mode, legs.execution_posture.as_ref()),
+        // An interrupted turn can continue before initialize answers. Start Reviewed at
+        // Ask until this process confirms auto mode for its account and model.
+        let requested_mode = if session_mode == SessionMode::Plan {
+            Some(ClaudePermissionMode::Plan)
+        } else if legs
+            .execution_posture
+            .as_ref()
+            .is_some_and(|posture| posture.permission_level() == PermissionLevel::Reviewed)
+        {
+            Some(ClaudePermissionMode::AcceptEdits)
+        } else {
+            None
+        };
+        let mut permission_mode = ClaudePermissionModeRecord::new(claude_spawn_permission_mode(
+            requested_mode,
+            legs.execution_posture.as_ref(),
         ));
+        permission_mode
+            .bind_login(&sources.ports.provider_accounts, &legs.payer.id)
+            .await;
+        let permission_mode = Arc::new(permission_mode);
         // Subscribed before any frame is read, so a report at start-up is followed once adopted.
         let level_reports = permission_mode.report_changes();
         let (arrivals, mut receiver) = claude_session_arrivals(session_id);
@@ -298,9 +313,9 @@ impl ClaudeSessionEstablishment {
         let checked = self
             .check_started(
                 &started,
-                &legs,
+                &mut legs,
+                &permission_mode,
                 agent_id,
-                &provider_account_id,
                 output_speed.as_deref(),
                 (model_check, ultracode),
             )

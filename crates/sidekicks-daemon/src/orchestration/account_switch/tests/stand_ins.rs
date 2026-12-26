@@ -1,7 +1,7 @@
 //! The stand-ins the switch's tests are built over: a keychain holding no token, switch legs and a
 //! level control that record what they were asked and answer as the test scripts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +11,6 @@ use secrecy::SecretString;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
@@ -21,10 +20,12 @@ use sidekicks_provider::driver::contract::account::{
     SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 use tokio::sync::oneshot;
 
+use super::replaced::HoldingSwitchLegs;
 use crate::orchestration::account_switch::SessionLevelMoves;
 
 // A keychain holding no token, which no account the tests register reads.
@@ -77,10 +78,11 @@ pub(super) enum ScriptedMove {
 // Switch legs recording each call and whether its target was in flight while it ran, and answering
 // each session as scripted once a gate the test set, if any, opens; a session not scripted lands
 // with its first request run.
-#[derive(Default)]
 pub(super) struct RecordedSwitchLegs {
+    pub(super) bindings: Arc<RuntimeBindingStore>,
+    pub(super) holding: Option<HoldingSwitchLegs>,
     pub(super) script: Mutex<HashMap<SessionId, ScriptedMove>>,
-    pub(super) calls: Mutex<Vec<(ProviderAccountId, ProviderAccountId, Vec<SessionToMove>)>>,
+    pub(super) calls: Mutex<Vec<(ProviderAccountId, Vec<SessionToMove>)>>,
     pub(super) accounts_in_flight: Arc<AccountsInFlight>,
     pub(super) is_target_in_flight: Mutex<Vec<bool>>,
     pub(super) gate: Mutex<Option<oneshot::Receiver<()>>>,
@@ -89,46 +91,61 @@ pub(super) struct RecordedSwitchLegs {
 impl ProviderSwitchLegs for RecordedSwitchLegs {
     fn move_sessions(
         &self,
-        from: ProviderAccountId,
         to: ProviderAccountId,
         sessions: Vec<SessionToMove>,
         _actor: DeviceId,
         accepted: SwitchMovesAccepted,
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
         lock(&self.is_target_in_flight).push(self.accounts_in_flight.is_in_flight(&to));
-        lock(&self.calls).push((from, to.clone(), sessions.clone()));
+        lock(&self.calls).push((to.clone(), sessions.clone()));
         let script = lock(&self.script).clone();
         let gate = lock(&self.gate).take();
         async move {
-            // Told only as the moves land, as a driver whose moves never wait.
-            let _accepted = accepted;
+            // A held move accepts immediately. Otherwise accept only when every move lands.
+            let (to, replaced, _accepted) = if let Some(holding) = &self.holding {
+                let (to, replaced) = holding.join(&sessions, to, accepted).await;
+                (to, replaced, None)
+            } else {
+                (to, HashSet::new(), Some(accepted))
+            };
             if let Some(gate) = gate {
                 gate.await.expect("the test opens the gate");
             }
-            sessions
-                .into_iter()
-                .map(|session| {
-                    let scripted = script
-                        .get(&session.session_id)
-                        .copied()
-                        .unwrap_or(ScriptedMove::Lands(FirstRequestAfterMove::Ran));
-                    let first_request = match scripted {
-                        ScriptedMove::Lands(first) => futures::future::ready(Ok(first)).boxed(),
-                        ScriptedMove::HandBackFails => {
-                            futures::future::ready(Err(refused_login())).boxed()
-                        }
-                        ScriptedMove::FirstRequestNeverComes => futures::future::pending().boxed(),
-                        ScriptedMove::Refused => {
-                            return Err((session.session_id, refused_login()));
-                        }
-                    };
-                    Ok(SessionAccountMove::landed(
-                        session.session_id,
-                        to.clone(),
-                        first_request,
-                    ))
-                })
-                .collect()
+            let mut moves = Vec::new();
+            for session in sessions {
+                let session_id = session.session_id;
+                if replaced.contains(&session_id) {
+                    moves.push(Ok(SessionAccountMove::replaced(session_id, to.clone())));
+                    continue;
+                }
+                let scripted = script
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or(ScriptedMove::Lands(FirstRequestAfterMove::Ran));
+                let first_request = match scripted {
+                    ScriptedMove::Lands(first) => futures::future::ready(Ok(first)).boxed(),
+                    ScriptedMove::HandBackFails => {
+                        futures::future::ready(Err(refused_login())).boxed()
+                    }
+                    ScriptedMove::FirstRequestNeverComes => futures::future::pending().boxed(),
+                    ScriptedMove::Refused => {
+                        moves.push(Err((session_id, refused_login())));
+                        continue;
+                    }
+                };
+                let previous = self
+                    .bindings
+                    .move_account(&session.binding_id.into(), &[], &to)
+                    .await
+                    .expect("the conversation moves");
+                moves.push(Ok(SessionAccountMove::landed(
+                    session_id,
+                    to.clone(),
+                    previous,
+                    first_request,
+                )));
+            }
+            moves
         }
         .boxed()
     }
@@ -136,15 +153,14 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
 
 // The level control's move, recorded.
 #[derive(Default)]
-pub(super) struct RecordedLevelMoves(pub(super) Mutex<Vec<(SessionId, PermissionLevel)>>);
+pub(super) struct RecordedLevelMoves(pub(super) Mutex<Vec<SessionId>>);
 
 impl SessionLevelMoves for RecordedLevelMoves {
-    fn change_level(
+    fn reconcile_reviewed(
         &self,
         session_id: SessionId,
-        level: PermissionLevel,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.0).push((session_id, level));
+        lock(&self.0).push(session_id);
         async { Ok(()) }.boxed()
     }
 }

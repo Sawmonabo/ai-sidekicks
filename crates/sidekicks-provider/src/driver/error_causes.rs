@@ -294,9 +294,9 @@ impl ProviderAxisInvalid {
         })
     }
 
-    /// Checks the model a provider move keeps, `model_id`, against the moved-to catalog: refused
-    /// unless that provider lists it, so a move never lands on a model the provider does not offer.
-    pub(crate) fn check_model_listed(
+    /// Checks a retained model against the destination catalog. Refuses a model the
+    /// provider does not offer on the destination account.
+    pub fn check_model_listed(
         agent_id: AgentId,
         model_id: &str,
         is_listed: bool,

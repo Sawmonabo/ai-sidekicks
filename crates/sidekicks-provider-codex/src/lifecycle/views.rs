@@ -299,7 +299,9 @@ impl CodexSessionViews {
 
 // The level `record`'s conversation fell back to, reported in the mode the session runs.
 fn compose_reported_level(record: &CodexSessionRecord) -> Option<ProviderReportedLevel> {
+    let process = record.service.process_identity()?;
     record.fallback_level.map(|level| ProviderReportedLevel {
+        process,
         level: Some(level),
         session_mode: record.session_mode,
     })

@@ -32,11 +32,12 @@ use sidekicks_contracts::transcript::turn_attribution::EpochPosition;
 use sidekicks_provider::account::observer::AccountLiveTurns;
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::runtime_binding::store::{
-    CreateRuntimeBindingInput, RuntimeBinding, RuntimeBindingRebind, RuntimeBindingRelaunch,
-    RuntimeBindingStore, RuntimeBindingStoreError, read_binding, read_bindings_of_runs,
+    CreateRuntimeBindingInput, RuntimeBinding, RuntimeBindingMove, RuntimeBindingRebind,
+    RuntimeBindingRelaunch, RuntimeBindingStore, RuntimeBindingStoreError,
 };
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -45,22 +46,21 @@ use sidekicks_store::events::session::followers::CommittedEvent;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
 use crate::agent_tree::read::AgentTreeReadError;
-use crate::agent_tree::sweep::{
-    AGENT_TREE_SWEEP_STATEMENT_CAPACITY, DescendantStop, SweepRoot, read_descendants,
-};
+use crate::agent_tree::sweep::AGENT_TREE_SWEEP_STATEMENT_CAPACITY;
 use crate::run::epochs::{ConfirmedCut, EpochBinding, EpochCursorError, ExecutionEpochs};
 use crate::run::read::{RunParentage, RunStateReader};
 use crate::run::stored_state_change::read_stored_run_state_change;
 use crate::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
 
+mod account;
 pub mod unrecorded_relaunches;
 
 use crate::run::binding_cursors::unrecorded_relaunches::{
     UnrecordedRelaunch, UnrecordedRelaunches,
 };
 
-/// The statements for a run's standing, a moved binding, the runs of the session's agents
-/// and their ancestors, and the bindings they ride.
+/// The statements for a run's standing, the binding's session, run parentage, binding reads
+/// and the sweep of the session's agents.
 pub const RUN_BINDING_CURSORS_STATEMENT_CAPACITY: usize =
     1 + 2 + 2 + 1 + AGENT_TREE_SWEEP_STATEMENT_CAPACITY;
 
@@ -73,6 +73,14 @@ pub enum RunBindingCursorError {
     RunNotHeld {
         /// The run.
         run_id: RunId,
+    },
+    /// A move cannot include a binding outside the session whose account change it holds.
+    #[error("runtime binding {} does not belong to session {session_id}", .binding_id.as_str())]
+    BindingOutsideSession {
+        /// The binding.
+        binding_id: RuntimeBindingId,
+        /// The session of the first binding.
+        session_id: SessionId,
     },
     /// The binding's cursor is already open.
     #[error(transparent)]
@@ -211,6 +219,8 @@ pub struct RunBindingCursors {
     store: Arc<RuntimeBindingStore>,
     epochs: Arc<Mutex<ExecutionEpochs>>,
     sessions: Mutex<HeldSessions>,
+    // Lead and child moves can share riders. Serialize their selection through publication.
+    account_moves: KeyedLock<SessionId>,
     // How many copies of each session's conversation are in flight on each binding.
     copies: Mutex<HashMap<(SessionId, RuntimeBindingId), usize>>,
     // Each relaunch's minted binding whose row is not yet recorded, held by its relaunch.
@@ -236,6 +246,7 @@ impl RunBindingCursors {
             store,
             epochs,
             sessions: Mutex::new(HeldSessions::default()),
+            account_moves: KeyedLock::new(),
             copies: Mutex::new(HashMap::new()),
             unrecorded_relaunches: UnrecordedRelaunches::default(),
             #[cfg(test)]
@@ -631,84 +642,6 @@ impl RunBindingCursors {
         Ok(held)
     }
 
-    // The bindings of `binding_id`'s provider on the account it leaves, other than `binding_id`,
-    // that its session's agents ride: each binding of its own run, which a copy asked on an older
-    // binding of it rides, and each binding of the run a live or interrupted agent below the lead
-    // runs under or of any run above that one, so a helper whose parent helper ended still finds
-    // the lead's, and each binding a copy of the session's conversation is in flight on. A run
-    // whose account was chosen for it keeps its binding there, the account the binding leaves
-    // included, and so does a run on another account. None for a binding with no row or a run no
-    // session holds.
-    async fn read_riders(
-        &self,
-        binding_id: RuntimeBindingId,
-    ) -> Result<Vec<RuntimeBindingId>, RunBindingCursorError> {
-        let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
-        let copies: Vec<(SessionId, RuntimeBindingId)> =
-            lock(&self.copies).keys().cloned().collect();
-        self.pool
-            .read(ReadLength::Long, move |reader| {
-                let Some(moved) = read_binding(reader, &binding_id)? else {
-                    return Ok::<_, RunBindingCursorError>(Vec::new());
-                };
-                let runs = RunStateReader::new(reader);
-                let Some(run) = runs.read_run(&moved.run_id)? else {
-                    return Ok(Vec::new());
-                };
-                let read_bound =
-                    session_read_bound(&*read_damaged_from_sequence, &run.session_id, None);
-                let mut ridden = HashSet::from([moved.run_id]);
-                for descendant in read_descendants(
-                    reader,
-                    &run.session_id,
-                    &SweepRoot::Session,
-                    None,
-                    read_bound,
-                )? {
-                    // A bridged or workflow run rides its own binding; a helper the one its
-                    // nearest bound ancestor holds, found by the walk up.
-                    let mut walked = match descendant.stop {
-                        DescendantStop::Run { run_id } => {
-                            ridden.insert(run_id);
-                            None
-                        }
-                        DescendantStop::Helper {
-                            carrying_run_id, ..
-                        } => Some(carrying_run_id),
-                    };
-                    while let Some(run_id) = walked
-                        && ridden.insert(run_id)
-                    {
-                        walked = runs
-                            .read_run_parentage(&run_id)?
-                            .and_then(|parentage| parentage.parent_run_id);
-                    }
-                }
-                let ridden: Vec<RunId> = ridden.into_iter().collect();
-                let mut riders = read_bindings_of_runs(reader, &ridden)?;
-                for (session_id, copy_binding_id) in copies {
-                    if session_id == run.session_id
-                        && !riders.iter().any(|rider| rider.id == copy_binding_id)
-                        && let Some(copy_binding) = read_binding(reader, &copy_binding_id)?
-                    {
-                        riders.push(copy_binding);
-                    }
-                }
-                let left = &moved.spawn_config.provider_account_id;
-                Ok(riders
-                    .into_iter()
-                    .filter(|rider| {
-                        rider.id != binding_id
-                            && rider.provider_name == moved.provider_name
-                            && rider.spawn_config.provider_account_id == *left
-                            && !rider.spawn_config.is_account_pinned
-                    })
-                    .map(|rider| rider.id)
-                    .collect())
-            })
-            .await
-    }
-
     // Opens `binding`'s cursor at `standing`, where its run stands, in `session_id`'s cursors,
     // first dropping the cursors of the session's runs that have ended; refused for a session that
     // closed meanwhile.
@@ -799,32 +732,30 @@ impl RuntimeBindingWriter for RunBindingCursors {
         .boxed()
     }
 
-    /// Moves the binding and the bindings its session's agents ride on the account it leaves in
-    /// one write, then their cursors under one hold, so no usage is charged to the account the
-    /// binding left between the two. Fails with [`RuntimeBindingStoreError::NoRowToWrite`] when
-    /// the binding has no row, any rider found before its row went moving all the same, row and
-    /// cursor; fails as the riders' read or the store's move fails, every row and cursor then
-    /// left where it was.
+    /// Moves all explicit bindings and their riders in one write, then their cursors under one
+    /// hold. A missing binding, failed read or refused write leaves every row and cursor in place.
     fn move_account(
         &self,
-        binding_id: RuntimeBindingId,
+        bindings: RuntimeBindingMove,
         provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Option<ProviderAccountId>, Box<dyn Error + Send + Sync>>> {
         async move {
-            let riders = self.read_riders(binding_id.clone()).await?;
-            let had_row = self
+            let held = self.hold_account_move(bindings.binding_id.clone()).await?;
+            let mut riders = Vec::new();
+            let mut seen: HashSet<_> = bindings.ids().cloned().collect();
+            for id in bindings.ids() {
+                let riding = self.read_riders(*held.key(), id.clone()).await?;
+                riders.extend(riding.into_iter().filter(|id| seen.insert(id.clone())));
+            }
+            let previous = self
                 .store
-                .move_account(&binding_id, &riders, &provider_account_id)
+                .move_account(&bindings, &riders, &provider_account_id)
                 .await?;
             let mut epochs = lock(&self.epochs);
-            for rider in &riders {
-                epochs.move_account(rider, provider_account_id.clone());
+            for id in bindings.ids().chain(&riders) {
+                epochs.move_account(id, provider_account_id.clone());
             }
-            if !had_row {
-                return Err(RuntimeBindingStoreError::NoRowToWrite { binding_id }.into());
-            }
-            epochs.move_account(&binding_id, provider_account_id);
-            Ok(())
+            Ok(previous)
         }
         .boxed()
     }

@@ -9,11 +9,10 @@ use sidekicks_contracts::plan::{
     FailedPlanHandOff, PlanFreshSession, PlanHandOffCompletedPayload, PlanHandOffFailedPayload,
     PlanId, PlanPendingResponse, PlanState, WaitingPlan,
 };
-use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_session::create::hand_off::SessionHandOff;
+use sidekicks_session::create::hand_off::{HandOffLead, SessionHandOff};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use sidekicks_std::keyed_lock::KeyHold;
@@ -73,12 +72,14 @@ impl PlanVerdicts {
                 is_handing_off = true;
                 continue;
             };
-            let lead: SessionLead = text_column(row, 1, |text| serde_json::from_str(&text))?;
+            let lead: HandOffLead = text_column(row, 1, |text| serde_json::from_str(&text))?;
             failures.push(FailedPlanHandOff {
                 failure,
                 fresh: PlanFreshSession {
-                    provider_name: lead.provider_name,
+                    provider_name: lead.selected().provider_name.clone(),
                     level: text_column(row, 2, closed_word)?,
+                    // A retry resumes the recorded destination without making a new choice.
+                    fallback_for: None,
                 },
             });
         }

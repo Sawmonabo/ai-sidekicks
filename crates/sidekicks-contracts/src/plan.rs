@@ -256,6 +256,14 @@ pub struct PlanFreshSession {
     pub provider_name: ProviderId,
     /// The level.
     pub level: PermissionLevel,
+    /// The unavailable source level, only when the person picked a replacement.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PermissionLevel")]
+    pub fallback_for: Option<PermissionLevel>,
 }
 
 /// The session whose plan decisions and interrupted hand-offs need attention.

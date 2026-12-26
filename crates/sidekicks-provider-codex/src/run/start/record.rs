@@ -1,23 +1,26 @@
-//! A turn's start on the session's record, in two calls on the session's task around the request
-//! that starts it, which goes off the task: the first checks the session can take the turn, points
-//! the session's binding at the run's, and puts the run first among the runs whose turn is
-//! starting, so a turn Codex starts before it answers is the run's; the second reads Codex's
-//! answer, routes the accepted turn to its run and takes the run off that list. A refused turn
-//! leaves any settings Codex accepted in place. An unknown outcome stops the turn Codex may
-//! have accepted and lets the session's conversation go.
+//! The session task checks the turn, adopts its binding and marks the run starting
+//! before sending so an early turn belongs to it. At settlement it routes an accepted
+//! turn, keeps any settings Codex took even on refusal and releases the conversation
+//! after interrupting a turn whose outcome is unknown.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
 use serde_json::value::RawValue;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionReviewTarget};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::session_control::RequestedEffort;
+use sidekicks_provider::driver::session_control::{
+    RequestedEffort, UpdatePermissionLevelParams, permission_level_not_offered,
+};
+use sidekicks_provider::run::posture::{
+    ExecutionPostureService, RunDelivery, compose_execution_posture,
+};
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
@@ -36,12 +39,13 @@ use crate::run::routes::CodexRunRoutes;
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::calls::CodexSessionTask;
-use crate::session::controls::update_codex_session_mode;
+use crate::session::controls::{move_codex_level_in_place, update_codex_session_mode};
 use crate::session::errors::CodexError;
 use crate::session::establishment::answer_steer::CodexAnswerTarget;
 use crate::session::fork::bind_codex_first_run;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::slots::no_live_session_refusal;
+use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::{CodexSessionRecord, CodexTurnInput, CodexTurnMessage};
 use crate::thread::settings::{
     CodexTurnStartParams, choose_codex_mode_effort, compose_codex_collaboration_mode,
@@ -73,8 +77,6 @@ pub(crate) struct CodexTurnRequest {
     pub(crate) output_speed_for_turn: Option<String>,
     /// The JSON Schema the turn's final message must follow.
     pub(crate) output_schema: Option<Value>,
-    /// The run's level, whose reviewer the turn carries; `None` keeps the conversation's.
-    pub(crate) level: Option<PermissionLevel>,
 }
 
 /// The requests that can open a turn on the session's conversation.
@@ -96,8 +98,10 @@ pub(crate) enum CodexTurnKind {
 }
 
 /// A turn's run, its opening and the binding the session takes for it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct CodexTurnBegin {
+    /// An opening's gate and receipt. Turns of an existing run have no new opening.
+    pub(crate) delivery: Option<RunDelivery>,
     /// The run.
     pub(crate) run_id: RunId,
     /// The request that opens the turn.
@@ -196,6 +200,8 @@ pub(crate) struct CodexBindingAdoption {
 
 /// What a turn's start acts through on the record.
 pub(crate) struct CodexRunCallDependencies {
+    /// The live gates of existing runs, including retries on an independent agent.
+    pub(crate) execution_postures: Arc<ExecutionPostureService>,
     /// The driver's run routes.
     pub(crate) run_routes: Arc<CodexRunRoutes>,
     /// The config forks, which a start that leaves no turn running lets go on.
@@ -219,7 +225,7 @@ pub(crate) struct CodexRunCallDependencies {
 pub(crate) async fn begin_codex_turn_start(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexRunCallDependencies,
-    begin: CodexTurnBegin,
+    mut begin: CodexTurnBegin,
 ) -> CodexTurnBeginAnswer {
     let record = &mut *task.record;
     let session_id = record.session_id;
@@ -282,13 +288,6 @@ pub(crate) async fn begin_codex_turn_start(
         } => (model, *larger_window, effort),
     };
     record.stage_model_change(model.as_deref(), larger_window);
-    if record.is_config_fork_owed || record.needs_browser_reopen() {
-        // An answer accepted for the prior thread cannot start its replacement.
-        if held_target.is_some() {
-            return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
-        }
-        return CodexTurnBeginAnswer::ForkOwed;
-    }
     let connection = match record.service.connection() {
         Ok(connection) => connection,
         Err(error) => return CodexTurnBeginAnswer::Refused(error),
@@ -308,8 +307,40 @@ pub(crate) async fn begin_codex_turn_start(
         Ok(payer) => payer,
         Err(error) => return CodexTurnBeginAnswer::Refused(error),
     };
-    if let Err(error) =
-        apply_turn_settings(record, &connection, model.as_deref(), effort.as_ref()).await
+    // An internal retry still belongs to the existing run. A continuation
+    // during recovery can precede the daemon's restoration of its gate.
+    if begin.delivery.is_none() {
+        begin.delivery = RunDelivery::for_existing(&dependencies.execution_postures, begin.run_id);
+    }
+    match check_turn_authority(
+        record,
+        &dependencies.config_forks,
+        &connection,
+        model.as_deref(),
+        begin
+            .delivery
+            .as_ref()
+            .map(|delivery| (begin.run_id, delivery)),
+    )
+    .await
+    {
+        Err(error) => return CodexTurnBeginAnswer::Refused(error),
+        Ok(CodexTurnAuthority::ForkOwed) if held_target.is_some() => {
+            // An answer accepted for the prior thread cannot start its replacement.
+            return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
+        }
+        Ok(CodexTurnAuthority::ForkOwed) => return CodexTurnBeginAnswer::ForkOwed,
+        Ok(CodexTurnAuthority::Ready) => {}
+    }
+    let level = record.effective_level();
+    if let Err(error) = apply_turn_settings(
+        record,
+        &connection,
+        model.as_deref(),
+        effort.as_ref(),
+        level,
+    )
+    .await
     {
         return CodexTurnBeginAnswer::Refused(error);
     }
@@ -344,6 +375,16 @@ pub(crate) async fn begin_codex_turn_start(
     {
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(error);
+    }
+    // The account, fork, settings and binding waits have all settled. Only the
+    // authority of this run can release this request, including on a retained agent.
+    if let Some(delivery) = &begin.delivery
+        && !delivery.confirm(begin.run_id, &record.running_posture())
+    {
+        dependencies.adoptions.undo(record, adoption);
+        return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {
+            run_id: begin.run_id,
+        });
     }
     // A turn can answer before Codex acknowledges the start. Even a resume with no queued
     // messages carries its run's request for structured output.
@@ -385,6 +426,108 @@ pub(crate) async fn begin_codex_turn_start(
     }))
 }
 
+impl CodexSessionRecord {
+    /// A pending configuration or browser change must settle before a new turn.
+    pub(crate) fn needs_turn_repair(&self) -> bool {
+        self.is_config_fork_owed || self.needs_browser_reopen()
+    }
+
+    /// Accept the model only once the provider has applied it. A context
+    /// reading of the previous model cannot carry over to the new one.
+    pub(crate) fn accept_model(&mut self, model: &str) {
+        if model != self.thread_settings.model {
+            model.clone_into(&mut self.thread_settings.model);
+            self.thread_settings.compaction.reported_window = None;
+        }
+    }
+
+    /// The provider's effective posture, including a fallback not yet stored by the daemon.
+    pub(crate) fn running_posture(&self) -> ExecutionPosture {
+        self.fallback_level.map_or_else(
+            || self.execution_posture.clone(),
+            |level| compose_execution_posture(level, None),
+        )
+    }
+}
+
+/// Whether the current thread can use the checked permissions.
+pub(crate) enum CodexTurnAuthority {
+    /// The thread runs the checked config.
+    Ready,
+    /// The thread needs a fresh config before a turn may start.
+    ForkOwed,
+}
+
+/// A model change or an account switch can remove automatic review after admission.
+/// Ask goes through the same native settings update as a deliberate level change.
+/// Fails if an existing gate was withdrawn or the provider cannot run at that level.
+pub(crate) async fn check_turn_authority(
+    record: &mut CodexSessionRecord,
+    config_forks: &Arc<CodexConfigForks>,
+    connection: &CodexAppServerConnection,
+    model: Option<&str>,
+    gate: Option<(RunId, &RunDelivery)>,
+) -> Result<CodexTurnAuthority, CodexError> {
+    if record.needs_turn_repair() {
+        return Ok(CodexTurnAuthority::ForkOwed);
+    }
+    let level = record.effective_level();
+    if let Some((run_id, delivery)) = gate {
+        let current = delivery
+            .current(run_id)
+            .ok_or(CodexError::TurnWithdrawn { run_id })?;
+        let actual = record.running_posture();
+        if current != actual && !RunDelivery::is_manual_fallback(&current, &actual) {
+            return Err(CodexError::Driver(
+                permission_level_not_offered(current.permission_level()).into(),
+            ));
+        }
+    }
+    if level != PermissionLevel::Reviewed {
+        return Ok(CodexTurnAuthority::Ready);
+    }
+    let allowed = read_allowed_levels(
+        connection,
+        Some(&record.thread_settings.working_directory),
+        Some(model.unwrap_or(&record.thread_settings.model)),
+    )
+    .await;
+    if !allowed
+        .as_ref()
+        .is_ok_and(|levels| levels.contains(&PermissionLevel::Reviewed))
+    {
+        if allowed
+            .as_ref()
+            .is_ok_and(|levels| !levels.contains(&PermissionLevel::Ask))
+        {
+            return Err(CodexError::Driver(
+                permission_level_not_offered(level).into(),
+            ));
+        }
+        let session_id = record.session_id;
+        move_codex_level_in_place(
+            record,
+            config_forks,
+            &UpdatePermissionLevelParams {
+                session_id,
+                execution_posture: compose_execution_posture(PermissionLevel::Ask, None),
+                is_provider_reported: false,
+                check: None,
+            },
+        )
+        .await?;
+        record.fallback_level = Some(PermissionLevel::Ask);
+        record.is_fallback_level_owed = true;
+    }
+    // Recheck after the provider waits. Browser settings can change during
+    // the read and a new apps reviewer takes effect only on a fresh thread.
+    Ok(if record.needs_turn_repair() {
+        CodexTurnAuthority::ForkOwed
+    } else {
+        CodexTurnAuthority::Ready
+    })
+}
+
 // Codex keeps a successful settings change even if the following turn fails. Update the
 // requested values at that acknowledgment, leaving its reported effort to the settings notice.
 async fn apply_turn_settings(
@@ -392,6 +535,7 @@ async fn apply_turn_settings(
     connection: &CodexAppServerConnection,
     model: Option<&str>,
     effort: Option<&RequestedEffort>,
+    level: PermissionLevel,
 ) -> Result<(), CodexError> {
     let settings = &mut record.thread_settings;
     let effort =
@@ -409,21 +553,21 @@ async fn apply_turn_settings(
             effort.as_ref().or(settings.effort.as_ref()),
             record.reasoning_effort.as_deref(),
         ),
+        level,
     )
     .await?;
-    if let Some(model) = model {
-        model.clone_into(&mut settings.model);
-        settings.compaction.reported_window = None;
-    }
     if let Some(effort) = effort {
         settings.effort = Some(effort);
+    }
+    if let Some(model) = model {
+        record.accept_model(model);
     }
     Ok(())
 }
 
 /// A run's turn as `turn/start` carries it, and what the turn changes once Codex accepts it: the
-/// run's level wins and the conversation's request is the fallback, each resolved against the
-/// model's tier list afresh, since the catalog can change; its commands run on the session's own
+/// effective permission level determines the reviewer. Resolve the requested output speed
+/// against the current model catalog. Commands run on the session's own
 /// environment, added first where the service has not had it since its start. Fails as the
 /// catalog read or the environment's add fails.
 pub(crate) async fn compose_run_turn(
@@ -465,10 +609,7 @@ pub(crate) async fn compose_run_turn(
         skill_pack: std::sync::Arc::clone(&record.thread_settings.skill_pack),
         thread_id: record.thread_id.clone(),
         input: compose_codex_message_input(&turn.messages),
-        approvals_reviewer: Some(
-            compose_codex_approvals_reviewer(turn.level.unwrap_or(record.thread_settings.level))
-                .into(),
-        ),
+        approvals_reviewer: Some(compose_codex_approvals_reviewer(record.effective_level()).into()),
         // Every turn names its mode: Codex's own plan mode in Plan, its default in Build.
         collaboration_mode: Some(compose_codex_collaboration_mode(
             record.session_mode,

@@ -87,8 +87,8 @@ pub enum PermissionLevel {
     Yolo,
 }
 
-/// Moves the session to a level. Setting the level it already has changes nothing, and a move never
-/// answers an open card: the new level decides from the next ask.
+/// Chooses a level from the next ask. Choosing Ask while it temporarily replaces Reviewed
+/// keeps Ask. Open cards stay open.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]

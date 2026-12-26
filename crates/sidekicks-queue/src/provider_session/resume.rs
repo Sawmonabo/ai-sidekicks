@@ -124,7 +124,7 @@ impl ProviderSessions {
             true,
         )
         .await?;
-        Ok(source.and_then(|(lead, leg)| leg.map(|leg| (lead, leg))))
+        Ok(source.and_then(|source| source.binding.map(|leg| (source.lead, leg))))
     }
 
     /// Composes the lead's conversation on its current provider, if any. A failed read or
@@ -340,6 +340,11 @@ impl ProviderSessions {
         relaunch: Relaunch<'_>,
         lead: SessionLead,
     ) -> Result<ResumedSession, ProviderSessionError> {
+        self.check_reviewed(
+            session_id,
+            Some((&lead, &leg.spawn_config.provider_account_id)),
+        )
+        .await?;
         let minted_id = mint_runtime_binding_id();
         let ComposedResume {
             mut params,

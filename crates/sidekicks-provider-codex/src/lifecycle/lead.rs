@@ -9,7 +9,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
+use sidekicks_provider::driver::contract::params_and_results::{LeadReadParams, LeadReading};
 use sidekicks_provider::driver::session_control::StartingLevel;
 
 use super::CodexDriver;
@@ -27,7 +27,7 @@ impl CodexDriver {
     pub(crate) async fn read_lead(
         &self,
         params: LeadReadParams,
-    ) -> Result<ProviderLeadReadResponse, DriverError> {
+    ) -> Result<LeadReading, DriverError> {
         let guest = if params.place.is_none() && params.working_folder.is_none() {
             self.registry
                 .preferred_guest(Some(&params.provider_account_id))
@@ -43,11 +43,14 @@ impl CodexDriver {
                 Ok(read) => (Some(read), None),
                 Err(error) => (None, Some(settle_refusal(error)?)),
             };
-        let requested = read
-            .as_ref()
-            .map(compose_starting_level)
-            .transpose()?
-            .unwrap_or(PermissionLevel::Readonly);
+        let requested = match params.requested_level {
+            Some(level) => level,
+            None => read
+                .as_ref()
+                .map(compose_starting_level)
+                .transpose()?
+                .unwrap_or(PermissionLevel::Readonly),
+        };
         // Compare guest paths by case, with Linux filenames escaped for host components.
         let components = |path: &Path| {
             let native;
@@ -124,14 +127,18 @@ impl CodexDriver {
                                 CodexWindowConfig::default()
                             }
                         };
+                    // A settings error can leave a draft at Read-only, but it cannot
+                    // confirm any choice for a hand-off. Only list successful readings.
                     let modes = if refused.is_some() {
-                        vec![PermissionLevel::Readonly]
+                        Vec::new()
                     } else {
-                        match read_allowed_levels(&connection, folder).await {
+                        match read_allowed_levels(&connection, folder, Some(model_id.as_str()))
+                            .await
+                        {
                             Ok(allowed) => allowed,
                             Err(error) => {
                                 refused = Some(settle_refusal(error)?);
-                                vec![PermissionLevel::Readonly]
+                                Vec::new()
                             }
                         }
                     };
@@ -197,6 +204,9 @@ impl CodexDriver {
                 })
                 .await?;
         login.verify_credential()?;
-        Ok(response)
+        Ok(LeadReading {
+            requested_level: requested,
+            response,
+        })
     }
 }

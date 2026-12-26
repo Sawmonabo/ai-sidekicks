@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_provider::driver::run_control::DaemonTurnProcess;
 use sidekicks_session::idle_sleep::openings::SessionProcessWaker;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -158,7 +159,10 @@ async fn an_ended_session_is_refused_an_opening_a_restart_a_binding_and_a_level_
             restarted.as_ref().is_err_and(refused),
             "the restart is refused for the {state:?} session: {restarted:?}"
         );
-        let bound = opening.sessions.open_run_binding(run_id, session_id).await;
+        let bound = opening
+            .sessions
+            .open_run_binding(run_id, session_id, DaemonTurnProcess::LiveOnly)
+            .await;
         assert!(
             bound.as_ref().is_err_and(refused),
             "the binding is refused for the {state:?} session: {bound:?}"

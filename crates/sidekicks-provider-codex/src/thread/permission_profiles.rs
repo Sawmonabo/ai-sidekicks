@@ -1,25 +1,24 @@
 //! The permission profile a Codex thread runs under, as the daemon asked for it and as Codex
 //! reports it on `thread/settings/updated`. A report naming a profile the daemon never asked the
 //! thread for, or none, is a drift: something other than the daemon moved the conversation's
-//! posture. The daemon reports the change and asks for its own profile again.
+//! posture. The actor fences the next turn until the current settings are restored.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 
-use crate::app_server_protocol::THREAD_SETTINGS_UPDATE_METHOD;
 use crate::config_read::permission_profiles::{
     CODEX_FULL_ACCESS_PROFILE, CODEX_READ_ONLY_PROFILE, CODEX_WORKSPACE_PROFILE,
     CodexPermissionProfile, walk_profile_chain,
 };
-use crate::permission_level::{compose_codex_level_settings, compose_codex_profile_name};
-use crate::service::supervisor::CodexService;
+use crate::permission_level::{
+    compose_codex_approval_policy, compose_codex_approvals_reviewer, compose_codex_profile_name,
+};
 use crate::session::errors::CodexError;
-use crate::thread::settings::{CodexThreadSettings, CodexThreadSettingsUpdateParams};
+use crate::thread::settings::CodexThreadSettings;
 use crate::thread::view::read_active_permission_profile;
 use crate::transport::connection::read_codex_object;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
@@ -51,13 +50,32 @@ pub(crate) struct CodexSettingsPosture<'settings> {
 #[serde(rename_all = "camelCase")]
 struct ThreadSettingsUpdatedParams {
     thread_id: Option<String>,
-    thread_settings: Option<ThreadSettingsMembers>,
+    thread_settings: Option<CodexReportedSettings>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ThreadSettingsMembers {
+pub(crate) struct CodexReportedSettings {
     active_permission_profile: Option<Box<RawValue>>,
+    /// When the provider permits asking.
+    pub(crate) approval_policy: Option<Value>,
+    /// Who can approve.
+    pub(crate) approvals_reviewer: Option<String>,
+}
+
+impl CodexReportedSettings {
+    /// A matching filesystem profile alone does not confirm the approval rules.
+    pub(crate) fn matches_approval(&self, level: PermissionLevel) -> bool {
+        self.approval_policy
+            .as_ref()
+            .is_none_or(|policy| *policy == serde_json::json!(compose_codex_approval_policy(level)))
+            && match self.approvals_reviewer.as_deref() {
+                None => level != PermissionLevel::Reviewed,
+                Some(reviewer) => {
+                    serde_json::json!(compose_codex_approvals_reviewer(level)) == reviewer
+                }
+            }
+    }
 }
 
 impl CodexSettingsPosture<'_> {
@@ -140,65 +158,40 @@ impl CodexThreadPermissionProfiles {
     }
 }
 
-/// Checks the profile a `thread/settings/updated` for the thread `thread_id` reports, and when the
-/// daemon never asked for it reports the drift and asks Codex for the session's own posture
-/// again, which holds from the next turn. A failed ask is reported, the drift standing until the
-/// next turn names its posture.
-pub(crate) fn correct_codex_permission_profile_drift(
+/// A settings frame can change one of the profile, approval policy or reviewer
+/// independently. Leave repair to the actor, using the current level when it acts.
+pub(crate) fn has_permission_drift(
     profiles: &mut CodexThreadPermissionProfiles,
-    service: &Arc<CodexService>,
     thread_id: &str,
+    level: PermissionLevel,
     settings: &CodexThreadSettings,
     params: &RawValue,
-) {
+) -> bool {
     let Some(updated) = read_codex_object::<ThreadSettingsUpdatedParams>(params.get()) else {
-        return;
+        return false;
     };
     if updated.thread_id.as_deref() != Some(thread_id) {
-        return;
+        return false;
     }
-    let active_profile = updated
-        .thread_settings
-        .and_then(|members| members.active_permission_profile)
-        .and_then(|profile| read_active_permission_profile(&profile))
-        .unwrap_or_else(|| "none".to_owned());
-    let Some(active_profile) = profiles.read_drift(active_profile) else {
-        return;
+    let Some(members) = updated.thread_settings else {
+        return true;
     };
-    let posture = compose_codex_level_settings(settings.level, &settings.profile_folders);
+    let active = members
+        .active_permission_profile
+        .as_deref()
+        .and_then(read_active_permission_profile)
+        .unwrap_or_else(|| "none".to_owned());
+    let changed = profiles.read_drift(active.clone()).is_some();
+    if !changed && members.matches_approval(level) {
+        return false;
+    }
     CodexTransportDiagnostic::PermissionProfileDrifted {
         thread_id: thread_id.to_owned(),
-        active_profile,
-        expected_profile: posture.permissions.clone(),
+        active_profile: active,
+        expected_profile: compose_codex_profile_name(level, &settings.profile_folders),
     }
     .report();
-    profiles.note_asked(&posture.permissions);
-    let params = CodexThreadSettingsUpdateParams {
-        thread_id: thread_id.to_owned(),
-        collaboration_mode: None,
-        permissions: Some(posture.permissions),
-        approval_policy: Some(posture.approval_policy.into()),
-        approvals_reviewer: Some(posture.approvals_reviewer.into()),
-        service_tier: None,
-    };
-    let service = Arc::clone(service);
-    let thread_id = thread_id.to_owned();
-    tokio::spawn(async move {
-        let restored = match service.connection() {
-            Ok(connection) => connection
-                .request(THREAD_SETTINGS_UPDATE_METHOD, &params)
-                .await
-                .map(drop),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = restored {
-            CodexTransportDiagnostic::PermissionProfileRestoreFailed {
-                thread_id,
-                error: Box::new(error),
-            }
-            .report();
-        }
-    });
+    true
 }
 
 // The level of a sandbox that writes inside the workspace, by when Codex asks and who reviews.

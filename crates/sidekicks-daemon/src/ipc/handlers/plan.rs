@@ -73,6 +73,7 @@ impl From<PlanResolveError> for HandlerError {
         match error {
             PlanResolveError::Refused(refusal) => Self::Refused(refusal),
             PlanResolveError::Driver(error) => driver_failure_answer(error),
+            PlanResolveError::Binding(error) => error.into(),
             PlanResolveError::Creation(error) => error.into(),
             PlanResolveError::ProviderSession(error) => error.into(),
             PlanResolveError::Queue(error) => error.into(),
@@ -80,6 +81,7 @@ impl From<PlanResolveError> for HandlerError {
                 EventAppendError::SessionWriteRefused(refusal),
             ))) => Self::Refused(refusal.into()),
             fault @ (PlanResolveError::Plan(_)
+            | PlanResolveError::Owner(_)
             | PlanResolveError::Read(_)
             | PlanResolveError::Database(_)
             | PlanResolveError::FollowUpMissing { .. }

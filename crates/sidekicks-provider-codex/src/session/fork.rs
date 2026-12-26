@@ -17,7 +17,7 @@ use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::{
-    MoveSessionToForkParams, MoveSessionToForkResult,
+    MoveSessionToForkParams, MoveSessionToForkResult, PermissionCheck,
 };
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
@@ -105,8 +105,8 @@ pub(crate) struct CodexForkDependencies {
 /// Where a fork keeps the conversation up to.
 #[derive(Clone, Copy)]
 pub(crate) enum CodexForkBoundary<'turn> {
-    /// The whole conversation.
-    Whole,
+    /// The whole conversation, including a checked destination on a permission move.
+    Whole(Option<&'turn PermissionCheck>),
     /// Every turn before this one.
     BeforeTurn(&'turn str),
     /// Every turn up to this one.
@@ -152,6 +152,7 @@ impl CodexForkReply {
 /// once its resume returns the new handle for the binding the session directory is opening.
 pub(super) struct CodexRecoveryFork {
     forked: CodexForkReply,
+    fallback: Option<CodexProfileFallback>,
     turn_ids: Vec<String>,
 }
 
@@ -174,7 +175,7 @@ impl CodexRecoveryFork {
             tool_servers,
             service,
             connection,
-            CodexForkBoundary::Whole,
+            CodexForkBoundary::Whole(None),
         )
         .await?;
         if forked.thread_id == record.thread_id
@@ -186,8 +187,13 @@ impl CodexRecoveryFork {
             });
         }
         reservation.reserve_fork(forked.thread_id.clone())?;
-        let (turn_ids, _) = read_codex_fork(record, service, connection, &forked, true).await?;
-        Ok(Self { forked, turn_ids })
+        let (turn_ids, fallback) =
+            read_codex_fork(record, service, connection, &forked, true).await?;
+        Ok(Self {
+            forked,
+            fallback,
+            turn_ids,
+        })
     }
 
     /// The conversation id for the directory's relaunch write.
@@ -202,7 +208,7 @@ impl CodexRecoveryFork {
         connection: &CodexAppServerConnection,
     ) -> String {
         let previous = record.thread_id.clone();
-        let settings = self.forked.install(record, connection, None);
+        let settings = self.forked.install(record, connection, self.fallback);
         record.service.move_agent_root(&previous, &record.thread_id);
         record.turn_boundaries = self.turn_ids;
         record.is_config_fork_owed = false;
@@ -237,7 +243,8 @@ pub(crate) async fn establish_codex_fork(
     let was_config_fork_owed = task.record.is_config_fork_owed;
     task.record.is_config_fork_owed = false;
     let level = task.record.thread_settings.level;
-    let forked = fork_onto_settings(task, dependencies, before_turn_id, binding_id, level).await;
+    let forked =
+        fork_onto_settings(task, dependencies, before_turn_id, binding_id, level, None).await;
     if forked.is_err() {
         task.record.is_config_fork_owed |= was_config_fork_owed;
     }
@@ -277,7 +284,7 @@ pub(crate) async fn move_codex_session_to_fork(
         let forked = request_codex_fork(
             task.record,
             task.record
-                .fresh_thread_settings(&dependencies.services)
+                .fresh_thread_settings(&dependencies.services, None)
                 .await?,
             &dependencies.services,
             tool_servers.as_ref(),
@@ -451,7 +458,14 @@ async fn request_codex_fork(
                 hooks.apply(&mut fork.config);
                 fork.service_tier = service_tier;
                 match boundary {
-                    CodexForkBoundary::Whole => {}
+                    CodexForkBoundary::Whole(check) => {
+                        if let Some(check) = check {
+                            check
+                                .verify(&record.provider_account_id, &settings.model)
+                                .await
+                                .map_err(CodexError::Driver)?;
+                        }
+                    }
                     CodexForkBoundary::BeforeTurn(turn_id) => {
                         fork.before_turn_id = Some(turn_id.to_owned());
                     }
@@ -509,6 +523,10 @@ async fn read_codex_fork(
             settings.effort.as_ref(),
             read_thread_reasoning_effort(&forked.reply).as_deref(),
         ),
+        profile_fallback
+            .as_ref()
+            .and_then(|fallback| fallback.level)
+            .unwrap_or(settings.level),
     )
     .await?;
     let turns = read_codex_turns(connection, &forked.thread_id).await?;
@@ -526,17 +544,21 @@ pub(super) async fn fork_onto_settings(
     before_turn_id: Option<&str>,
     binding_id: Option<RuntimeBindingId>,
     level: PermissionLevel,
+    destination: Option<&PermissionCheck>,
 ) -> Result<CodexRoutedFrames, CodexError> {
     let service = Arc::clone(&task.record.service);
     let connection = service.connection()?;
     // Frames of the fork that arrive before it is registered are held for it.
     let _claim = service.begin_thread_claim();
-    let boundary = before_turn_id.map_or(CodexForkBoundary::Whole, CodexForkBoundary::BeforeTurn);
+    let boundary = before_turn_id.map_or(
+        CodexForkBoundary::Whole(destination),
+        CodexForkBoundary::BeforeTurn,
+    );
     let mut tool_servers = open_fork_tool_servers(task.record, dependencies).await?;
     let moved = async {
         let mut settings = task
             .record
-            .fresh_thread_settings(&dependencies.services)
+            .fresh_thread_settings(&dependencies.services, destination)
             .await?;
         settings.level = level;
         let forked = request_codex_fork(

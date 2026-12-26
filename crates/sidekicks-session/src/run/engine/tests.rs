@@ -11,7 +11,6 @@ use futures::future::BoxFuture;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::events::{AgentTurnCompletedPayload, AgentTurnStartedPayload};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{LimitInterruptRecord, RunLimit};
@@ -338,7 +337,7 @@ pub(crate) fn hold_cut(
 /// [`turn_start`] starts it.
 pub(crate) fn continue_request(
     run_id: RunId,
-    start_driver: impl Fn(ExecutionPosture) -> DriverStep + Send + Sync + 'static,
+    start_driver: impl Fn() -> DriverStep + Send + Sync + 'static,
 ) -> RunContinueRequest {
     RunContinueRequest {
         turn: turn_start(run_id, start_driver),
@@ -347,6 +346,6 @@ pub(crate) fn continue_request(
 }
 
 /// A driver start that starts the turn at once.
-pub(super) fn started_turn(_resolved_posture: ExecutionPosture) -> DriverStep {
+pub(super) fn started_turn() -> DriverStep {
     async { Ok(()) }.boxed()
 }

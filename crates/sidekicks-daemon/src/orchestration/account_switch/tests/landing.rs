@@ -14,23 +14,24 @@ use super::{actor, fixture};
 
 // Fails when a session a driver moved with no switch waiting on the move does not land as a
 // switch's lead lands: `changed` in place by the person whose switch moved it, else by this
-// machine's own device, its level the new account cannot run moved to `ask` with one notice, and
+// machine's own device, its level rechecked quietly, and
 // its first request's hand-back recorded; or when a session whose log names no lead records
 // anything; or when a move reported once the switch is gone lands, as one through a switch the
 // record held strongly would.
 #[tokio::test]
 async fn a_move_no_switch_waits_on_lands_as_a_switch_lead_does() {
     let fixture = fixture().await;
-    let left = fixture
+    let previous = fixture
         .register(ProviderAccountHealthState::Authenticated)
         .await;
+    // A driver reports only after it has moved the stored conversations.
     let to = fixture
         .register(ProviderAccountHealthState::Authenticated)
         .await;
     let reviewed = fixture
         .session(
             STAND_IN_PROVIDERS[0].id,
-            &left,
+            &to,
             None,
             PermissionLevel::Reviewed,
             true,
@@ -39,7 +40,7 @@ async fn a_move_no_switch_waits_on_lands_as_a_switch_lead_does() {
     let by_machine = fixture
         .session(
             STAND_IN_PROVIDERS[0].id,
-            &left,
+            &to,
             None,
             PermissionLevel::Ask,
             true,
@@ -56,12 +57,16 @@ async fn a_move_no_switch_waits_on_lands_as_a_switch_lead_does() {
     let handed_back = SessionAccountMove::landed(
         reviewed,
         to.clone(),
+        Some(previous.clone()),
         futures::future::ready(Ok(FirstRequestAfterMove::HandedBack)).boxed(),
     );
 
     for (moved, moved_by) in [
         (handed_back, Some(person.clone())),
-        (SessionAccountMove::unobserved(by_machine, to.clone()), None),
+        (
+            SessionAccountMove::unobserved(by_machine, to.clone(), Some(previous.clone())),
+            None,
+        ),
     ] {
         fixture
             .move_record
@@ -73,7 +78,10 @@ async fn a_move_no_switch_waits_on_lands_as_a_switch_lead_does() {
     }
     let unled = fixture
         .move_record
-        .land(SessionAccountMove::unobserved(no_lead, to.clone()), None)
+        .land(
+            SessionAccountMove::unobserved(no_lead, to.clone(), None),
+            None,
+        )
         .await;
 
     let events = fixture.appended(reviewed);
@@ -82,19 +90,21 @@ async fn a_move_no_switch_waits_on_lands_as_a_switch_lead_does() {
         kinds,
         [
             "agent.providerBinding.changed",
-            "session.notice.posted",
             "agent.providerBinding.changeFailed"
         ]
     );
     assert_eq!(events[0].1["landedProviderAccountId"], to.as_str());
+    assert_eq!(
+        events[0].1["previousLandedProviderAccountId"],
+        previous.as_str()
+    );
     assert_eq!(events[0].1["continuity"], "inPlace");
     assert_eq!(events[0].1["actor"], person.as_str());
-    assert_eq!(events[1].1["kind"], "levelUnavailable");
-    assert_eq!(events[2].1["accountState"], "reauthRequired");
-    assert_eq!(events[2].1["actor"], person.as_str());
+    assert_eq!(events[1].1["accountState"], "reauthRequired");
+    assert_eq!(events[1].1["actor"], person.as_str());
     assert_eq!(
         *lock(&fixture.level_moves.0),
-        [(reviewed, PermissionLevel::Ask)]
+        [reviewed, reviewed, by_machine]
     );
     let by_machine_events = fixture.appended(by_machine);
     assert_eq!(by_machine_events.len(), 1);
@@ -107,7 +117,10 @@ async fn a_move_no_switch_waits_on_lands_as_a_switch_lead_does() {
     drop(fixture.switch);
     let unswitched = fixture
         .move_record
-        .land(SessionAccountMove::unobserved(by_machine, to), None)
+        .land(
+            SessionAccountMove::unobserved(by_machine, to, Some(previous)),
+            None,
+        )
         .await;
     assert!(
         unswitched.is_none(),

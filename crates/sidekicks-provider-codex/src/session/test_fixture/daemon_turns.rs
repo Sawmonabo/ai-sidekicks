@@ -1,6 +1,6 @@
 //! The bindings and the admission of each turn the daemon starts on a test session.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -12,8 +12,10 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
     DaemonTurnProcess,
 };
+use sidekicks_provider::run::posture::{ExecutionPostureService, RunDelivery};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_workspace::run_setup_gates::{RunSetupContext, RunSetupGate};
 
 use super::test_record_posture;
 
@@ -23,14 +25,16 @@ pub(crate) struct TestDaemonTurnBindings {
     /// The session's lead.
     pub(crate) agent_id: AgentId,
     binding_id: Mutex<Option<RuntimeBindingId>>,
+    authority: Arc<ExecutionPostureService>,
 }
 
 impl TestDaemonTurnBindings {
     /// Opens no turn until [`Self::open_on`] names a binding.
-    pub(crate) fn new(agent_id: AgentId) -> Self {
+    pub(crate) fn new(agent_id: AgentId, authority: Arc<ExecutionPostureService>) -> Self {
         Self {
             agent_id,
             binding_id: Mutex::new(None),
+            authority,
         }
     }
 
@@ -47,17 +51,34 @@ impl TestDaemonTurnBindings {
 impl DaemonTurnBindingResolver for TestDaemonTurnBindings {
     fn open_daemon_turn_binding(
         &self,
-        _run_id: RunId,
+        run_id: RunId,
         session_id: SessionId,
         _process: DaemonTurnProcess,
     ) -> BoxFuture<'_, Result<DaemonTurnBinding, DaemonTurnBindingError>> {
-        let binding = self.lock().clone().map(|binding_id| DaemonTurnBinding {
-            binding_id,
-            agent_id: self.agent_id,
-            step_bound: None,
-        });
-        async move { binding.ok_or(DaemonTurnBindingError::NoProviderSession { session_id }) }
-            .boxed()
+        let binding = self.lock().clone();
+        async move {
+            let binding_id =
+                binding.ok_or(DaemonTurnBindingError::NoProviderSession { session_id })?;
+            let authority = Arc::clone(&self.authority);
+            authority
+                .assert_run_ready(&RunSetupContext {
+                    run_id,
+                    session_id,
+                    opening_words: None,
+                    workspace_id: None,
+                    parent_run: None,
+                    execution_posture: test_record_posture(),
+                })
+                .await
+                .expect("the test run is admitted");
+            Ok(DaemonTurnBinding {
+                delivery: RunDelivery::new(authority),
+                binding_id,
+                agent_id: self.agent_id,
+                step_bound: None,
+            })
+        }
+        .boxed()
     }
 
     fn admit_daemon_turn(

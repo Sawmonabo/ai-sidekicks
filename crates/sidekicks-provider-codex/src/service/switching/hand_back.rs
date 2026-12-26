@@ -4,12 +4,11 @@
 //! A new hand, disconnection or an inconclusive read closes the window.
 
 use std::error::Error;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::future::join_all;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -18,15 +17,16 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::CodexAccountLegs;
-use crate::account::switch::wait_for_move;
+use crate::account::switch::move_detached;
 use crate::auth_status::{CodexAccountReading, read_codex_account};
-use crate::service::supervisor::{CodexService, CodexServiceId};
+use crate::lifecycle::account_move::{CodexMoveBindings, CommittedMove};
+use crate::service::supervisor::CodexService;
 use crate::service::switching::{
-    CarriedAccount, CarriedSignIn, CodexSwitchingAccount, PreparedLogin, attached_by_session,
-    carry, queue_agent_moves, queue_attached_move,
+    CarriedAccount, CarriedSignIn, CodexBindingMoveResult, CodexSwitchingAccount, PreparedLogin,
+    attached_by_session, carry, queue_agent_moves, queue_attached_move, queue_watched_move,
 };
 use crate::session::errors::CodexError;
-use crate::session::inbound::{CodexAccountMove, CodexSessionInbound};
+use crate::session::inbound::CodexSessionInbound;
 use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -38,15 +38,14 @@ const CODEX_HAND_BACK_CHECK_WAIT: Duration = Duration::from_secs(20);
 pub(crate) type FirstRequestWatch = oneshot::Sender<Result<FirstRequestAfterMove, DriverError>>;
 
 // Each handed-back session with where its move back lands.
-type WatchedSessionMoves = Vec<(WatchedSession, oneshot::Receiver<Result<(), DriverError>>)>;
+type WatchedSessionMoves = Vec<(WatchedSession, oneshot::Receiver<CodexBindingMoveResult>)>;
 
 /// A session a switch moved, whose first request the window watches.
 pub(crate) struct WatchedSession {
     /// The session.
     pub(crate) session_id: SessionId,
-    /// The lead's binding the switch named with it, which moves back with it; `None` for a
-    /// session the switch moved without naming it, whose own binding moves on its task alone.
-    pub(crate) binding_id: Option<RuntimeBindingId>,
+    /// No binding is eligible for detached rollback until the session confirms its write.
+    pub(crate) committed: Arc<OnceLock<CommittedMove>>,
     /// Where its first request settles.
     pub(crate) watch: FirstRequestWatch,
 }
@@ -100,6 +99,16 @@ impl HandBackWindows {
         };
         if let Some(closed) = closed {
             closed.settle(FirstRequestAfterMove::Unobserved);
+        }
+    }
+
+    /// Register a stored binding only once its move has committed. A disconnection may have
+    /// closed the window while it was writing.
+    pub(super) fn watch_detached(&self, serial: u64, session: WatchedSession) {
+        if let Some(window) = lock(&self.0).open.as_mut()
+            && window.serial == serial
+        {
+            window.sessions.push(session);
         }
     }
 
@@ -398,6 +407,7 @@ impl CodexSwitchingAccount {
         let carried = Arc::clone(&self.carried);
         let landing = Arc::clone(unlanded);
         let acknowledged = Arc::downgrade(service);
+        let (unqueued, detached) = oneshot::channel();
         let answer = params
             .hand(
                 connection,
@@ -423,26 +433,64 @@ impl CodexSwitchingAccount {
                         window.settle(FirstRequestAfterMove::Unobserved);
                         return false;
                     }
-                    land_hand_back(&carried, &service, window, sign_in, legs);
+                    let refused = window.to.clone();
+                    let pending = land_hand_back(&carried, &service, window, sign_in);
+                    let _gone = unqueued.send((refused, pending));
                     true
                 })),
             )
             .await;
-        self.settle_handed_login(answer, is_signed_out)
+        self.settle_handed_login(answer, is_signed_out)?;
+        // A further login must not overtake a binding that has no queue to order its writes.
+        let (refused, pending) = detached
+            .await
+            .expect("only the callback returning the unqueued moves confirms a hand-back");
+        for session in pending {
+            let Some(committed) = session.committed.get() else {
+                // A switch queued behind LetGo or refused by the writer changed no binding.
+                continue;
+            };
+            let result = match (&committed.bindings, &committed.previous) {
+                (Some(bindings), Some(previous)) => {
+                    let mut restore = bindings.clone();
+                    restore.required_payer = Some(refused.clone());
+                    move_detached(
+                        &legs,
+                        service,
+                        session.session_id,
+                        restore,
+                        previous.clone(),
+                    )
+                    .await
+                }
+                (Some(_), None) => Err(DriverError::Internal(
+                    "the previous Codex account of the stored binding is unknown".into(),
+                )),
+                (None, _) => Err(DriverError::Internal(
+                    "the session ended before its previous account was handed back".into(),
+                )),
+            };
+            let _gone = session
+                .watch
+                .send(result.map(|_| FirstRequestAfterMove::HandedBack));
+        }
+        Ok(())
     }
 }
 
-// Carries `window`'s previous account again on `sign_in` and moves its sessions back onto it,
-// each watch settling on a task of `service`'s once its move landed.
+// Live sessions follow the confirmed service login in frame order. Return any unqueued
+// bindings to the login task, which still holds the hand.
 fn land_hand_back(
     carried: &Mutex<Option<CarriedAccount>>,
     service: &CodexService,
     window: HandBackWindow,
     sign_in: CarriedSignIn,
-    legs: Arc<CodexAccountLegs>,
-) {
+) -> Vec<WatchedSession> {
     let HandBackWindow {
-        previous, sessions, ..
+        previous,
+        sessions,
+        to,
+        ..
     } = window;
     service.restart_rate_limits(|| {
         carry(
@@ -453,86 +501,50 @@ fn land_hand_back(
         );
     });
     service.dependencies().switching.confirm_key(&previous);
-    let landings = move_back(service, &previous, sessions);
+    let mut attached_since = attached_by_session(service);
+    let mut landings = Vec::new();
+    let mut detached = Vec::new();
+    for session in sessions {
+        attached_since.remove(&session.session_id);
+        let (moved, landed) = oneshot::channel();
+        if queue_watched_move(
+            service,
+            session.session_id,
+            &previous,
+            CodexMoveBindings::Restore {
+                refused: to.clone(),
+                committed: Arc::clone(&session.committed),
+            },
+            moved,
+        )
+        .is_ok()
+        {
+            landings.push((session, landed));
+        } else {
+            detached.push(session);
+        }
+    }
+    for session in attached_since.into_values() {
+        queue_attached_move(service, &session, &previous, None, None, false);
+    }
+    queue_agent_moves(service, &previous);
     service
         .dependencies()
         .tasks
-        .spawn(settle_hand_back(landings, previous, legs, service.id()));
+        .spawn(settle_hand_back(landings));
+    detached
 }
 
-// Queues each of `sessions` its move back onto `previous`, waited on and reported by no one, and
-// every other session attached to `service`, one that attached after the switch, its reported
-// move there; answers each of `sessions` with where its move lands.
-fn move_back(
-    service: &CodexService,
-    previous: &ProviderAccountId,
-    sessions: Vec<WatchedSession>,
-) -> WatchedSessionMoves {
-    let mut attached_since = attached_by_session(service);
-    let landings = sessions
-        .into_iter()
-        .map(|session| {
-            attached_since.remove(&session.session_id);
-            let (moved, landed) = oneshot::channel();
-            // A queue that takes nothing drops the wait, and the settling moves the binding.
-            let _taken = service
-                .push_session_item(
-                    &session.session_id,
-                    CodexSessionInbound::AccountMoved(CodexAccountMove {
-                        service: service.id(),
-                        is_agent: false,
-                        provider_account_id: previous.clone(),
-                        binding_id: session.binding_id.clone(),
-                        moved: Some(moved),
-                        actor: None,
-                        first_request: None,
-                    }),
-                )
-                .is_ok();
-            (session, landed)
-        })
-        .collect();
-    for session in attached_since.into_values() {
-        queue_attached_move(service, &session, previous, None, None, false);
-    }
-    queue_agent_moves(service, previous);
-    landings
-}
-
-// Settles each handed-back session's watch once its move back landed: a lead's binding whose
-// queue took no move is moved at once, as a switch moves it; a session the switch did not name
-// whose queue took none ended first, its own binding left on the account it moved to.
-async fn settle_hand_back(
-    landings: WatchedSessionMoves,
-    previous: ProviderAccountId,
-    legs: Arc<CodexAccountLegs>,
-    owner: CodexServiceId,
-) {
-    join_all(landings.into_iter().map(|(session, landed)| {
-        let previous = previous.clone();
-        let legs = Arc::clone(&legs);
-        async move {
-            let moved = match session.binding_id {
-                Some(binding_id) => {
-                    wait_for_move(
-                        landed,
-                        &legs,
-                        owner,
-                        session.session_id,
-                        binding_id,
-                        previous,
-                    )
-                    .await
-                }
-                None => landed.await.unwrap_or_else(|_untaken| {
-                    Err(DriverError::Internal(
-                        "the session ended before its previous account was handed back".into(),
-                    ))
-                }),
-            };
+// A queue that accepted a move owns its outcome, even after another hand has started.
+async fn settle_hand_back(landings: WatchedSessionMoves) {
+    join_all(landings.into_iter().map(|(session, landed)| async move {
+        let moved = landed
+            .await
+            .unwrap_or_else(|error| Err(DriverError::Internal(Box::new(error))));
+        if session.committed.get().is_some() {
             let _unheard = session
                 .watch
-                .send(moved.map(|()| FirstRequestAfterMove::HandedBack));
+                .send(moved.map(|_| FirstRequestAfterMove::HandedBack));
         }
     }))
     .await;

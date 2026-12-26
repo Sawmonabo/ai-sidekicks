@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandBindingGroup,
 };
@@ -22,7 +23,8 @@ use sidekicks_provider::driver::contract::params_and_results::{
     CompactContextParams, ListProviderCommandsParams, RunOpeningItem, StartRunParams,
 };
 use sidekicks_provider::driver::contract::plan_verdict::{
-    AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
+    AnswerPlanParams, BuildAuthority, PlanVerdict, PlanVerdictAnswer,
+    answer_plan_holding_no_request,
 };
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
@@ -106,15 +108,16 @@ impl ClaudeDriver {
         if !params.holds_request {
             return answer_plan_holding_no_request(self, params).await;
         }
-        let parts = match self.agents.find(|parts| {
+        let independent = self.agents.find(|parts| {
             parts
                 .run_controls
                 .requests
                 .held_plan_request(params.session_id, params.plan_id)
                 .is_some()
-        }) {
+        });
+        let parts = match independent.as_ref() {
             Some(parts) => parts,
-            None => Arc::clone(self.parts()?),
+            None => self.parts()?,
         };
         let requests = &parts.run_controls.requests;
         let Some((request_id, admission)) =
@@ -123,6 +126,11 @@ impl ClaudeDriver {
             return Ok(PlanVerdictAnswer::NotHeld {});
         };
         let live = parts.run_start.live_session(params.session_id)?;
+        if let PlanVerdict::Build { authority } = &params.verdict
+            && matches!(authority, BuildAuthority::HeldAgent(_)) != independent.is_some()
+        {
+            return Err(session_process_unavailable(params.session_id).into());
+        }
         requests
             .answer_held_plan(&live, &request_id, admission, params.verdict)
             .await?;
@@ -192,7 +200,7 @@ impl ClaudeDriver {
         params: ListProviderCommandsParams,
     ) -> Result<ProviderCommandBindingGroup, DriverError> {
         let (group, _agents, _live) = self
-            .read_listing(params.session_id, params.binding, params.run_id, &[])
+            .read_listing(params.session_id, params.binding, params.run_id, None, &[])
             .await?;
         Ok(group)
     }
@@ -213,6 +221,7 @@ impl ClaudeDriver {
                 params.session_id,
                 params.binding,
                 None,
+                params.independent_agent,
                 &params.subagent_definitions,
             )
             .await?;
@@ -239,6 +248,7 @@ impl ClaudeDriver {
         session_id: SessionId,
         binding: ProviderCommandBinding,
         run_id: Option<RunId>,
+        independent: Option<AgentId>,
         offered: &[SubagentDefinition],
     ) -> Result<
         (
@@ -249,10 +259,22 @@ impl ClaudeDriver {
         DriverError,
     > {
         let parts = self.parts()?;
-        let handshakes = &parts.run_start.handshakes;
-        if let Some(live) = parts.slots().live_after_transitions(session_id).await {
-            let group =
-                handshakes.enumerate_provider_commands(session_id, binding, run_id, &live)?;
+        let source = match independent {
+            Some(agent) => self
+                .agents
+                .live(agent)
+                .filter(|(id, _)| *id == session_id)
+                .map(|(_, parts)| parts),
+            None => Some(Arc::clone(parts)),
+        };
+        if let Some(source) = source
+            && let Some(live) = source.slots().live_after_transitions(session_id).await
+            && live.admitted_provider_account_id() == binding.provider_account_id
+        {
+            let group = source
+                .run_start
+                .handshakes
+                .enumerate_provider_commands(session_id, binding, run_id, &live)?;
             let agents = live.initialize.agents.clone();
             return Ok((group, agents, Some(live)));
         }

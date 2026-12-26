@@ -338,9 +338,10 @@ pub(crate) fn compose_codex_permission_config(
 
 /// The levels a Codex session can run at, each named by the profile it selects: Codex's full
 /// access at YOLO, and below it the daemon's profile name without its random suffix.
-pub(crate) fn list_codex_modes() -> Vec<ProviderMode> {
+pub(crate) fn list_codex_modes(offers: impl Fn(PermissionLevel) -> bool) -> Vec<ProviderMode> {
     PermissionLevel::VARIANTS
         .iter()
+        .filter(|&&level| offers(level))
         .map(|&level| {
             let name = match level {
                 PermissionLevel::Yolo => CODEX_FULL_ACCESS_PROFILE.to_owned(),

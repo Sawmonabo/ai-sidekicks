@@ -1,13 +1,14 @@
 //! The agent's binding at a run boundary, including a move awaiting its first delivery.
 
 use std::error::Error;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::provider_binding::SwitchId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -18,13 +19,16 @@ use sidekicks_provider::hand_over::brief::delivery::{
     BriefTargetGateway, BriefTurn,
 };
 use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
+use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::run::agent::SessionLead;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use crate::error::QueueError;
 use crate::provider_session::ProviderSessions;
+use crate::provider_session::errors::ProviderSessionError;
 
 /// A lead and the account its next process will run on, resolved before a move commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,13 +134,33 @@ impl RunHandOver {
 struct OpeningGateway {
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
-    params: StartRunParams,
+    // Keep the exact attempt until the provider confirms whether it landed.
+    params: Mutex<StartRunParams>,
+}
+
+/// Resolve after opening the destination. A retry after an unanswered send must
+/// also use the current posture. Refuse a stopped session or a run that ended.
+pub(crate) fn prepare_delivery(
+    sessions: &ProviderSessions,
+    params: &mut StartRunParams,
+) -> Result<RunDelivery, ProviderSessionError> {
+    let session_id = params.opening.session_id;
+    sessions.refuse_stopping(session_id)?;
+    let posture = sessions.posture_for_delivery(session_id, params.run_id)?;
+    params.delivery = Some(posture.clone());
+    Ok(posture)
 }
 
 impl BriefTargetGateway for OpeningGateway {
     fn send_brief_turn(&self, turn: BriefTurn) -> BoxFuture<'_, BriefSendOutcome> {
         async move {
-            let mut params = self.params.clone();
+            let mut params = {
+                let mut params = lock(&self.params);
+                if let Err(error) = prepare_delivery(&self.sessions, &mut params) {
+                    return BriefSendOutcome::NotSent(Arc::new(error));
+                }
+                params.clone()
+            };
             let RunOpeningItem::Message { content, .. } = &mut params.opening.item else {
                 unreachable!("admission leaves reviews queued behind a separate brief turn");
             };
@@ -145,10 +169,6 @@ impl BriefTargetGateway for OpeningGateway {
                 Err(error) => return BriefSendOutcome::NotSent(Arc::new(error)),
             };
             params.origin = turn.brief.origin;
-            // A retry can follow an asynchronous lookup of an unanswered first send.
-            if let Err(stopped) = self.sessions.refuse_stopping(params.opening.session_id) {
-                return BriefSendOutcome::NotSent(Arc::new(stopped));
-            }
             match self.driver.start_run(params).await {
                 Ok(()) => BriefSendOutcome::Sent,
                 Err(error @ DriverError::Unanswered(_)) => {
@@ -163,7 +183,7 @@ impl BriefTargetGateway for OpeningGateway {
     fn find_brief(&self, turn: &BriefTurn) -> BoxFuture<'_, Result<bool, BriefSendError>> {
         let message_id = turn.message_id;
         let request = FindTakenMessagesParams {
-            session_id: self.params.opening.session_id,
+            session_id: lock(&self.params).opening.session_id,
             run_id: turn.run_id,
             message_ids: vec![message_id],
         };
@@ -186,27 +206,33 @@ pub(crate) async fn deliver_brief(
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
     params: StartRunParams,
-) -> Result<(), QueueError> {
+) -> Result<ExecutionPosture, QueueError> {
     let text = match &params.opening.item {
         RunOpeningItem::Message { content, .. } if !content.as_str().is_empty() => {
             brief.with_persons_message(content.as_str())
         }
         RunOpeningItem::Message { .. } | RunOpeningItem::Review { .. } => brief.text.clone(),
     };
+    let session_id = params.opening.session_id;
     let run_id = params.run_id;
     let message_id = params.opening.message_id;
     let destination = params.opening.binding_id.as_str().to_owned();
-    let coordinator = BriefDeliveryCoordinator::new(Arc::new(OpeningGateway {
+    let gateway = Arc::new(OpeningGateway {
         driver,
         sessions,
-        params,
-    }));
+        params: Mutex::new(params),
+    });
+    let coordinator = BriefDeliveryCoordinator::new(gateway.clone());
     let target = coordinator.establish_target(&destination);
     let delivered = coordinator.deliver(&target, run_id, message_id, text).await;
     coordinator.release_target(&destination);
     let answer = delivered.map_err(|error| QueueError::Switch(Box::new(error)))?;
     match answer.as_ref() {
-        BriefDeliveryDisposition::Delivered => Ok(()),
+        BriefDeliveryDisposition::Delivered => Ok(lock(&gateway.params)
+            .delivery
+            .as_ref()
+            .and_then(RunDelivery::sent)
+            .ok_or(ProviderSessionError::NoPosture { session_id })?),
         BriefDeliveryDisposition::Failed { cause } => Err(QueueError::Switch(Box::new(
             BriefDeliveryFailed(Arc::clone(cause)),
         ))),

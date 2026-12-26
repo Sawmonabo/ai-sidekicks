@@ -63,6 +63,10 @@ CREATE TABLE sessions (
                                         OR pending_working_folder IS NOT NULL),
   permission_level           TEXT NOT NULL DEFAULT 'yolo'
                              CHECK (permission_level IN ('readonly', 'ask', 'reviewed', 'sandboxed', 'yolo')),
+  -- Restore Reviewed when available unless the person makes a new choice.
+  requested_permission_level TEXT CHECK (requested_permission_level IS NULL OR
+                               (requested_permission_level = 'reviewed'
+                                AND permission_level IN ('ask', 'readonly'))),
   waiting_changes            TEXT NOT NULL DEFAULT '[]'  -- the wire's JSON list; empty while none waits
 ) STRICT;
 

@@ -17,12 +17,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_artifact::plans::verdict::PlanVerdicts;
 use sidekicks_contracts::plan::{PlanHandOffStep, PlanId, PlanState};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, PlanMessageKind};
 use sidekicks_contracts::session::methods::SessionState;
-use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdict, PlanVerdictAnswer,
 };
@@ -30,13 +26,13 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::create::SessionCreation;
 use sidekicks_session::create::hand_off::{HandOffSeeding, SessionHandOff};
-use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
-use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use tokio::time::Instant;
 
 use crate::hand_over::TranscriptFileWriter;
+use crate::plan_verdict::owner::PlanningDriver;
 use crate::plan_verdict::seed::compose_seed;
 use crate::plan_verdict::seed::writer_vocabulary::WriterVocabularyReader;
 
@@ -107,31 +103,10 @@ struct PlanNotHandedOff;
 #[error("the plan's text is no longer stored")]
 struct PlanTextGone;
 
-/// Why a read of the hand-off's rows, or of the planning session's driver, failed.
-#[derive(Debug, thiserror::Error)]
-enum HandOffReadError {
-    /// The read did not reach a connection.
-    #[error(transparent)]
-    Read(#[from] DatabaseReadError),
-    /// SQLite refused the read, or a stored column does not read as its type.
-    #[error("a read of the hand-off's rows or the planning session's lead failed")]
-    Database(#[from] rusqlite::Error),
-    /// The planning session's provider is not one the daemon runs.
-    #[error(transparent)]
-    Refused(#[from] DomainError),
-}
-
 /// A plan's entry among the steps under way, removed as its steps end, a dropped run included.
 struct StepsUnderWayEntry<'steps> {
     steps_under_way: &'steps Mutex<HashMap<PlanId, PlanHandOffStep>>,
     plan_id: PlanId,
-}
-
-/// The planning session's provider, its bound account and its driver, read before the birth.
-struct PlanningDriver {
-    provider: ProviderId,
-    bound_account: Option<ProviderAccountId>,
-    driver: Arc<dyn ProviderDriver>,
 }
 
 impl PlanHandOff {
@@ -218,17 +193,20 @@ impl PlanHandOff {
                     && plan.fresh_session_id == Some(hand_off.session_id)
             })
             .ok_or(PlanNotHandedOff)?;
-        let planning_session_id = hand_off.planning_session_id;
-        let (provider, bound_account, driver) = read_session_driver::<HandOffReadError>(
+        let owner = PlanningDriver::proposer(
+            &plan,
             &self.reads,
             &self.providers,
             &*self.read_damaged_from_sequence,
-            planning_session_id,
         )
         .await?;
-        let answer = driver
+        if !plan.holds_request {
+            return Ok(owner);
+        }
+        let answer = owner
+            .driver
             .answer_plan(AnswerPlanParams {
-                session_id: planning_session_id,
+                session_id: plan.session_id,
                 plan_id: hand_off.plan_id,
                 holds_request: plan.holds_request,
                 verdict: PlanVerdict::HandOff {},
@@ -237,11 +215,7 @@ impl PlanHandOff {
         match answer {
             PlanVerdictAnswer::Answered { .. } | PlanVerdictAnswer::NotHeld {} => {}
         }
-        Ok(PlanningDriver {
-            provider,
-            bound_account,
-            driver,
-        })
+        Ok(owner)
     }
 
     // Sends `hand_off`'s seed into its fresh session under the hand-off's key, unless an item is
@@ -263,7 +237,16 @@ impl PlanHandOff {
             .read_plan_text(hand_off.plan_id)
             .await?
             .ok_or(PlanTextGone)?;
-        let crossing = if hand_off.lead.provider_name == planning.provider {
+        let bound = session_read_bound(
+            self.read_damaged_from_sequence.as_ref(),
+            &fresh_session_id,
+            None,
+        );
+        let destination = self
+            .creation
+            .seed_destination(fresh_session_id, bound)
+            .await?;
+        let crossing = if destination.provider == planning.provider {
             None
         } else {
             Some(
@@ -272,6 +255,7 @@ impl PlanHandOff {
                         hand_off.planning_session_id,
                         &planning.provider,
                         planning.bound_account.clone(),
+                        planning.independent,
                         planning.driver.as_ref(),
                     )
                     .await?,
@@ -282,6 +266,8 @@ impl PlanHandOff {
             &self.transcripts.planning_transcript_path(fresh_session_id),
             crossing.as_ref(),
         );
+        let (completion, mut linkage) = PlanVerdicts::hand_off_completion(hand_off);
+        linkage.transactional_prelude.extend(destination.guards);
         self.queue
             .send_plan_message(
                 fresh_session_id,
@@ -295,7 +281,7 @@ impl PlanHandOff {
                 MessageContent::new(seed)?,
                 key,
                 hand_off.device_id.clone(),
-                PlanVerdicts::hand_off_completion(hand_off),
+                (completion, linkage),
             )
             .await?;
         Ok(())

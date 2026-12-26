@@ -1,0 +1,152 @@
+//! Opening the daemon's own turns after any process relaunch.
+use std::error::Error;
+
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::run_control::{DaemonTurnBindingError, DaemonTurnProcess};
+
+use super::{
+    ClaudeDaemonTurnOpening, ClaudeRunStart, ClaudeTurnAuthority, OpeningSource,
+    claude_session_unavailable,
+};
+use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
+use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
+use crate::session::permissions::hold_claude_permission_sends;
+
+impl ClaudeRunStart {
+    // The engine's start of a daemon turn under its new run: the run's binding opened, which opens
+    // a session's process where none is live but for a narration, the relaunch the process owes
+    // made where due, then the opening carried out once.
+    pub(super) async fn start_turn(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        opening: Option<ClaudeDaemonTurnOpening>,
+        started: Option<ExecutionPosture>,
+    ) -> Result<ExecutionPosture, Box<dyn Error + Send + Sync>> {
+        let process = if matches!(opening, Some(ClaudeDaemonTurnOpening::Narration { .. })) {
+            DaemonTurnProcess::LiveOnly
+        } else {
+            DaemonTurnProcess::OpenWhenAbsent
+        };
+        let binding = self
+            .bindings
+            .open_daemon_turn_binding(run_id, session_id, process)
+            .await?;
+        let run = ClaudeBoundRun {
+            run_id,
+            binding_id: binding.binding_id,
+        };
+        let mut source = OpeningSource::Daemon(&binding.delivery);
+        let (text, message_id, attachment_blocks, command_name) = match opening {
+            Some(
+                opening
+                @ (ClaudeDaemonTurnOpening::Provider | ClaudeDaemonTurnOpening::Peer { .. }),
+            ) => {
+                self.routes
+                    .hold_turn(
+                        run_id,
+                        session_id,
+                        run.binding_id.clone(),
+                        ClaudeTurnOpener::ClaudeCode,
+                    )
+                    .map_err(|_held| {
+                        DriverError::from(claude_session_unavailable(
+                            ClaudeSessionUnavailableReason::SessionTurnInFlight,
+                            session_id,
+                            Some(run_id),
+                        ))
+                    })?;
+                let _permissions = hold_claude_permission_sends(session_id).await;
+                let live = self
+                    .live_session(session_id)
+                    .inspect_err(|_| self.routes.unbind_run(run_id))?;
+                let sent = self
+                    .confirm_delivery(
+                        &live,
+                        run_id,
+                        Some(&binding.delivery),
+                        started.map_or(ClaudeTurnAuthority::Live, ClaudeTurnAuthority::Started),
+                    )
+                    .await
+                    .inspect_err(|_| self.routes.unbind_run(run_id))?;
+                live.record_served_binding(run.binding_id);
+                if let ClaudeDaemonTurnOpening::Peer { inbox, frame } = opening {
+                    crate::inbox::deliver::write_frame(&inbox, &frame, Some((self, &live)))
+                        .await
+                        .inspect_err(|_| self.routes.unbind_run(run_id))?;
+                }
+                return Ok(sent);
+            }
+            Some(ClaudeDaemonTurnOpening::Text {
+                text,
+                message_id,
+                attachment_blocks,
+            }) => (text, message_id, attachment_blocks, None),
+            Some(ClaudeDaemonTurnOpening::Command {
+                name,
+                text,
+                message_id,
+            }) => (text, message_id, Vec::new(), Some(name)),
+            Some(ClaudeDaemonTurnOpening::Narration {
+                text,
+                message_id,
+                target,
+            }) => {
+                source = OpeningSource::Narration(target, &binding.delivery);
+                (text, message_id, Vec::new(), None)
+            }
+            // The engine starts each run's turn once.
+            None => {
+                return Err(claude_session_unavailable(
+                    ClaudeSessionUnavailableReason::RunAlreadyDispatched,
+                    session_id,
+                    Some(run_id),
+                )
+                .into());
+            }
+        };
+        // A relaunch the process's launch-held rules owe goes first where it is due, so the turn
+        // starts on the process that replaced it.
+        self.restarts.relaunch_owed_before_turn(session_id).await?;
+        // Read again: the session may have closed or moved to another process meanwhile, or its
+        // process was opened by the binding just now. A narration's process gone before the queue
+        // let it go ends the run as the live-only binding would, so the start reads it typed.
+        let Some(live) = self
+            .slots
+            .live_session(session_id)
+            .filter(|live| match &source {
+                OpeningSource::Narration(target, _) => target.owns(live),
+                OpeningSource::Message(..) | OpeningSource::Daemon(_) => true,
+            })
+        else {
+            if process == DaemonTurnProcess::LiveOnly {
+                return Err(Box::new(DaemonTurnBindingError::NoProviderSession {
+                    session_id,
+                }));
+            }
+            return Err(claude_session_unavailable(
+                ClaudeSessionUnavailableReason::NoLiveSession,
+                session_id,
+                Some(run_id),
+            )
+            .into());
+        };
+        if let Some(name) = command_name
+            && !self.lists_command(&live, name)
+        {
+            return Err(ClaudeSessionError::Unavailable {
+                reason: ClaudeSessionUnavailableReason::CommandAbsent,
+                detail: Some(format!("/{name}")),
+                session_id: Some(session_id),
+                run_id: Some(run_id),
+            }
+            .into());
+        }
+        self.open_turn(&live, run, &text, message_id, attachment_blocks, source)
+            .await
+            .map_err(Into::into)
+    }
+}

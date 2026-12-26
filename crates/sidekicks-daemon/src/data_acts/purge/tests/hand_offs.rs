@@ -18,7 +18,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::test_registry::first_provider;
-use sidekicks_session::create::hand_off::{SessionHandOff, record_hand_off_statement};
+use sidekicks_session::create::hand_off::{HandOffLead, SessionHandOff, record_hand_off_statement};
 use sidekicks_session::queue_store::test_items::test_queue_item;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemExit, QueueItemOutcome, insert_queue_item_statement,
@@ -156,14 +156,14 @@ async fn record_hand_off(
             .expect("a session id is a client UUID"),
         plan_id,
         planning_session_id: planning,
-        lead: SessionLead {
+        lead: HandOffLead::Inherited(SessionLead {
             provider_name: first_provider(),
             model_id: ProviderToken::new("model-a".to_owned()).expect("the model fits"),
             effort: None,
             output_speed: None,
             options: None,
             larger_window: None,
-        },
+        }),
         permission_level: PermissionLevel::Ask,
         title: "Add the export button".to_owned(),
         device_id: DeviceId::new("device-1".to_owned()).expect("a device id"),

@@ -40,23 +40,25 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::not_found::session::session_not_found;
-use sidekicks_provider::driver::session_control::StartingLevelParams;
+use sidekicks_provider::driver::session_control::permission_level_not_offered;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::settle_all;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
+use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workspace::clone::service::CloneAttachedListener;
 use sidekicks_workspace::schema::MountOrigin;
 use sidekicks_workspace::service::WorkspaceServiceError;
 
+use super::destination::{StartChoice, StartTarget};
 use crate::changes::UnarchivedCreateListener;
 use crate::console_state::session_mode_change_statement;
 use crate::create::hand_off::HandOffStepFailure;
 use crate::create::{SessionCreateError, SessionCreation, project_folder_not_attached};
 use crate::groups::store::session_group_placement_statement;
-use crate::permission_level::permission_level_change_statement;
+use crate::permission_level::{SessionPermission, permission_level_change_statement};
 
 // `session.activated`'s first statement, which holds only while the session is still provisioning,
 // so a session archived or closed meanwhile is never set active.
@@ -160,7 +162,7 @@ const SELECT_CREATE_KEY_SQL: &str =
 pub(super) fn activation_events(
     session_id: SessionId,
     group_id: Option<&SessionGroupId>,
-    level: PermissionLevel,
+    level: SessionPermission,
     mode: SessionMode,
     provider_warning: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 ) -> Result<Vec<(SessionEventDraft, SessionEventLinkage)>, SessionCreateError> {
@@ -315,16 +317,13 @@ impl SessionCreation {
     /// The bind and the activation at the draft choices or the provider defaults,
     /// with the driver's provider warning posted once in the activation's write where it answers
     /// one, of a session no hand-off names or whose hand-off ended, answering as [`Self::finish`]
-    /// does once its state is read, each failure with the step it stopped at: the driver's lookup
-    /// and the bind at [`PlanHandOffStep::Bind`], the starting read and the append at
+    /// does once its state is read. Binding fails at [`PlanHandOffStep::Bind`].
+    /// The starting read and the append fail at
     /// [`PlanHandOffStep::Activation`].
     pub(super) async fn finish_at_starting_level(
         &self,
         session: &SessionToFinish,
     ) -> Result<SessionState, HandOffStepFailure> {
-        let driver = self
-            .lead_driver(session.agent_id, &session.lead.provider_name)
-            .map_err(failed_at(PlanHandOffStep::Bind))?;
         let Some(working_folder) = self
             .bind_session(session)
             .await
@@ -332,25 +331,71 @@ impl SessionCreation {
         else {
             return Ok(SessionState::Provisioning);
         };
-        let lead = &session.lead;
-        let starting = driver
-            .read_starting_level(StartingLevelParams {
-                session_id: session.session_id,
-                working_folder,
-                model: lead.model_id.clone(),
-                provider_account_id: session.provider_account_id.clone(),
-                requested_level: session.permission_level,
-            })
+        self.activate_at_level(session, None, session.session_mode, working_folder)
             .await
-            .map_err(failed_at(PlanHandOffStep::Activation))?;
-        self.activate(
-            session,
-            starting.level,
-            session.session_mode.unwrap_or(starting.session_mode),
-            starting.provider_warning,
-        )
-        .await
-        .map_err(failed_at(PlanHandOffStep::Activation))
+            .map_err(failed_at(PlanHandOffStep::Activation))
+    }
+
+    /// Resolve the payer after binding, including a create delayed by a clone.
+    /// A hand-off requires the exact approved level on the current destination.
+    /// Fails if the selection changes or the driver or guarded activation fails.
+    pub(super) async fn activate_at_level(
+        &self,
+        session: &SessionToFinish,
+        exact: Option<PermissionLevel>,
+        mode: Option<SessionMode>,
+        working_folder: PathBuf,
+    ) -> Result<SessionState, SessionCreateError> {
+        let id = session.session_id;
+        let mut retried = false;
+        loop {
+            let choice = match exact {
+                Some(level) => StartChoice::HandOff(level),
+                None => StartChoice::Draft(working_folder.clone(), session.permission_level),
+            };
+            let mut target = self
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    let snapshot = reader.unchecked_transaction()?;
+                    let bound = session_read_bound(|_| None, &id, None);
+                    StartTarget::read(&snapshot, id, bound, choice)
+                })
+                .await?;
+            let lead = &target.lead;
+            let requested = exact.or(session.permission_level);
+            if lead.agent_id != session.agent_id
+                || lead.binding != session.lead
+                || lead
+                    .binding
+                    .provider_account_id
+                    .as_ref()
+                    .is_some_and(|pin| *pin != session.provider_account_id)
+            {
+                return Err(permission_level_not_offered(
+                    requested.unwrap_or(PermissionLevel::Ask),
+                )
+                .into());
+            }
+            let (starting, permission) = target.check(self).await?;
+            let result = self
+                .activate(
+                    session,
+                    permission,
+                    mode.unwrap_or(starting.session_mode),
+                    starting.provider_warning,
+                    target.guards,
+                )
+                .await;
+            if exact.is_none()
+                && !retried
+                && let Err(SessionCreateError::Append(error)) = &result
+                && error.refused_statement_index().is_some()
+            {
+                retried = true;
+                continue;
+            }
+            return result;
+        }
     }
 
     /// Binds the session in the folder its create recorded, or at its mount's root when it
@@ -403,21 +448,23 @@ impl SessionCreation {
     /// provider warning where there is one, answering `active`, or the state it reads when it left
     /// `provisioning` meanwhile, with nothing written. Fails as the append fails, and refuses
     /// `session.notFound` for a session purged.
-    pub(super) async fn activate(
+    async fn activate(
         &self,
         session: &SessionToFinish,
-        level: PermissionLevel,
+        level: SessionPermission,
         mode: SessionMode,
         provider_warning: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+        guards: Vec<WriteStatement>,
     ) -> Result<SessionState, SessionCreateError> {
         let session_id = session.session_id;
-        let appends = activation_events(
+        let mut appends = activation_events(
             session_id,
             session.group_id.as_ref(),
             level,
             mode,
             provider_warning,
         )?;
+        appends[0].1.transactional_prelude.extend(guards);
         #[cfg(test)]
         self.activated_append_pause.pass().await;
         let appended = self.appender.append_together(appends).await;

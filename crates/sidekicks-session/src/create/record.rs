@@ -17,13 +17,13 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::events::session::read::session_read_bound;
 
 use crate::agents::projection::read_agent_row;
 use crate::create::provisioning::SessionToFinish;
 use crate::create::{SessionCreateError, SessionCreation};
 use crate::run::agent::read_session_lead;
 use crate::service::read_session_record;
-use sidekicks_store::events::session::read::session_read_bound;
 
 /// Stores the request in the same transaction as the session's first event.
 pub(super) const RECORD_CREATE_REQUEST_SQL: &str = "INSERT INTO session_create_requests
@@ -34,6 +34,7 @@ pub(super) const RECORD_CREATE_REQUEST_SQL: &str = "INSERT INTO session_create_r
 
 // A create's record joined with the session it made as it reads now, the lead it was born on, the
 // account the record keeps it was born on and where in the mount it works.
+// Activation resolves the current payer again when this binding has no pin.
 static SELECT_RECORDED_CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
     let session_created = SessionEventType::SessionCreated.as_str();
     format!(
@@ -74,7 +75,7 @@ impl SessionCreation {
     }
 
     /// Waits for the original press to settle and reads its result without issuing another create.
-    /// Returns no session when the original key has no record. Fails if the stored data is unreadable.
+    /// Returns no session for an absent key. Fails if the stored data is unreadable.
     pub async fn read_creation(
         &self,
         key: ClientUuid,

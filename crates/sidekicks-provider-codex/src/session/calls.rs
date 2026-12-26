@@ -17,8 +17,8 @@ use crate::run::control::record::run_codex_run_control_call;
 use crate::run::faster_model_retry::{restore_codex_retried_turn, stop_codex_turn_for_retry};
 use crate::run::helper_move::{begin_codex_helper_move, settle_codex_helper_move};
 use crate::run::start::record::{
-    CodexRunCallDependencies, CodexTurnBeginAnswer, CodexTurnStartOutcome, begin_codex_turn_start,
-    settle_codex_turn_start,
+    CodexRunCallDependencies, CodexTurnAuthority, CodexTurnBeginAnswer, CodexTurnStartOutcome,
+    begin_codex_turn_start, check_turn_authority, settle_codex_turn_start,
 };
 use crate::run::steer::{register_codex_steer, withdraw_codex_steer};
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnEndWaiters, CodexTurnWait};
@@ -73,6 +73,8 @@ pub(crate) struct CodexSessionReading {
     pub(crate) connection: Result<Arc<CodexAppServerConnection>, CodexError>,
     /// The session's conversation.
     pub(crate) thread_id: String,
+    /// A goal cannot start on this conversation until its pending settings are repaired.
+    pub(crate) needs_repair: bool,
     /// Whether a turn runs, starts or still ends, so a turn the daemon starts would fold into it.
     pub(crate) is_turn_in_flight: bool,
     /// The runs whose turns are live, one entry per live turn.
@@ -233,6 +235,42 @@ pub(crate) async fn run_codex_session_call(
                 Err(error) => Err(error),
             };
             let _unheard = reply.send(moved);
+        }
+        CodexSessionCall::PrepareGoal {
+            thread_id,
+            connection,
+            opening,
+            is_dispatch,
+            reply,
+        } => {
+            let record = &mut *task.record;
+            let checked = async {
+                if record.thread_id != thread_id
+                    || !Arc::ptr_eq(&record.service.connection()?, &connection)
+                {
+                    return Err(crate::session::slots::no_live_session_refusal(
+                        record.session_id,
+                    ));
+                }
+                let authority = check_turn_authority(
+                    record,
+                    &dependencies.runs.config_forks,
+                    &connection,
+                    None,
+                    opening.as_ref().map(|(id, delivery)| (*id, delivery)),
+                )
+                .await?;
+                if is_dispatch
+                    && matches!(authority, CodexTurnAuthority::Ready)
+                    && let Some((run_id, delivery)) = opening
+                    && (reply.is_closed() || !delivery.confirm(run_id, &record.running_posture()))
+                {
+                    return Err(CodexError::TurnWithdrawn { run_id });
+                }
+                Ok(authority)
+            }
+            .await;
+            let _unheard = reply.send(checked);
         }
         CodexSessionCall::BeginTurnStart { begin, reply } => {
             let run_id = begin.run_id;
@@ -494,6 +532,7 @@ fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> C
         service: Arc::clone(&record.service),
         connection: record.service.connection(),
         thread_id: record.thread_id.clone(),
+        needs_repair: record.needs_turn_repair(),
         is_turn_in_flight: record.is_turn_in_flight(None),
         live_turn_runs: record
             .active_turns
@@ -509,7 +548,7 @@ fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> C
                         .resting_helper_by_thread_id
                         .contains_key(thread_id))
         }),
-        execution_posture: record.execution_posture.clone(),
+        execution_posture: record.running_posture(),
         provider_account_id: record.provider_account_id.clone(),
     }
 }

@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::controls::methods::{SessionCommandAnswer, SessionMode};
+use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg};
 use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::session_control::{
-    AskSideQuestionParams, SessionToolServer, UpdatePermissionLevelParams,
+    AskSideQuestionParams, SessionToolServer, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::port::running_command_publisher::RunningCommandStart;
 use tokio::sync::oneshot;
@@ -97,8 +97,8 @@ pub(crate) enum CodexLifecycleCall {
     },
     /// Moves the conversation between Build and Plan from its next turn.
     MoveMode {
-        /// The mode.
-        mode: SessionMode,
+        /// The mode and its original authority.
+        params: UpdateSessionModeParams,
         /// Where the move's failure goes.
         reply: oneshot::Sender<Result<(), CodexError>>,
     },

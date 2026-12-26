@@ -6,5 +6,6 @@
 
 mod build;
 pub(crate) mod hand_off;
+mod owner;
 pub(crate) mod resolve;
 pub(crate) mod seed;

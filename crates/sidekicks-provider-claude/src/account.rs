@@ -453,14 +453,13 @@ impl ProviderTokenStatusLegs for ClaudeAccountLegs {
 impl ProviderSwitchLegs for ClaudeAccountLegs {
     fn move_sessions(
         &self,
-        from: ProviderAccountId,
         to: ProviderAccountId,
         sessions: Vec<SessionToMove>,
         // Each session moves on its own process, so every one moved is named and none reported.
         _actor: DeviceId,
         accepted: SwitchMovesAccepted,
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
-        switch::move_claude_sessions(self, from, to, sessions, accepted).boxed()
+        switch::move_claude_sessions(self, to, sessions, accepted).boxed()
     }
 }
 

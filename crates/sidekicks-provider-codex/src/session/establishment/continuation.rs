@@ -34,6 +34,7 @@ use sidekicks_provider::driver::session_control::{
     ContinueReceipt, DriverResumeResult, LiveRunResume, ProviderTurnAnswer, ResumedRunAnswer,
 };
 use sidekicks_provider::port::run_host::RunHost;
+use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_provider::run::turn_end::TurnOutcome;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -45,8 +46,8 @@ use super::resumed_thread::CodexResumedThread;
 use crate::app_server_protocol::{TURN_START_METHOD, TurnItemsView};
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::start::record::{
-    CodexAcceptedRunTurn, CodexTurnRequest, CodexTurnStartOutcome, apply_run_turn_acceptance,
-    compose_run_turn, route_accepted_turn,
+    CodexAcceptedRunTurn, CodexTurnAuthority, CodexTurnRequest, CodexTurnStartOutcome,
+    apply_run_turn_acceptance, check_turn_authority, compose_run_turn, route_accepted_turn,
 };
 use crate::service::registry::CodexServiceRegistry;
 use crate::session::calls::CodexSessionCallDependencies;
@@ -529,12 +530,9 @@ impl CodexSessionEstablishment {
         true
     }
 
-    // Starts `continuation`, the turn that continues `run`, on the record's conversation, composed
-    // as a run's turn is, so it names the session's mode, reviewer, model and environments, and
-    // held as the run's on `binding`. Only a held answer has a client id. Its
-    // exact echo confirms delivery separately from the turn's routing. For
-    // ordinary continuations an unanswered start can instead be recovered by
-    // listing new turns, or owed for one request window. Never send twice.
+    // Continue on this conversation only. A held answer needs its exact echo.
+    // Other continuations can be found in the turn listing or owed for one
+    // request window. Never resend or wait on this actor's own fork.
     async fn start_continuation(
         &self,
         record: &mut CodexSessionRecord,
@@ -547,6 +545,18 @@ impl CodexSessionEstablishment {
         let _payer = record
             .service
             .hold_payer(&record.provider_account_id, connection)?;
+        let delivery = RunDelivery::for_existing(&self.dependencies.execution_postures, run.run_id);
+        let authority = check_turn_authority(
+            record,
+            &self.dependencies.config_forks,
+            connection,
+            None,
+            delivery.as_ref().map(|gate| (run.run_id, gate)),
+        )
+        .await?;
+        if let CodexTurnAuthority::ForkOwed = authority {
+            return Err(CodexError::TurnWithdrawn { run_id: run.run_id });
+        }
         let request = CodexTurnRequest {
             held_target: None,
             messages: vec![CodexTurnMessage {
@@ -561,11 +571,13 @@ impl CodexSessionEstablishment {
             output_speed: None,
             output_speed_for_turn: None,
             output_schema: None,
-            level: None,
         };
         let (mut params, run_turn) = compose_run_turn(record, connection, request).await?;
         params.turn_trigger = Some(DAEMON_RECOVERY_TURN_TRIGGER.to_owned());
         params.root_turn_id = continuation.root_turn_id;
+        if delivery.is_some_and(|gate| !gate.confirm(run.run_id, &record.running_posture())) {
+            return Err(CodexError::TurnWithdrawn { run_id: run.run_id });
+        }
         let (outcome, confirmed) = receipt::start(
             record,
             connection,

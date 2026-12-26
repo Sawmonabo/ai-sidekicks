@@ -31,7 +31,8 @@ use sidekicks_contracts::provider::hook::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::{
-    ProviderTerminalSessionList, ProviderTerminalSessionListResponse, TerminalSessionProvider,
+    PermissionLevel, ProviderTerminalSessionList, ProviderTerminalSessionListResponse,
+    TerminalSessionProvider,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -53,6 +54,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::pricing::rule::RequestPricer;
 use sidekicks_provider::pricing::store::HeldPriceList;
+use sidekicks_queue::provider_session::controls::PermissionTarget;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::run::agent::{SessionLead, read_session_lead};
@@ -256,6 +258,34 @@ async fn list_models(
     Ok(ProviderModelListResponse { providers })
 }
 
+async fn permission_scope(
+    sources: &DriverMethodSources,
+    id: SessionId,
+) -> Result<PermissionTarget, HandlerError> {
+    PermissionTarget::read(
+        &sources.pool,
+        sources.read_damaged_from_sequence.as_ref(),
+        id,
+    )
+    .await?
+    .ok_or_else(|| session_not_found(&id).into())
+}
+
+async fn verify_permission_scope(
+    sources: &DriverMethodSources,
+    id: SessionId,
+    before: &PermissionTarget,
+) -> Result<(), HandlerError> {
+    if &permission_scope(sources, id).await? != before {
+        return Err(DomainError::new(
+            "Session settings changed".to_owned(),
+            RefusalCode::SessionChangeRefused,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 // Each installed provider's levels, the session's own provider first and read against its bound
 // account and the model the lead runs on now, every other one against this system alone; a
 // provider whose bare command name no search found is not installed and is left out, and one whose
@@ -264,12 +294,13 @@ async fn list_modes(
     sources: &DriverMethodSources,
     session_id: SessionId,
 ) -> Result<ProviderModeListResponse, HandlerError> {
-    let drivers = read_drivers_own_first(sources, session_id).await?;
+    let scope = permission_scope(sources, session_id).await?;
+    let drivers = drivers_own_first(sources, Some(scope.lead.clone()));
     let reads = drivers.into_iter().map(|(provider, driver, own_lead)| {
         let read = driver.list_modes(match own_lead {
             Some(lead) => ListModesParams {
                 session_id: Some(session_id),
-                provider_account_id: lead.binding.provider_account_id,
+                provider_account_id: Some(scope.account.clone()),
                 model: Some(lead.binding.model_id),
             },
             None => ListModesParams {
@@ -280,10 +311,19 @@ async fn list_modes(
         });
         async move { (provider.clone(), read.await) }
     });
-    let providers = join_all(reads)
-        .await
+    let reads = join_all(reads).await;
+    verify_permission_scope(sources, session_id, &scope).await?;
+    let providers = reads
         .into_iter()
-        .filter_map(|(provider_name, read)| {
+        .filter_map(|(provider_name, mut read)| {
+            if provider_name == scope.lead.binding.provider_name
+                && !scope.authenticated()
+                && let Ok(modes) = &mut read
+            {
+                modes.retain(|mode| {
+                    mode.id.as_str() != <&'static str>::from(PermissionLevel::Reviewed)
+                });
+            }
             provider_outcome(
                 provider_name,
                 read,
@@ -417,9 +457,8 @@ impl From<DriverMethodReadError> for HandlerError {
     }
 }
 
-// The catalogs a model list reads: with a session, its own provider first, read against the session
-// and its bound account, and every other one against its current account; with none, every
-// provider in the table's order against its current account.
+// The session selects the installation for every catalog. Only its own provider uses its
+// account pin. Other providers use their current accounts, as they do without a session.
 async fn read_catalogs(
     sources: &DriverMethodSources,
     session_id: Option<SessionId>,
@@ -434,7 +473,6 @@ async fn read_catalogs(
         .into_iter()
         .map(|(provider, driver, own_lead)| async move {
             let read = async {
-                let own_session = session_id.filter(|_| own_lead.is_some());
                 let provider_account_id = if session_id.is_none() {
                     Some(catalog_account(&sources.pool, provider.clone()).await?)
                 } else {
@@ -442,7 +480,7 @@ async fn read_catalogs(
                 };
                 driver
                     .list_models(ListModelsParams {
-                        session_id: own_session,
+                        session_id,
                         provider_account_id,
                     })
                     .await
@@ -507,14 +545,21 @@ async fn read_drivers_own_first(
             },
         )
         .await?;
-    let Some(mut lead) = lead else {
+    let Some(lead) = lead else {
         return Err(session_not_found(&session_id).into());
     };
+    Ok(drivers_own_first(sources, lead))
+}
+
+fn drivers_own_first(
+    sources: &DriverMethodSources,
+    mut lead: Option<SessionLead>,
+) -> Vec<(&ProviderId, &Arc<dyn ProviderDriver>, Option<SessionLead>)> {
     let own_provider = lead.as_ref().map(|lead| lead.binding.provider_name.clone());
     let mut drivers: Vec<_> = sources.providers.drivers().collect();
     // Stable, so the rest keep the table's order.
     drivers.sort_by_key(|(provider, _)| Some(*provider) != own_provider.as_ref());
-    Ok(drivers
+    drivers
         .into_iter()
         .map(|(provider, driver)| {
             let own_lead = if Some(provider) == own_provider.as_ref() {
@@ -524,7 +569,7 @@ async fn read_drivers_own_first(
             };
             (provider, driver, own_lead)
         })
-        .collect())
+        .collect()
 }
 
 // One provider's outcome of a read of its models or modes: `listed` with what it read, or `failed`

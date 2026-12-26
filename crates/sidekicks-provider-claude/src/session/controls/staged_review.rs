@@ -8,26 +8,32 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::event::declared_variants::{ProviderBlock, RunAgentOutputPayload};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::SessionNotice;
-use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
+use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionReviewTarget};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::error_causes::read_provider_failure_words;
+use sidekicks_provider::driver::session_control::permission_level_not_offered;
 use sidekicks_provider::port::usage_sink::MeteredUsageOwner;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, LateAppendableRow};
+use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_workspace::git::worktree::staged_changes::{
     StagedChangesError, StagedChangesWorktree,
 };
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::review::review_text;
@@ -35,11 +41,122 @@ use super::{ClaudeOneTurnReach, ClaudeSessionControls, one_turn_legs};
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::pricing::ClaudeOneTurnCharge;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
+use crate::run::start::{ClaudeRunStart, ClaudeTurnAuthority, claude_session_unavailable};
+use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::context::ClaudeSpawnContextError;
+use crate::session::establishment::figures::ClaudeHeldFigures;
+use crate::session::permission_level::claude_permission_mode_for;
+use crate::session::permission_mode::set_permission_mode;
+use crate::session::permissions::{ClaudePermissionSendTurn, hold_claude_permission_sends};
 use crate::session::state::LiveClaudeSession;
+use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::control::{
+    ClaudeControlRequest, ClaudePermissionMode, ClaudeSettingsReply,
+};
+use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::ClaudeLaunchError;
+
+/// Only this review's initialized process may acknowledge its first message.
+pub(crate) struct ClaudeStagedOpening {
+    live: Arc<LiveClaudeSession>,
+    run_start: ClaudeRunStart,
+    figures: Arc<ClaudeHeldFigures>,
+    run_id: RunId,
+    delivery: Option<RunDelivery>,
+    written: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl ClaudeStagedOpening {
+    /// Check this process's launch before taking the live permission hold.
+    /// Refuse a changed model, account, process or authority before writing.
+    pub(crate) async fn admit(
+        &self,
+        legs: &ClaudeSpawnBoundLegs,
+        initialize: &ClaudeInitializeDeclaration,
+        channel: &dyn ClaudeProcessChannel,
+    ) -> Result<ClaudePermissionSendTurn, ClaudeLaunchError> {
+        let unavailable =
+            |reason| claude_session_unavailable(reason, legs.session_id, Some(self.run_id));
+        let posture = legs
+            .execution_posture
+            .as_ref()
+            .ok_or_else(|| unavailable(ClaudeSessionUnavailableReason::ExecutionPostureAbsent))?;
+        let level = posture.permission_level();
+        let expected = claude_permission_mode_for(Some(level));
+        let actual = initialize.current_permission_mode;
+        if (level == PermissionLevel::Reviewed
+            && !initialize.auto_mode_models.contains(&legs.model))
+            || (actual != Some(expected)
+                && set_permission_mode(
+                    channel,
+                    expected,
+                    actual == Some(ClaudePermissionMode::Auto),
+                )
+                .await?
+                .is_none())
+        {
+            return Err(ClaudeLaunchError::Build(
+                permission_level_not_offered(level).into(),
+            ));
+        }
+        if level == PermissionLevel::Sandboxed {
+            // A fresh process receives the sandbox after initialize. Confirm
+            // availability on this account and the flags on this process.
+            if initialize.sandbox_enabled != Some(true) {
+                if legs.continues_interrupted_turn {
+                    return Err(ClaudeLaunchError::Build(
+                        permission_level_not_offered(level).into(),
+                    ));
+                }
+                self.figures
+                    .read_offered_levels(
+                        &legs.spawn_environment,
+                        legs.guest.clone(),
+                        legs.payer.id.clone(),
+                    )
+                    .await
+                    .check_sandbox()
+                    .map_err(DriverError::from)?;
+            }
+            let reply = channel
+                .send_control_request(ClaudeControlRequest::GetSettings {})
+                .await?;
+            let settings = ClaudeSettingsReply::read(reply.response.as_deref());
+            let sandbox = settings
+                .effective
+                .as_ref()
+                .and_then(|value| value.get("sandbox"));
+            let switch = |key: &str| sandbox.and_then(|value| value.get(key)?.as_bool());
+            if switch("enabled") != Some(true)
+                || switch("failIfUnavailable") != Some(true)
+                || switch("allowUnsandboxedCommands") != Some(false)
+            {
+                return Err(ClaudeLaunchError::Build(
+                    permission_level_not_offered(level).into(),
+                ));
+            }
+        }
+        let permissions = hold_claude_permission_sends(legs.session_id).await;
+        self.run_start
+            .confirm_delivery(
+                &self.live,
+                self.run_id,
+                self.delivery.as_ref(),
+                ClaudeTurnAuthority::Staged(legs),
+            )
+            .await?;
+        Ok(permissions)
+    }
+
+    /// The provider's writer accepted the message. No receipt is posted on launch failure.
+    pub(crate) fn written(&self) {
+        if let Some(written) = lock(&self.written).take() {
+            let _unheard = written.send(());
+        }
+    }
+}
 
 // How a review of the staged set ended: refused by the model, or with its report.
 enum ClaudeStagedReviewEnd {
@@ -88,50 +205,49 @@ impl ClaudeStagedReviewStop {
 }
 
 impl ClaudeSessionControls {
-    // Starts the review under the run the queue admitted, stoppable at once; returns once the
-    // start notice is out.
+    // Keep setup and cleanup on the same task even if admission stops waiting.
+    // The run starts when the initialized process accepts the first message.
     pub(super) async fn start_queued_staged_review(
         self: &Arc<Self>,
         live: &Arc<LiveClaudeSession>,
         run: ClaudeBoundRun,
-    ) {
+        delivery: Option<RunDelivery>,
+    ) -> Result<(), DriverError> {
         let stop = ClaudeStagedReviewStop::new();
         bind_staged_run(&self.run_start.routes, &run, &stop);
-        self.begin_staged_review(live, run, stop).await;
-    }
-
-    // Posts the review's start, then runs it to its end in the background.
-    async fn begin_staged_review(
-        self: &Arc<Self>,
-        live: &Arc<LiveClaudeSession>,
-        run: ClaudeBoundRun,
-        stop: ClaudeStagedReviewStop,
-    ) {
-        let session_id = live.session_id;
-        self.post_notice(
-            session_id,
-            SessionNotice::ReviewStarted {
-                session_id,
-                target: SessionReviewTarget::Staged,
-            },
-        )
-        .await;
+        let cancel = stop.stop.clone().drop_guard();
         let (controls, live) = (Arc::clone(self), Arc::clone(live));
-        tokio::spawn(async move { controls.review_staged(&live, run, &stop).await });
+        let (started, answer) = oneshot::channel();
+        tokio::spawn(async move {
+            controls
+                .review_staged(&live, run, &stop, delivery, started)
+                .await
+        });
+        let result = answer
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        drop(cancel.disarm());
+        result
     }
 
-    // Runs the review to its end, ends its run as the turn ended, then lets the route go and
-    // finishes the review.
+    // Before handoff the run engine owns a refusal. After handoff the review
+    // ends the run and records the spend even if its caller has gone.
     async fn review_staged(
         &self,
-        live: &LiveClaudeSession,
+        live: &Arc<LiveClaudeSession>,
         run: ClaudeBoundRun,
         stop: &ClaudeStagedReviewStop,
+        delivery: Option<RunDelivery>,
+        started: oneshot::Sender<Result<(), DriverError>>,
     ) {
         let session_id = live.session_id;
-        let ended = self.run_staged_review(live, &run, &stop.stop).await;
-        let change = match ended {
-            Ok(ClaudeStagedReviewEnd::Refused(cause)) => Some(RunStateReport {
+        let mut started = Some(started);
+        let ended = self
+            .run_staged_review(live, &run, &stop.stop, delivery.as_ref(), &mut started)
+            .await;
+        let was_started = started.is_none();
+        let change = match (ended, started) {
+            (Ok(ClaudeStagedReviewEnd::Refused(cause)), _) => Some(RunStateReport {
                 failure_category: Some(RunFailureCategory::Refused),
                 ..RunStateReport::new(
                     run.run_id,
@@ -143,11 +259,14 @@ impl ClaudeSessionControls {
                     },
                 )
             }),
-            Ok(ClaudeStagedReviewEnd::Reported {
-                text,
-                provider_message_id,
-                provider_block,
-            }) => {
+            (
+                Ok(ClaudeStagedReviewEnd::Reported {
+                    text,
+                    provider_message_id,
+                    provider_block,
+                }),
+                _,
+            ) => {
                 self.deliver_report(live, &run, text, provider_message_id, provider_block)
                     .await;
                 Some(RunStateReport::new(
@@ -158,8 +277,16 @@ impl ClaudeSessionControls {
                     },
                 ))
             }
-            Err(_) if stop.stop.is_cancelled() => (!stop.is_end_written.load(Ordering::Acquire))
-                .then(|| {
+            (Err(error), Some(started)) => {
+                let failure = match error {
+                    ClaudeStagedReviewError::Turn(error) => error.into(),
+                    error => DriverError::Internal(Box::new(error)),
+                };
+                let _unheard = started.send(Err(failure));
+                None
+            }
+            (Err(_), None) if stop.stop.is_cancelled() => {
+                (!stop.is_end_written.load(Ordering::Acquire)).then(|| {
                     RunStateReport::new(
                         run.run_id,
                         RunStateEntry::Interrupted {
@@ -167,8 +294,9 @@ impl ClaudeSessionControls {
                             trigger: None,
                         },
                     )
-                }),
-            Err(error) => {
+                })
+            }
+            (Err(error), None) => {
                 record_unheard_claude_failure(
                     DriverDiagnosticKind::ProcessReportFailed,
                     session_id,
@@ -207,17 +335,21 @@ impl ClaudeSessionControls {
             );
         }
         self.run_start.routes.forget_apart_run(run.run_id);
-        self.post_notice(session_id, SessionNotice::ReviewFinished { session_id })
-            .await;
+        if was_started {
+            self.post_notice(session_id, SessionNotice::ReviewFinished { session_id })
+                .await;
+        }
     }
 
     // The review's one turn on `run` in a worktree of the staged set, which goes however the turn
     // ends; a review stopped before it began opens no worktree and starts no process.
     async fn run_staged_review(
         &self,
-        live: &LiveClaudeSession,
+        live: &Arc<LiveClaudeSession>,
         run: &ClaudeBoundRun,
         stop: &CancellationToken,
+        delivery: Option<&RunDelivery>,
+        started: &mut Option<oneshot::Sender<Result<(), DriverError>>>,
     ) -> Result<ClaudeStagedReviewEnd, ClaudeStagedReviewError> {
         if stop.is_cancelled() {
             return Err(ClaudeStagedReviewError::Stopped);
@@ -252,6 +384,11 @@ impl ClaudeSessionControls {
             }
         };
         let session_id = legs.session_id;
+        if stop.is_cancelled() || started.as_ref().is_none_or(oneshot::Sender::is_closed) {
+            close_review_resources(session_id, command_channel, worktree).await;
+            return Err(ClaudeStagedReviewError::Stopped);
+        }
+        let (written, received) = oneshot::channel();
         let charge = ClaudeOneTurnCharge {
             session_id,
             binding_id: run.binding_id.clone(),
@@ -262,32 +399,44 @@ impl ClaudeSessionControls {
             legs,
             None,
             ClaudeOneTurnReach::Session {
-                permission_mode: None,
+                opening: Arc::new(ClaudeStagedOpening {
+                    run_start: self.run_start.clone(),
+                    figures: Arc::clone(&self.figures),
+                    live: Arc::clone(live),
+                    run_id: run.run_id,
+                    delivery: delivery.cloned(),
+                    written: Mutex::new(Some(written)),
+                }),
                 callback_tools: Arc::clone(&live.callback_tool_binding),
             },
             review_text(SessionReviewTarget::Staged).text,
             stop.clone(),
         );
-        // The channel and the worktree served only this turn's process, which has ended however
-        // the turn did; both go on the turn's own task, so a review dropped mid-turn still removes
-        // them.
         let turn = async move {
             let outcome = one_turn.await;
-            if let Some(command_channel) = command_channel
-                && let Err(leftover) = command_channel.close().await
-            {
-                record_unheard_claude_failure(
-                    DriverDiagnosticKind::ProcessReportFailed,
-                    session_id,
-                    "the staged review's command channel removal",
-                    &leftover,
-                );
-            }
-            close_review_worktree(session_id, worktree).await;
+            close_review_resources(session_id, command_channel, worktree).await;
             outcome
         };
-        // The review's spend is its run's however the turn ended, recorded before its end lands.
-        let reply = self.run_recorded_turn(turn, charge).await?;
+        // A setup failure drops the acknowledgment without a start notice.
+        // A written message belongs to the tracked task through spend settlement.
+        let acknowledge = async {
+            if received.await.is_ok() {
+                let opening = started.take().expect("a staged review has one opening");
+                if opening.send(Ok(())).is_err() {
+                    stop.cancel();
+                }
+                self.post_notice(
+                    session_id,
+                    SessionNotice::ReviewStarted {
+                        session_id,
+                        target: SessionReviewTarget::Staged,
+                    },
+                )
+                .await;
+            }
+        };
+        let (reply, ()) = tokio::join!(self.run_recorded_turn(turn, charge), acknowledge);
+        let reply = reply?;
         if let Some(refusal) = reply.refusal {
             return Ok(ClaudeStagedReviewEnd::Refused(refusal));
         }
@@ -327,6 +476,7 @@ impl ClaudeSessionControls {
                     .map(|guest| (&self.sources.spawner, guest)),
             )
             .await?;
+        let _permissions = hold_claude_permission_sends(live.session_id).await;
         let legs = one_turn_legs(
             live,
             Some(worktree_folder),
@@ -386,6 +536,25 @@ fn bind_staged_run(routes: &ClaudeRunRoutes, run: &ClaudeBoundRun, stop: &Claude
             run_stop.stop.cancel();
         }),
     );
+}
+
+// Both an opening that was withdrawn and a completed turn release their temporary resources.
+async fn close_review_resources(
+    session_id: SessionId,
+    command_channel: Option<Arc<ClaudeCommandChannel>>,
+    worktree: StagedChangesWorktree,
+) {
+    if let Some(command_channel) = command_channel
+        && let Err(leftover) = command_channel.close().await
+    {
+        record_unheard_claude_failure(
+            DriverDiagnosticKind::ProcessReportFailed,
+            session_id,
+            "the staged review's command channel removal",
+            &leftover,
+        );
+    }
+    close_review_worktree(session_id, worktree).await;
 }
 
 // Removes the review's worktree; the review's result stands whether or not it went, so a leftover

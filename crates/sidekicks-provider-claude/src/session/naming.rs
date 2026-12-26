@@ -642,6 +642,7 @@ async fn run_hidden_turn(
     }
     starts
         .run_one_turn(ClaudeOneTurnRequest {
+            staged: None,
             hook,
             spawn: ClaudeSessionSpawn {
                 agent_pack: &[],

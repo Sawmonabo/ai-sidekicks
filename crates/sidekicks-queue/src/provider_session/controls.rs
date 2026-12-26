@@ -6,7 +6,9 @@
 
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::settings::CompactPercent;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::controls::methods::{
     AutoCompactPercent, PermissionLevel, SessionAutoCompactUpdateRequest,
@@ -18,17 +20,20 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::context_window::CompactionSetting;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::session_control::{
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    PermissionCheck, UpdatePermissionLevelParams, UpdateSessionModeParams,
+    permission_level_not_offered,
 };
 use sidekicks_provider::run::posture::{compose_execution_posture, resolve_posture};
 use sidekicks_session::console_state::{read_session_mode, session_mode_change_statement};
 use sidekicks_session::directory::lookups::session_exists_statement;
 use sidekicks_session::permission_level::{
-    permission_level_change_statement, read_session_permission_level,
+    SessionPermission, permission_level_change_statement, read_session_permission,
 };
 use sidekicks_session::readings::context::ContextReadings;
+use sidekicks_session::run::agent::SessionLead;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::EventAppendError;
@@ -60,14 +65,92 @@ enum MovedControls {
     Both,
 }
 
+mod build;
+mod reviewed;
+pub use build::{BuildPermission, BuildTransition};
+pub use reviewed::PermissionTarget;
+
 impl ProviderSessions {
-    /// Moves the session to `level` and stores it with the `LevelMoved` notice, unless it stands
-    /// there already. The level's posture is resolved first, over the session's git folder where
+    /// The run's effective access after opening and any queued level changes.
+    /// Fails when the run no longer has a posture.
+    pub(crate) fn posture_for_delivery(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<sidekicks_provider::run::posture::RunDelivery, ProviderSessionError> {
+        let delivery = sidekicks_provider::run::posture::RunDelivery::new(std::sync::Arc::clone(
+            &self.deps.execution_postures,
+        ));
+        delivery
+            .current(run_id)
+            .ok_or(ProviderSessionError::NoPosture { session_id })?;
+        Ok(delivery)
+    }
+
+    /// Rechecks a saved Reviewed choice on the actual lead, including after hand-back. A
+    /// failed capability read stays at Ask and is retried by the next read or admission.
+    /// Fails if the level cannot be read, applied or stored.
+    pub async fn reconcile_reviewed(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), ProviderSessionError> {
+        let _hold = self.deps.transition_lock.acquire(session_id).await;
+        match self.refuse_ended(session_id).await {
+            Ok(()) => self.check_reviewed(session_id, None).await,
+            Err(
+                ProviderSessionError::Closed { .. } | ProviderSessionError::BeingDeleted { .. },
+            ) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    // The opening's account and transition holds protect an explicit destination. Otherwise
+    // the current binding must still match after the driver's read.
+    pub(super) async fn check_reviewed(
+        &self,
+        session_id: SessionId,
+        opening: Option<(&SessionLead, &ProviderAccountId)>,
+    ) -> Result<(), ProviderSessionError> {
+        self.reviewed_target(session_id, opening).await.map(drop)
+    }
+
+    async fn reviewed_target(
+        &self,
+        session_id: SessionId,
+        opening: Option<(&SessionLead, &ProviderAccountId)>,
+    ) -> Result<Option<PermissionTarget>, ProviderSessionError> {
+        let (stored, mode) = self.read_controls(session_id).await?;
+        if stored.requested != PermissionLevel::Reviewed {
+            return Ok(None);
+        }
+        let (effective, target) = self
+            .read_scoped_level(session_id, opening, stored, PermissionLevel::Reviewed)
+            .await?;
+        let next = SessionPermission::at(Some(stored.requested), effective);
+        if next != stored {
+            match self
+                .apply_level(session_id, stored, next, mode, target.as_ref())
+                .await
+            {
+                Err(ProviderSessionError::Driver(DriverError::Refused(refusal)))
+                    if effective == PermissionLevel::Reviewed
+                        && refusal.code == RefusalCode::SessionPermissionLevelNotOffered =>
+                {
+                    return Ok(None);
+                }
+                result => result?,
+            }
+        }
+        Ok(target)
+    }
+
+    /// Chooses `level` and records the move, including an explicit choice of Ask while
+    /// Reviewed is suspended. Resolves the posture over the session's git folder where
     /// it names one, so a level whose folder is gone or not yet set is refused before anything
     /// moves. A process that runs, or that its driver brings back, is moved next, so the record
-    /// never names a level the provider refused; a store that fails then moves it back and fails.
-    /// Only a stored level moves the process's posture and its live runs, so no run holds a
-    /// posture its session never stored. A session with no process stores the level, which its
+    /// never names a level the provider refused. A failed store rolls back a grant but
+    /// retains a restriction on the process and its admitted runs. A session with no
+    /// process stores the level, which its
     /// next process opens at and its runs gate at. Fails with
     /// [`ProviderSessionError::PostureRefused`] for a level whose posture does not resolve or whose
     /// folder is unavailable, and as the driver's move fails, both with nothing changed, with
@@ -83,13 +166,55 @@ impl ProviderSessions {
         let _hold = self.deps.transition_lock.acquire(session_id).await;
         self.refuse_ended(session_id).await?;
         let (stored, session_mode) = self.read_controls(session_id).await?;
-        if stored == level {
+        let target = if level == PermissionLevel::Reviewed
+            || (level == PermissionLevel::Ask && stored.effective == PermissionLevel::Readonly)
+        {
+            let (effective, target) = self
+                .read_scoped_level(session_id, None, stored, level)
+                .await?;
+            if effective != level || target.is_none() {
+                return Err(permission_level_not_offered(level).into());
+            }
+            target
+        } else if level == PermissionLevel::Ask && stored.effective != level {
+            self.review_target(session_id, None)
+                .await?
+                .filter(PermissionTarget::authenticated)
+        } else {
+            None
+        };
+        let chosen = SessionPermission::at(None, level);
+        if stored == chosen {
             return Ok(());
+        }
+        self.apply_level(session_id, stored, chosen, session_mode, target.as_ref())
+            .await
+    }
+
+    async fn apply_level(
+        &self,
+        session_id: SessionId,
+        stored: SessionPermission,
+        next: SessionPermission,
+        session_mode: SessionMode,
+        target: Option<&PermissionTarget>,
+    ) -> Result<(), ProviderSessionError> {
+        let level = next.effective;
+        self.verify_scope(session_id, target).await?;
+        if stored.effective == level {
+            // A deliberate choice of Ask while Reviewed is suspended clears the preference
+            // without touching the process, its runs or any open cards.
+            return self
+                .record_move(session_id, next, session_mode, MovedControls::Level, target)
+                .await
+                .map(drop)
+                .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause });
         }
         let posture = self.level_posture(session_id, level).await?;
         let resolved = resolve_posture(&posture)
             .await
             .map_err(|cause| ProviderSessionError::PostureRefused { session_id, cause })?;
+        self.verify_scope(session_id, target).await?;
         let (opened, driver) = match self.process_state(session_id)? {
             Some(OpenedProcess {
                 state: SessionProcessState::Live | SessionProcessState::Restarting,
@@ -101,44 +226,72 @@ impl ProviderSessions {
                 ..
             })
             | None) => {
-                self.record_move(session_id, level, session_mode, MovedControls::Level)
+                self.record_move(session_id, next, session_mode, MovedControls::Level, target)
                     .await
+                    .map(drop)
                     .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause })?;
                 // A process gone but kept opened brings its runs back at the stored level.
                 if down.is_some() {
                     self.set_posture(session_id, posture);
                 }
                 // Its next process opens at the stored level, which its runs gate at.
-                self.deps.execution_postures.note_level_stored(&session_id);
+                self.deps
+                    .execution_postures
+                    .note_level_stored(&session_id, &resolved);
                 return Ok(());
             }
         };
+        let check = target.map(|scope| scope.check(self, session_id, level));
         let moved = UpdatePermissionLevelParams {
             session_id,
             execution_posture: posture.clone(),
             is_provider_reported: false,
+            check: check.clone(),
         };
         driver.update_permission_level(moved).await?;
-        let Err(stored_error) = self
-            .record_move(session_id, level, session_mode, MovedControls::Level)
-            .await
-        else {
+        // A provider can finish a pending account switch while taking this request.
+        // Do not publish success for the account or model we just left.
+        let changed = self.verify_scope(session_id, target).await.err();
+        let stored_result = if changed.is_none() {
+            self.record_move(session_id, next, session_mode, MovedControls::Level, target)
+                .await
+        } else {
+            Err(NoticeWriteError::from(PermissionCheck::expired()))
+        };
+        let Err(stored_error) = stored_result else {
             self.set_posture(session_id, posture);
             self.deps
                 .execution_postures
                 .move_session(&session_id, resolved);
             return Ok(());
         };
+        if matches!(
+            stored.effective,
+            PermissionLevel::Reviewed | PermissionLevel::Yolo
+        ) && matches!(level, PermissionLevel::Ask | PermissionLevel::Readonly)
+        {
+            // A failed publication cannot grant a withdrawn privilege. Keep the
+            // already applied restriction on the open process and admitted runs.
+            self.set_posture(session_id, posture);
+            self.deps
+                .execution_postures
+                .move_session(&session_id, resolved);
+            return Err(ProviderSessionError::LevelNotStored {
+                session_id,
+                cause: stored_error,
+            });
+        }
         let back = UpdatePermissionLevelParams {
+            check: check.as_ref().and_then(PermissionCheck::rollback),
             session_id,
             execution_posture: opened.execution_posture,
             is_provider_reported: false,
         };
         match driver.update_permission_level(back).await {
-            Ok(()) => Err(ProviderSessionError::LevelNotStored {
+            Ok(()) => Err(changed.unwrap_or(ProviderSessionError::LevelNotStored {
                 session_id,
                 cause: stored_error,
-            }),
+            })),
             Err(moved_back) => Err(ProviderSessionError::LevelNotMovedBack {
                 session_id,
                 stored: stored_error,
@@ -230,7 +383,22 @@ impl ProviderSessions {
         mode: SessionMode,
     ) -> Result<(), ProviderSessionError> {
         let _hold = self.deps.transition_lock.acquire(session_id).await;
-        let Some((level, stored)) = self.controls_before_mode_move(session_id, mode).await? else {
+        self.change_mode_held(session_id, mode).await
+    }
+
+    async fn change_mode_held(
+        &self,
+        session_id: SessionId,
+        mode: SessionMode,
+    ) -> Result<(), ProviderSessionError> {
+        let target = if mode == SessionMode::Build {
+            self.refuse_ended(session_id).await?;
+            self.reviewed_target(session_id, None).await?
+        } else {
+            None
+        };
+        let Some((mut level, stored)) = self.controls_before_mode_move(session_id, mode).await?
+        else {
             return Ok(());
         };
         let driver = match self.process_state(session_id)? {
@@ -243,17 +411,37 @@ impl ProviderSessions {
                 state: SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop,
                 ..
             })
-            | None => return self.store_mode(session_id, level, mode).await,
+            | None => {
+                return self
+                    .store_mode(session_id, level, mode, target.as_ref())
+                    .await
+                    .map(drop);
+            }
         };
-        driver
-            .update_session_mode(UpdateSessionModeParams {
+        let send = |effective| {
+            driver.update_session_mode(UpdateSessionModeParams {
                 session_id,
                 mode,
+                check: target
+                    .as_ref()
+                    .map(|scope| scope.check(self, session_id, effective)),
                 is_provider_reported: false,
             })
-            .await?;
+        };
+        if mode == SessionMode::Build {
+            self.leave_plan(session_id, &mut level, target.as_ref(), send)
+                .await?;
+        } else {
+            send(level.effective).await?;
+        }
         let Err(stored_error) = self
-            .record_move(session_id, level, mode, MovedControls::Mode)
+            .record_move(
+                session_id,
+                level,
+                mode,
+                MovedControls::Mode,
+                target.as_ref(),
+            )
             .await
         else {
             return Ok(());
@@ -261,6 +449,7 @@ impl ProviderSessions {
         let back = UpdateSessionModeParams {
             session_id,
             mode: stored,
+            check: None,
             is_provider_reported: false,
         };
         match driver.update_session_mode(back).await {
@@ -276,24 +465,6 @@ impl ProviderSessions {
         }
     }
 
-    /// Stores `mode` with the `LevelMoved` notice for a session whose provider has already moved
-    /// to it, under the session's transition lock and with nothing sent to its driver; a session
-    /// already stored in `mode`, as when the provider's own report of the move was followed first,
-    /// takes no write. Fails as [`ProviderSessions::change_mode`] fails for a closed session, and
-    /// with [`ProviderSessionError::ModeNotStored`] carrying `session.notFound` for one gone
-    /// meanwhile.
-    pub async fn record_mode(
-        &self,
-        session_id: SessionId,
-        mode: SessionMode,
-    ) -> Result<(), ProviderSessionError> {
-        let _hold = self.deps.transition_lock.acquire(session_id).await;
-        let Some((level, _stored)) = self.controls_before_mode_move(session_id, mode).await? else {
-            return Ok(());
-        };
-        self.store_mode(session_id, level, mode).await
-    }
-
     /// Follows the level or mode the session's live process reported moving to on its own, read
     /// from its driver's newest report under the session's transition lock, so a report that lands
     /// during another move is read once that move is stored. A reported level moves the stored
@@ -305,8 +476,8 @@ impl ProviderSessions {
     /// longer live moves nothing: a process gone takes the stored level when it opens again. Fails
     /// as [`ProviderSessions::change_level`] fails before its driver moves, as the driver's move
     /// fails, and with [`ProviderSessionError::LevelNotStored`] or
-    /// [`ProviderSessionError::ModeNotStored`] when the store fails, the process left where the
-    /// provider moved it and its posture and runs where the store stands.
+    /// [`ProviderSessionError::ModeNotStored`] when the store fails. A failed publication
+    /// of Auto restores the prior mode and restricts the same process and its live runs.
     pub async fn follow_reported_level(
         &self,
         session_id: SessionId,
@@ -324,68 +495,163 @@ impl ProviderSessions {
         let Some(reported) = driver.reported_level(&session_id) else {
             return Ok(());
         };
-        let (stored_level, stored_mode) = self.read_controls(session_id).await?;
-        let is_mode_moved = reported.session_mode != stored_mode;
-        let Some(level) = reported.level.filter(|level| *level != stored_level) else {
-            if !is_mode_moved {
+        let (stored, stored_mode) = self.read_controls(session_id).await?;
+        let stored_level = stored.effective;
+        let mut target = None;
+        if reported.level == Some(PermissionLevel::Reviewed) {
+            let (permitted, verified) = self
+                .read_scoped_level(session_id, None, stored, PermissionLevel::Reviewed)
+                .await?;
+            let authorized = stored.requested == PermissionLevel::Reviewed
+                && permitted == PermissionLevel::Reviewed;
+            target = verified;
+            if driver.reported_level(&session_id) != Some(reported) {
                 return Ok(());
             }
-            driver
-                .update_session_mode(UpdateSessionModeParams {
+            if !authorized {
+                // A late auto report cannot promote an explicit Ask, even when the
+                // process used to be allowed to review on another account.
+                if stored_level == PermissionLevel::Reviewed {
+                    return self
+                        .apply_level(
+                            session_id,
+                            stored,
+                            SessionPermission::at(Some(stored.requested), permitted),
+                            stored_mode,
+                            None,
+                        )
+                        .await;
+                }
+                driver
+                    .update_permission_level(UpdatePermissionLevelParams {
+                        session_id,
+                        execution_posture: opened.execution_posture,
+                        check: Some(PermissionCheck::reported(None, reported)),
+                        is_provider_reported: false,
+                    })
+                    .await?;
+                return Ok(());
+            }
+        }
+        let check = PermissionCheck::reported(
+            target
+                .as_ref()
+                .map(|scope| scope.check(self, session_id, PermissionLevel::Reviewed)),
+            reported,
+        );
+        let is_mode_moved = reported.session_mode != stored_mode;
+        let changed_level = reported.level.filter(|level| *level != stored_level);
+        if !is_mode_moved && changed_level.is_none() {
+            return Ok(());
+        }
+        let applied = async {
+            let moved_level = if let Some(level) = changed_level {
+                let posture = compose_execution_posture(level, opened.git_folder);
+                let resolved = resolve_posture(&posture)
+                    .await
+                    .map_err(|cause| ProviderSessionError::PostureRefused { session_id, cause })?;
+                driver
+                    .update_permission_level(UpdatePermissionLevelParams {
+                        session_id,
+                        execution_posture: posture.clone(),
+                        is_provider_reported: true,
+                        check: Some(check.clone()),
+                    })
+                    .await?;
+                Some((level, posture, resolved))
+            } else {
+                None
+            };
+            // The driver takes a reported level and mode together, under one observation.
+            if is_mode_moved && moved_level.is_none() {
+                driver
+                    .update_session_mode(UpdateSessionModeParams {
+                        session_id,
+                        mode: reported.session_mode,
+                        is_provider_reported: true,
+                        check: Some(check),
+                    })
+                    .await?;
+            }
+            if let Some((level, posture, resolved)) = moved_level {
+                let moved = if is_mode_moved {
+                    MovedControls::Both
+                } else {
+                    MovedControls::Level
+                };
+                self.record_move(
                     session_id,
-                    mode: reported.session_mode,
-                    is_provider_reported: true,
+                    SessionPermission::at(Some(stored.requested), level),
+                    reported.session_mode,
+                    moved,
+                    target.as_ref(),
+                )
+                .await
+                .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause })?;
+                self.set_posture(session_id, posture);
+                self.deps
+                    .execution_postures
+                    .move_session(&session_id, resolved);
+            } else {
+                self.store_mode(session_id, stored, reported.session_mode, target.as_ref())
+                    .await?;
+            }
+            Ok::<_, ProviderSessionError>(())
+        }
+        .await;
+        if matches!(
+            &applied,
+            Err(ProviderSessionError::LevelNotStored { .. }
+                | ProviderSessionError::ModeNotStored { .. })
+        ) && reported.level == Some(PermissionLevel::Reviewed)
+        {
+            // An authorization lost during a combined follow must never leave
+            // Auto active. Restrict the process even if the publication failed.
+            let posture = if stored_level == PermissionLevel::Reviewed {
+                self.level_posture(session_id, PermissionLevel::Ask).await?
+            } else {
+                opened.execution_posture
+            };
+            let resolved = resolve_posture(&posture)
+                .await
+                .map_err(|cause| ProviderSessionError::PostureRefused { session_id, cause })?;
+            driver
+                .update_permission_level(UpdatePermissionLevelParams {
+                    session_id,
+                    execution_posture: posture.clone(),
+                    is_provider_reported: false,
+                    check: Some(PermissionCheck::revert(reported, stored_mode)),
                 })
                 .await?;
-            return self
-                .store_mode(session_id, stored_level, reported.session_mode)
-                .await;
-        };
-        let posture = compose_execution_posture(level, opened.git_folder);
-        let resolved = resolve_posture(&posture)
-            .await
-            .map_err(|cause| ProviderSessionError::PostureRefused { session_id, cause })?;
-        driver
-            .update_permission_level(UpdatePermissionLevelParams {
-                session_id,
-                execution_posture: posture.clone(),
-                is_provider_reported: true,
-            })
-            .await?;
-        // The report is followed whole, so the mode it names moves with the level.
-        let moved = if is_mode_moved {
-            driver
-                .update_session_mode(UpdateSessionModeParams {
+            self.set_posture(session_id, posture);
+            self.deps
+                .execution_postures
+                .move_session(&session_id, resolved);
+            if stored_level == PermissionLevel::Reviewed {
+                self.record_move(
                     session_id,
-                    mode: reported.session_mode,
-                    is_provider_reported: true,
-                })
-                .await?;
-            MovedControls::Both
-        } else {
-            MovedControls::Level
-        };
-        // Never moved back: the provider runs where it reported moving.
-        self.record_move(session_id, level, reported.session_mode, moved)
-            .await
-            .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause })?;
-        self.set_posture(session_id, posture);
-        self.deps
-            .execution_postures
-            .move_session(&session_id, resolved);
-        Ok(())
+                    SessionPermission::at(Some(stored.requested), PermissionLevel::Ask),
+                    stored_mode,
+                    MovedControls::Level,
+                    None,
+                )
+                .await
+                .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause })?;
+            }
+        }
+        applied
     }
 
     // The level and the mode the session stands at, as stored.
     pub(super) async fn read_controls(
         &self,
         session_id: SessionId,
-    ) -> Result<(PermissionLevel, SessionMode), ProviderSessionError> {
+    ) -> Result<(SessionPermission, SessionMode), ProviderSessionError> {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, ProviderSessionError>((
-                    read_session_permission_level(reader, &session_id)?,
+                    read_session_permission(reader, &session_id)?,
                     read_session_mode(reader, &session_id)?,
                 ))
             })
@@ -398,7 +664,7 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         mode: SessionMode,
-    ) -> Result<Option<(PermissionLevel, SessionMode)>, ProviderSessionError> {
+    ) -> Result<Option<(SessionPermission, SessionMode)>, ProviderSessionError> {
         self.refuse_ended(session_id).await?;
         let (level, stored) = self.read_controls(session_id).await?;
         Ok((stored != mode).then_some((level, stored)))
@@ -408,10 +674,11 @@ impl ProviderSessions {
     async fn store_mode(
         &self,
         session_id: SessionId,
-        level: PermissionLevel,
+        level: SessionPermission,
         mode: SessionMode,
-    ) -> Result<(), ProviderSessionError> {
-        self.record_move(session_id, level, mode, MovedControls::Mode)
+        target: Option<&PermissionTarget>,
+    ) -> Result<i64, ProviderSessionError> {
+        self.record_move(session_id, level, mode, MovedControls::Mode, target)
             .await
             .map_err(|cause| ProviderSessionError::ModeNotStored { session_id, cause })
     }
@@ -421,11 +688,15 @@ impl ProviderSessions {
     async fn record_move(
         &self,
         session_id: SessionId,
-        level: PermissionLevel,
+        level: SessionPermission,
         session_mode: SessionMode,
         moved: MovedControls,
-    ) -> Result<(), NoticeWriteError> {
+        target: Option<&PermissionTarget>,
+    ) -> Result<i64, NoticeWriteError> {
         let mut changes = Vec::new();
+        if let Some(target) = target {
+            target.guard(self, session_id, &mut changes);
+        }
         if matches!(moved, MovedControls::Level | MovedControls::Both) {
             changes.push(permission_level_change_statement(&session_id, level));
         }
@@ -441,7 +712,7 @@ impl ProviderSessions {
         }
         let notice = SessionNotice::LevelMoved {
             session_id,
-            level,
+            level: level.effective,
             session_mode,
         };
         self.append_notice(session_id, notice, changes, occurred_at)
@@ -459,7 +730,7 @@ impl ProviderSessions {
         notice: SessionNotice,
         changes: Vec<WriteStatement>,
         occurred_at: Option<WireInstant>,
-    ) -> Result<(), NoticeWriteError> {
+    ) -> Result<i64, NoticeWriteError> {
         // The existence check first, so its refusal reads as the session gone.
         let mut transactional_prelude = vec![session_exists_statement(&session_id)];
         transactional_prelude.extend(changes);
@@ -474,7 +745,7 @@ impl ProviderSessions {
             ..SessionEventLinkage::default()
         };
         match self.deps.appender.append(draft, linkage).await {
-            Ok(_receipt) => Ok(()),
+            Ok(receipt) => Ok(receipt.sequence.get()),
             Err(SessionEventAppendError::Append(EventAppendError::SessionWriteRefused(
                 refusal,
             ))) => Err(DomainError::from(refusal).into()),

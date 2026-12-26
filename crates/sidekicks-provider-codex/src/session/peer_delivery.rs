@@ -406,13 +406,12 @@ impl CodexPeerDelivery {
             session_id,
             provider: DESCRIPTOR.provider_id(),
             admitted_provider_account_id,
-            execution_posture: execution_posture.clone(),
+            execution_posture,
             is_provider_started: false,
             start_turn: Box::new(move |run_id| {
                 let bindings = Arc::clone(&bindings);
                 let run_start = Arc::clone(&run_start);
                 let sent = Arc::clone(&sent);
-                let execution_posture = execution_posture.clone();
                 let message = Arc::clone(&message);
                 async move {
                     let binding = bindings
@@ -449,7 +448,7 @@ impl CodexPeerDelivery {
                             output_speed: None,
                             options: Vec::new(),
                             output_speed_for_turn: None,
-                            execution_posture: Some(execution_posture),
+                            delivery: Some(binding.delivery.clone()),
                             output_schema: None,
                             step_bound: binding.step_bound,
                         })
@@ -458,7 +457,10 @@ impl CodexPeerDelivery {
                             sent.settle(session_id, message.message_id);
                         })
                         .map_err(DriverError::from)?;
-                    Ok(())
+                    Ok(binding
+                        .delivery
+                        .sent()
+                        .ok_or(CodexError::TurnWithdrawn { run_id })?)
                 }
                 .boxed()
             }),

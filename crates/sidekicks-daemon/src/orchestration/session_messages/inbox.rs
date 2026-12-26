@@ -17,7 +17,7 @@ use sidekicks_provider::port::session_inbox_address::SessionInboxHost;
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionInboxMessage, SessionInboxRoute,
 };
-use sidekicks_session::run::stored_leg::read_lead_binding;
+use sidekicks_session::run::stored_leg::{LeadBinding, read_lead_binding};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::session_place::read_session_place;
@@ -59,7 +59,7 @@ impl SessionMessageService {
             if !self.open_sessions.is_open(target) || !self.accepting(target).await? {
                 return Ok(SessionInboxRoute::Consumed);
             }
-            let Some((lead, binding)) = read_lead_binding(
+            let Some(LeadBinding { lead, binding, .. }) = read_lead_binding(
                 &self.directory.pool,
                 &*self.directory.read_damaged_from_sequence,
                 target,

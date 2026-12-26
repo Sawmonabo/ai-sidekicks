@@ -18,7 +18,7 @@ use sidekicks_provider::driver::contract::account::{
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::port::session_account_move::SessionAccountMoveRecorder;
-use sidekicks_provider::runtime_binding::store::RuntimeBindingRebind;
+use sidekicks_provider::runtime_binding::store::{RuntimeBindingMove, RuntimeBindingRebind};
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -119,11 +119,14 @@ impl RuntimeBindingWriter for RecordedMoves {
 
     fn move_account(
         &self,
-        binding_id: RuntimeBindingId,
+        moved: RuntimeBindingMove,
         provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.bindings).push((binding_id, provider_account_id));
-        async { Ok(()) }.boxed()
+    ) -> BoxFuture<'_, Result<Option<ProviderAccountId>, Box<dyn Error + Send + Sync>>> {
+        let mut bindings = lock(&self.bindings);
+        for id in moved.ids() {
+            bindings.push((id.clone(), provider_account_id.clone()));
+        }
+        async { Ok(None) }.boxed()
     }
 
     fn replace_tool_servers(
@@ -144,6 +147,7 @@ impl SessionAccountMoveRecorder for RecordedMoves {
         let SessionAccountMoveOutcome::Landed {
             provider_account_id,
             first_request,
+            ..
         } = moved.outcome
         else {
             panic!("a reported move lands");

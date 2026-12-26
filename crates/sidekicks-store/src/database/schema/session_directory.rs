@@ -49,6 +49,9 @@ pub(super) fn session_directory_schema_sql() -> String {
     );
     let idle = <&'static str>::from(SessionActivity::Idle);
     let permission_levels = sql_list_of_every::<PermissionLevel>();
+    let reviewed = <&'static str>::from(PermissionLevel::Reviewed);
+    let readonly = <&'static str>::from(PermissionLevel::Readonly);
+    let ask = <&'static str>::from(PermissionLevel::Ask);
     let yolo = <&'static str>::from(PermissionLevel::Yolo);
     let execution_modes = sql_list_of_every::<ExecutionMode>();
     let convert_outcomes = format!(
@@ -234,6 +237,10 @@ CREATE TABLE sessions (
   -- admission reads.
   permission_level           TEXT NOT NULL DEFAULT '{yolo}'
                              CHECK(permission_level IN ({permission_levels})),
+  -- Only a temporary fall from Reviewed to Ask or Read-only keeps a separate choice.
+  requested_permission_level TEXT CHECK(requested_permission_level IS NULL OR
+                               (requested_permission_level = '{reviewed}'
+                                AND permission_level IN ('{ask}', '{readonly}'))),
   -- The changes to the session's level and rules its provider process has not taken, the wire's
   -- JSON list, empty while none waits; every start clears it, since no process outlives the daemon.
   waiting_changes            TEXT NOT NULL DEFAULT '[]',
@@ -305,8 +312,8 @@ CREATE TABLE provider_import_progress (
 ) STRICT;
 
 -- A plan handed to a fresh session: what its verdict fixed for the session it births, under the
--- fresh session's id as that create's idempotency key. The lead is a create's lead as JSON, and
--- the title the plan's first heading, which names the fresh session.
+-- fresh session's id as that create's idempotency key. The lead records the inherited model
+-- or the default model and its catalog account as JSON. The first heading names the session.
 CREATE TABLE session_hand_offs (
   session_id              TEXT NOT NULL PRIMARY KEY,
   client_idempotency_key  TEXT NOT NULL UNIQUE,

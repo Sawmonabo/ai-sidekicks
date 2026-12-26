@@ -67,11 +67,13 @@ use sidekicks_provider::port::tool_traces::test_port::KeptToolTraces;
 use sidekicks_provider::port::usage_sink::{
     MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
 };
-use sidekicks_provider::runtime_binding::store::RuntimeBindingRebind;
+use sidekicks_provider::run::posture::{ExecutionPostureService, RunDelivery};
+use sidekicks_provider::runtime_binding::store::{RuntimeBindingMove, RuntimeBindingRebind};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_workspace::run_setup_gates::{RunSetupContext, RunSetupGate};
 use tokio::sync::watch;
 
 use super::binding_id;
@@ -527,7 +529,7 @@ impl AttachmentResolver for ScriptedAttachments {
 impl DaemonTurnBindingResolver for ScriptedBindings {
     fn open_daemon_turn_binding(
         &self,
-        _run_id: RunId,
+        run_id: RunId,
         session_id: SessionId,
         process: DaemonTurnProcess,
     ) -> BoxFuture<'_, Result<DaemonTurnBinding, DaemonTurnBindingError>> {
@@ -554,7 +556,23 @@ impl DaemonTurnBindingResolver for ScriptedBindings {
             if let Some(opener) = opener {
                 opener(session_id).await;
             }
+            let authority = Arc::new(ExecutionPostureService::new(
+                Path::new("/home"),
+                "/home/session-token".into(),
+            ));
+            authority
+                .assert_run_ready(&RunSetupContext {
+                    run_id,
+                    session_id,
+                    opening_words: None,
+                    workspace_id: None,
+                    parent_run: None,
+                    execution_posture: self.admit_daemon_turn(session_id).await?.execution_posture,
+                })
+                .await
+                .expect("the test run is admitted");
             Ok(DaemonTurnBinding {
+                delivery: RunDelivery::new(authority),
                 binding_id: binding_id("daemon-turn"),
                 agent_id: new_agent_id(),
                 step_bound: None,
@@ -685,14 +703,17 @@ impl RuntimeBindingWriter for TakenBindingWrites {
 
     fn move_account(
         &self,
-        binding_id: RuntimeBindingId,
+        bindings: RuntimeBindingMove,
         provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Option<ProviderAccountId>, Box<dyn Error + Send + Sync>>> {
         if self.is_refusing_moves.load(Ordering::SeqCst) {
             return ready(Err("the test refuses every binding move".into())).boxed();
         }
-        lock(&self.writes).push(TakenBindingWrite::Move(binding_id, provider_account_id));
-        ready(Ok(())).boxed()
+        lock(&self.writes).push(TakenBindingWrite::Move(
+            bindings.binding_id,
+            provider_account_id,
+        ));
+        ready(Ok(None)).boxed()
     }
 
     fn replace_tool_servers(
