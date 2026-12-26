@@ -9,17 +9,20 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::plugin::{PluginOptionValues, PluginToken};
 use sidekicks_platforms::PathRules;
+use sidekicks_platforms::wsl::LaunchPolicy;
 use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::plugin::plugin_failure;
 use sidekicks_provider::inbound_json::decode_inbound_json;
+use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::GuestHome;
 use zeroize::Zeroizing;
 
+use crate::account::credentials::SECURE_STORAGE_FOLDER_VARIABLE;
 use crate::lifecycle::{ClaudeDriver, internal};
 use crate::session::distribution::Request;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
@@ -123,29 +126,61 @@ impl<'sources> Commands<'sources> {
         sources: &'sources ClaudeSpawnSources,
         account: Option<&RegisteredAccount>,
     ) -> Result<Self, DriverError> {
-        let folder = account.map_or_else(
-            || sources.plugin_folder(),
-            |account| account.credential_home.path().to_path_buf(),
-        );
-        let folders;
-        let home = if let Some(account) = account {
-            folders = ClaudeAccountFolders::from(&credential_home_folders(
-                Some(&crate::DESCRIPTOR),
-                &account.credential_home,
-            ));
-            ClaudeProcessHome::Account { folders: &folders }
-        } else {
-            if is_managed_profile(&sources.data_folder, &folder)
-                .await
-                .map_err(internal)?
-            {
-                return Err(plugin_failure(
-                    "CLAUDE_CONFIG_DIR points to an app account.",
-                ));
-            }
-            ClaudeProcessHome::Plugins { folder: &folder }
+        let Some(account) = account else {
+            return Self::terminal(sources, LaunchPolicy::AllowBoot).await;
         };
+        let folder = account.credential_home.path().to_path_buf();
+        let folders = ClaudeAccountFolders::from(&credential_home_folders(
+            Some(&crate::DESCRIPTOR),
+            &account.credential_home,
+        ));
+        let home = ClaudeProcessHome::Account { folders: &folders };
         let environment = sources.process_environment(home, &[], &[])?;
+        Self::native(sources, folder, environment, true).await
+    }
+
+    /// Bind the terminal command to its actual personal profile. A refresh must
+    /// never reach a distribution through a Windows folder or store alias.
+    pub(crate) async fn terminal(
+        sources: &'sources ClaudeSpawnSources,
+        policy: LaunchPolicy,
+    ) -> Result<Self, DriverError> {
+        let folder = sources.plugin_folder();
+        let home = ClaudeProcessHome::Plugins { folder: &folder };
+        let environment = sources.process_environment(home, &[], &[])?;
+        let data = &sources.data_folder;
+        let managed = match policy {
+            LaunchPolicy::AllowBoot => is_managed_profile(data, &folder).await,
+            LaunchPolicy::RunningOnly => {
+                if let Some(store) = PathRules::NATIVE
+                    .environment_value(&environment, SECURE_STORAGE_FOLDER_VARIABLE)
+                    .map(Path::new)
+                    && store != folder.as_path()
+                    && UpdateSource::is_managed_native_profile(data, store)
+                        .await
+                        .map_err(internal)?
+                {
+                    return Err(plugin_failure(
+                        "Claude Code's credential store points to an app account.",
+                    ));
+                }
+                UpdateSource::is_managed_native_profile(data, &folder).await
+            }
+        };
+        if managed.map_err(internal)? {
+            return Err(plugin_failure(
+                "CLAUDE_CONFIG_DIR points to an app account.",
+            ));
+        }
+        Self::native(sources, folder, environment, false).await
+    }
+
+    async fn native(
+        sources: &'sources ClaudeSpawnSources,
+        folder: PathBuf,
+        environment: Vec<(String, String)>,
+        is_account: bool,
+    ) -> Result<Self, DriverError> {
         let executable =
             resolve_claude_build(&sources.command_search, &sources.home_folder, environment)
                 .await?;
@@ -158,7 +193,7 @@ impl<'sources> Commands<'sources> {
             executable,
             scratch,
             folder,
-            is_account: account.is_some(),
+            is_account,
         })
     }
 

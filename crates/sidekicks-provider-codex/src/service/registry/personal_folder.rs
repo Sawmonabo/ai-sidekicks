@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_platforms::{PathRules, distribution_of};
-use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::wsl::{GuestTarget, prepare_home};
 use tokio::task::JoinHandle;
 
@@ -312,7 +312,7 @@ pub(in crate::service) async fn check_personal_folder(
             "Choose a Windows folder for CODEX_HOME on Windows.",
         ));
     }
-    if is_managed_profile(data, folder).await? {
+    if UpdateSource::is_managed_native_profile(data, folder).await? {
         return Err(io::Error::other("CODEX_HOME points to an app account."));
     }
     Ok(())

@@ -115,11 +115,13 @@ impl TerminalPlugin {
             status.revision
         };
         let refresh = async {
-            let guest = match &place {
-                Some(Place::Wsl(place)) => Some(GuestTarget::Running(place)),
-                _ => None,
-            };
-            let target = Target::resolve(sources, guest, command).await?;
+            let target = Target::resolve(
+                sources,
+                place.as_ref(),
+                command,
+                wsl::LaunchPolicy::RunningOnly,
+            )
+            .await?;
             let installed = target.read().await?.enabled == Some(true);
             if installed {
                 target.publish().await?;
@@ -200,11 +202,13 @@ impl ProviderAction for ClaudeDriver {
                     .command_search
                     .override_for(&DESCRIPTOR.provider_id(), place.as_ref())
                     .await?;
-                let guest = match &place {
-                    Some(Place::Wsl(place)) => Some(GuestTarget::Current(place)),
-                    _ => None,
-                };
-                let target = Target::resolve(&sources, guest, command).await?;
+                let target = Target::resolve(
+                    &sources,
+                    place.as_ref(),
+                    command,
+                    wsl::LaunchPolicy::AllowBoot,
+                )
+                .await?;
                 let hold = if place.is_none() {
                     Some(accounts.own_setup.hold_changes().await)
                 } else {
@@ -286,12 +290,17 @@ fn marketplace_root(sources: &ClaudeSpawnSources) -> PathBuf {
 impl<'a> Target<'a> {
     async fn resolve(
         sources: &'a ClaudeSpawnSources,
-        guest: Option<GuestTarget<'_>>,
+        place: Option<&Place>,
         command: Option<String>,
+        policy: wsl::LaunchPolicy,
     ) -> Result<Self, DriverError> {
         let mut folder = marketplace_root(sources);
         let mut guest_terminal = None;
-        let (commands, command_path) = if let Some(target) = guest {
+        let (commands, command_path) = if let Some(Place::Wsl(place)) = place {
+            let target = match policy {
+                wsl::LaunchPolicy::RunningOnly => GuestTarget::Running(place),
+                wsl::LaunchPolicy::AllowBoot => GuestTarget::Current(place),
+            };
             let mut guest = prepare_home(&sources.spawner, target, &DESCRIPTOR, None)
                 .await
                 .map_err(internal)?;
@@ -315,7 +324,7 @@ impl<'a> Target<'a> {
                 path,
             )
         } else {
-            (Commands::new(sources, None).await?, folder.clone())
+            (Commands::terminal(sources, policy).await?, folder.clone())
         };
         let receipt = sources
             .data_folder

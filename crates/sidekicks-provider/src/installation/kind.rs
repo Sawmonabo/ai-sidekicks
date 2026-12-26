@@ -54,6 +54,13 @@ impl UpdateSource<'_> {
         Ok(())
     }
 
+    /// Check the actual terminal or installation profile before following its
+    /// links to determine whether it belongs to an app account.
+    pub async fn is_managed_native_profile(data: &Path, folder: &Path) -> io::Result<bool> {
+        read_within_ceiling(folder, Self::require_native_path).await?;
+        is_managed_profile(data, folder).await
+    }
+
     /// Resolve a local profile entry, allowing a not-yet-created file or folder.
     /// Run on a disk worker.
     pub fn profile_location(path: &Path) -> io::Result<PathBuf> {

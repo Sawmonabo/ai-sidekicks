@@ -13,13 +13,11 @@ use sidekicks_platforms::{
     PathRules, Spawner, find_executables, read_child_exit, start_child_tree,
 };
 use sidekicks_std::child_run::run_child_to_end;
-use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use tokio_util::sync::CancellationToken;
 
 use super::{CommandTarget, UpdateReading, UpdateSource};
-use crate::account::credential_home::is_managed_profile;
 use crate::command_search::version::{VersionProgram, runtime_environment, version_arguments};
 use crate::command_search::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::driver::ProviderDescriptor;
@@ -112,9 +110,7 @@ pub async fn installation_environment(
         else {
             continue;
         };
-        let folder = Path::new(folder);
-        read_within_ceiling(folder, UpdateSource::require_native_path).await?;
-        if is_managed_profile(data, folder).await? {
+        if UpdateSource::is_managed_native_profile(data, Path::new(folder)).await? {
             remove_environment_names(&mut environment, &[name], rules);
         }
     }
