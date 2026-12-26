@@ -11,13 +11,13 @@ use sha2::{Digest, Sha256};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
-    HeldFolder, VolumeId, entry_identity, is_owned_by_user, read_volume, real_path,
-    volume_user_folder_name,
+    HeldFolder, VolumeId, entry_identity, is_owned_by_user, is_volume_user_folder_name,
+    read_volume, real_path, volume_user_folder_name,
 };
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 use sidekicks_store::data_folder::check_clone_volume;
 
-use crate::checkpoints::store::shadows::VolumeFolder;
+use crate::checkpoints::store::shadows::{VolumeFolder, VolumeFolderId};
 
 /// The data folder's folder that holds, per session, the clones a restore brought back from other
 /// volumes.
@@ -33,41 +33,51 @@ pub enum VolumeFolderState {
     },
     /// The folder's volume is not mounted, or has no id to tell it by.
     Absent,
+    /// Restored from another login. Only the local restored copies can be used.
+    OtherUser,
 }
 
 /// What [`remove_volume_folder`] did.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeFolderRemoval {
-    /// The folder is gone, and its user folder with it once nothing else was in it.
+    /// No local removal remains, including a registration from a different login.
     Removed,
     /// The folder's volume is absent, so nothing was removed.
     VolumeAbsent,
 }
 
 /// Removes the session's clones on a mounted volume, then both folders if empty.
-/// Rejects paths outside the current user's volume folder and leaves unknown entries intact.
+/// Never touches another login's volume folder and leaves unknown entries intact.
 pub fn remove_volume_folder(folder: &VolumeFolder) -> io::Result<VolumeFolderRemoval> {
-    if volume_session(Path::new(folder.folder.as_str()))? != folder.session_id {
-        return Err(ErrorKind::InvalidData.into());
+    if !is_local_folder(Path::new(folder.folder.as_str()), folder.session_id)? {
+        return Ok(VolumeFolderRemoval::Removed);
     }
     remove_folder(&mut NativeVolumeFolderFiles, folder)
 }
 
-/// Read the session named by a volume path using the owning system's user and path rules.
-pub(super) fn volume_session(path: &Path) -> io::Result<SessionId> {
+/// Check the registered session before distinguishing a different login from invalid placement.
+pub(super) fn is_local_folder(path: &Path, session: SessionId) -> io::Result<bool> {
     let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid session folder on a volume");
-    let user_folder = path.parent().ok_or_else(invalid)?;
+    let user = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
     if !path.is_absolute()
-        || user_folder.file_name().and_then(|name| name.to_str())
-            != Some(volume_user_folder_name()?.as_str())
+        || path.file_name().and_then(|name| name.to_str()) != Some(session.text().as_str())
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
     {
         return Err(invalid());
     }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(invalid)?;
-    SessionId::new(name).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+    if user == volume_user_folder_name()? {
+        Ok(true)
+    } else if is_volume_user_folder_name(user) {
+        Ok(false)
+    } else {
+        Err(invalid())
+    }
 }
 
 /// Hold a registered session directory through listing or removal. Missing on
@@ -80,6 +90,7 @@ pub(super) fn hold_registered_folder(
         return Err(ErrorKind::InvalidData.into());
     }
     match read_volume_folder(row)? {
+        (VolumeFolderState::OtherUser, _) => Ok(None),
         (VolumeFolderState::Mounted { .. }, held) => Ok(held),
         (VolumeFolderState::Absent, _) => Err(io::Error::new(
             ErrorKind::NotConnected,
@@ -88,31 +99,22 @@ pub(super) fn hold_registered_folder(
     }
 }
 
-/// Prefer the clone on its registered disk. An absent registration, unavailable
-/// volume or missing folder allows the caller to try a restored backup instead.
+/// Prefer the clone on its registered disk. Only an unavailable volume or
+/// missing clone or a different login permits this registration's restored copy.
 pub(super) fn open_registered_clone(
     session: SessionId,
-    volumes: &[VolumeFolder],
-    volume: &VolumeId,
-    path: &Path,
+    row: &VolumeFolder,
     name: &Path,
 ) -> io::Result<Option<fs::File>> {
-    let Some(row) = volumes
-        .iter()
-        .find(|row| &row.volume_id == volume && Path::new(row.folder.as_str()).join(name) == path)
-    else {
+    if row.session_id != session {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let (_, Some(held)) = read_volume_folder(row)? else {
         return Ok(None);
     };
-    let held = match hold_registered_folder(session, row) {
-        Ok(Some(held)) => held,
-        Ok(None) => return Ok(None),
-        Err(error) if error.kind() == ErrorKind::NotConnected => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let (file, _) = held
+    Ok(held
         .open_isolated_file(Path::new(row.folder.as_str()), name)?
-        .ok_or(ErrorKind::NotFound)?;
-    Ok(Some(file))
+        .map(|(file, _)| file))
 }
 
 /// Read the owning disk and hold a present folder through the caller's selection.
@@ -122,8 +124,8 @@ pub fn read_volume_folder(
     row: &VolumeFolder,
 ) -> io::Result<(VolumeFolderState, Option<HeldFolder>)> {
     let path = Path::new(row.folder.as_str());
-    if volume_session(path)? != row.session_id {
-        return Err(ErrorKind::InvalidData.into());
+    if !is_local_folder(path, row.session_id)? {
+        return Ok((VolumeFolderState::OtherUser, None));
     }
     let state = read_state(&mut NativeVolumeFolderFiles, row)?;
     let held = if state == (VolumeFolderState::Mounted { is_present: true }) {
@@ -168,18 +170,20 @@ pub fn restored_clones_folder(data_folder: &Path, session_id: &SessionId) -> Pat
         .join(session_id.text().as_str())
 }
 
-/// The folder of [`restored_clones_folder`] that holds the restored copies of the clones
-/// `session_id` kept on volume `volume_id`, named by the SHA-256 of the id's text in lowercase hex;
-/// each copy is named by its shadow's id. The backup mirrors it, the undo reads a shadow's restored
-/// copy here when its volume is absent, and the purge removes it.
+/// The restored copies for one registration. A session can use several folders on the same
+/// volume, and restore can rewrite their home prefix. Hash the fixed-width registration id
+/// and the disk id so the mirror and Undo agree without using a mutable path.
 pub fn restored_clone_folder(
     data_folder: &Path,
     session_id: &SessionId,
     volume_id: &VolumeId,
+    folder_id: VolumeFolderId,
 ) -> PathBuf {
-    restored_clones_folder(data_folder, session_id).join(base16ct::lower::encode_string(
-        &Sha256::digest(volume_id.to_string().as_bytes()),
-    ))
+    let digest = Sha256::new()
+        .chain_update(folder_id.text().as_str().as_bytes())
+        .chain_update(volume_id.to_string().as_bytes())
+        .finalize();
+    restored_clones_folder(data_folder, session_id).join(base16ct::lower::encode_string(&digest))
 }
 
 /// The file-system calls a volume folder's read and removal make, apart so each can be shown with
@@ -283,6 +287,7 @@ fn remove_folder(
     folder: &VolumeFolder,
 ) -> io::Result<VolumeFolderRemoval> {
     let is_present = match read_state(files, folder)? {
+        VolumeFolderState::OtherUser => return Ok(VolumeFolderRemoval::Removed),
         VolumeFolderState::Mounted { is_present } => is_present,
         VolumeFolderState::Absent => return Ok(VolumeFolderRemoval::VolumeAbsent),
     };
@@ -446,6 +451,7 @@ mod tests {
             removals: Vec::new(),
         };
         let folder = VolumeFolder {
+            folder_id: super::VolumeFolderId::mint(),
             session_id: super::SessionId::new("01900000-0000-7000-8000-000000000001")
                 .expect("a session"),
             place: None,

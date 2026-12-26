@@ -411,8 +411,8 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
     ] {
         connection
             .execute(
-                "INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id, folder_id)
+                 VALUES (?1, ?2, ?3, ?4)",
                 params![
                     folder
                         .file_name()
@@ -420,21 +420,23 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
                         .to_str()
                         .expect("a session id is text"),
                     text(folder),
-                    volume
+                    volume,
+                    mint_uuid_v7().to_string()
                 ],
             )
             .expect("the session's folder is recorded");
     }
     connection
         .execute(
-            "INSERT INTO checkpoint_owed_folders (folder, volume_id, session_id)
-             VALUES (?1, ?2, ?3)",
+            "INSERT INTO checkpoint_owed_folders (folder, volume_id, session_id, folder_id)
+             VALUES (?1, ?2, ?3, ?4)",
             params![
                 text(&owed),
                 volume_id,
                 owed.file_name()
                     .and_then(|id| id.to_str())
-                    .expect("the owner")
+                    .expect("the owner"),
+                mint_uuid_v7().to_string()
             ],
         )
         .expect("the owed folder is recorded");

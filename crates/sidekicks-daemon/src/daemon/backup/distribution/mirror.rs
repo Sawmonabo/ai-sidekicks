@@ -2,7 +2,7 @@
 //! differ only in case. A transaction spans a run, and files are compared before requesting
 //! their bytes. Neither a canceled run nor a failed transfer discards the previous copy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::io;
 use std::path::Path;
@@ -12,11 +12,11 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use sidekicks_contracts::daemon::backup::BACKUP_DATABASE_FILE_NAME;
 use sidekicks_contracts::place::{DistroName, Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_platforms::wsl;
 use sidekicks_platforms::{Spawner, file_facts};
 use sidekicks_provider::account::credential_home::StagedFolder;
-use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
 use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::backup_mirror::prepare_mirror_folder;
 use sidekicks_store::database::connection::setup::open_database_reader;
@@ -26,7 +26,7 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use super::{BackupSource, CHUNK_BYTES, Entry, Request, Root, Work, chunk_size};
-use crate::daemon::backup::roots::MirrorSources;
+use crate::daemon::backup::roots::{MirrorSources, RegisteredClones};
 use crate::daemon::backup::run::BackupTrigger;
 use crate::daemon::backup::run::publication::CheckedCopy;
 use crate::provider_table::{PROVIDERS, descriptor_of};
@@ -79,7 +79,7 @@ pub(super) struct Part {
 
 struct CopyRoot {
     root: Root,
-    volume: Option<VolumeFolder>,
+    volume: Option<RegisteredClones>,
     owner: Option<StagedFolder>,
 }
 
@@ -153,17 +153,21 @@ fn list_parts(
             }
         }
     }
-    for volume in &sources.volumes {
+    for registration in &sources.volumes {
+        let volume = &registration.folder;
         if let Some(Place::Wsl(place)) = &volume.place {
-            parts
-                .entry(place.clone())
-                .or_default()
-                .roots
-                .push(CopyRoot {
-                    root: Root::Clones(volume.session_id, volume.volume_id.clone()),
-                    volume: Some(volume.clone()),
-                    owner: None,
-                });
+            let part = parts.entry(place.clone()).or_default();
+            // Registration commits before the session event reporting the command.
+            part.revision
+                .update(volume.folder_id.text().as_str().as_bytes());
+            for id in registration.names.iter() {
+                part.revision.update(id.text().as_str().as_bytes());
+            }
+            part.roots.push(CopyRoot {
+                root: Root::clones(volume),
+                volume: Some(registration.clone()),
+                owner: None,
+            });
         }
     }
     for part in parts.values_mut() {
@@ -272,42 +276,57 @@ async fn update_parts(
         let distributions = available
             .as_ref()
             .expect("the first changed part lists the distributions");
-        if !distributions
+        let installed = distributions
             .iter()
-            .any(|item| item.place == place && item.version == 2)
-        {
-            if previous.is_some() {
-                names.push(place.distro);
-            }
+            .any(|item| item.place == place && item.version == 2);
+        if !installed && previous.is_none() {
             continue;
         }
-        mirror.execute(
-            "INSERT INTO parts VALUES (?1, ?2)
-             ON CONFLICT(distro) DO UPDATE SET revision = excluded.revision",
-            (name, revision),
-        )?;
-        if !part.unavailable.is_empty() {
+        if !installed || !part.unavailable.is_empty() {
+            // Even offline, the copied database proves which registrations survived
+            // a purge. Preserve the other trees until the guest can read them.
+            let clones: HashMap<_, _> = part
+                .roots
+                .iter()
+                .filter_map(|source| Some((&source.root, source.volume.as_ref()?.names.as_ref())))
+                .collect();
             let mut existing = mirror.prepare("SELECT id, spec FROM roots WHERE distro = ?1")?;
             let mut rows = existing.query([name])?;
             while let Some(row) = rows.next()? {
-                let spec: String = row.get(1)?;
-                if let Root::Conversations { provider, .. } = serde_json::from_str(&spec)?
-                    && part.unavailable.contains(&provider)
-                {
-                    mirror.execute(
-                        "INSERT INTO kept_roots VALUES (?1)",
-                        [row.get::<_, i64>(0)?],
-                    )?;
+                let id: i64 = row.get(0)?;
+                let root: Root = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                let keep = match &root {
+                    Root::Clones(..) => match clones.get(&root) {
+                        Some(names) if !installed => retain_entries(mirror, name, id, Some(names))?,
+                        _ => false,
+                    },
+                    Root::Conversations { provider, .. } => {
+                        !installed || part.unavailable.contains(provider)
+                    }
+                    Root::Workspaces => !installed,
+                };
+                if keep {
+                    mirror.execute("INSERT INTO kept_roots VALUES (?1)", [id])?;
                 }
             }
         }
-        for root in part.roots {
-            update_root(spawner, mirror, &place, root).await?;
+        if installed {
+            mirror.execute(
+                "INSERT INTO parts VALUES (?1, ?2)
+                 ON CONFLICT(distro) DO UPDATE SET revision = excluded.revision",
+                (name, revision),
+            )?;
+            for root in part.roots {
+                update_root(spawner, mirror, &place, root).await?;
+            }
         }
-        mirror.execute(
+        let removed = mirror.execute(
             "DELETE FROM roots WHERE distro = ?1 AND id NOT IN kept_roots",
             [name],
         )?;
+        if !installed && removed != 0 {
+            mirror.execute("UPDATE parts SET revision = '' WHERE distro = ?1", [name])?;
+        }
         names.push(place.distro);
     }
     names.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
@@ -327,17 +346,35 @@ async fn update_root(
     } = source;
     let name = place.distro.as_str();
     let spec = serde_json::to_string(&root)?;
-    let keep_if_missing = matches!(root, Root::Clones(..));
+    let names = volume
+        .as_ref()
+        .map(|registration| Arc::clone(&registration.names));
     let request = Request(Work::Read {
         root,
-        volume,
+        volume: volume.map(|registration| registration.folder),
         owner,
     });
     let mut stream = wsl::open(spawner, place, &request).await?;
+    if let Some(names) = &names {
+        // Each frame is bounded independently of the number of shadows.
+        let mut chunk = Vec::with_capacity(1024);
+        for id in names.iter() {
+            chunk.push(*id);
+            if chunk.len() == 1024 {
+                stream.reply(&chunk).await?;
+                chunk.clear();
+            }
+        }
+        if !chunk.is_empty() {
+            stream.reply(&chunk).await?;
+        }
+        stream.reply(&[] as &[UuidTextForm]).await?;
+    }
     let status = stream.read_reply::<BackupSource>().await?;
-    if !matches!(status, BackupSource::Present) {
-        if keep_if_missing || matches!(status, BackupSource::OwnerMissing) {
-            // An unavailable external volume or account keeps the last readable copy.
+    let present = matches!(status, BackupSource::Present);
+    if !present && names.is_none() {
+        if matches!(status, BackupSource::OwnerMissing) {
+            // An unavailable account keeps the last readable copy.
             mirror.execute(
                 "INSERT INTO kept_roots SELECT id FROM roots WHERE distro = ?1 AND spec = ?2",
                 (name, spec),
@@ -351,13 +388,21 @@ async fn update_root(
         (name, spec),
         |row| row.get(0),
     )?;
-    mirror.execute("INSERT INTO kept_roots VALUES (?1)", [id])?;
     let mut buffer = vec![0; CHUNK_BYTES];
     let mut insert_entry = mirror.prepare_cached(
         "INSERT OR REPLACE INTO entries (root, path, metadata) VALUES (?1, ?2, ?3)",
     )?;
     let mut insert_chunk = mirror.prepare_cached("INSERT INTO chunks VALUES (?1, ?2, ?3)")?;
-    while let Some(entry) = stream.read_reply::<Option<Entry>>().await? {
+    while present && let Some(entry) = stream.read_reply::<Option<Entry>>().await? {
+        if let Some(names) = &names {
+            let shadow = UuidTextForm::new(&entry.relative)?;
+            if entry.size.is_none()
+                || shadow.text().as_str() != entry.relative
+                || !names.contains(&shadow)
+            {
+                return Err("the distribution returned an unregistered clone".into());
+            }
+        }
         let metadata = serde_json::to_string(&entry)?;
         let previous: Option<i64> = mirror
             .prepare_cached(
@@ -384,13 +429,46 @@ async fn update_root(
             }
             entry_id
         };
-        mirror
-            .prepare_cached("INSERT INTO kept_entries VALUES (?1)")?
-            .execute([entry_id])?;
+        if names.is_none() {
+            mirror
+                .prepare_cached("INSERT INTO kept_entries VALUES (?1)")?
+                .execute([entry_id])?;
+        }
+    }
+    if retain_entries(mirror, name, id, names.as_deref())? {
+        mirror.execute("INSERT INTO kept_roots VALUES (?1)", [id])?;
+    }
+    Ok(())
+}
+
+// Ordinary roots use the completed guest listing. For clones, even offline, the
+// copied database names every file to keep, including any prior replica needed
+// while its original disk is away.
+fn retain_entries(
+    mirror: &Connection,
+    distro: &str,
+    id: i64,
+    names: Option<&BTreeSet<UuidTextForm>>,
+) -> MirrorResult<bool> {
+    if let Some(names) = names {
+        let mut keep = mirror.prepare_cached(
+            "INSERT INTO kept_entries
+             SELECT id FROM entries WHERE root = ?1 AND path = ?2",
+        )?;
+        let mut covered = 0;
+        for shadow in names {
+            covered += keep.execute((id, shadow.text().as_str()))?;
+        }
+        if covered < names.len() {
+            mirror.execute("UPDATE parts SET revision = '' WHERE distro = ?1", [distro])?;
+        }
+        if covered == 0 {
+            return Ok(false);
+        }
     }
     mirror.execute(
         "DELETE FROM entries WHERE root = ?1 AND id NOT IN kept_entries",
         [id],
     )?;
-    Ok(())
+    Ok(true)
 }

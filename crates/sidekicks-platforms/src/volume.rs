@@ -165,6 +165,24 @@ pub fn volume_user_folder_name() -> io::Result<String> {
     Ok(user_folder_name(user))
 }
 
+/// Recognize a volume folder recorded under a different login without touching its disk.
+/// This shape alone never establishes ownership.
+pub fn is_volume_user_folder_name(name: &str) -> bool {
+    let Some(user) = name.strip_prefix(user_folder_name("").as_str()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        user.parse::<u32>().is_ok_and(|id| id.to_string() == user)
+    }
+    #[cfg(windows)]
+    {
+        user.strip_prefix("S-1-").is_some_and(|sid| {
+            sid.contains('-') && sid.split('-').all(|part| part.parse::<u32>().is_ok())
+        })
+    }
+}
+
 /// The name used when creating a volume folder for the given system user.
 pub(crate) fn user_folder_name(user: impl fmt::Display) -> String {
     format!(".{RUN_FOLDER_NAME}-{user}")

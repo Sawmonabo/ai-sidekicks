@@ -2,14 +2,16 @@
 //! The owner must survive every copy and prune. A missing conversation root
 //! under that owner is different from losing the owner itself.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
     DirectoryIdentity, FileFacts, HeldFolder, RegularFileOpen, VolumeId, check_mount_path,
     check_no_nested_mounts, create_new_file, create_new_private_folder, entry_identity, file_facts,
@@ -43,6 +45,29 @@ pub struct MirrorDirectory {
     path: PathBuf,
     original: Option<DirectoryIdentity>,
     contents: Contents,
+    registration: Option<Box<Registration>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Registration {
+    names: Arc<BTreeSet<UuidTextForm>>,
+    fallback: Option<(PathBuf, PathBuf)>,
+    restored: OnceLock<Option<MirrorDirectory>>,
+}
+
+impl Registration {
+    // Bind the restored branch once, on the first missing name. A complete
+    // mounted source has no dependency on the state of the restored branch.
+    fn restored(&self) -> io::Result<Option<&MirrorDirectory>> {
+        let Some((data, path)) = &self.fallback else {
+            return Ok(None);
+        };
+        if let Some(selected) = self.restored.get() {
+            return Ok(selected.as_ref());
+        }
+        let selected = MirrorDirectory::restored_clones(data, path)?;
+        Ok(self.restored.get_or_init(|| selected).as_ref())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +87,15 @@ impl MirrorDirectory {
     /// Bind a flat clone store opened through its service or archive storage.
     pub fn clones(data: &Path, path: &Path, held: &HeldFolder) -> io::Result<Self> {
         Self::bind(data, path, Some(held), Contents::Clones)?.ok_or_else(changed)
+    }
+
+    /// Select the restored copies beneath service storage. Only an absent
+    /// branch is optional. Reject unreadable folders and changed ancestors.
+    pub fn restored_clones(data: &Path, path: &Path) -> io::Result<Option<Self>> {
+        HeldFolder::open_stored(data, path)
+            .none_if_missing()?
+            .map(|held| Self::clones(data, path, &held))
+            .transpose()
     }
 
     /// Bind the registered disk and its placement checks through the last file.
@@ -100,6 +134,7 @@ impl MirrorDirectory {
             path: path.to_owned(),
             original: identify(path).none_if_missing()?,
             contents,
+            registration: None,
         };
         if let Some(held) = held {
             held.require_identity(path, selected.original.ok_or_else(changed)?)?;
@@ -130,15 +165,43 @@ impl MirrorDirectory {
         !matches!(self.contents, Contents::Conversations)
     }
 
-    /// List only through the selected directory. Before opening each file, both
-    /// the native mirror and the guest recheck its name against this selection.
-    pub fn clone_names(&self) -> io::Result<impl Iterator<Item = io::Result<OsString>> + Send> {
+    /// Limit a clone backup to the copied database's names, with a restored
+    /// source for missing entries when the original disk is still present.
+    #[must_use]
+    pub fn registered_clones(
+        mut self,
+        names: Arc<BTreeSet<UuidTextForm>>,
+        fallback: Option<(&Path, &Path)>,
+    ) -> Self {
+        self.registration = Some(Box::new(Registration {
+            names,
+            fallback: fallback.map(|(data, path)| (data.to_owned(), path.to_owned())),
+            restored: OnceLock::new(),
+        }));
+        self
+    }
+
+    /// Use the registration's names for external backups. Local store and
+    /// archive walks list through the selected directory instead.
+    pub fn clone_names(
+        &self,
+    ) -> io::Result<Box<dyn Iterator<Item = io::Result<OsString>> + Send + '_>> {
         self.check()?;
-        Ok(self.hold_clones()?.entry_names()?.filter(|entry| {
-            !entry.as_ref().is_ok_and(|name| {
-                is_in_progress_name(name) || name.to_str().is_some_and(is_regular_write_stage)
-            })
-        }))
+        if let Some(registration) = &self.registration {
+            return Ok(Box::new(
+                registration
+                    .names
+                    .iter()
+                    .map(|name| Ok(OsString::from(name.text().as_str()))),
+            ));
+        }
+        Ok(Box::new(self.hold_clones()?.entry_names()?.filter(
+            |entry| {
+                !entry.as_ref().is_ok_and(|name| {
+                    is_in_progress_name(name) || name.to_str().is_some_and(is_regular_write_stage)
+                })
+            },
+        )))
     }
 
     /// The selected root and every parent must still have the original names.
@@ -157,6 +220,11 @@ impl MirrorDirectory {
     /// Refuse a mount redirecting a selected folder or any of its files.
     pub fn check_mounts(&self) -> io::Result<()> {
         self.check()?;
+        if let Some(registration) = &self.registration
+            && let Some(Some(restored)) = registration.restored.get()
+        {
+            restored.check_mounts()?;
+        }
         self.check_parent(&self.path)?;
         if self.original.is_some() {
             check_no_nested_mounts(&real_path(&self.path)?)?;
@@ -193,14 +261,31 @@ impl MirrorDirectory {
         check_mount_path(&real_path(self.storage())?, &real_path(parent)?)
     }
 
-    /// Open through real folders only, refusing links into the credential store.
-    /// Keep the open file and its original facts through the transfer.
-    pub fn open(&self, relative: &Path) -> io::Result<(File, FileFacts)> {
+    /// Keep the selected directory, file and original facts through the transfer.
+    /// Only a registered clone missing from both sources may be absent.
+    pub fn open(&self, relative: &Path) -> io::Result<Option<(&Self, File, FileFacts)>> {
         self.check()?;
         let (file, facts) = if self.is_clone_folder() {
-            self.hold_clones()?
+            if let Some(opened) = self
+                .hold_clones()?
                 .open_isolated_file(&self.path, relative)?
-                .ok_or_else(changed)?
+            {
+                opened
+            } else {
+                let registration = self.registration.as_ref().ok_or_else(changed)?;
+                let Some(restored) = registration.restored()? else {
+                    return Ok(None);
+                };
+                restored.check()?;
+                let Some((file, facts)) = restored
+                    .hold_clones()?
+                    .open_isolated_file(restored.path(), relative)?
+                else {
+                    return Ok(None);
+                };
+                restored.check_file(relative, &file, facts)?;
+                return Ok(Some((restored, file, facts)));
+            }
         } else {
             self.check_parent(&self.path.join(relative))?;
             let RegularFileOpen::Opened(file) = open_regular_file(&self.path, relative)? else {
@@ -210,7 +295,7 @@ impl MirrorDirectory {
             (file, facts)
         };
         self.check_file(relative, &file, facts)?;
-        Ok((file, facts))
+        Ok(Some((self, file, facts)))
     }
 
     /// Check the file's name and its single link again before publishing any bytes.
@@ -237,7 +322,7 @@ impl MirrorDirectory {
         precision: Duration,
     ) -> io::Result<bool> {
         let relative = source.strip_prefix(&self.path).map_err(io::Error::other)?;
-        let (file, facts) = self.open(relative)?;
+        let (_, file, facts) = self.open(relative)?.ok_or_else(changed)?;
         let metadata = file.metadata()?;
         if previous.is_some_and(|prior| is_unchanged_copy(prior, &metadata, precision)) {
             self.check_file(relative, &file, facts)?;

@@ -27,10 +27,12 @@ use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 
 use crate::checkpoints::schema::NotKeptReason;
-use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId, VolumeFolder};
+use crate::checkpoints::store::shadows::{
+    Shadow, ShadowContent, ShadowId, VolumeFolder, VolumeFolderId,
+};
 use crate::checkpoints::volume_folders::{
-    hold_registered_folder, open_registered_clone, remove_kept_file, restored_clone_folder,
-    volume_session,
+    hold_registered_folder, is_local_folder, open_registered_clone, remove_kept_file,
+    restored_clone_folder,
 };
 
 /// The folder under the captures folder that holds the clones on the owner's volume.
@@ -327,7 +329,8 @@ impl ShadowPlaces {
             let path = Path::new(known.folder.as_str());
             // A different session may have purged the still-empty shared parent
             // after registration. Re-select it through the same placement policy.
-            if !path.starts_with(checkout)
+            if is_local_folder(path, self.session_id)?
+                && !path.starts_with(checkout)
                 && let Some(parent) = path.parent()
                 && parent.try_exists()?
             {
@@ -357,7 +360,7 @@ impl ShadowPlaces {
         let invalid = || io::Error::other("the session's volume folder changed");
         let parent = folder.parent().ok_or_else(invalid)?;
         let user = HeldFolder::open(parent)?;
-        if volume_session(&folder)? != self.session_id
+        if !is_local_folder(&folder, self.session_id)?
             || real_path(parent)? != parent
             || contains_location(checkout, &folder)?
             || read_volume(parent)?.id != volume.id
@@ -374,6 +377,7 @@ impl ShadowPlaces {
                 Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
             }
             let row = VolumeFolder {
+                folder_id: VolumeFolderId::mint(),
                 session_id: self.session_id,
                 place: None,
                 volume_id: volume.id.clone(),
@@ -553,18 +557,23 @@ impl ShadowFiles<'_> {
             Ok(file)
         };
         let file = if let Some(volume) = volume_id {
-            match open_registered_clone(
-                self.session,
-                self.volumes,
-                volume,
-                Path::new(clone_path.as_str()),
-                name,
-            )? {
+            let path = Path::new(clone_path.as_str());
+            if path.file_name() != Some(name.as_os_str()) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let parent = path.parent().ok_or(ErrorKind::InvalidData)?;
+            let row = self
+                .volumes
+                .iter()
+                .find(|row| &row.volume_id == volume && Path::new(row.folder.as_str()) == parent)
+                .ok_or(ErrorKind::InvalidData)?;
+            match open_registered_clone(self.session, row, name)? {
                 Some(file) => file,
                 None => local(restored_clone_folder(
                     self.data.path(),
                     &self.session,
                     volume,
+                    row.folder_id,
                 ))?,
             }
         } else {

@@ -7,7 +7,7 @@
 //! workflow run's capture folders. No root is wider than what it keeps, since a restore removes
 //! from a place whatever its copy lacks.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
@@ -22,6 +22,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_platforms::{HeldFolder, RegularFileOpen, file_facts_of, open_regular_file};
@@ -33,7 +34,9 @@ use sidekicks_provider::account::homes::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::checkpoints::shadows::large_folder;
-use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, every_volume_folder};
+use sidekicks_session::checkpoints::store::shadows::{
+    VolumeFolder, every_volume_folder, registered_clone_names,
+};
 use sidekicks_session::checkpoints::volume_folders::{
     VolumeFolderState, read_volume_folder, restored_clone_folder, restored_clones_folder,
 };
@@ -69,7 +72,14 @@ struct KeptPlaceRefused {
 pub(crate) struct MirrorSources {
     mirror: PathBuf,
     pub(super) accounts: Vec<AccountHome>,
-    pub(super) volumes: Vec<VolumeFolder>,
+    pub(super) volumes: Vec<RegisteredClones>,
+}
+
+/// One folder and the live clone names from the same database generation.
+#[derive(Clone)]
+pub(super) struct RegisteredClones {
+    pub(super) folder: VolumeFolder,
+    pub(super) names: Arc<BTreeSet<UuidTextForm>>,
 }
 
 impl MirrorSources {
@@ -83,10 +93,22 @@ impl MirrorSources {
             .and_then(Path::parent)
             .ok_or(io::ErrorKind::InvalidInput)?;
         let accounts = query_account_homes(store).map_err(io::Error::other)?;
+        let mut names = registered_clone_names(store).map_err(io::Error::other)?;
+        let volumes = every_volume_folder(store)
+            .map_err(io::Error::other)?
+            .into_iter()
+            .filter_map(|folder| {
+                let names = Arc::new(names.remove(&folder.folder_id)?);
+                Some(RegisteredClones { folder, names })
+            })
+            .collect();
+        if !names.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         Ok(Self {
             mirror: backups.join(MIRROR_FOLDER_NAME),
             accounts: backup_account_homes(data, accounts)?,
-            volumes: every_volume_folder(store).map_err(io::Error::other)?,
+            volumes,
         })
     }
 }
@@ -315,13 +337,14 @@ async fn read_mirror_roots(
             .volumes
             .iter()
             // Guest volumes are streamed with their distribution. Never stat Linux paths here.
-            .filter(|folder| !matches!(folder.place, Some(Place::Wsl(_))))
-            .map(|folder| {
+            .filter(|entry| !matches!(entry.folder.place, Some(Place::Wsl(_))))
+            .map(|entry| {
                 volume_clone_root(
                     &volume_home,
                     &volume_data,
-                    folder,
-                    read_volume_folder(folder),
+                    &entry.folder,
+                    Arc::clone(&entry.names),
+                    read_volume_folder(&entry.folder),
                 )
             })
             .collect::<io::Result<Vec<_>>>()
@@ -365,25 +388,30 @@ fn refused(place: PathBuf, source: MirrorRootError) -> io::Error {
     )
 }
 
-/// Select on the owning disk. A missing volume or folder permits the restored
-/// copy. A changed owner or an unreadable source never authorizes a fallback.
+/// Prefer the registered disk. A mounted source checks restored copies only
+/// for missing names. A changed owner or unreadable entry fails.
 pub(super) fn clone_source(
     data: &Path,
     restored: &Path,
     volume: &VolumeFolder,
+    names: Arc<BTreeSet<UuidTextForm>>,
     state: (VolumeFolderState, Option<HeldFolder>),
 ) -> io::Result<Option<MirrorDirectory>> {
     match state {
         (VolumeFolderState::Mounted { is_present: true }, Some(held)) => {
             let path = Path::new(volume.folder.as_str());
-            MirrorDirectory::volume_clones(path, &volume.volume_id, &held).map(Some)
+            let source = MirrorDirectory::volume_clones(path, &volume.volume_id, &held)?;
+            Ok(Some(
+                source.registered_clones(names, Some((data, restored))),
+            ))
         }
-        (VolumeFolderState::Mounted { is_present: false } | VolumeFolderState::Absent, None) => {
-            let Some(held) = HeldFolder::open_stored(data, restored).none_if_missing()? else {
-                return Ok(None);
-            };
-            MirrorDirectory::clones(data, restored, &held).map(Some)
-        }
+        (
+            VolumeFolderState::Mounted { is_present: false }
+            | VolumeFolderState::Absent
+            | VolumeFolderState::OtherUser,
+            None,
+        ) => Ok(MirrorDirectory::restored_clones(data, restored)?
+            .map(|source| source.registered_clones(names, None))),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
@@ -392,31 +420,45 @@ fn volume_clone_root(
     home: &Path,
     data_folder: &Path,
     volume_folder: &VolumeFolder,
+    names: Arc<BTreeSet<UuidTextForm>>,
     state: io::Result<(VolumeFolderState, Option<HeldFolder>)>,
 ) -> io::Result<MirrorRoot> {
     let session_id = &volume_folder.session_id;
-    let place = restored_clone_folder(data_folder, session_id, &volume_folder.volume_id);
-    let volume_name = place
+    let place = restored_clone_folder(
+        data_folder,
+        session_id,
+        &volume_folder.volume_id,
+        volume_folder.folder_id,
+    );
+    let folder_name = place
         .file_name()
         .and_then(OsStr::to_str)
-        .expect("a restored clone folder ends in its volume's hex name");
+        .expect("a restored clone folder ends in its registration's hex name");
     let name = format!(
-        "restored-clones-{}-{volume_name}",
+        "restored-clones-{}-{folder_name}",
         session_id.text().as_str()
     );
     let root = MirrorRoot::under_home(name, home, &place)
         .map_err(|source| refused(place.clone(), source))?;
-    match state.and_then(|state| clone_source(data_folder, &place, volume_folder, state)) {
+    match state.and_then(|state| {
+        clone_source(
+            data_folder,
+            &place,
+            volume_folder,
+            Arc::clone(&names),
+            state,
+        )
+    }) {
         Ok(Some(directory)) if directory.path() == place => Ok(root.selected(directory)),
         Ok(Some(directory)) => Ok(root.copied_from(directory)),
-        Ok(None) => Ok(root.kept_as_is()),
+        Ok(None) => Ok(root.retaining_clones(names)),
         Err(error) => {
             tracing::warn!(
                 folder = volume_folder.folder.as_str(),
                 error = &error as &(dyn Error + 'static),
-                "a session's folder on another volume could not be read, so its copy is kept"
+                "a session's volume folder could not be read, so its registered copies are kept"
             );
-            Ok(root.kept_as_is())
+            Ok(root.retaining_clones(names))
         }
     }
 }

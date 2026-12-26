@@ -20,13 +20,16 @@
 //! files that name them placed last, so a copy cut short holds refs over a superset of their
 //! objects.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileTimes};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
     check_no_nested_mounts, create_missing_private_folders, entry_identity, flush_file,
     flush_folder, real_path, remove_tree, rename_replacing,
@@ -93,6 +96,8 @@ pub enum MirrorCopySource {
     Folder(MirrorDirectory),
     /// Each session has an isolated clone directory at this relative path.
     Sessions(PathBuf),
+    /// Only the copied database can tell which replicas to retain.
+    RetainClones(Arc<BTreeSet<UuidTextForm>>),
     /// Nowhere: the copy stays as the last run left it.
     KeptAsIs,
 }
@@ -370,6 +375,11 @@ pub fn mirror_roots(
                 &place
             }
             MirrorCopySource::Folder(folder) => folder.path(),
+            MirrorCopySource::RetainClones(names) => {
+                let copy = mirror_folder.join(&root.name);
+                MirrorDirectory::retain_clones(&copy, names, stop, &mut report)?;
+                continue;
+            }
             MirrorCopySource::KeptAsIs => continue,
         };
         level_with_git_folders(

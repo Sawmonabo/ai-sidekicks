@@ -20,7 +20,7 @@ use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowStep
 use sidekicks_platforms::{read_volume, real_path, volume_user_folder_name};
 use sidekicks_recovery::damaged_history::{SessionDeletePurge as _, SessionDeletion};
 use sidekicks_recovery::status::RECOVERY_STATUS_STATEMENT_CAPACITY;
-use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, owed_folders};
+use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, VolumeFolderId, owed_folders};
 use sidekicks_session::checkpoints::volume_folders::restored_clones_folder;
 use sidekicks_session::run::engine::test_fixture;
 use sidekicks_store::data_folder::session_storage_folder;
@@ -237,12 +237,13 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
         .join(session);
     reader
         .execute(
-            "INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id)
-             VALUES (?1, ?2, ?3)",
+            "INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id, folder_id)
+             VALUES (?1, ?2, ?3, ?4)",
             params![
                 session,
                 volume_folder.to_str().expect("the test path is text"),
-                "absent-volume"
+                "absent-volume",
+                mint_uuid_v7().to_string()
             ],
         )
         .expect("the session's folder on an absent volume is recorded");
@@ -393,6 +394,7 @@ async fn a_purge_removes_a_sessions_other_volume_folders_and_owes_an_absent_one(
         folder
     });
     let row = |folder: &Path, volume_id: &str| VolumeFolder {
+        folder_id: VolumeFolderId::mint(),
         session_id,
         place: None,
         volume_id: volume_id.parse().expect("a volume id"),
@@ -407,12 +409,13 @@ async fn a_purge_removes_a_sessions_other_volume_folders_and_owes_an_absent_one(
     ] {
         reader
             .execute(
-                "INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id, folder_id)
+                 VALUES (?1, ?2, ?3, ?4)",
                 params![
                     session.as_str(),
                     folder.folder.as_str(),
-                    folder.volume_id.to_string()
+                    folder.volume_id.to_string(),
+                    folder.folder_id.text().as_str()
                 ],
             )
             .expect("the session's folder is recorded");

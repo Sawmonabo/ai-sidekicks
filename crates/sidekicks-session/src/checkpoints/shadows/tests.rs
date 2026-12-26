@@ -17,7 +17,9 @@ use super::{
     compare_shadow_prefix, large_folder,
 };
 use crate::checkpoints::schema::NotKeptReason;
-use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId, VolumeFolder};
+use crate::checkpoints::store::shadows::{
+    Shadow, ShadowContent, ShadowId, VolumeFolder, VolumeFolderId,
+};
 
 const SESSION: &str = "01900000-0000-7000-8000-000000000001";
 /// The capture's clock in the compare cases, in nanoseconds since the epoch.
@@ -204,6 +206,7 @@ fn a_clone_is_removed_only_from_the_session_s_own_folders() {
         scratch.path(),
         session_id(),
         vec![VolumeFolder {
+            folder_id: VolumeFolderId::mint(),
             session_id: session_id(),
             place: None,
             volume_id: volume_id.clone(),

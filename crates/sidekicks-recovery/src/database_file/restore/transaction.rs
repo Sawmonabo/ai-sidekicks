@@ -14,6 +14,7 @@ use sidekicks_platforms::{
     remove_tree, rename_without_replacing,
 };
 use sidekicks_provider::driver::ProviderDescriptor;
+use sidekicks_session::checkpoints::volume_folders::RESTORED_CLONES_SEGMENT;
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::backup_mirror::MirrorRoot;
@@ -621,10 +622,24 @@ pub(super) async fn stage<F: RestoreFiles>(
     let bytes = serde_json::to_vec(journal)?;
     tokio::task::spawn_blocking(move || {
         require_staging_folder(&folder)?;
-        for entry in changes.entries {
+        for entry in &changes.entries {
             let plan = plans.get(&entry.target).ok_or(io::ErrorKind::InvalidData)?;
             plan.require(&entry.data, &entry.target)?;
-            entry.save_plan(*plan)?;
+        }
+        // Native and guest clone destinations share this branch on the host.
+        // Bind missing parents before a guest staging slot can create them.
+        let mut created = BTreeMap::new();
+        for entry in changes.entries {
+            let mut plan = plans[&entry.target];
+            if entry
+                .target
+                .starts_with(entry.data.join(RESTORED_CLONES_SEGMENT))
+                && let Some(bound) =
+                    plan.prepare_parent(&entry.data, &entry.target, &mut created)?
+            {
+                plan = bound;
+            }
+            entry.save_plan(plan)?;
         }
         write_and_flush(&folder.join(STAGING), &bytes, 0o600).map_err(io::Error::other)?;
         flush_folder(

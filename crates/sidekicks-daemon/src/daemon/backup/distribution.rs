@@ -12,7 +12,7 @@ use sidekicks_platforms::wsl::{GuestFolders, InstalledRuntime, Operation};
 use sidekicks_platforms::{DirectoryIdentity, VolumeId};
 use sidekicks_provider::account::credential_home::StagedFolder;
 use sidekicks_recovery::database_file::restore::RestoreChange;
-use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
+use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, VolumeFolderId};
 use sidekicks_session::checkpoints::volume_folders::restored_clone_folder;
 use sidekicks_workspace::managed::service::managed_workspaces_folder;
 
@@ -93,7 +93,7 @@ enum BackupSource {
 
 // A backup may only target a known workspace, conversation folder or session's clone store.
 // In particular the archive never chooses an arbitrary path in a credential home.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 enum Root {
     Workspaces,
     Conversations {
@@ -101,10 +101,14 @@ enum Root {
         account: Option<ProviderAccountId>,
         components: Vec<String>,
     },
-    Clones(SessionId, VolumeId),
+    Clones(SessionId, VolumeId, VolumeFolderId),
 }
 
 impl Root {
+    fn clones(row: &VolumeFolder) -> Self {
+        Self::Clones(row.session_id, row.volume_id.clone(), row.folder_id)
+    }
+
     fn storage<'a>(&self, folders: &'a GuestFolders) -> &'a Path {
         match self {
             Self::Clones(..) => &folders.mounted_data,
@@ -144,10 +148,11 @@ impl Root {
                 folder.extend(parts.iter().copied());
                 Ok(folder)
             }
-            Self::Clones(session, volume) => Ok(restored_clone_folder(
+            Self::Clones(session, volume, folder_id) => Ok(restored_clone_folder(
                 &folders.mounted_data,
                 session,
                 volume,
+                *folder_id,
             )),
         }
     }

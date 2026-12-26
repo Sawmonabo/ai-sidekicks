@@ -5,7 +5,7 @@
 //! caller's own write; the clones' bytes sit on disk, never in a row.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::{IdError, UuidText, UuidTextForm, mint_uuid_v7};
-use sidekicks_platforms::{EntryIdentity, FileFacts, VolumeId};
+use sidekicks_platforms::{EntryIdentity, FileFacts, PathRules, VolumeId};
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
@@ -65,21 +65,21 @@ const LINK_WINDOW_SHADOW_SQL: &str =
 const UNLINK_WINDOW_SHADOWS_SQL: &str =
     "DELETE FROM checkpoint_window_shadows WHERE window_id = @windowId";
 
-// Retrying a registration may find its own commit. A different disk at the same
+// A retry keeps the first registration's id. A different disk at the same
 // path must not inherit the old disk's registration or displace it.
 const INSERT_VOLUME_FOLDER_SQL: &str =
-    "INSERT INTO checkpoint_volume_folders (session_id, folder, volume_id)
-  VALUES (@sessionId, @folder, @volumeId)
+    "INSERT INTO checkpoint_volume_folders (session_id, folder_id, folder, volume_id)
+  VALUES (@sessionId, @folderId, @folder, @volumeId)
   ON CONFLICT (session_id, folder) DO UPDATE SET volume_id = excluded.volume_id
     WHERE checkpoint_volume_folders.volume_id = excluded.volume_id";
 
 const INSERT_OWED_FOLDER_SQL: &str =
-    "INSERT INTO checkpoint_owed_folders (folder, volume_id, place, session_id)
-     VALUES (@folder, @volumeId, @place, @sessionId)";
+    "INSERT INTO checkpoint_owed_folders (folder, volume_id, place, session_id, folder_id)
+     VALUES (@folder, @volumeId, @place, @sessionId, @folderId)";
 
 const DELETE_OWED_FOLDER_SQL: &str = "DELETE FROM checkpoint_owed_folders
       WHERE folder = @folder AND place IS @place
-        AND session_id = @sessionId AND volume_id = @volumeId";
+        AND session_id = @sessionId AND volume_id = @volumeId AND folder_id = @folderId";
 
 /// A select of the shadow columns [`shadow_of`] reads, in its order, with `$tail` joined on.
 macro_rules! select_shadows {
@@ -128,17 +128,17 @@ const CLONED_SHADOW_IDS_SQL: &str = "SELECT shadow_id FROM checkpoint_shadows
   WHERE session_id = @sessionId AND clone_path IS NOT NULL";
 
 const VOLUME_FOLDERS_SQL: &str =
-    "SELECT volumes.folder, volumes.volume_id, sessions.place, volumes.session_id
+    "SELECT volumes.folder, volumes.volume_id, sessions.place, volumes.session_id, volumes.folder_id
   FROM checkpoint_volume_folders AS volumes LEFT JOIN sessions ON sessions.id = volumes.session_id
   WHERE volumes.session_id = @sessionId ORDER BY volumes.folder";
 
 const EVERY_VOLUME_FOLDER_SQL: &str =
-    "SELECT volumes.folder, volumes.volume_id, sessions.place, volumes.session_id
+    "SELECT volumes.folder, volumes.volume_id, sessions.place, volumes.session_id, volumes.folder_id
   FROM checkpoint_volume_folders AS volumes LEFT JOIN sessions ON sessions.id = volumes.session_id
   ORDER BY volumes.session_id, volumes.folder";
 
-const OWED_FOLDERS_SQL: &str =
-    "SELECT folder, volume_id, place, session_id FROM checkpoint_owed_folders ORDER BY folder";
+const OWED_FOLDERS_SQL: &str = "SELECT folder, volume_id, place, session_id, folder_id
+       FROM checkpoint_owed_folders ORDER BY folder";
 
 /// The daemon-minted id of one shadow, which its row, the versions and windows naming it, and its
 /// clone's file name carry.
@@ -201,10 +201,28 @@ pub struct Shadow {
     pub time_precision: Duration,
 }
 
+/// The durable identity of one clone folder, independent of its current path.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VolumeFolderId(UuidTextForm);
+
+impl VolumeFolderId {
+    /// Mint an identity when proposing a new registration.
+    pub fn mint() -> Self {
+        Self(UuidTextForm::from(mint_uuid_v7()))
+    }
+
+    /// The canonical text used by the store and the backup mirror.
+    pub fn text(self) -> UuidText {
+        self.0.text()
+    }
+}
+
 /// The session's own folder on a volume other than its capture folder's, which holds its clones
 /// there.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct VolumeFolder {
+    /// The registration that owns this folder's mirror and restored copies.
+    pub folder_id: VolumeFolderId,
     /// The recorded owner survives a purge even when the volume is disconnected.
     pub session_id: SessionId,
     /// The session's place, kept even after the session itself has been purged.
@@ -342,6 +360,7 @@ pub fn insert_volume_folder_statement(folder: &VolumeFolder) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(INSERT_VOLUME_FOLDER_SQL),
         bindings: StatementBindings::Named(vec![
+            text_binding("@folderId", folder.folder_id.text().as_str()),
             text_binding("@sessionId", folder.session_id.text().as_str()),
             text_binding("@folder", folder.folder.as_str()),
             text_binding("@volumeId", &volume_id),
@@ -358,6 +377,7 @@ pub fn insert_owed_folder_statement(folder: &VolumeFolder) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(INSERT_OWED_FOLDER_SQL),
         bindings: StatementBindings::Named(vec![
+            text_binding("@folderId", folder.folder_id.text().as_str()),
             text_binding("@sessionId", folder.session_id.text().as_str()),
             text_binding("@folder", folder.folder.as_str()),
             text_binding("@volumeId", &volume_id),
@@ -373,6 +393,7 @@ pub fn delete_owed_folder_statement(folder: &VolumeFolder) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(DELETE_OWED_FOLDER_SQL),
         bindings: StatementBindings::Named(vec![
+            text_binding("@folderId", folder.folder_id.text().as_str()),
             text_binding("@sessionId", folder.session_id.text().as_str()),
             text_binding("@volumeId", &folder.volume_id.to_string()),
             text_binding("@folder", folder.folder.as_str()),
@@ -495,6 +516,44 @@ pub fn every_volume_folder(connection: &Connection) -> rusqlite::Result<Vec<Volu
         .collect()
 }
 
+/// The immutable clone names each registration still owns in the copied database.
+/// Reject unmatched paths before letting a backup prune an earlier copy.
+pub fn registered_clone_names(
+    connection: &Connection,
+) -> rusqlite::Result<HashMap<VolumeFolderId, BTreeSet<UuidTextForm>>> {
+    let mut query = connection.prepare(
+        "SELECT v.folder_id, v.folder, s.shadow_id, s.clone_path, sessions.place
+           FROM checkpoint_shadows s
+           LEFT JOIN checkpoint_volume_folders v
+             ON v.session_id = s.session_id AND v.volume_id = s.volume_id
+            AND v.folder = substr(s.clone_path, 1, length(s.clone_path) - length(s.shadow_id) - 1)
+           LEFT JOIN sessions ON sessions.id = s.session_id
+          WHERE s.volume_id IS NOT NULL",
+    )?;
+    let mut names = HashMap::<VolumeFolderId, BTreeSet<UuidTextForm>>::new();
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = text_column(row, 0, |text| UuidTextForm::new(&text).map(VolumeFolderId))?;
+        let folder = row.get::<_, String>(1)?;
+        let shadow = text_column(row, 2, |text| UuidTextForm::new(&text))?;
+        let path = row.get::<_, String>(3)?;
+        let rules = if matches!(place_column(row, 4)?, Some(Place::Wsl(_))) {
+            PathRules::Posix
+        } else {
+            PathRules::NATIVE
+        };
+        if rules.join(&folder, shadow.text().as_str()) != path {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                3,
+                Type::Text,
+                "the stored clone path does not match its registration".into(),
+            ));
+        }
+        names.entry(id).or_default().insert(shadow);
+    }
+    Ok(names)
+}
+
 /// The folders purges still owe on volumes that were absent, by folder. Fails as SQLite does, or
 /// when a stored column does not read.
 pub fn owed_folders(connection: &Connection) -> rusqlite::Result<Vec<VolumeFolder>> {
@@ -522,6 +581,7 @@ where
 // Read ownership from the recorded session, never from a path supplied by a volume.
 fn volume_folder_of(row: &Row<'_>) -> rusqlite::Result<VolumeFolder> {
     Ok(VolumeFolder {
+        folder_id: text_column(row, 4, |text| UuidTextForm::new(&text).map(VolumeFolderId))?,
         session_id: text_column(row, 3, |text| SessionId::new(&text))?,
         place: place_column(row, 2)?,
         folder: text_column(row, 0, FilesystemPath::new)?,

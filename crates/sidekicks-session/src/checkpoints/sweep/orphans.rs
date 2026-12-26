@@ -536,8 +536,7 @@ pub(in crate::checkpoints) fn remove_clones(
     Ok(remove_unnamed(session_id, candidates, names, None))
 }
 
-// The folders a backup's restore put the session's clones in, one per volume, none when it put
-// none.
+// A restore can leave several folders for one volume, one per registration.
 fn restored_volume_folders(data: &Path, restored_folder: &Path) -> io::Result<Vec<PathBuf>> {
     let Some(selected) = HeldFolder::open_stored(data, restored_folder).none_if_missing()? else {
         return Ok(Vec::new());

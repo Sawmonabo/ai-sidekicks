@@ -32,7 +32,7 @@ use super::{
 };
 use crate::checkpoints::command_windows::test_fixture::{Fixture, utf8};
 use crate::checkpoints::store::shadows::{
-    VolumeFolder, insert_owed_folder_statement, owed_folders,
+    VolumeFolder, VolumeFolderId, insert_owed_folder_statement, owed_folders,
 };
 
 // A pass's clock reading well after the test's writes, outside the window in which a later write
@@ -81,6 +81,7 @@ async fn an_owed_folder_goes_once_its_volume_is_back_and_one_on_an_absent_volume
         folder
     });
     let row = |folder: &Path, volume_id: String| VolumeFolder {
+        folder_id: VolumeFolderId::mint(),
         session_id: SessionId::new(
             folder
                 .file_name()

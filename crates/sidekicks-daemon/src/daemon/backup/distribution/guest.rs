@@ -1,11 +1,13 @@
 //! Enumerate only ordinary files and directories. A restore builds a private tree before
 //! exchanging any live files. The host's durable decision covers all its guests.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
+use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::wsl::{self, GuestFolders, WslStream};
 use sidekicks_platforms::{
     DirectoryIdentity, HeldFolder, RegularFileOpen, Spawner, create_new_file,
@@ -50,13 +52,20 @@ pub(crate) async fn serve(
                 } => {
                     let mut source = root.resolve(&folders)?;
                     let selected = match (&root, volume) {
-                        (Root::Clones(session, id), Some(volume))
-                            if session == &volume.session_id && id == &volume.volume_id =>
-                        {
+                        (Root::Clones(..), Some(volume)) if root == Root::clones(&volume) => {
+                            let mut names = BTreeSet::new();
+                            loop {
+                                let chunk = stream.read_reply::<Vec<UuidTextForm>>().await?;
+                                if chunk.is_empty() {
+                                    break;
+                                }
+                                names.extend(chunk);
+                            }
                             let Some(selection) = clone_source(
                                 root.storage(&folders),
                                 &source,
                                 &volume,
+                                names.into(),
                                 read_volume_folder(&volume)?,
                             )?
                             else {
@@ -417,8 +426,10 @@ async fn send_entry(
         folder
     } else {
         let opened = if let Some(directory) = directory {
-            let (file, facts) = directory.open(relative)?;
-            checked = Some((directory, facts));
+            let Some((selected, file, facts)) = directory.open(relative)? else {
+                return Ok(());
+            };
+            checked = Some((selected, facts));
             file
         } else {
             let RegularFileOpen::Opened(file) = open_regular_file(source, relative)? else {

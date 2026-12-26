@@ -19,7 +19,7 @@ use crate::checkpoints::copies::copies_folder;
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg};
 use crate::checkpoints::shadows::large_folder;
 use crate::checkpoints::store::shadows::{
-    Shadow, ShadowContent, ShadowId, VolumeFolder, insert_current_shadow_statement,
+    Shadow, ShadowContent, ShadowId, VolumeFolder, VolumeFolderId, insert_current_shadow_statement,
     insert_volume_folder_statement,
 };
 use crate::checkpoints::store::{CheckpointVersion, insert_version_statement};
@@ -48,7 +48,13 @@ async fn a_walk_removes_what_no_row_names_an_hour_on_and_keeps_the_rest() {
     create_missing_private_folders(&volume_folder).expect("the volume folders are private");
     let copies = copies_folder(&owner);
     let large = large_folder(&owner);
-    let restored = restored_clone_folder(&fixture.data_folder, &fixture.session_id, &volume_id);
+    let folder_id = VolumeFolderId::mint();
+    let restored = restored_clone_folder(
+        &fixture.data_folder,
+        &fixture.session_id,
+        &volume_id,
+        folder_id,
+    );
     for folder in [&copies, &large, &restored] {
         create_missing_private_folders(folder).expect("the folder is made");
     }
@@ -84,6 +90,7 @@ async fn a_walk_removes_what_no_row_names_an_hour_on_and_keeps_the_rest() {
         .write(vec![
             copy_version(&fixture, &copy_name('a')),
             insert_volume_folder_statement(&VolumeFolder {
+                folder_id,
                 session_id: fixture.session_id,
                 place: None,
                 volume_id,

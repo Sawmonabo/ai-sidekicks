@@ -7,7 +7,7 @@ use rstest::rstest;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{HeldFolder, VolumeId, read_volume, real_path};
-use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
+use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, VolumeFolderId};
 use sidekicks_session::checkpoints::volume_folders::{VolumeFolderState, restored_clone_folder};
 use sidekicks_store::backup_mirror::{MirrorDirectory, MirrorRoot};
 use sidekicks_store::data_folder::data_folder;
@@ -60,7 +60,12 @@ fn a_clone_root_is_copied_from_where_its_clones_are(
             .to_string(),
         &volume,
     );
-    let place = restored_clone_folder(&data_folder, &session_id, &volume_folder.volume_id);
+    let place = restored_clone_folder(
+        &data_folder,
+        &session_id,
+        &volume_folder.volume_id,
+        volume_folder.folder_id,
+    );
     if is_restored_present {
         fs::create_dir_all(&place).expect("the restored folder");
     }
@@ -73,9 +78,17 @@ fn a_clone_root_is_copied_from_where_its_clones_are(
             });
             (state, held)
         });
-    let root = volume_clone_root(home, &data_folder, &volume_folder, read)
+    let root = volume_clone_root(home, &data_folder, &volume_folder, Default::default(), read)
         .expect("the root is under the home folder");
     let listed = MirrorRoot::under_home(root.name().to_owned(), home, &place).expect("a root");
+    let restored = || {
+        MirrorDirectory::clones(
+            &data_folder,
+            &place,
+            &HeldFolder::open(&place).expect("held"),
+        )
+        .expect("the selected restored folder")
+    };
     let expected_root = match expected {
         ExpectedSource::VolumeFolder => listed.copied_from(
             MirrorDirectory::volume_clones(
@@ -83,17 +96,13 @@ fn a_clone_root_is_copied_from_where_its_clones_are(
                 &volume_folder.volume_id,
                 &HeldFolder::open(&volume).expect("held"),
             )
-            .expect("the selected volume"),
+            .expect("the selected volume")
+            .registered_clones(Default::default(), Some((&data_folder, &place))),
         ),
-        ExpectedSource::Place => listed.selected(
-            MirrorDirectory::clones(
-                &data_folder,
-                &place,
-                &HeldFolder::open(&place).expect("held"),
-            )
-            .expect("the selected restored folder"),
-        ),
-        ExpectedSource::KeptAsIs => listed.kept_as_is(),
+        ExpectedSource::Place => {
+            listed.selected(restored().registered_clones(Default::default(), None))
+        }
+        ExpectedSource::KeptAsIs => listed.retaining_clones(Default::default()),
     };
     assert_eq!(root, expected_root);
 }
@@ -110,12 +119,18 @@ fn a_clone_root_is_one_plain_name_under_the_home_folder(#[case] volume_id: &str)
     let data_folder = data_folder(home);
     let session_id = SessionId::new(SESSION).expect("a session id");
     let volume_folder = volume_folder(volume_id, &scratch.path().join(SESSION));
-    let restored = restored_clone_folder(&data_folder, &session_id, &volume_folder.volume_id);
+    let restored = restored_clone_folder(
+        &data_folder,
+        &session_id,
+        &volume_folder.volume_id,
+        volume_folder.folder_id,
+    );
     fs::create_dir_all(&restored).expect("the restored folder");
     let root = volume_clone_root(
         home,
         &data_folder,
         &volume_folder,
+        Default::default(),
         Ok((VolumeFolderState::Absent, None)),
     )
     .expect("the root is under the home folder");
@@ -135,7 +150,12 @@ fn a_clone_root_is_one_plain_name_under_the_home_folder(#[case] volume_id: &str)
     let place = root.place(home);
     assert_eq!(
         place,
-        restored_clone_folder(&data_folder, &session_id, &volume_folder.volume_id)
+        restored_clone_folder(
+            &data_folder,
+            &session_id,
+            &volume_folder.volume_id,
+            volume_folder.folder_id
+        )
     );
     assert!(place.starts_with(data_folder));
     let listed = serde_json::to_value(&root).expect("the root serializes");
@@ -186,6 +206,7 @@ fn the_roots_hold_each_workflow_runs_capture_folder_and_nothing_else_of_it() {
 
 fn volume_folder(volume_id: &str, path: &Path) -> VolumeFolder {
     VolumeFolder {
+        folder_id: VolumeFolderId::mint(),
         session_id: SessionId::new(SESSION).expect("a session id"),
         place: None,
         volume_id: VolumeId::from_str(volume_id).expect("a volume id"),
