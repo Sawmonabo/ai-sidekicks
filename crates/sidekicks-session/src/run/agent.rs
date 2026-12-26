@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
+use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -24,12 +25,15 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, optional_text_column, text_column,
+};
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
 };
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
+use crate::agent_tree::store::read_child_handle;
 use crate::agents::projection::{AgentRow, read_agent_row};
 use crate::run::stored_leg::read_agent_runtime_binding;
 
@@ -637,8 +641,8 @@ impl<'connection> RunAgentReader<'connection> {
         &self,
         session_id: &SessionId,
         run_id: &RunId,
-    ) -> Result<(AgentId, Option<String>), RunAgentReadError> {
-        let row: Option<(Option<String>, Option<String>)> = self
+    ) -> Result<(AgentId, Option<ChildHandle>), RunAgentReadError> {
+        let row: Option<(Option<String>, Option<ChildHandle>)> = self
             .reader
             .prepare_cached(&SELECT_RUN_AGENT_SQL)?
             .query_row(
@@ -646,7 +650,12 @@ impl<'connection> RunAgentReader<'connection> {
                     "@session_id": session_id.text().as_str(),
                     "@run_id": run_id.text().as_str(),
                 },
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        optional_text_column(row, 1, read_child_handle)?,
+                    ))
+                },
             )
             .optional()?;
         let Some((Some(agent_id), helper)) = row else {
@@ -680,13 +689,25 @@ impl<'connection> RunAgentReader<'connection> {
         session_id: &SessionId,
         run_id: &RunId,
     ) -> Result<AgentRow, RunAgentReadError> {
-        let agent_id = self.read_agent(session_id, run_id)?;
-        read_agent_row(self.reader, &agent_id)?
+        self.read_conversation_binding(session_id, run_id)
+            .map(|(agent, _)| agent)
+    }
+
+    /// A run's binding and, for a native helper sharing it, the helper's own handle.
+    /// Fails as [`Self::read_agent_binding`] does.
+    pub fn read_conversation_binding(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<(AgentRow, Option<ChildHandle>), RunAgentReadError> {
+        let (agent_id, helper) = self.read_conversation(session_id, run_id)?;
+        let agent = read_agent_row(self.reader, &agent_id)?
             .filter(|row| row.session_id == *session_id)
             .ok_or(RunAgentReadError::NoAgentBinding {
                 session_id: *session_id,
                 agent_id,
-            })
+            })?;
+        Ok((agent, helper))
     }
 
     /// A saved lead's goal for the first actual turn. A start refused before running still

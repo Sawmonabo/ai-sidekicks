@@ -30,8 +30,27 @@
   gap: var(--meridian-space-2);
 }
 .meridian-commit-picker__pick {
+  flex: 1;
   min-inline-size: 0;
   text-align: start;
   overflow-x: auto;
   white-space: pre;
+}
+/* Keep the maker visible as the subject scrolls through successive pieces. */
+.meridian-commit-picker__maker {
+  position: sticky;
+  inset-inline-end: 0;
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  gap: var(--meridian-space-1);
+  padding-inline-start: var(--meridian-space-2);
+  max-inline-size: 50%;
+  background: var(--meridian-surface);
+  color: var(--meridian-text-muted);
+}
+.meridian-commit-picker__name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

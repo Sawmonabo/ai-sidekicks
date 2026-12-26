@@ -143,7 +143,8 @@ pub(crate) fn uses_checkout(
 
 /// Find the run that supplied the execution context, stopping at a known owner
 /// or a run dispatched independently. Only native helpers inherit a checkout.
-pub(crate) fn checkout_owner(
+/// A cycle returns no owner. Fails on an unreadable checkout or parent.
+pub fn checkout_owner(
     reader: &Connection,
     mut run: RunId,
     owner: Option<RunId>,

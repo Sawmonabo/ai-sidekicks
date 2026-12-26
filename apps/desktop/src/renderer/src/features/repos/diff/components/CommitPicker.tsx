@@ -2,19 +2,35 @@ import "./CommitPicker.css";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { VirtualItem } from "@tanstack/react-virtual";
 import type { GitDiffRange } from "@ai-sidekicks/contracts/repo/git-reads";
+import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import type { RowWindow } from "#renderer/hooks/useRowWindow.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
 import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
-import { formatDateTime } from "#renderer/lib/wire/figures.js";
+import { formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import {
+  createChildRunLinks,
+  readChildRunLinks,
+} from "#renderer/services/daemon/child-run-links.js";
+import { useChildMarks } from "#renderer/services/daemon/hooks/useChildMarks.js";
+import { readLeadAgentId } from "#renderer/services/daemon/session/event/agents.js";
+import { useReadyBridgeResolution } from "#renderer/services/platform/hooks/useBridgeResolution.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
+import { hueTokenNameOf, type ChildMarkLookup } from "#renderer/store/agents/marks.js";
+import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
 import type { ReviewCommit, ReviewCommits } from "#renderer/store/session/composer-requests.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
+import { selectStandingEvents } from "#renderer/store/session/selectors.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { useRowBand } from "../hooks/useRowBand.js";
 import { DIFF_FLOW_STEP_ROWS } from "../measures.js";
 
@@ -62,6 +78,7 @@ export function CommitPicker({
 }
 
 interface List {
+  readonly session: SessionStore;
   readonly commits: ReviewCommits;
   readonly selected: ReviewCommit["commitId"] | undefined;
   readonly retry: () => void;
@@ -71,8 +88,25 @@ interface Choices extends List {
   readonly pick: (commit: ReviewCommit) => void;
 }
 
+interface RowChoices extends Choices {
+  readonly lead: string | undefined;
+  readonly markOf: ChildMarkLookup;
+}
+
 function CommitRows(props: Choices): React.JSX.Element {
-  const { commits } = props;
+  const { commits, session } = props;
+  const lead = readLeadAgentId(useSessionStore(session, selectStandingEvents));
+  const { bridge, clock } = useReadyBridgeResolution();
+  const links = useSessionChildRunLinks(session, () =>
+    createChildRunLinks(bridge, session, clock, readChildRunLinks),
+  );
+  const children = usePushDrivenRead(links);
+  const markOf = useChildMarks(
+    bridge,
+    session.sessionId,
+    children.kind === "loaded" ? children.value.children : [],
+    true,
+  );
   const scroller = useRef<HTMLDivElement>(null);
   const scrollbar = useDrawOverlayScrollbar(scroller, { isEnabled: true });
   const { virtualizer, start, advance, jump } = useRowBand(commits, commits.count, 0, scroller);
@@ -93,6 +127,8 @@ function CommitRows(props: Choices): React.JSX.Element {
           <CommitPage
             key={first}
             {...props}
+            lead={lead}
+            markOf={markOf}
             first={first}
             rows={rows}
             start={start}
@@ -105,20 +141,18 @@ function CommitRows(props: Choices): React.JSX.Element {
 }
 
 function CommitPage({
-  commits,
-  selected,
-  pick,
-  retry,
   first,
   rows,
   start,
   virtualizer,
-}: Choices & {
+  ...choices
+}: RowChoices & {
   readonly first: number;
   readonly rows: readonly VirtualItem[];
   readonly start: number;
   readonly virtualizer: RowWindow["virtualizer"];
 }): React.JSX.Element | null {
+  const { commits, retry } = choices;
   const clock = useBridgeClock();
   const { value } = useSubjectRead<
     readonly ReviewCommit[] | false,
@@ -158,14 +192,7 @@ function CommitPage({
             aria-setsize={commits.count}
             style={{ transform: `translateY(${String(row.start)}px)` }}
           >
-            <CommitRow
-              commit={commit}
-              index={index}
-              selected={selected}
-              commits={commits}
-              retry={retry}
-              pick={pick}
-            />
+            <CommitRow {...choices} commit={commit} index={index} />
           </li>
         ) : null;
       })}
@@ -175,12 +202,15 @@ function CommitPage({
 
 function CommitRow({
   commit,
+  session,
+  lead,
+  markOf,
   index,
   selected,
   pick,
   commits,
   retry,
-}: Choices & {
+}: RowChoices & {
   readonly commit: ReviewCommit;
   readonly index: number;
 }): React.JSX.Element {
@@ -195,7 +225,14 @@ function CommitRow({
         onClick={() => pick(commit)}
         {...scroll}
       >
-        {subject} {formatDateTime(commit.landedAt, locale)} {commit.agent?.name}
+        {subject}{" "}
+        <WireFigure
+          value={formatDateTime(commit.landedAt, locale)}
+          hoverLabel={formatZonedDateTime(commit.landedAt, locale)}
+        />
+        {commit.agent && (
+          <CommitMaker agent={commit.agent} session={session} lead={lead} markOf={markOf} />
+        )}
       </button>
     );
   }
@@ -210,6 +247,34 @@ function CommitRow({
         </LongSubject>
       )}
     </>
+  );
+}
+
+function CommitMaker({
+  agent,
+  session,
+  lead,
+  markOf,
+}: Pick<RowChoices, "session" | "lead" | "markOf"> & {
+  readonly agent: NonNullable<ReviewCommit["agent"]>;
+}): React.JSX.Element {
+  const isLead = agent.kind === "run" && agent.agentId === lead;
+  const definition = isLead ? undefined : markOf(agent);
+  const name = definition?.name ?? agent.name;
+  const label = isLead
+    ? "Committed by the session's Sidekick"
+    : name === undefined
+      ? "Committed by a Sidekick"
+      : `Committed by ${name}`;
+  return (
+    <HoverLabel text={label} textRole="name">
+      <span className="meridian-commit-picker__maker" role="img">
+        <AgentMark definition={definition} fallbackHue={hueTokenNameOf(session, agent)} />
+        {!isLead && name !== undefined && (
+          <span className="meridian-commit-picker__name">{name}</span>
+        )}
+      </span>
+    </HoverLabel>
   );
 }
 

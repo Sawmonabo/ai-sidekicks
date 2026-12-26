@@ -407,6 +407,7 @@ export function CheckoutReview({
             )}
             {comparison.scope !== "changes" && diff?.commits && (
               <CommitPicker
+                session={session}
                 commits={diff.commits}
                 picked={checkout.picked}
                 retry={checkout.retryLost ?? checkout.retry}

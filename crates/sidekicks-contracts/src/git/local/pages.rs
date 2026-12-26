@@ -3,12 +3,17 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{DiffCommit, DiffFile};
+use super::DiffFile;
+use crate::agent::definition::{AgentAccentHue, AgentDefinitionId, AgentId};
+use crate::agent::tree::ChildHandle;
+use crate::git::shared::GitShortObjectId;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::jsonrpc::streaming::SubscriptionId;
-use crate::repo::git_reads::ReviewCheckout;
+use crate::provider::id::ProviderId;
+use crate::repo::git_reads::{GitObjectId, ReviewCheckout};
 use crate::session::id::SessionId;
 use crate::wire::attachment::Bytes;
+use crate::wire::instant::WireInstant;
 use crate::wire::integer::{BoundedInt, SafeInt, count_bound};
 use crate::wire::text::NonEmptyText;
 use crate::workflow::definition::document::WorkflowNodeId;
@@ -26,6 +31,85 @@ pub struct DiffFileStep {
     pub node_id: WorkflowNodeId,
     /// Its name.
     pub node_name: NonEmptyText,
+}
+
+/// A commit trailer resolved to a run in this repository's mount lineage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DiffCommitAgent {
+    /// The session lead or an independently dispatched agent.
+    Run {
+        /// The agent.
+        agent_id: AgentId,
+        /// Its name.
+        name: NonEmptyText,
+        /// The saved definition it started from, where present.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "AgentDefinitionId")]
+        definition_id: Option<AgentDefinitionId>,
+        /// The hue chosen by that definition when the agent joined its session.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "AgentAccentHue")]
+        accent_hue: Option<AgentAccentHue>,
+    },
+    /// A native helper shares its parent's binding but has a distinct identity.
+    ProviderChild {
+        /// The provider that started the helper.
+        provider_name: ProviderId,
+        /// The role the helper started in, where its provider reported one.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "NonEmptyText")]
+        name: Option<NonEmptyText>,
+        /// Only the reviewing session can use its own helper's handle.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ChildHandle")]
+        child_handle: Option<ChildHandle>,
+    },
+}
+
+/// A branch comparison commit. Commits without a resolved maker carry no mark.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct DiffCommit {
+    /// The commit.
+    pub commit_id: GitObjectId,
+    /// Its short id.
+    pub short_id: GitShortObjectId,
+    /// Its subject.
+    pub subject: String,
+    /// When it landed.
+    #[garde(dive)]
+    pub landed_at: WireInstant,
+    /// The agent whose run made it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "DiffCommitAgent")]
+    pub agent: Option<DiffCommitAgent>,
 }
 
 /// A zero-based address in the selected comparison.

@@ -24,7 +24,8 @@ import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { ChildRunView } from "./ChildRunView.js";
-import { ChildRunList, hueTokenNameOf } from "./ChildRunList.js";
+import { ChildRunList } from "./ChildRunList.js";
+import { hueTokenNameOf } from "#renderer/store/agents/marks.js";
 import { openAgentsPane } from "../navigation.js";
 import { useChildRows } from "../hooks/useChildRows.js";
 import { useChildRunDisclosure } from "../hooks/useChildRunDisclosure.js";

@@ -4,19 +4,23 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, params};
 use sidekicks_contracts::git::local::pages::{DiffBand, DiffBlock};
 use sidekicks_contracts::git::local::{DiffCommit, DiffCommitAgent, DiffFile};
 use sidekicks_contracts::repo::git_reads::ProjectFileSide;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_session::agent_tree::store::read_node;
 use sidekicks_session::checkpoints::command_windows::versions::checkout_path;
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
-use sidekicks_session::run::checkout::RunCheckout;
+use sidekicks_session::run::checkout::{RunCheckout, checkout_owner};
+use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::stored_column::{optional_safe_int_column, text_column};
+use sidekicks_store::database::stored_column::optional_safe_int_column;
 use sidekicks_workflow::runs::files::read_step_files;
 use sidekicks_workspace::git::diff::Patch;
 use sidekicks_workspace::git::diff::branch::{
@@ -227,14 +231,17 @@ impl Review {
         let mut catalog = Catalog::finish(&self.git, writer, patches).await?;
         if let Some(mut history) = history {
             let mut commits = CatalogWriter::new(&self.git).await?;
+            let lineage = project.lineage_id;
             loop {
                 let batch = history.next_batch().await?;
                 if batch.is_empty() {
                     break;
                 }
                 let entries = if batch.iter().any(|(_, run)| run.is_some()) {
-                    self.attribution(move |reader, stop| attribute_commits(reader, stop, batch))
-                        .await?
+                    self.attribution(move |reader, stop| {
+                        attribute_commits(reader, stop, session, lineage, batch)
+                    })
+                    .await?
                 } else {
                     batch.into_iter().map(|(entry, _)| entry).collect()
                 };
@@ -327,43 +334,83 @@ impl Review {
 fn attribute_commits(
     reader: &Connection,
     stop: &CancellationToken,
+    session: SessionId,
+    lineage: RepoMountId,
     rows: Vec<(HistoryEntry, Option<RunId>)>,
 ) -> Result<Vec<HistoryEntry>, ReviewError> {
-    let mut names = HashMap::new();
-    let mut session = reader.prepare_cached("SELECT session_id FROM runs WHERE run_id=?")?;
-    let agents = RunAgentReader::new(reader);
+    let mut makers = HashMap::new();
     let mut commits = Vec::with_capacity(rows.len());
     for (mut record, run) in rows {
         if stop.is_cancelled() {
             return Err(ReviewError::Unavailable);
         }
         if let Some(run) = run {
-            if let std::collections::hash_map::Entry::Vacant(entry) = names.entry(run) {
-                let owner = session
-                    .query_row([run.text().as_str()], |row| {
-                        text_column(row, 0, |text| SessionId::new(&text))
-                    })
-                    .optional()?;
-                let agent = if let Some(owner) = owner {
-                    match agents.read_agent_binding(&owner, &run) {
-                        Ok(agent) => Some(DiffCommitAgent {
-                            agent_id: agent.agent_id,
-                            name: label(agent.name.as_str().to_owned())?,
-                        }),
-                        Err(
-                            RunAgentReadError::NoRunAgent { .. }
-                            | RunAgentReadError::NoAgentBinding { .. },
-                        ) => None,
-                        Err(error) => return Err(error.into()),
-                    }
-                } else {
-                    None
-                };
-                entry.insert(agent);
+            if let std::collections::hash_map::Entry::Vacant(entry) = makers.entry(run) {
+                entry.insert(commit_maker(reader, session, lineage, run)?);
             }
-            record.commit.agent = names.get(&run).cloned().flatten();
+            record.commit.agent = makers.get(&run).cloned().flatten();
         }
         commits.push(record);
     }
     Ok(commits)
+}
+
+fn commit_maker(
+    reader: &Connection,
+    session: SessionId,
+    lineage: RepoMountId,
+    run: RunId,
+) -> Result<Option<DiffCommitAgent>, ReviewError> {
+    // Trailer text is untrusted. A sibling worktree can share this repository, but
+    // a chat or a run admitted on a different lineage cannot name a maker here.
+    let Some((checkout_run, Some(checkout))) = checkout_owner(reader, run, None)? else {
+        return Ok(None);
+    };
+    if checkout.lineage_id != lineage {
+        return Ok(None);
+    }
+    let runs = RunStateReader::new(reader);
+    let Some(owner) = runs.read_run_parentage(&run)? else {
+        return Ok(None);
+    };
+    if checkout_run != run
+        && runs
+            .read_run_parentage(&checkout_run)?
+            .is_none_or(|parent| parent.session_id != owner.session_id)
+    {
+        return Ok(None);
+    }
+    let (agent, helper) = match RunAgentReader::new(reader)
+        .read_conversation_binding(&owner.session_id, &run)
+    {
+        Ok(binding) => binding,
+        Err(RunAgentReadError::NoRunAgent { .. } | RunAgentReadError::NoAgentBinding { .. }) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if helper.is_some() != (owner.reached_by == Some(ChildRunProvenance::ProviderSubagent)) {
+        return Ok(None);
+    }
+    if let Some(handle) = helper {
+        let Some(node) =
+            read_node(reader, &handle)?.filter(|node| node.session_id == owner.session_id)
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(DiffCommitAgent::ProviderChild {
+            provider_name: node.provider_name,
+            name: node.role.and_then(NonEmptyText::new),
+            child_handle: (owner.session_id == session).then_some(handle),
+        }));
+    }
+    let saved = agent.resolved_configuration;
+    Ok(Some(DiffCommitAgent::Run {
+        agent_id: agent.agent_id,
+        name: label(agent.name.into_string())?,
+        definition_id: saved
+            .as_ref()
+            .map(|binding| binding.resolved_from_definition_id),
+        accent_hue: saved.and_then(|binding| binding.accent_hue),
+    }))
 }

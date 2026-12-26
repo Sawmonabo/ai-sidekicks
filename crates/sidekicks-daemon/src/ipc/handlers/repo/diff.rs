@@ -20,7 +20,7 @@ use sidekicks_contracts::repo::git_reads::{
     ReviewCheckout,
 };
 use sidekicks_contracts::repo::methods::ProjectFileRead;
-use sidekicks_contracts::repo::mount::VcsType;
+use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::methods::TranscriptPathResolve;
 use sidekicks_contracts::transcript::path::{
@@ -73,9 +73,9 @@ pub(super) struct ProjectOwner {
     folder: Arc<SessionWorkingFolder>,
 }
 
-/// The recorded branch, newest checkpoint by path, run's owning session, pinned definition
-/// and most recent workflow step by path.
-pub(crate) const GIT_DIFF_STATEMENT_CAPACITY: usize = 5;
+/// The recorded branch, newest checkpoint by path, pinned definition and most recent workflow
+/// step by path. Commit attribution shares the run checkout and agent tree readers.
+pub(crate) const GIT_DIFF_STATEMENT_CAPACITY: usize = 4;
 
 const WORKING_FOLDER_FAILURE: &str = "Couldn't load working folder";
 
@@ -92,6 +92,7 @@ pub(crate) struct Review {
 /// A project read on the runner and disk that verified its ownership.
 pub(super) struct Project<'a> {
     pub(super) git: &'a GitRunner,
+    lineage_id: RepoMountId,
     pub(super) root: PathBuf,
     pub(super) place: Option<Place>,
     capture: Option<(&'a Path, PlainCapture)>,
@@ -389,6 +390,7 @@ impl Review {
             .ok_or(ReviewError::Unavailable)?;
         Ok(Project {
             git: &self.git,
+            lineage_id: repository.lineage_id,
             root: repository.checkout().to_owned(),
             place: folder.place.clone(),
             capture: (repository.vcs_type == VcsType::None).then_some((

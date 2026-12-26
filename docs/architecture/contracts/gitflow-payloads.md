@@ -193,15 +193,31 @@ interface DiffFile {
   // shows, per file and never per line
   step?: { nodeId: WorkflowNodeId; nodeName: string };
 }
-// Branch or change request commits. `agent` names the agent whose run made a commit, read from its run
-// trailer, and a commit without one is the person's.
+// A commit's run trailer must resolve to a checkout in the reviewed repository's
+// mount lineage. Sibling sessions and worktrees can contribute commits. Native
+// helpers inherit their parent's checkout and retain their own identity even
+// when no role was reported. A human commit or an unresolved trailer carries no agent.
 interface DiffCommit {
   commitId: string;
   shortId: string;
   subject: string;
   landedAt: string;
-  agent?: { agentId: string; name: string };
+  agent?: DiffCommitAgent;
 }
+type DiffCommitAgent =
+  | {
+      kind: "run";
+      agentId: AgentId;
+      name: string;
+      definitionId?: AgentDefinitionId;
+      accentHue?: AgentAccentHue; // the hue chosen when the agent joined
+    }
+  | {
+      kind: "providerChild";
+      providerName: ProviderId;
+      name?: string; // the helper's role when its provider reported one
+      childHandle?: ChildHandle; // only for a helper in the reviewing session
+    };
 
 // Return the gap intact with the same session, path and checkout. The service
 // verifies its tag and the file on the owning disk. Workflow comparisons omit

@@ -25,14 +25,14 @@ import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { linkMemberKeyOf, memberKeyOf, type ChildRunTreeRow } from "../child-run-tree.js";
-import type { useChildMarks } from "../hooks/useChildMarks.js";
+import { hueTokenNameOf, type ChildMarkLookup } from "#renderer/store/agents/marks.js";
 import "./ChildRunList.css";
 
 /** One tree of child rows in the pane or under a dispatch in a conversation. */
 export function ChildRunList(props: {
   readonly sessionStore: SessionStore;
   readonly rows: readonly ChildRunTreeRow[];
-  readonly markOf: ReturnType<typeof useChildMarks>;
+  readonly markOf: ChildMarkLookup;
   readonly onOpen: ((link: ChildRunLink) => void) | undefined;
   readonly stopFailures?: ReadonlyMap<string, string>;
   readonly folded?: ReadonlySet<string>;
@@ -78,12 +78,6 @@ export function HelperMoveFailure({ child }: { readonly child: ChildRunLink }): 
   return failure === undefined ? null : (
     <span className="meridian-child-runs__failed">{failure}</span>
   );
-}
-
-/** The step assigned on admission to the session's wheel, including provider helpers. */
-export function hueTokenNameOf(store: SessionStore, link: ChildRunLink): string | undefined {
-  const identity = link.kind === "run" ? link.agentId : link.childHandle;
-  return store.hueAllocator.assignmentFor(identity)?.tokenName;
 }
 
 interface VisibleRow {

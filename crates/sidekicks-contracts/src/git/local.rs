@@ -4,7 +4,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::definition::AgentId;
 use crate::free_form_string::FilesystemPath;
 use crate::git::hosting::{ChangeRequestSummary, GitHostKind, ReviewSubmitVerdict};
 use crate::git::shared::{ChangeRequestNumber, GitRefName, GitShortObjectId, HostingAddress};
@@ -27,7 +26,7 @@ use crate::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
 pub mod pages;
 pub mod summary;
 
-pub use pages::DiffFileStep;
+pub use pages::{DiffCommit, DiffCommitAgent, DiffFileStep};
 
 branded_text! {
     /// The id of one running or finished git act, which the daemon mints.
@@ -439,40 +438,6 @@ diff_file! {
         #[schemars(with = "Never")]
         old_path: Option<Never>,
     }
-}
-
-/// The agent whose run made a commit, read from the commit's run trailer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DiffCommitAgent {
-    /// The agent.
-    pub agent_id: AgentId,
-    /// Its name.
-    pub name: NonEmptyText,
-}
-
-/// One commit on the branch comparison; a commit without an agent is the person's.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct DiffCommit {
-    /// The commit.
-    pub commit_id: GitObjectId,
-    /// Its short id.
-    pub short_id: GitShortObjectId,
-    /// Its subject.
-    pub subject: String,
-    /// When it landed.
-    #[garde(dive)]
-    pub landed_at: WireInstant,
-    /// The agent whose run made it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "DiffCommitAgent")]
-    pub agent: Option<DiffCommitAgent>,
 }
 
 /// The selected comparison. Its subscription holds every file until cancellation.

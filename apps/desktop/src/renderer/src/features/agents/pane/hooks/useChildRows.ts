@@ -1,7 +1,8 @@
 import { useMemo } from "react";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { ChildRunTreeRow } from "../child-run-tree.js";
-import { useChildMarks } from "./useChildMarks.js";
+import { useChildMarks } from "#renderer/services/daemon/hooks/useChildMarks.js";
+import type { ChildMarkLookup } from "#renderer/store/agents/marks.js";
 
 /** Resolve the saved names and marks on the pane's tree or one conversation dispatch. */
 export function useChildRows(
@@ -10,7 +11,7 @@ export function useChildRows(
   tree: readonly ChildRunTreeRow[],
 ): {
   readonly rows: readonly ChildRunTreeRow[];
-  readonly markOf: ReturnType<typeof useChildMarks>;
+  readonly markOf: ChildMarkLookup;
 } {
   const children = useMemo(() => tree.map((row) => row.link), [tree]);
   const markOf = useChildMarks(bridge, sessionId, children);
