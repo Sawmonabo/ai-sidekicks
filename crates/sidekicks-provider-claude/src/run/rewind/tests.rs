@@ -581,8 +581,7 @@ pub(super) fn spawn_agreed_rewind(
     tokio::spawn(async move {
         let restart = ClaudeForkRestart {
             restarts: &parts.restarts,
-            agent_sdk: &driver.agent_sdk,
-            spawner: &driver.sources.spawner,
+            sources: &driver.sources,
         };
         cuts.rewind(&live, &params, restart)
             .await

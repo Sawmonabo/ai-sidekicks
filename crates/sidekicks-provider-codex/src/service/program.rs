@@ -144,16 +144,10 @@ impl CodexProgramResolver for CodexGuestProgram {
                     ));
                 }
             }
-            let mut home = Arc::clone(&self.guest);
-            let place = sidekicks_contracts::place::Place::Wsl(home.place.clone());
-            let command = self
-                .command_search
-                .override_for(&DESCRIPTOR.provider_id(), Some(&place))
-                .await?;
-            if home.command != command {
-                Arc::make_mut(&mut home).command = command;
-            }
-            home.resolve_build(&self.spawner, &DESCRIPTOR, &environment)
+            self.guest
+                .with_current_command(&self.command_search, &DESCRIPTOR)
+                .await?
+                .resolve_build(&self.spawner, &DESCRIPTOR, &environment)
                 .await
         }
         .boxed()

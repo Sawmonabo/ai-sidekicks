@@ -17,7 +17,6 @@ use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::failure_cause::{TooLongTurnCutFailure, TooLongTurnCutFailureCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{
     RewindBoundary, RewindConversationParams, RewindConversationResult, RewindTargetPresence,
@@ -33,7 +32,6 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use strum::EnumString;
 
-use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::delivery::dialogs::ClaudeProviderDialogs;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::delivery::stream::{ClaudeSessionStream, ClaudeSessionStreams};
@@ -42,12 +40,13 @@ use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::context_reading::ClaudeContextReadings;
+use crate::session::conversation_file::conversation_file_of;
 use crate::session::conversation_file::cut_rows::{
     FILE_GONE, MESSAGE_MISSING, read_claude_cut_rows,
 };
 use crate::session::conversation_file::forks::{is_claude_fork, resolve_claude_message};
-use crate::session::conversation_file::{conversation_file_of, read_claude_conversation_outline};
 use crate::session::errors::ClaudeSessionError;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::control::ClaudeControlRequest;
@@ -169,22 +168,15 @@ impl ClaudeRewindTarget {
     pub(crate) async fn resolve(
         live: &LiveClaudeSession,
         params: &RewindConversationParams,
-        spawner: &Spawner,
-        agent_sdk: &ClaudeAgentSdkCalls,
+        sources: &ClaudeSpawnSources,
     ) -> Result<Self, DriverError> {
         if params.boundary == RewindBoundary::BeforeMessage {
             return Ok(Self::Before(params.target_message_id.clone()));
         }
-        let environment = &live.spawn_bound_legs.spawn_environment;
-        let Some(outline) = read_claude_conversation_outline(
-            spawner,
-            agent_sdk,
-            environment,
-            live.spawn_bound_legs.guest.as_deref(),
-            &live.provider_session_id,
-        )
-        .await
-        .map_err(crate::lifecycle::internal)?
+        let Some(outline) = sources
+            .read_live_outline(live)
+            .await
+            .map_err(crate::lifecycle::internal)?
         else {
             return Ok(Self::FileGone);
         };
@@ -244,8 +236,7 @@ impl ClaudeConversationCuts {
         params: &RewindConversationParams,
         restart: ClaudeForkRestart<'_>,
     ) -> Result<RewindConversationResult, DriverError> {
-        let target =
-            ClaudeRewindTarget::resolve(live, params, restart.spawner, restart.agent_sdk).await?;
+        let target = ClaudeRewindTarget::resolve(live, params, restart.sources).await?;
         let target_message_id = match &target {
             ClaudeRewindTarget::Before(message_id) => message_id.as_str(),
             ClaudeRewindTarget::Aligned => {

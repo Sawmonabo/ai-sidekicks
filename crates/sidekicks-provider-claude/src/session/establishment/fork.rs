@@ -370,21 +370,17 @@ impl ClaudeSessionEstablishment {
         position: SafeInt<0>,
     ) -> Result<(String, String), String> {
         let handle = &predecessor.provider_session_id;
-        let outline = read_claude_conversation_outline(
-            &self.sources.spawner,
-            &self.sources.agent_sdk,
-            &predecessor.spawn_bound_legs.spawn_environment,
-            predecessor.spawn_bound_legs.guest.as_deref(),
-            handle,
-        )
-        .await
-        .map_err(|error| {
-            format!(
-                "The conversation {handle} could not be read: {}",
-                describe_error(&error)
-            )
-        })?
-        .ok_or_else(|| format!("The conversation {handle} has no file."))?;
+        let outline = self
+            .sources
+            .read_live_outline(predecessor)
+            .await
+            .map_err(|error| {
+                format!(
+                    "The conversation {handle} could not be read: {}",
+                    describe_error(&error)
+                )
+            })?
+            .ok_or_else(|| format!("The conversation {handle} has no file."))?;
         let kept = usize::try_from(position.get()).unwrap_or(usize::MAX);
         let resume_at = kept
             .checked_sub(1)

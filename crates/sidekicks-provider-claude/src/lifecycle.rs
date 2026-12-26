@@ -127,9 +127,6 @@ pub(crate) struct ClaudeDriver {
     /// Each session process's telemetry export, read for price, and the live pricing every
     /// request is priced through.
     pub(crate) exports: Arc<ClaudeExports>,
-    /// The Agent SDK's calls, on the SDK fetched for the installed version the driver's reads
-    /// report.
-    pub(crate) agent_sdk: Arc<ClaudeAgentSdkCalls>,
     // The windows and notes of every session's commands, which the command channels pair each
     // line with and every compose of the session pieces shares.
     command_windows: Arc<ClaudeCommandWindows>,
@@ -275,7 +272,7 @@ impl ClaudeDriver {
                 },
             )),
             ports: Arc::clone(&services.ports),
-            agent_sdk: Arc::clone(&agent_sdk),
+            agent_sdk,
         });
         let parts = Arc::new(OnceLock::new());
         let agents = Arc::new(AgentRuns::default());
@@ -328,7 +325,6 @@ impl ClaudeDriver {
                     &services.ports,
                 )),
             )),
-            agent_sdk,
             command_windows,
             sandbox: sandbox::Sandboxes::new(Arc::clone(&services.child_records)),
             agents,

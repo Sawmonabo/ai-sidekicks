@@ -25,9 +25,14 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::conversation_file::read_local_outline;
+use super::conversation_file::{
+    ClaudeConversationOutline, ClaudeConversationReadError, read_claude_conversation_outline,
+    read_local_outline,
+};
+use super::establishment::spawn_sources::ClaudeSpawnSources;
 use super::purge::{ClaudePurgePlace, purge_claude_conversations};
 use super::rules::FileRequest;
+use super::state::LiveClaudeSession;
 use crate::DESCRIPTOR;
 use crate::agent_sdk::call::{AgentSdkRunError, ClaudeAgentSdkCalls};
 use crate::agent_sdk::fork::{ClaudeForkError, ClaudeForkRequest, fork_claude_conversation};
@@ -42,6 +47,41 @@ use crate::spawn::environment::{
     compose_claude_scratch_folder,
 };
 use crate::spawn::own_setup::distribution;
+
+impl ClaudeSpawnSources {
+    /// The SDK probes the current installation in the conversation's original distribution.
+    pub(crate) async fn live_sdk_guest(
+        &self,
+        live: &LiveClaudeSession,
+    ) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        let Some(guest) = &live.spawn_bound_legs.guest else {
+            return Ok(None);
+        };
+        guest
+            .with_current_command(&self.command_search, &DESCRIPTOR)
+            .await
+            .map(Some)
+    }
+
+    /// Reads a live conversation on its original home without changing the running process.
+    pub(crate) async fn read_live_outline(
+        &self,
+        live: &LiveClaudeSession,
+    ) -> Result<Option<ClaudeConversationOutline>, ClaudeConversationReadError> {
+        let guest = self
+            .live_sdk_guest(live)
+            .await
+            .map_err(ClaudeConversationReadError::Distribution)?;
+        read_claude_conversation_outline(
+            &self.spawner,
+            &self.agent_sdk,
+            &live.spawn_bound_legs.spawn_environment,
+            guest.as_deref(),
+            &live.provider_session_id,
+        )
+        .await
+    }
+}
 
 /// A read or edit against the distribution's own paths. No host environment travels with it.
 #[derive(Serialize, Deserialize)]

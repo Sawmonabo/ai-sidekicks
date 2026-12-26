@@ -453,6 +453,7 @@ async fn ready_fork(session: &ScriptedSession, exit_code: u8) -> TempDir {
     };
     session
         .driver
+        .sources
         .agent_sdk
         .note_installed_version(&report)
         .await;

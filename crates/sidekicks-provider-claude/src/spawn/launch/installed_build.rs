@@ -306,7 +306,9 @@ pub(crate) async fn resolve_guest_build(
     guest: &Arc<sidekicks_provider::wsl::GuestHome>,
     environment: &[(String, String)],
 ) -> Result<ResolvedProviderExecutable, DriverError> {
-    guest.resolve_build(spawner, &DESCRIPTOR, environment).await
+    Arc::clone(guest)
+        .resolve_build(spawner, &DESCRIPTOR, environment)
+        .await
 }
 
 impl ClaudeProcessLauncher {
@@ -319,7 +321,11 @@ impl ClaudeProcessLauncher {
         environment: Vec<(String, String)>,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
         if let Some(guest) = guest {
-            return resolve_guest_build(&self.spawner, guest, &environment).await;
+            return guest
+                .with_current_command(search, &DESCRIPTOR)
+                .await?
+                .resolve_build(&self.spawner, &DESCRIPTOR, &environment)
+                .await;
         }
         resolve_claude_build(search, home, environment).await
     }

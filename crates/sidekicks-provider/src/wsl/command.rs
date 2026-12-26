@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{FileFacts, PathRules, ProgramStart, Spawner, windows_drive_mounts};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -123,9 +123,29 @@ pub async fn inspect(
 }
 
 impl GuestHome {
+    /// Refreshes the command for a retained home before a new launch. The original selection
+    /// keeps its storage, account and permission to start the distribution.
+    pub async fn with_current_command(
+        self: &Arc<Self>,
+        search: &ProviderCommandSearch,
+        provider: &ProviderDescriptor,
+    ) -> Result<Arc<Self>, DriverError> {
+        let place = Place::Wsl(self.place.clone());
+        let command = search
+            .override_for(&provider.provider_id(), Some(&place))
+            .await?;
+        let mut home = Arc::clone(self);
+        if self.command != command {
+            let updated = Arc::make_mut(&mut home);
+            updated.command = command;
+            updated.selected = None;
+        }
+        Ok(home)
+    }
+
     /// Resolves this distribution's provider command without applying Windows path rules.
     pub async fn resolve_build(
-        self: &Arc<Self>,
+        mut self: Arc<Self>,
         spawner: &Spawner,
         provider: &ProviderDescriptor,
         environment: &[(String, String)],
@@ -136,7 +156,7 @@ impl GuestHome {
             command: self.command.clone(),
         };
         let read = async {
-            let mut stream = GuestTarget::Selected(self).open(spawner, &request).await?;
+            let mut stream = GuestTarget::Selected(&self).open(spawner, &request).await?;
             stream.read_reply::<()>().await?;
             stream.reply(environment).await?;
             stream
@@ -157,11 +177,9 @@ impl GuestHome {
                     io::Error::other(failure.detail)
                 },
             })?;
+        Arc::make_mut(&mut self).selected = Some(build.selected.clone());
         Ok(ResolvedProviderExecutable {
-            guest: Some(Arc::new(Self {
-                selected: Some(build.selected.clone()),
-                ..self.as_ref().clone()
-            })),
+            guest: Some(self),
             requested_command: build.requested_command,
             resolved_executable_path: build.resolved_executable_path,
             start: ProgramStart {
@@ -226,13 +244,16 @@ pub async fn executable(
     command: Option<String>,
     environment: Vec<(String, String)>,
 ) -> Result<ResolvedCommand, DriverError> {
+    let command = command
+        .map(|name| typed_command(&provider.provider_id(), name))
+        .transpose()?;
     let names = match (
         provider.command_lookup(PathRules::Posix),
         command.as_deref(),
     ) {
         (None, _) => Vec::new(),
-        (Some(_), Some(name)) if !name.is_empty() => vec![name],
-        (Some(lookup), _) => lookup.names.to_vec(),
+        (Some(_), Some(name)) => vec![name],
+        (Some(lookup), None) => lookup.names.to_vec(),
     };
     if names.is_empty() {
         return Err(crate::spawned_version::unresolvable(
@@ -297,16 +318,14 @@ pub(super) async fn read_command(
     command: Option<String>,
     previous: Option<&CommandTarget>,
 ) -> io::Result<CommandReading> {
-    let command = command
-        .map(|name| typed_command(&provider.provider_id(), name))
-        .transpose()
-        .map_err(io::Error::other)?;
     let login = wsl::guest_environment(spawner)?.snapshot();
     let data = &wsl::guest_folders(spawner)?.data;
     let environment = installation::installation_environment(&login, provider, data).await?;
     let build = match executable(spawner, provider, command, environment).await {
         Ok(build) => build,
-        Err(DriverError::ExecutableUnresolvable(error)) if !error.is_build_found => {
+        Err(DriverError::ExecutableUnresolvable(error))
+            if !error.is_build_found && error.cause.kind() == io::ErrorKind::NotFound =>
+        {
             return Ok(CommandReading::Checked(None));
         }
         Err(error) => return Err(io::Error::other(error)),

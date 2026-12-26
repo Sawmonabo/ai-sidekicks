@@ -235,8 +235,7 @@ impl ClaudeDriver {
         let live = parts.run_start.live_session(params.session_id)?;
         let restart = ClaudeForkRestart {
             restarts: &parts.restarts,
-            agent_sdk: &self.agent_sdk,
-            spawner: &self.sources.spawner,
+            sources: &self.sources,
         };
         let result = parts.cuts.rewind(&live, &params, restart).await?;
         // A landed cut lets the turn's hold go with no turn's settlement after it, and leaves the
@@ -260,7 +259,7 @@ impl ClaudeDriver {
     ) -> Result<RewindTargetPresence, DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
-        ClaudeRewindTarget::resolve(&live, &params, &self.sources.spawner, &self.agent_sdk)
+        ClaudeRewindTarget::resolve(&live, &params, &self.sources)
             .await?
             .presence(&live)
             .await

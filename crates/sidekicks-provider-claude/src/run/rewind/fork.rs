@@ -14,7 +14,6 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::rewind::{ForkedBinding, RewindConversationResult};
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
@@ -23,7 +22,6 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::ClaudeConversationCuts;
-use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::agent_sdk::fork::{ForkSource, PreparedFork};
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::session::conversation_file::cut_rows::{FILE_GONE, MESSAGE_MISSING};
@@ -34,6 +32,7 @@ use crate::session::conversation_file::forks::{
 use crate::session::conversation_file::title::read_claude_title;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::resume::ClaudeResumedConversation;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::restart::relaunch::compose_claude_relaunch;
 use crate::session::restart::{ClaudeRelaunchMark, ClaudeSessionRestarts};
 use crate::session::state::LiveClaudeSession;
@@ -45,10 +44,8 @@ use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 pub(crate) struct ClaudeForkRestart<'driver> {
     /// Stops the session's process and resumes it on the fork, or on its source.
     pub(crate) restarts: &'driver ClaudeSessionRestarts,
-    /// bun and the SDK's file for the installed version, and the forks' work folders.
-    pub(crate) agent_sdk: &'driver ClaudeAgentSdkCalls,
-    /// The daemon's spawner.
-    pub(crate) spawner: &'driver Spawner,
+    /// Resolves the installed build and runs its SDK on the conversation's disk.
+    pub(crate) sources: &'driver ClaudeSpawnSources,
 }
 
 // What the checks before the stop found: where the restart lands, a fork with everything it runs
@@ -128,7 +125,7 @@ impl ClaudeConversationCuts {
         let forked = plan
             .ready
             .run(
-                restart.spawner,
+                &restart.sources.spawner,
                 &live.spawn_bound_legs.spawn_environment,
                 plan.source,
             )
@@ -191,14 +188,11 @@ async fn plan_fork(
         .parent()
         .ok_or_else(|| undo_fallback("the conversation's file has no folder"))?
         .to_path_buf();
-    let ready = timeout(
-        CLAUDE_REQUEST_DEADLINE,
-        PreparedFork::prepare(
-            restart.agent_sdk,
-            restart.spawner,
-            live.spawn_bound_legs.guest.clone(),
-        ),
-    )
+    let sources = restart.sources;
+    let ready = timeout(CLAUDE_REQUEST_DEADLINE, async {
+        let guest = sources.live_sdk_guest(live).await?;
+        PreparedFork::prepare(&sources.agent_sdk, &sources.spawner, guest).await
+    })
     .await
     .map_err(|_elapsed| undo_fallback("bun or the Agent SDK was not ready in time"))?
     .map_err(|error| undo_fallback(&describe_error(&error)))?;
