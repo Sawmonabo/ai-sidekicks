@@ -23,7 +23,7 @@
 import type { AccountSignInAttemptId } from "@ai-sidekicks/contracts/account/sign-in";
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type {
-  BackupId,
+  BackupListEntry,
   DaemonBackupRestoredPayload,
   OfflineBackupListing,
 } from "@ai-sidekicks/contracts/daemon/backup";
@@ -454,7 +454,7 @@ interface ServiceControls {
    * for the configured one. It never stops a service that started in the meantime.
    */
   requestRestore(
-    backupId: BackupId,
+    backup: BackupListEntry,
     offlineFolder?: FilePathRef | null,
   ): Promise<DaemonBackupRestoredPayload>;
   /** Erase the service's data and relaunch the app. */

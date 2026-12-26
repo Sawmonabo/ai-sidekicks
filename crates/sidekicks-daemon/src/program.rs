@@ -4,7 +4,7 @@
 //! choose a helper mode, `shell <daemon pid>`, `console <pid>`, `console input <pid>`, `environment
 //! <marker>`, `banners`, `wsl [stop <process>]`, `mcp-stdio`, `index`,
 //! `minidump <socket> <data identity> <socket folder identity>`,
-//! `database copy`, `database backups [folder]`, `database restore <folder> [id]`,
+//! `database copy`, `database backups [folder]`, `database restore select|check|apply|receipt …`,
 //! `data erase`, `secrets move files [register]|keychain`, `secrets check keychain`,
 //! `database shell`, `ingest measure|draw <file bytes>` or
 //! `hook provider --provider <id> --event <event> [--hooks <file>]`.

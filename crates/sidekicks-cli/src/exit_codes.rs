@@ -5,7 +5,6 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
@@ -14,7 +13,6 @@ use sidekicks_contracts::account::sign_in::{
     ACCOUNT_SIGN_IN_EXPIRED, ACCOUNT_SIGN_IN_UNFINISHED, AccountSignInFailureReason,
 };
 use sidekicks_contracts::agent::definition::AgentDefinitionId;
-use sidekicks_contracts::daemon::backup::BackupManifestError;
 use sidekicks_contracts::daemon::data::write_data_folder_held;
 use sidekicks_contracts::daemon::service_status::DaemonCannotStart;
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
@@ -144,15 +142,6 @@ pub(crate) enum CommandFailure {
     ServiceRunning {
         /// The `data` command refused, as the person types it.
         command: &'static str,
-    },
-    /// The folder named as a backup holds no manifest that reads.
-    #[error("{} holds no backup whose manifest reads", backup.display())]
-    BackupUnreadable {
-        /// The folder named.
-        backup: PathBuf,
-        /// Why its manifest did not read; none when it has no manifest.
-        #[source]
-        source: Option<BackupManifestError>,
     },
     /// The started daemon did not answer the handshake within the wait, so it was ended.
     #[error(
@@ -397,8 +386,7 @@ impl CommandFailure {
             | Self::HomeUnreadable
             | Self::HostedAccountRequired => ExitCode::Configuration,
             Self::RegistrationRefused(_) => ExitCode::Software,
-            Self::BackupUnreadable { .. }
-            | Self::SignInInputMissing(_)
+            Self::SignInInputMissing(_)
             | Self::CredentialUnreadable(_)
             | Self::AgentInputUnreadable(_)
             | Self::AgentMissing(_) => ExitCode::NoInput,

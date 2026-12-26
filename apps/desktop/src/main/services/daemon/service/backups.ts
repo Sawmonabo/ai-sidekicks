@@ -2,26 +2,34 @@
 // database. Restoring takes its lock and writes the receipt into the replacement store.
 
 import { type ChildProcess, execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 import {
   DATABASE_BACKUPS_MODE,
   DATABASE_RESTORE_MODE,
-  type BackupId,
+  RESTORE_APPLY,
+  RESTORE_CHECK,
+  RESTORE_RECEIPT,
+  validateBackupListEntry,
+  validateDaemonBackupRestoredPayload,
+  type BackupListEntry,
   type DaemonBackupRestoredPayload,
   type OfflineBackupListing,
 } from "@ai-sidekicks/contracts/daemon/backup";
 import { ISOLATED_HOME_OPTION } from "@ai-sidekicks/contracts/daemon/lifecycle";
 import { MAX_MESSAGE_BYTES } from "@ai-sidekicks/contracts/jsonrpc/framing";
+import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 
 import { DaemonRefusal } from "../client/process.js";
 import type { ServiceProgram } from "./program.js";
 import type { IsolatedService } from "./start.js";
 
-/** The two offline operations the supervisor can run against this installation's store. */
+/** The offline operations the supervisor can run against this installation's store. */
 export interface OfflineBackups {
   list(folder?: string, signal?: AbortSignal): Promise<OfflineBackupListing>;
-  restore(folder: string, backupId: BackupId): Promise<DaemonBackupRestoredPayload>;
+  check(folder: string, backup: BackupListEntry): Promise<void>;
+  restore(folder: string, backup: BackupListEntry): Promise<DaemonBackupRestoredPayload>;
 }
 
 /** Run the same program and use the same home as a supervised start, including private test homes. */
@@ -59,6 +67,9 @@ export function offlineBackups(
           try {
             const reply = JSON.parse(output) as { result: T } | { error: JsonRpcError };
             if ("error" in reply) {
+              if (typeof reply.error.code !== "number" || typeof reply.error.message !== "string") {
+                throw new Error("The service returned an unreadable refusal.");
+              }
               reject(new DaemonRefusal(reply.error));
             } else if (failure !== null) {
               reject(failure);
@@ -79,6 +90,19 @@ export function offlineBackups(
       child.stdin?.end();
     });
   }
+  // A mode's internal error carries a message without domain refusal fields.
+  // Keep that message on the error channel, separate from lost child output.
+  async function restoreReply<T>(operation: Promise<T>): Promise<T> {
+    try {
+      return await operation;
+    } catch (error) {
+      if (error instanceof DaemonRefusal && error.refusal.code === JsonRpcErrorCode.InternalError) {
+        throw new Error(error.refusal.message, { cause: error });
+      }
+      throw error;
+    }
+  }
+
   return {
     list: (folder, signal) => {
       // Allow startup and output delivery around the service's bounded folder read.
@@ -88,7 +112,36 @@ export function offlineBackups(
         signal === undefined ? deadline : AbortSignal.any([signal, deadline]),
       );
     },
-    restore: (folder, backupId) =>
-      run<DaemonBackupRestoredPayload>([...DATABASE_RESTORE_MODE, folder, backupId]),
+    check: async (folder, backup) => {
+      const entry = await restoreReply(
+        run([...DATABASE_RESTORE_MODE, RESTORE_CHECK, folder, backup.backupId, backup.source]),
+      );
+      if (
+        !validateBackupListEntry(entry) ||
+        entry.backupId !== backup.backupId ||
+        entry.source !== backup.source
+      ) {
+        throw new Error("The selected backup could not be verified.");
+      }
+    },
+    restore: async (folder, backup) => {
+      const request = randomUUID();
+      const read = async (args: readonly string[]): Promise<DaemonBackupRestoredPayload> => {
+        const payload = await run([...DATABASE_RESTORE_MODE, ...args]);
+        if (!validateDaemonBackupRestoredPayload(payload) || payload.backupId !== backup.backupId) {
+          throw new Error("The restore result could not be confirmed.");
+        }
+        return payload;
+      };
+      return restoreReply(
+        read([RESTORE_APPLY, request, folder, backup.backupId, backup.source]).catch(
+          (error: unknown) => {
+            if (error instanceof DaemonRefusal) throw error;
+            // The mode may have committed before stdout closed. Never replay a replacement.
+            return read([RESTORE_RECEIPT, request]);
+          },
+        ),
+      );
+    },
   };
 }

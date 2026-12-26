@@ -38,10 +38,12 @@ pub(crate) fn erase_data<Output: Write, ErrorOutput: Write>(
     let outcome = run_offline_command::<()>(
         &context.instance,
         "erase",
-        async |cancel: &CancellationToken| {
-            confirm(ERASE_QUESTION, &args.confirmation, prompt, cancel).await
+        async |_, cancel: &CancellationToken| {
+            Ok(confirm(ERASE_QUESTION, &args.confirmation, prompt, cancel)
+                .await?
+                .then(|| DATA_ERASE_MODE.map(OsString::from).to_vec()))
         },
-        DATA_ERASE_MODE.map(OsString::from).to_vec(),
+        None,
     )?;
     if outcome.is_some() {
         context

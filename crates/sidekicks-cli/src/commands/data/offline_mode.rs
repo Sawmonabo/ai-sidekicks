@@ -28,37 +28,50 @@ use crate::connected_command::{
 use crate::daemon_program::daemon_program;
 use crate::exit_codes::{CommandFailure, describe_child_ending};
 
-/// Runs the `data` command named `command`: refuses it while the service answers, then asks
-/// through `ask`, which answers whether the person said yes, then runs the daemon's program with
-/// `mode_arguments`. Answers its result, or none when the person said no. Fails with
-/// [`CommandFailure::ServiceRunning`] while the service answers, with `ClientError::Canceled`
-/// after a Ctrl-C before the mode starts, as `ask` fails, when the daemon's program beside this
-/// one cannot be found, and as [`run_offline_mode`] does.
+/// Refuse a running service before preparing the command. A declined question returns none.
+/// On a lost reply, read the receipt once if available. Never repeat the original command.
 pub(crate) fn run_offline_command<T: DeserializeOwned>(
     instance: &DaemonInstance,
     command: &'static str,
-    ask: impl AsyncFnOnce(&CancellationToken) -> anyhow::Result<bool>,
-    mode_arguments: Vec<OsString>,
+    prepare: impl AsyncFnOnce(&Path, &CancellationToken) -> anyhow::Result<Option<Vec<OsString>>>,
+    receipt: Option<Vec<OsString>>,
 ) -> anyhow::Result<Option<T>> {
     run_listening_for_ctrl_c(async |ctrl_c| {
         let endpoint = daemon_endpoint(instance, ctrl_c).await?;
-        let is_confirmed = with_cancellation(ctrl_c, async |cancel| {
-            refuse_while_running(&endpoint, command, cancel).await?;
-            ask(cancel).await
+        with_cancellation(ctrl_c, async |cancel| {
+            refuse_while_running(&endpoint, command, cancel).await
         })
         .await?;
-        if !is_confirmed {
-            return Ok(None);
-        }
         let program = interruptible(ctrl_c, async {
             tokio::task::spawn_blocking(|| daemon_program(None)).await?
         })
         .await?;
-        // The listener stays held while the child runs. An account mode shares the terminal and
-        // receives its Ctrl-C directly, and the command reads how the mode ended.
-        run_offline_mode(instance, &program, mode_arguments)
-            .await
-            .map(Some)
+        let Some(arguments) =
+            with_cancellation(ctrl_c, async |cancel| prepare(&program, cancel).await).await?
+        else {
+            return Ok(None);
+        };
+        match run_offline_mode(instance, &program, arguments).await {
+            Ok(result) => Ok(Some(result)),
+            Err(error) => {
+                if let Some(read) = receipt
+                    && !matches!(
+                        error.downcast_ref::<ClientError>(),
+                        Some(ClientError::Remote(_))
+                    )
+                {
+                    return run_offline_mode(instance, &program, read)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Could not confirm the restore after losing its reply ({error})"
+                            )
+                        })
+                        .map(Some);
+                }
+                Err(error)
+            }
+        }
     })
 }
 
@@ -126,8 +139,7 @@ pub(crate) fn store_details<T: DeserializeOwned>(failure: &anyhow::Error) -> Opt
     {
         return None;
     }
-    let fields = remote.data.as_ref()?.fields.as_ref()?;
-    serde_json::from_value(serde_json::to_value(fields).ok()?).ok()
+    remote.details()
 }
 
 /// Before registration, the mode can refuse a lock or fail during setup without

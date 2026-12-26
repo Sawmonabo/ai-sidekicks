@@ -169,7 +169,12 @@ Nobody types these. One program, `sidekicks-daemon`, is signed and shipped; the 
 | `index` | The service | Rebuilds the session search index in a child process, so a crash there cannot take the service down. |
 | `database shell` | The service | SQLite's own shell, used for `.recover` on a damaged database. |
 | `database copy` | The service | Copies a damaged database aside in a child process, so the service's file locks survive. |
-| `database restore <backup>` | `sidekicks data restore` or the app | Restores a backup with the service stopped. |
+| `database backups [folder]` | The app | Lists the available backups in a chosen or configured folder. |
+| `database restore select <backup>` | `sidekicks data restore` | Reads the backup for confirmation and identifies its source. |
+| `database restore check <folder> <backup-id> <source>` | The app | Checks the selected backup before stopping the service. |
+| `database restore apply <request-id> <backup> [<source>]` | `sidekicks data restore` | Restores the confirmed backup while the service is stopped. With `--yes`, the service program selects the source under the data folder lock. |
+| `database restore apply <request-id> <folder> <backup-id> <source>` | The app | Restores the listed backup after checking the selection again under the data folder lock. |
+| `database restore receipt <request-id>` | `sidekicks data restore` or the app | Settles an interrupted restore and reads its recorded result if the reply was lost. |
 | `data erase` | `sidekicks data erase` | Erases everything the app keeps on this computer with the service stopped: signs every account home out through its provider's own sign-out before it deletes it, then ends what a stopped service left running, deletes the keychain items, then the data folder but its backups. |
 | `ingest measure <file-bytes>`, `ingest draw <file-bytes>` | The service | Each child reads exactly that many PDF bytes on standard input. `measure` returns the page count and first page's size in points. `draw` returns the count followed by the first page's PNG. |
 

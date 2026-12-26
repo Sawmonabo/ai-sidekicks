@@ -7,23 +7,23 @@
 //! answers with one JSON object on standard output.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::sync::Arc;
 
 use sidekicks_contracts::daemon::backup::{
-    BACKUP_DATABASE_FILE_NAME, BACKUP_MANIFEST_FILE_NAME, BackupId, BackupManifest,
-    BackupManifestError, DaemonBackupRestoredPayload, read_backup_manifest,
+    BACKUP_DATABASE_FILE_NAME, BackupManifest, DaemonBackupRestoredPayload,
 };
 use sidekicks_contracts::daemon::data::{DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME};
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, EventOccurredAt};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::list::UniqueList;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::{
     HeldFolder, PathRules, create_missing_private_folders, entry_identity, real_path,
 };
@@ -32,12 +32,9 @@ use sidekicks_session::checkpoints::shadows::large_folder;
 use sidekicks_session::checkpoints::volume_folders::RESTORED_CLONES_SEGMENT;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
-use sidekicks_std::file::manifest::manifest_reader;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::time_precision::probe_time_precision;
 use sidekicks_std::missing_entry::MissingEntry as _;
-use sidekicks_std::standard_error::write_error_line;
-use sidekicks_std::standard_output::write_json_line;
 use sidekicks_store::backup_mirror::{
     MIRROR_FOLDER_NAME, MIRROR_ROOTS_FILE_NAME, MirrorCopySource, MirrorDirectory, MirrorError,
     MirrorRoot, bring_level,
@@ -68,9 +65,11 @@ use crate::stop_intent::{StopIntentError, StopIntentFile};
 
 mod accounts;
 mod selection;
+pub mod source;
 mod transaction;
 pub use accounts::RestoreAccount;
 pub use selection::{LiveDatabase, check_restore_destination};
+use source::{BackupChoice, RestoreSource};
 use transaction::{Journal, check_mounts, mark_staging_folder, native_copy, publish};
 pub use transaction::{
     RestoreChange, RestoreFiles, RestoreReplacement, check_restore_path, check_restore_settled,
@@ -89,9 +88,6 @@ const RESTORE_STATEMENT_CAPACITY: usize = 0;
 /// Why a restore failed, by its step.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RestoreError {
-    /// The home folder is unknown, so the data folder is.
-    #[error("the home folder is unknown, so the service's data folder is too")]
-    NoHome,
     /// The data folder could not be made.
     #[error("the service's data folder could not be made at {}", path.display())]
     DataFolder {
@@ -107,15 +103,12 @@ pub(crate) enum RestoreError {
     /// The data folder's lock file could not be locked, or the process id not recorded beside it.
     #[error("the service's data folder could not be taken")]
     Lock(#[source] DataFolderLockError),
-    /// The backup's manifest is missing or does not read.
-    #[error("{} holds no backup whose manifest reads", backup.display())]
-    Manifest {
-        /// The backup's folder.
-        backup: PathBuf,
-        /// The read's failure; none when there is no manifest.
-        #[source]
-        source: Option<BackupManifestError>,
-    },
+    /// The selected generation changed or is no longer readable.
+    #[error("the selected backup is unavailable")]
+    Source(#[source] io::Error),
+    /// The caller lost its answer and the committed result could not be established.
+    #[error("the restore result could not be confirmed")]
+    Receipt(#[source] io::Error),
     /// The backup's database copy could not be staged or did not pass SQLite's checks.
     #[error("the backup's database copy {} could not be restored", path.display())]
     BackupDatabase {
@@ -168,9 +161,6 @@ pub(crate) enum RestoreError {
     /// The restored store's writer did not close cleanly after the record.
     #[error("the restored store did not close cleanly")]
     Close(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The mode's runtime did not start.
-    #[error("the restore's runtime did not start")]
-    Runtime(#[source] io::Error),
     /// A blocking step of the restore ended before it finished, so what it reached is unknown.
     #[error("the restore's {step} ended before it finished")]
     Interrupted {
@@ -193,7 +183,7 @@ pub struct KeptPlace {
 }
 
 struct CheckedBackup {
-    manifest: BackupManifest,
+    source: RestoreSource,
     kept: Vec<KeptPlace>,
     staging: PathBuf,
     plans: BTreeMap<PathBuf, selection::Plan>,
@@ -219,67 +209,46 @@ pub struct RestoreLocations<'a> {
     pub is_isolated: bool,
 }
 
-/// Runs `database restore` on the account's home or the given test home.
-/// Writes the outcome as JSON and exits unsuccessfully when restore or outcome write fails.
-pub fn run_database_restore(
-    arguments: &[OsString],
-    schema: &DatabaseSchema,
-    isolated_home: Option<&Path>,
-    restore_locations: impl RestoreFiles,
-    expected_id: Option<&BackupId>,
-) -> ExitCode {
-    let outcome = match arguments {
-        [backup_folder] => match restore_from_home(
-            Path::new(backup_folder),
-            schema,
-            isolated_home,
-            restore_locations,
-            expected_id,
-        ) {
-            Ok(payload) => DaemonModeOutcome::Result(payload),
-            Err(RestoreError::Held(held)) => held.mode_refusal(),
-            Err(missing @ RestoreError::Manifest { .. }) => DaemonModeOutcome::refused(
-                RefusalCode::DaemonBackupNotFound,
-                describe_error(&missing),
-                BTreeMap::new(),
-            ),
-            Err(failure) => DaemonModeOutcome::failed(format!(
-                "the restore failed: {}",
-                describe_error(&failure)
-            )),
-        },
-        _ => {
-            DaemonModeOutcome::failed("the restore is started with the backup's folder".to_owned())
-        }
-    };
-    let exit_code = match outcome {
-        DaemonModeOutcome::Result(_) => ExitCode::SUCCESS,
-        DaemonModeOutcome::Error(_) => ExitCode::FAILURE,
-    };
-    if let Err(failure) = write_json_line(&outcome) {
-        write_error_line(&format!(
-            "the restore's outcome could not be written: {}",
-            describe_error(&failure)
-        ));
-        return ExitCode::FAILURE;
-    }
-    exit_code
+/// An explicit restore or a read of its committed result after the caller lost the reply.
+pub enum RestoreAction {
+    /// Replace the store once under its data lock.
+    Apply(BackupChoice),
+    /// Settle any interrupted swaps and look up only this request.
+    Receipt,
 }
 
-/// Restores `backup_folder` into the daemon's data folder for `home` under its exclusive lock.
-/// Refuses an unusable backup before replacing live data and resolves any interrupted exchange
-/// before beginning a new restore.
-pub(crate) async fn restore_backup(
+/// Run the requested operation under the data lock, returning the original service refusal.
+pub async fn run_database_restore(
     home: &Path,
-    backup_folder: &Path,
+    action: RestoreAction,
+    schema: &DatabaseSchema,
+    is_isolated: bool,
+    files: impl RestoreFiles,
+    request_id: ClientUuid,
+) -> DaemonModeOutcome<DaemonBackupRestoredPayload> {
+    match restore_backup(home, action, schema, is_isolated, files, request_id).await {
+        Ok(payload) => DaemonModeOutcome::Result(payload),
+        Err(RestoreError::Held(held)) => held.mode_refusal(),
+        Err(missing @ RestoreError::Source(_)) => DaemonModeOutcome::refused(
+            RefusalCode::DaemonBackupNotFound,
+            describe_error(&missing),
+            BTreeMap::new(),
+        ),
+        Err(failure) => DaemonModeOutcome::failed(describe_error(&failure)),
+    }
+}
+
+async fn restore_backup(
+    home: &Path,
+    action: RestoreAction,
     schema: &DatabaseSchema,
     is_isolated: bool,
     restore_locations: impl RestoreFiles,
-    expected_id: Option<&BackupId>,
+    request_id: ClientUuid,
 ) -> Result<DaemonBackupRestoredPayload, RestoreError> {
     let data_folder = data_folder(home);
     let locked_folder = data_folder.clone();
-    let _lock = tokio::task::spawn_blocking(move || {
+    let lock = tokio::task::spawn_blocking(move || {
         let folder_error = |source| RestoreError::DataFolder {
             path: locked_folder.clone(),
             source,
@@ -304,15 +273,27 @@ pub(crate) async fn restore_backup(
         settle_restore(&mut files, home, is_isolated)
             .await
             .map_err(RestoreError::Pending)?;
+        lock.root().verify().map_err(RestoreError::Pending)?;
+        let RestoreAction::Apply(choice) = action else {
+            let receipt =
+                tokio::task::spawn_blocking(move || read_receipt(&data_folder, &request_id))
+                    .await
+                    .map_err(interrupted("read of the restore result"))?
+                    .map_err(RestoreError::Receipt)?;
+            lock.root().verify().map_err(RestoreError::Receipt)?;
+            return Ok(receipt);
+        };
         let mut restored = restore_locked(
             home,
-            backup_folder,
+            choice,
             schema,
             is_isolated,
             &mut files,
-            expected_id,
+            request_id,
+            &lock,
         )
         .await;
+        lock.root().verify().map_err(RestoreError::Pending)?;
         let commit = restored.as_mut().ok().map(|(_, commit)| commit);
         let settled = transaction::settle(&mut files, home, is_isolated, commit).await;
         match (restored, settled) {
@@ -354,33 +335,29 @@ pub(crate) async fn restore_backup(
 
 async fn restore_locked<F: RestoreFiles>(
     home: &Path,
-    backup_folder: &Path,
+    choice: BackupChoice,
     schema: &DatabaseSchema,
     is_isolated: bool,
     files: &mut F,
-    expected_id: Option<&BackupId>,
+    request_id: ClientUuid,
+    lock: &DataFolderLock,
 ) -> Result<(DaemonBackupRestoredPayload, transaction::Commit), RestoreError> {
     let data_folder = data_folder(home);
-    let checked_backup = backup_folder.to_path_buf();
     let checked_home = home.to_path_buf();
     let staging_parent = data_folder.clone();
     let CheckedBackup {
-        manifest,
+        source,
         kept,
         staging,
         plans,
     } = tokio::task::spawn_blocking(move || {
-        check_backup::<F>(&checked_backup, &checked_home, &staging_parent)
+        check_backup::<F>(choice, &checked_home, &staging_parent)
     })
     .await
     .map_err(interrupted("check of the backup"))??;
     let staged = staging.join(STAGED_DATABASE_FILE_NAME);
-    if expected_id.is_some_and(|expected| expected != &manifest.backup_id) {
-        return Err(RestoreError::Manifest {
-            backup: backup_folder.to_path_buf(),
-            source: None,
-        });
-    }
+    let backup_folder = &source.folder;
+    let manifest = &source.manifest;
     let store = data_folder.join(DAEMON_DATABASE_FILE_NAME);
     let (live, plans) = check_destination(&store, plans).await?;
     let mut kept = check_kept_places(
@@ -416,7 +393,7 @@ async fn restore_locked<F: RestoreFiles>(
                 accounts: &mut journal.accounts,
                 backup: backup_folder,
                 home,
-                manifest: &manifest,
+                manifest,
                 is_isolated,
             },
             &mut journal.guests,
@@ -424,7 +401,7 @@ async fn restore_locked<F: RestoreFiles>(
         .await
         .map_err(RestoreError::Locations)?;
     let payload = DaemonBackupRestoredPayload {
-        backup_id: manifest.backup_id,
+        backup_id: manifest.backup_id.clone(),
         kept_distribution_parts: UniqueList::new(parts),
     };
     let folder = staging.clone();
@@ -473,7 +450,7 @@ async fn restore_locked<F: RestoreFiles>(
         .await
         .map_err(interrupted("staging the kept files"))??;
     let record = SessionEvent::DaemonBackupRestored(payload.clone());
-    record_restore(&staged, schema, record)
+    record_restore(&staged, schema, record, request_id)
         .await
         .map_err(|source| RestoreError::BackupDatabase {
             path: backup_folder.join(BACKUP_DATABASE_FILE_NAME),
@@ -487,35 +464,43 @@ async fn restore_locked<F: RestoreFiles>(
     mark_staged_database_ready(staged, &candidate)
         .await
         .map_err(RestoreError::Ready)?;
+    let _selected = tokio::task::spawn_blocking(move || {
+        source.verify().map_err(RestoreError::Source)?;
+        Ok::<_, RestoreError>(source)
+    })
+    .await
+    .map_err(interrupted("final check of the backup"))??;
+    lock.root().verify().map_err(RestoreError::Pending)?;
     let commit = publish(files, home, is_isolated, journal)
         .await
         .map_err(RestoreError::Locations)?;
     Ok((payload, commit))
 }
 
-fn restore_from_home(
-    backup_folder: &Path,
-    schema: &DatabaseSchema,
-    isolated_home: Option<&Path>,
-    restore_locations: impl RestoreFiles,
-    expected_id: Option<&BackupId>,
-) -> Result<DaemonBackupRestoredPayload, RestoreError> {
-    let home = isolated_home
-        .map(Path::to_path_buf)
-        .or_else(std::env::home_dir)
-        .ok_or(RestoreError::NoHome)?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(RestoreError::Runtime)?
-        .block_on(restore_backup(
-            &home,
-            backup_folder,
-            schema,
-            isolated_home.is_some(),
-            restore_locations,
-            expected_id,
-        ))
+const RESTORE_RECEIPT_SQL: &str = "SELECT correlation_id, payload FROM session_events
+    WHERE session_id = ?1 AND type = ?2 ORDER BY sequence DESC LIMIT 1";
+
+// A request id belongs to one attempt, even when the same backup is restored repeatedly.
+fn read_receipt(data: &Path, request_id: &ClientUuid) -> io::Result<DaemonBackupRestoredPayload> {
+    let mut plans = selection::native_plans(data, std::iter::empty()).map_err(io::Error::other)?;
+    let live = LiveDatabase::open(data, &mut plans)?;
+    let reader = live.reader().ok_or(io::ErrorKind::NotFound)?;
+    let (request, payload): (Option<String>, String) = reader
+        .query_row(
+            RESTORE_RECEIPT_SQL,
+            [
+                DAEMON_SCOPE_SENTINEL_SESSION_ID.text().as_str(),
+                SessionEventType::DaemonBackupRestored.as_str(),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(io::Error::other)?;
+    if request.as_deref() != Some(request_id.as_str()) {
+        return Err(io::Error::other(
+            "The last recorded restore belongs to another request.",
+        ));
+    }
+    Ok(serde_json::from_str(&payload)?)
 }
 
 // The failure of the blocking `step` whose task ended before it finished.
@@ -525,22 +510,12 @@ fn interrupted(step: &'static str) -> impl FnOnce(JoinError) -> RestoreError {
 
 // Reads the mirror list and verifies the staged copy that will replace the store.
 fn check_backup<F: RestoreFiles>(
-    backup_folder: &Path,
+    choice: BackupChoice,
     home: &Path,
     data_folder: &Path,
 ) -> Result<CheckedBackup, RestoreError> {
-    let missing_manifest = |source| RestoreError::Manifest {
-        backup: backup_folder.to_path_buf(),
-        source,
-    };
-    check_restore_path(
-        backup_folder,
-        &backup_folder.join(BACKUP_MANIFEST_FILE_NAME),
-    )
-    .map_err(|error| missing_manifest(Some(BackupManifestError::Read(error))))?;
-    let manifest = read_backup_manifest(backup_folder, manifest_reader(None))
-        .map_err(|failure| missing_manifest(Some(failure)))?
-        .ok_or_else(|| missing_manifest(None))?;
+    let source = choice.select().map_err(RestoreError::Source)?;
+    let backup_folder = &source.folder;
     let mut kept = match backup_folder.parent() {
         Some(backups_folder) => {
             read_kept_places::<F>(&backups_folder.join(MIRROR_FOLDER_NAME), home)?
@@ -555,8 +530,9 @@ fn check_backup<F: RestoreFiles>(
             path: backup_database,
             source,
         })?;
+    source.verify().map_err(RestoreError::Source)?;
     Ok(CheckedBackup {
-        manifest,
+        source,
         kept,
         staging,
         plans,
@@ -606,7 +582,20 @@ fn stage_database<F: RestoreFiles>(
     copied.into_readable_facts(&to)?;
     // The only staging sidecars SQLite may create are private to this restore.
     let connection = open_database_reader(&staged, RESTORE_STATEMENT_CAPACITY)?;
-    let _state = read_session_state(&connection, &DAEMON_SCOPE_SENTINEL_SESSION_ID)?;
+    verify_restore_database(&connection)?;
+    selection::workflow_plans::<F>(data_folder, &connection, kept, plans)?;
+    connection.close().map_err(|(_, failure)| failure)?;
+    Ok(staging)
+}
+
+/// Reject missing session tables, page corruption and broken foreign keys before replacement.
+pub fn verify_restore_database(
+    connection: &rusqlite::Connection,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Recording a successful restore requires the event log and its projection cursor.
+    connection.prepare(RESTORE_RECEIPT_SQL)?;
+    connection.prepare("SELECT last_sequence FROM projection_cursors WHERE session_id = ?1")?;
+    let _state = read_session_state(connection, &DAEMON_SCOPE_SENTINEL_SESSION_ID)?;
     let integrity: String =
         connection.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
     if integrity != SOUND_ROW {
@@ -620,9 +609,7 @@ fn stage_database<F: RestoreFiles>(
     if foreign_keys_invalid {
         return Err("SQLite foreign key check failed".into());
     }
-    selection::workflow_plans::<F>(data_folder, &connection, kept, plans)?;
-    connection.close().map_err(|(_, failure)| failure)?;
-    Ok(staging)
+    Ok(())
 }
 
 async fn check_destination(
@@ -847,6 +834,7 @@ async fn record_restore(
     store: &Path,
     schema: &DatabaseSchema,
     event: SessionEvent,
+    request_id: ClientUuid,
 ) -> Result<(), RestoreError> {
     let opened = store.to_path_buf();
     let opened_schema = schema.clone();
@@ -874,7 +862,7 @@ async fn record_restore(
     let envelope = UnsequencedEventEnvelope::new(
         draft,
         EventOccurredAt::now(),
-        None,
+        Some(FreeFormText::new(request_id.as_str().to_owned()).expect("a UUID fits an event id")),
         None,
         SESSION_EVENT_VERSION.clone(),
     );

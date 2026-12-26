@@ -185,16 +185,20 @@ fn the_roots_hold_each_workflow_runs_capture_folder_and_nothing_else_of_it() {
     let capture_folder = run_folder.join("captures").join("a".repeat(64));
     fs::create_dir_all(&capture_folder).expect("the capture folder is made");
     fs::write(capture_folder.join("HEAD"), "ref: refs/heads/main\n").expect("written");
-    fs::create_dir_all(workflow.join("runs/r2")).expect("the second run's folder is made");
-    fs::write(workflow.join("runs/r2/notes.md"), "working\n").expect("written");
+    let other = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d10";
+    let working = workflow.join("runs").join(other);
+    fs::create_dir_all(&working).expect("the second run's folder is made");
+    fs::write(working.join("notes.md"), "working\n").expect("written");
     let step = workflow.join("versions/v/steps/s");
     fs::create_dir_all(&step).expect("the step's folder is made");
     fs::write(step.join("package.json"), "{}\n").expect("written");
 
-    let runs = [(
-        WorkflowDefinitionId::new(definition).expect("the workflow id"),
-        WorkflowRunId::new(run).expect("the run id"),
-    )];
+    let runs = [run, other].map(|id| {
+        (
+            WorkflowDefinitionId::new(definition).expect("the workflow id"),
+            WorkflowRunId::new(id).expect("the run id"),
+        )
+    });
     let roots = workflow_capture_roots(home, &data_folder, &runs).expect("the roots are listed");
 
     let expected = MirrorRoot::under_home(

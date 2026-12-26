@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::daemon::backup::{
-    BackupFolder, BackupListEntry, BackupLocation, DaemonBackupRead, DaemonBackupReadResponse,
-    DaemonBackupStart, DaemonBackupSubscribe, OfflineBackupListing,
+    BackupFolder, BackupLocation, DaemonBackupRead, DaemonBackupReadResponse, DaemonBackupStart,
+    DaemonBackupSubscribe, OfflineBackupListing,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
@@ -25,6 +25,7 @@ use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_platforms::{HeldFolder, PathRules, entry_identity, read_volume_identity, real_path};
 use sidekicks_recovery::database_file::newest_backup::BackupOrder;
+use sidekicks_recovery::database_file::restore::source::list_entry;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::scheduler::Scheduler;
 use tokio::sync::Semaphore;
@@ -90,7 +91,7 @@ pub(crate) fn register_backup_methods(
 // prevents reading the folder setting or listing it now.
 async fn read_backup_standing(backups: &Backups) -> Result<DaemonBackupReadResponse, HandlerError> {
     let last_run = backups
-        .read_last_run()
+        .read_current_run()
         .await
         .map_err(|failure| HandlerError::Internal(Box::new(failure)))?;
     let location = match read_folder(backups).await {
@@ -172,14 +173,13 @@ pub(super) async fn list_backups<T: Send + 'static>(
         listed.sort_by_cached_key(|(_, manifest)| std::cmp::Reverse(BackupOrder::of(manifest)));
         listing.backups = listed
             .into_iter()
-            .map(|(_, manifest)| BackupListEntry {
-                backup_id: manifest.backup_id,
-                taken_at: manifest.taken_at,
-                total_bytes: manifest.total_bytes,
-                app_version: manifest.app_version,
-                computer_name: manifest.computer_name,
+            .map(|(path, manifest)| {
+                if stop.is_cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                list_entry(&path, manifest)
             })
-            .collect();
+            .collect::<io::Result<_>>()?;
         // Reserve space for the recorded run, measured size and transport envelope.
         if json_utf8_byte_length(&listing).map_err(io::Error::other)?
             > MAX_MESSAGE_BYTES - 128 * 1024

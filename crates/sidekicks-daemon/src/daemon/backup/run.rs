@@ -75,7 +75,7 @@ pub(super) mod publication;
 mod request;
 
 /// The lock file in the backups folder a run holds while it writes there.
-pub(crate) const BACKUP_LOCK_FILE_NAME: &str = "backup.lock";
+pub(crate) use sidekicks_recovery::database_file::restore::source::BACKUP_LOCK_FILE_NAME;
 
 /// Only the last-run statement is cached in the live pool. Mirror sources use the copy.
 pub(crate) const BACKUP_STATEMENT_CAPACITY: usize = 1;
@@ -94,7 +94,7 @@ pub(super) const BACKUP_FILE_MODE: u32 = 0o600;
 static LAST_RUN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT type, occurred_at, payload, id FROM session_events
-         WHERE session_id = ?1 AND type IN ('{}', '{}')
+         WHERE session_id = ?1 AND type IN ('{}', '{}', ?2)
          ORDER BY sequence DESC LIMIT 1",
         SessionEventType::DaemonBackupCompleted.as_str(),
         SessionEventType::DaemonBackupFailed.as_str(),
@@ -288,9 +288,26 @@ impl Backups {
         move || lock(&backups.listeners).detach(id)
     }
 
-    /// How the last run ended, `None` before the first. Fails when the log does not read.
+    /// Preserve the last recorded backup time for daily scheduling across a restore.
     pub(crate) async fn read_last_run(&self) -> Result<Option<BackupLastRun>, BackupLastRunError> {
-        self.deps.reads.read(ReadLength::Short, read_last_run).await
+        self.deps
+            .reads
+            .read(ReadLength::Short, |connection| {
+                read_last_run(connection, None)
+            })
+            .await
+    }
+
+    /// The current installation's run history begins after the most recent restore.
+    pub(super) async fn read_current_run(
+        &self,
+    ) -> Result<Option<BackupLastRun>, BackupLastRunError> {
+        self.deps
+            .reads
+            .read(ReadLength::Short, |connection| {
+                read_last_run(connection, Some(SessionEventType::DaemonBackupRestored))
+            })
+            .await
     }
 
     // One run for `trigger`, or a stronger request that joined it: skipped while the switch is off
@@ -814,13 +831,23 @@ fn read_integrity_check(connection: &Connection) -> rusqlite::Result<Vec<String>
     statement.query_map([], |row| row.get(0))?.collect()
 }
 
-fn read_last_run(connection: &Connection) -> Result<Option<BackupLastRun>, BackupLastRunError> {
+fn read_last_run(
+    connection: &Connection,
+    boundary: Option<SessionEventType>,
+) -> Result<Option<BackupLastRun>, BackupLastRunError> {
     let mut statement = connection.prepare_cached(&LAST_RUN_SQL)?;
-    let mut rows = statement.query([DAEMON_SCOPE_SENTINEL_SESSION_ID.text().as_str()])?;
+    let mut rows = statement.query((
+        DAEMON_SCOPE_SENTINEL_SESSION_ID.text().as_str(),
+        boundary.map(SessionEventType::as_str),
+    ))?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
     let event_type: String = row.get(0)?;
+    // A restore supersedes the run history copied from another store.
+    if event_type == SessionEventType::DaemonBackupRestored.as_str() {
+        return Ok(None);
+    }
     let finished_at = text_column(row, 1, WireInstant::try_from)?;
     let event_id = text_column(row, 3, FreeFormText::new)?;
     if event_type == SessionEventType::DaemonBackupCompleted.as_str() {

@@ -31,6 +31,7 @@ import { BackupDetails, backupTime } from "./BackupDetails.js";
 import { BackupFolderPicker } from "./BackupFolderPicker.js";
 import { RestoreBackups } from "./RestoreBackups.js";
 import { useBackups } from "./hooks/useBackups.js";
+import { useRestoreBackup } from "./hooks/useRestoreBackup.js";
 
 /** Automatic and one-off backups share a folder. Restore remains available with the service down. */
 export function BackupsBlock(props: { readonly context: SettingsPageContext }): React.JSX.Element {
@@ -55,7 +56,8 @@ export function BackupsBlock(props: { readonly context: SettingsPageContext }): 
     (failure.code === REQUEST_UNSENDABLE_CODE ||
       connectionPreventedSend(failure.code, failure.reason));
   const isPending = settings.isPending("backup");
-  const disabled = !isConnected || isPending || isStarting;
+  const { state: restore, operation } = useRestoreBackup(bridge);
+  const disabled = !isConnected || isPending || isStarting || restore.kind === "restoring";
   const start = (): void => {
     if (disabled) return;
     const claim = latch.claim(bridge, "backup");
@@ -123,6 +125,7 @@ export function BackupsBlock(props: { readonly context: SettingsPageContext }): 
                 disabled={disabled}
                 describedBy={describedBy}
                 onPick={(chosen) => {
+                  if (operation.snapshot().kind === "restoring") return;
                   setRequest(undefined);
                   settings.choose("backup", { folder: chosen });
                 }}

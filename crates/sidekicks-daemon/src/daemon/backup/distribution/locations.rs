@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension as _};
-use sidekicks_contracts::daemon::backup::{BACKUP_HOME_FILE_NAME, BackupKeptDistributionPart};
+use sidekicks_contracts::daemon::backup::BackupKeptDistributionPart;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::settings::{
     ProviderCommandPathValues, ProviderCommandPaths, StoredMachineSettings,
@@ -16,9 +16,8 @@ use sidekicks_contracts::machine::settings::{
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::{self, InstalledRuntime};
-use sidekicks_recovery::database_file::restore::{
-    LiveDatabase, RestoreAccount, check_restore_path,
-};
+use sidekicks_recovery::database_file::restore::source::original_home;
+use sidekicks_recovery::database_file::restore::{LiveDatabase, RestoreAccount};
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_workflow::runs::deletion::restore_local_removals;
@@ -132,9 +131,7 @@ pub(super) fn restore(
     settings_copy: Option<&Path>,
     staged: &Path,
 ) -> Result<Locations, Box<dyn Error + Send + Sync>> {
-    let origin = backup.join(BACKUP_HOME_FILE_NAME);
-    check_restore_path(backup, &origin)?;
-    let previous: String = serde_json::from_slice(&fs::read(origin)?)?;
+    let previous = original_home(backup)?;
     let current = home
         .to_str()
         .ok_or("the destination home folder is not text")?;
@@ -149,7 +146,13 @@ pub(super) fn restore(
     let mut changed = false;
     let transaction = store.unchecked_transaction()?;
     transaction.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
-    changed |= rewrite(&transaction, &previous, current, None, settings.as_mut())?;
+    changed |= rewrite(
+        &transaction,
+        previous.as_str(),
+        current,
+        None,
+        settings.as_mut(),
+    )?;
     let (accounts, guests) = accounts::prepare(&transaction, &data_folder(home), &live)?;
     if matches!(&live, LiveDatabase::Damaged) {
         tracing::warn!("the damaged local registry cannot supply pending workflow removals");

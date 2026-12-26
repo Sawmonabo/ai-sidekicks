@@ -19,7 +19,7 @@ use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::place::DistroName;
-use crate::release_manifest::ReleaseVersion;
+use crate::release_manifest::{ReleaseVersion, Sha256Hex};
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
 use crate::wire::instant::WireInstant;
@@ -47,6 +47,14 @@ ts_constants! {
     pub const DATABASE_BACKUPS_MODE: [&str; 2] = ["database", "backups"];
     /// Restores one backup folder, or one id within a backups folder, with the service stopped.
     pub const DATABASE_RESTORE_MODE: [&str; 2] = ["database", "restore"];
+    /// Inspect a CLI generation before asking for confirmation.
+    pub const RESTORE_SELECT: &str = "select";
+    /// Verify a listed generation before stopping the service.
+    pub const RESTORE_CHECK: &str = "check";
+    /// Apply the selected backup under the data-folder lock.
+    pub const RESTORE_APPLY: &str = "apply";
+    /// Read the committed event after a lost reply.
+    pub const RESTORE_RECEIPT: &str = "receipt";
     /// The restore result for a part kept because its distribution is missing.
     pub const BACKUP_MISSING_DISTRIBUTION_MESSAGE: &str =
         "Restored, except {sessions} in {distro}, which is not on this computer.";
@@ -142,6 +150,8 @@ pub fn read_backup_manifest(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct BackupListEntry {
+    /// Binds confirmation to this generation, its manifest, parent and shared mirror.
+    pub source: Sha256Hex,
     /// The backup.
     pub backup_id: BackupId,
     /// When it was taken.
@@ -382,9 +392,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     doc: "Backups of what the person would lose with the disk: where they stand, starting one now, \
           the events a run records, and each backup's manifest.",
     definitions: &[
-        Definition::read::<BackupId>().checked(),
+        Definition::read::<BackupId>(),
         Definition::read::<BackupManifest>(),
-        Definition::read::<BackupListEntry>(),
+        Definition::read::<BackupListEntry>().checked(),
         Definition::sent::<OfflineBackupListing>(),
         Definition::read::<BackupLastRun>(),
         Definition::read::<BackupFolder>(),

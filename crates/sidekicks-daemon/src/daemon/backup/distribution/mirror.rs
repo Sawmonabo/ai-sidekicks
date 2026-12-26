@@ -17,6 +17,9 @@ use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_platforms::wsl;
 use sidekicks_platforms::{Spawner, file_facts};
 use sidekicks_provider::account::credential_home::StagedFolder;
+pub(super) use sidekicks_recovery::database_file::restore::source::{
+    DISTRIBUTION_DATABASE as DATABASE, DISTRIBUTION_FOLDER as DIRECTORY,
+};
 use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::backup_mirror::prepare_mirror_folder;
 use sidekicks_store::database::connection::setup::open_database_reader;
@@ -33,9 +36,6 @@ use crate::provider_table::{PROVIDERS, descriptor_of};
 
 pub(super) type MirrorResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 pub(super) type Parts = UniqueList<DistroName, 1, { usize::MAX }>;
-
-pub(super) const DIRECTORY: &str = "distributions";
-pub(super) const DATABASE: &str = "mirror.db";
 
 const SCHEMA: &str = "
 PRAGMA trusted_schema = OFF;

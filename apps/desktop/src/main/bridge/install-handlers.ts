@@ -7,7 +7,7 @@
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import type { AccountSignInState } from "@ai-sidekicks/contracts/account/sign-in";
-import { validateBackupId } from "@ai-sidekicks/contracts/daemon/backup";
+import { validateBackupListEntry } from "@ai-sidekicks/contracts/daemon/backup";
 import type { MachineFolderNativePathResponse } from "@ai-sidekicks/contracts/repo/folders";
 
 import { clipboard, dialog, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
@@ -265,12 +265,12 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     },
     [BRIDGE_CHANNELS.requestRestore]: (event, request) =>
       answerServiceCall(async () => {
-        if (!isPlainObject(request) || !validateBackupId(request["backupId"])) {
+        if (!isPlainObject(request) || !validateBackupListEntry(request["backup"])) {
           throw new TypeError("Choose a backup to restore.");
         }
         const folder = request["folder"];
         return supervisor.requestRestore(
-          request["backupId"],
+          request["backup"],
           folder === null ? null : backupFolder(event, folder),
         );
       }),

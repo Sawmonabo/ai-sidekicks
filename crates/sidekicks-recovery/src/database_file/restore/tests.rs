@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::json;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_platforms::{make_folder_link, real_path, remove_link};
 use sidekicks_provider::driver::schema::schema_parts;
 use sidekicks_store::backup_mirror::{MirrorCopySource, MirrorRoot};
@@ -14,8 +15,10 @@ use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::schema::{DatabaseSchema, SchemaPart, SchemaParts};
 use sidekicks_store::database::sibling_path;
 
+use super::source::BackupChoice;
 use super::{
-    BACKUP_DATABASE_FILE_NAME, KeptPlace, RestoreError, check_kept_places, restore_backup,
+    BACKUP_DATABASE_FILE_NAME, KeptPlace, RestoreAction, RestoreError, check_kept_places,
+    restore_backup,
 };
 use crate::database_file::repair::{mark_staged_database_ready, replace_database_file};
 use crate::database_file::{ROLLBACK_JOURNAL_SUFFIX, SHARED_MEMORY_SUFFIX, WRITE_AHEAD_LOG_SUFFIX};
@@ -31,6 +34,19 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
     let data_folder = data_folder(&home);
     let backups = scratch.path().join("backups");
     let schema = schema_parts().into_schema();
+    let restore = |path: &Path| {
+        restore_backup(
+            &home,
+            RestoreAction::Apply(BackupChoice::Folder {
+                path: path.to_owned(),
+                expected: None,
+            }),
+            &schema,
+            false,
+            NativeLocations,
+            ClientUuid::new(mint_uuid_v7().to_string()).expect("a UUID"),
+        )
+    };
     let invalid_backup = backups.join("missing-projection-cursors");
     write_backup(&invalid_backup, &schema);
     let invalid_store = invalid_backup.join(BACKUP_DATABASE_FILE_NAME);
@@ -74,15 +90,7 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
     fs::write(&store, b"the store before the restore").expect("written");
     let wal = sibling_path(&store, WRITE_AHEAD_LOG_SUFFIX);
     fs::write(&wal, b"the store's pending log").expect("written");
-    let refused = restore_backup(
-        &home,
-        &invalid_backup,
-        &schema,
-        false,
-        NativeLocations,
-        None,
-    )
-    .await;
+    let refused = restore(&invalid_backup).await;
     assert!(
         matches!(refused, Err(RestoreError::BackupDatabase { .. })),
         "{refused:?}"
@@ -105,11 +113,11 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
         &backups,
         &json!([{ "name": "agent-memory", "source": data_folder_name }]),
     );
-    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
+    let refused = restore(&backup).await;
     assert!(matches!(refused, Err(RestoreError::MirrorList(_))));
     assert!(!sibling_path(&store, STOP_INTENT_SUFFIX).exists());
     let held = DataFolderLock::take(&data_folder).expect("the test holds the data folder");
-    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
+    let refused = restore(&backup).await;
     assert!(matches!(refused, Err(RestoreError::Held(_))));
     drop(held);
     fs::write(home.join("blocked"), b"a file where a folder goes").expect("written");
@@ -117,7 +125,7 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
         &backups,
         &json!([{ "name": "agent-memory", "source": "blocked/agent-memory" }]),
     );
-    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
+    let refused = restore(&backup).await;
     assert!(
         matches!(refused, Err(RestoreError::MirrorList(_))),
         "{refused:?}"
@@ -140,7 +148,7 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
     fs::create_dir(&project).expect("the person's folder is made");
     fs::write(project.join("work.md"), b"unmanaged").expect("the work is saved");
     make_folder_link(&project, &memory).expect("a managed name leads to a project");
-    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
+    let refused = restore(&backup).await;
     assert!(matches!(refused, Err(RestoreError::MirrorList(_))));
     assert_eq!(
         fs::read(project.join("work.md")).expect("project left alone"),
@@ -153,11 +161,7 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
     fs::create_dir(&stage).expect("an unrelated folder occupies the restore path");
     let custom = stage.join("backup.db");
     fs::write(&custom, b"another backup").expect("the backup is saved");
-    assert!(
-        restore_backup(&home, &backup, &schema, false, NativeLocations, None)
-            .await
-            .is_err()
-    );
+    assert!(restore(&backup).await.is_err());
     assert_eq!(
         fs::read(&custom).expect("the backup survives"),
         b"another backup"
@@ -220,9 +224,7 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
     mark_staged_database_ready(prior_repair, &store)
         .await
         .expect("an earlier repair was interrupted before publication");
-    restore_backup(&home, &backup, &schema, false, NativeLocations, None)
-        .await
-        .expect("the restore runs");
+    restore(&backup).await.expect("the restore runs");
     assert!(!index.exists());
     assert_eq!(
         StopIntentFile::new(&store).read().await,
@@ -280,6 +282,19 @@ async fn a_restore_writes_the_stop_intent_before_it_replaces_the_store() {
     fs::create_dir_all(&data_folder).expect("the data folder is made");
     let backup = scratch.path().join("backups/saved-store");
     let schema = schema_parts().into_schema();
+    let restore = |path: &Path| {
+        restore_backup(
+            &home,
+            RestoreAction::Apply(BackupChoice::Folder {
+                path: path.to_owned(),
+                expected: None,
+            }),
+            &schema,
+            false,
+            NativeLocations,
+            ClientUuid::new(mint_uuid_v7().to_string()).expect("a UUID"),
+        )
+    };
     write_backup(&backup, &schema);
     let store = data_folder.join(DAEMON_DATABASE_FILE_NAME);
     fs::write(&store, b"the store before the restore").expect("written");
@@ -287,7 +302,7 @@ async fn a_restore_writes_the_stop_intent_before_it_replaces_the_store() {
     fs::create_dir_all(&intent_path).expect("a folder stands at the intent's path");
     fs::write(intent_path.join("held"), b"a file in the way").expect("written");
 
-    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
+    let refused = restore(&backup).await;
     assert!(
         matches!(refused, Err(RestoreError::Destination { .. })),
         "{refused:?}"
@@ -307,7 +322,7 @@ async fn a_restore_writes_the_stop_intent_before_it_replaces_the_store() {
     fs::write(&wal, b"committed pages").expect("the log is present");
     fs::write(&shm, b"shared memory").expect("the shared-memory file is present");
     fs::write(&journal, b"rollback journal").expect("the rollback journal is present");
-    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
+    let refused = restore(&backup).await;
     assert!(
         matches!(refused, Err(RestoreError::Destination { .. })),
         "{refused:?}"

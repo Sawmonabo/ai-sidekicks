@@ -185,11 +185,15 @@ impl RestoreReplacement {
     /// Before opening a lock file, distinguish an absent or emptied private slot from a live one.
     pub fn needs_discard(data: &Path, folder: &Path) -> io::Result<bool> {
         check_restore_path(data, folder)?;
+        let Some(held) = HeldFolder::open_stored(data, folder).none_if_missing()? else {
+            return Ok(false);
+        };
         if owns_staging_folder(folder)? {
+            held.require_named_entry(folder)?;
             return Ok(true);
         }
         // An interrupted first or last write may leave an empty directory with no marker.
-        fs::remove_dir(folder).none_if_missing()?;
+        held.remove_empty(folder)?;
         Ok(false)
     }
 
@@ -506,6 +510,8 @@ fn remove_staging_files(folder: &Path) -> io::Result<()> {
     let held = HeldFolder::open(folder)?;
     require_staging_folder(folder)?;
     let owner = folder.join(owner_name(DirectoryIdentity::read(folder)?)?);
+    let marker = HeldFolder::open_stored(folder, &owner)?;
+    held.require_named_entry(folder)?;
     for child in fs::read_dir(folder)? {
         let child = child?;
         if child.path() != owner && child.file_name() != DISCARDING {
@@ -518,8 +524,9 @@ fn remove_staging_files(folder: &Path) -> io::Result<()> {
     fs::remove_file(folder.join(DISCARDING)).none_if_missing()?;
     flush_folder(folder)?;
     held.require_named_entry(folder)?;
-    fs::remove_dir(owner)?;
-    fs::remove_dir(folder)?;
+    marker.remove_empty(&owner)?;
+    drop(marker);
+    held.remove_empty(folder)?;
     flush_folder(folder.parent().expect("the restore folder has a parent"))
 }
 

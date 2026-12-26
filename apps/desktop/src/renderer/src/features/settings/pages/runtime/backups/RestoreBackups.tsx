@@ -15,10 +15,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
-import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { dayClockChangesAt, formatCount } from "#renderer/lib/wire/figures.js";
-import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -29,6 +26,7 @@ import { RUNTIME_CONTROLS } from "../controls.js";
 import { TerminalDisconnectNotice } from "../TerminalDisconnectNotice.js";
 import { BackupDetails, backupTime } from "./BackupDetails.js";
 import { BackupFolderPicker } from "./BackupFolderPicker.js";
+import { useRestoreBackup } from "./hooks/useRestoreBackup.js";
 
 const ACTION = "meridian-settings-page__action meridian-action-button";
 const STOPS =
@@ -46,7 +44,7 @@ export function RestoreBackups(props: {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const locale = useClockLocale();
-  const latch = useGenerationLatch();
+  const { operation, state } = useRestoreBackup(bridge);
   const [expanded, setExpanded] = useState(false);
   const [folder, setFolder] = useState<FilePathRef>();
   const [confirming, setConfirming] = useState<{
@@ -54,9 +52,10 @@ export function RestoreBackups(props: {
     readonly folder: string;
     readonly isConnected: boolean;
   }>();
-  const [isRestoring, setRestoring] = useState(false);
-  const [failure, setFailure] = useState<Refusal>();
-  const [result, setResult] = useState<string>();
+  const isRestoring = state.kind === "restoring";
+  const failure = state.kind === "failed" ? state.refusal : undefined;
+  const result =
+    state.kind === "restored" ? restorationWords(state.result, props.isConnected) : undefined;
   const isBrowsing = expanded && !props.isConnected && !isRestoring;
   const offline = useWindowTriggeredRead(
     bridge.transportReconnect,
@@ -83,33 +82,17 @@ export function RestoreBackups(props: {
     entries.length > 0 ? dayClockChangesAt(instant) : Number.POSITIVE_INFINITY,
   );
   const confirm = (backup: BackupListEntry): void => {
-    const claim = latch.claim(bridge, "restore");
-    if (claim === undefined) return;
-    setRestoring(true);
-    setFailure(undefined);
+    setConfirming(undefined);
     const source = props.isConnected ? undefined : (folder ?? null);
-    void bridge.daemon.requestRestore(backup.backupId, source).then(
-      (restored) => {
-        const words = restorationWords(restored);
-        // The start after a successful offline restore can take the boot cover away first.
-        props.onRestored?.(words, restored.keptDistributionParts !== undefined);
-        claim.settle(() => {
-          setResult(words);
-          setRestoring(false);
-          setExpanded(false);
-          setConfirming(undefined);
-        });
-        claim.release();
-      },
-      (error: unknown) => {
-        claim.settle(() => {
-          setFailure(normalizeWireRejection("backup-restore", error));
-          setRestoring(false);
-          setConfirming(undefined);
-        });
-        claim.release();
-      },
-    );
+    void operation.restore(backup, source).then((restored) => {
+      if (restored === undefined) return;
+      setExpanded(false);
+      // A successful startup can dismiss the boot cover before the reply reaches it.
+      props.onRestored?.(
+        restorationWords(restored, false),
+        restored.keptDistributionParts !== undefined,
+      );
+    });
   };
   const disabled = props.disabled === true || isRestoring;
   return (
@@ -126,8 +109,7 @@ export function RestoreBackups(props: {
             if (!expanded) props.onOpen?.();
             setExpanded(!expanded);
             setConfirming(undefined);
-            setResult(undefined);
-            setFailure(undefined);
+            operation.dismiss();
           }}
         >
           {RUNTIME_CONTROLS.restore.label}
@@ -147,7 +129,7 @@ export function RestoreBackups(props: {
               onPick={(picked) => {
                 setFolder(picked);
                 setConfirming(undefined);
-                setFailure(undefined);
+                operation.dismiss();
                 if (picked === folder) offline.read?.refresh("user-request");
               }}
             />
@@ -177,8 +159,9 @@ export function RestoreBackups(props: {
               const time = backupTime(entry, now, locale);
               const question = `Restore the backup from ${time}?`;
               const isSelected =
-                confirming?.backup.backupId === entry.backupId &&
-                confirming.backup.takenAt === entry.takenAt &&
+                confirming !== undefined &&
+                confirming.backup.backupId === entry.backupId &&
+                confirming.backup.source === entry.source &&
                 confirming.folder === listing.folder &&
                 confirming.isConnected === props.isConnected;
               return (
@@ -192,7 +175,7 @@ export function RestoreBackups(props: {
                         focusableWhenDisabled
                         aria-label={`Restore the backup from ${time}`}
                         onClick={() => {
-                          setFailure(undefined);
+                          operation.dismiss();
                           setConfirming({
                             backup: entry,
                             folder: listing.folder,
@@ -220,7 +203,7 @@ export function RestoreBackups(props: {
                           className={`${ACTION} meridian-settings-page__action--destructive`}
                           disabled={disabled}
                           focusableWhenDisabled
-                          onClick={() => confirm(entry)}
+                          onClick={() => confirm(confirming.backup)}
                         >
                           Restore
                         </Button>
@@ -241,9 +224,12 @@ export function RestoreBackups(props: {
   );
 }
 
-function restorationWords(restored: DaemonBackupRestoredPayload): string {
+function restorationWords(restored: DaemonBackupRestoredPayload, isConnected: boolean): string {
   const kept = restored.keptDistributionParts;
-  if (kept === undefined) return "The background service is restarting from that backup.";
+  if (kept === undefined)
+    return isConnected
+      ? "Restored the backup"
+      : "The background service is restarting from that backup.";
   return kept
     .map(({ distro, sessionCount }) => {
       const count = `${formatCount(sessionCount)} ${sessionCount === 1 ? "session" : "sessions"}`;

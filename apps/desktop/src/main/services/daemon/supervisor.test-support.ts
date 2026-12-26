@@ -362,7 +362,7 @@ export function supervisorOverScriptedService(isExternallyManaged = false): Supe
   });
   const log = { write: vi.fn() };
   const supervisor = new DaemonSupervisor({
-    backups: { list: vi.fn(), restore: vi.fn() },
+    backups: { list: vi.fn(), check: vi.fn(), restore: vi.fn() },
     link,
     helper: service.helper,
     startService: isExternallyManaged ? undefined : service.startService,

@@ -7,7 +7,7 @@ import type {
 } from "@ai-sidekicks/contracts/daemon/data";
 import type { DaemonEnded, DaemonEndingOutcome } from "@ai-sidekicks/client-sdk";
 import type {
-  BackupId,
+  BackupListEntry,
   DaemonBackupRestoredPayload,
   OfflineBackupListing,
 } from "@ai-sidekicks/contracts/daemon/backup";
@@ -173,7 +173,7 @@ export class DaemonSupervisor implements ClientHelperListener {
 
   /** Restore a listed backup. Restart after replacement or a failed restore of a live store. */
   public async requestRestore(
-    backupId: BackupId,
+    backup: BackupListEntry,
     offlineFolder?: string | null,
   ): Promise<DaemonBackupRestoredPayload> {
     if (this.#isRestoring || this.#isErasing || this.#ending !== undefined) {
@@ -183,8 +183,11 @@ export class DaemonSupervisor implements ClientHelperListener {
       throw new Error("Wait for the background service to finish starting, then try again.");
     }
     const current = this.#current;
-    if (offlineFolder !== undefined && current !== undefined) {
-      throw new Error("The background service is running again. Choose a backup in Runtime.");
+    if (
+      (offlineFolder === undefined) !== (current !== undefined) ||
+      (current !== undefined && this.#connectedIdentity() === undefined)
+    ) {
+      throw new Error("The background service changed. Choose a backup again.");
     }
     this.#isRestoring = true;
     let shouldRestart = false;
@@ -192,9 +195,11 @@ export class DaemonSupervisor implements ClientHelperListener {
       // An explicit offline restore starts the replacement even after a prior Stop.
       if (current === undefined) await this.#helper.wasStopped(true);
       const listing = await this.readBackups(offlineFolder ?? undefined);
-      if (listing.backups.filter((entry) => entry.backupId === backupId).length !== 1) {
-        throw new Error("Choose a backup that appears once in the folder.");
+      const matches = listing.backups.filter((entry) => entry.backupId === backup.backupId);
+      if (matches.length !== 1 || matches[0]?.source !== backup.source) {
+        throw new Error("The selected backup changed. Choose it again.");
       }
+      if (current !== undefined) await this.#options.backups.check(listing.folder, backup);
       if (
         (current !== undefined && (await this.#helper.wasStopped())) ||
         this.#isLettingGo() ||
@@ -209,7 +214,10 @@ export class DaemonSupervisor implements ClientHelperListener {
       if (this.#isLettingGo()) {
         throw new Error("The app is quitting.");
       }
-      const restored = await this.#options.backups.restore(listing.folder, backupId);
+      if ((await this.#helper.wasStopped()) || this.#isLettingGo()) {
+        throw new Error("The background service stopped before the restore.");
+      }
+      const restored = await this.#options.backups.restore(listing.folder, backup);
       shouldRestart = true;
       return restored;
     } finally {
