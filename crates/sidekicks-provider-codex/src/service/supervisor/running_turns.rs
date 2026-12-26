@@ -6,18 +6,25 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::Deserialize;
+use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::app_server_protocol::{TURN_COMPLETED_METHOD, TURN_STARTED_METHOD};
+use crate::app_server_protocol::{
+    ERROR_METHOD, THREAD_CLOSED_METHOD, THREAD_SETTINGS_UPDATED_METHOD, TURN_COMPLETED_METHOD,
+    TURN_STARTED_METHOD,
+};
+use crate::config_read::OPENAI_PROVIDER_ID;
+use crate::mcp::proxy::CodexProxy;
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::CodexServiceRouting;
 use crate::service::supervisor::runner::SERVICE_STOP_GRACE;
+use crate::service::switching::hand_back::KeyRequest;
 use crate::session::errors::CodexError;
 use crate::session::history::CodexListedTurn;
 use crate::session::owed_turn_ends::is_codex_turn_in_progress;
@@ -29,18 +36,68 @@ use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 pub(crate) struct CodexRequestAttempt {
     /// The conversation, checked against the tool call's metadata.
     pub(crate) thread_id: String,
-    turn_id: String,
+    /// The turn whose final error can settle a foreground attempt.
+    pub(in crate::service) turn_id: String,
     request_id: String,
     attempt_number: u32,
     kind: SamplingKind,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(rename_all = "snake_case")]
 enum SamplingKind {
-    #[serde(rename = "background_compaction")]
+    Sampling,
+    ForegroundCompaction,
     BackgroundCompaction,
     #[serde(other)]
-    Foreground,
+    Unknown,
+}
+
+impl CodexRequestAttempt {
+    // Background compaction can overlap and outlive a turn. Its errors cannot be paired
+    // with that turn's terminal status.
+    fn has_turn_outcome(&self) -> bool {
+        matches!(
+            self.kind,
+            SamplingKind::Sampling | SamplingKind::ForegroundCompaction
+        ) && !self.request_id.trim().is_empty()
+            && self.attempt_number > 0
+    }
+
+    /// Codex keeps the request id across retries, including a transport fallback.
+    pub(in crate::service) fn retries(&self, previous: &Self) -> bool {
+        self.thread_id == previous.thread_id
+            && self.turn_id == previous.turn_id
+            && self.request_id == previous.request_id
+            && self.kind == previous.kind
+            && self.attempt_number > previous.attempt_number
+    }
+}
+
+// The loaded provider is a sibling of the thread. A fork's nested thread can still
+// name the provider that wrote its history.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadLoad {
+    thread: LoadedThread,
+    model_provider: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct LoadedThread {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsUpdate {
+    thread_settings: ModelSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelSettings {
+    model_provider: Option<Value>,
 }
 
 // A dropped MCP call drops its future before its cancellation token can wake the waiter.
@@ -81,6 +138,8 @@ struct AdoptingThread {
 /// The requests that may still use the current sign-in, kept under the routing lock.
 #[derive(Default)]
 pub(super) struct CodexRunningTurns {
+    // Only the built-in OpenAI provider uses the service's handed key without auth overrides.
+    openai_dial: HashMap<String, u64>,
     // A loaded conversation may have sent a request before the daemon reconnected.
     adopting: HashMap<String, AdoptingThread>,
     // A routed turn that has yet to reach a hook can already be running on adoption.
@@ -152,6 +211,61 @@ pub(crate) struct CodexTurnLease {
 }
 
 impl CodexRunningTurns {
+    fn provider(
+        &mut self,
+        service: &CodexService,
+        dial: u64,
+        thread: &str,
+        provider: Option<&Value>,
+    ) {
+        if provider.and_then(Value::as_str) == Some(OPENAI_PROVIDER_ID) {
+            self.openai_dial.insert(thread.to_owned(), dial);
+        } else if self.openai_dial.remove(thread).is_some() {
+            service
+                .dependencies
+                .switching
+                .observe_key_request(service, KeyRequest::Lost(thread));
+        }
+    }
+
+    /// Keep first-request evidence ordered with the turn's admission, retries and release.
+    pub(super) fn observe_key(
+        &mut self,
+        service: &CodexService,
+        dial: u64,
+        thread: &str,
+        method: &str,
+        params: &RawValue,
+    ) {
+        let event = match method {
+            THREAD_SETTINGS_UPDATED_METHOD => {
+                let settings = read_codex_object::<SettingsUpdate>(params.get());
+                self.provider(
+                    service,
+                    dial,
+                    thread,
+                    settings
+                        .as_ref()
+                        .and_then(|update| update.thread_settings.model_provider.as_ref()),
+                );
+                return;
+            }
+            THREAD_CLOSED_METHOD => KeyRequest::Lost(thread),
+            ERROR_METHOD | TURN_COMPLETED_METHOD if self.openai_dial.get(thread) == Some(&dial) => {
+                KeyRequest::Turn {
+                    thread,
+                    method,
+                    params,
+                }
+            }
+            _ => return,
+        };
+        service
+            .dependencies
+            .switching
+            .observe_key_request(service, event);
+    }
+
     /// Reads a frame of the routed connection: a turn's start or end on any of its conversations.
     pub(super) fn observe(&mut self, method: &str, params: &RawValue) {
         let is_start = match method {
@@ -210,11 +324,13 @@ impl CodexRunningTurns {
     /// Releases a conversation on unload and all routed conversations on process exit.
     pub(super) fn end(&mut self, thread_id: Option<&str>) {
         if let Some(thread_id) = thread_id {
+            self.openai_dial.remove(thread_id);
             self.adopting.remove(thread_id);
             self.unobserved.remove(thread_id);
             self.attempts
                 .retain(|attempt, _| attempt.thread_id != thread_id);
         } else {
+            self.openai_dial.clear();
             self.adopting.clear();
             self.unobserved.clear();
             self.attempts.clear();
@@ -236,6 +352,23 @@ impl CodexRunningTurns {
 }
 
 impl CodexService {
+    /// Read the loaded provider before locking routing because the reply can include history.
+    pub(super) fn thread_loaded(&self, dial: u64, reply: &RawValue) {
+        if self.uses_handed_login()
+            && let Some(load) = read_codex_object::<ThreadLoad>(reply.get())
+        {
+            let mut routing = self.lock_routing();
+            if self.is_routed_dial(dial) {
+                routing.running_turns.provider(
+                    self,
+                    dial,
+                    &load.thread.id,
+                    load.model_provider.as_ref(),
+                );
+            }
+        }
+    }
+
     /// Keeps a login from cutting a request already running when the daemon reconnected.
     pub(crate) fn begin_request_adoption<'a>(
         &'a self,
@@ -305,6 +438,7 @@ impl CodexService {
     pub(crate) async fn begin_model_request(
         &self,
         attempt: CodexRequestAttempt,
+        origin: Option<&CodexProxy>,
         token: &CancellationToken,
     ) -> bool {
         if token.is_cancelled() {
@@ -344,6 +478,15 @@ impl CodexService {
                 let held = switching.held_login();
                 if held.is_none() && switching.check_sign_in(self).is_ok() {
                     admission.active = true;
+                    if attempt.has_turn_outcome()
+                        && turns
+                            .openai_dial
+                            .get(&attempt.thread_id)
+                            .is_some_and(|dial| self.is_routed_dial(*dial))
+                        && origin.is_some_and(CodexProxy::is_connected)
+                    {
+                        switching.observe_key_request(self, KeyRequest::Started(attempt));
+                    }
                     turns.publish();
                     return true;
                 }
@@ -374,7 +517,7 @@ impl CodexService {
         {
             return;
         }
-        if attempt.kind == SamplingKind::Foreground
+        if attempt.kind != SamplingKind::BackgroundCompaction
             && let Ok(connection) = self.connection()
             && self.current_launch() == Some(launch)
             && let Ok(Ok(_)) = tokio::time::timeout(
@@ -402,10 +545,24 @@ impl CodexService {
     }
 
     /// Releases just the completed attempt, even if another try has already started.
-    pub(crate) fn end_model_request(&self, attempt: &CodexRequestAttempt) {
+    pub(crate) fn end_model_request(
+        &self,
+        attempt: &CodexRequestAttempt,
+        origin: Option<&CodexProxy>,
+        status: Option<&str>,
+    ) {
         let turns = &mut self.lock_routing().running_turns;
         turns.mark_observed(&attempt.thread_id, &attempt.turn_id);
-        turns.attempts.remove(attempt);
+        if turns
+            .attempts
+            .remove(attempt)
+            .is_some_and(|admission| admission.active)
+            && origin.is_some_and(CodexProxy::is_connected)
+        {
+            self.dependencies
+                .switching
+                .observe_key_request(self, KeyRequest::Finished(attempt, status));
+        }
         turns.publish();
     }
 

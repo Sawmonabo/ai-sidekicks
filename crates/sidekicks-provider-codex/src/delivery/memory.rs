@@ -329,6 +329,26 @@ pub(crate) fn read_codex_error_kind(error: Option<&Value>) -> Option<String> {
     }
 }
 
+/// A final HTTP authentication refusal on a Responses request. The separate
+/// `unauthorized` arm describes a failed token refresh.
+pub(crate) fn is_codex_http_unauthorized(error: Option<&Value>) -> bool {
+    let Some(kind) = read_codex_error_kind(error) else {
+        return false;
+    };
+    matches!(
+        kind.as_str(),
+        "httpConnectionFailed"
+            | "responseStreamConnectionFailed"
+            | "responseStreamDisconnected"
+            | "responseTooManyFailedAttempts"
+    ) && error
+        .and_then(|error| error.get("codexErrorInfo"))
+        .and_then(|info| info.get(kind.as_str()))
+        .and_then(|details| details.get("httpStatusCode"))
+        .and_then(Value::as_u64)
+        == Some(401)
+}
+
 impl CodexDeliveryMemory {
     /// A fresh delivery memory for one session record.
     pub(crate) fn new() -> Self {

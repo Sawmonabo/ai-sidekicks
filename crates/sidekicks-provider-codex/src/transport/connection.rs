@@ -34,7 +34,8 @@ use crate::account::login::CodexLoginAccountParams;
 use crate::app_server_protocol::{
     ACCOUNT_LOGIN_START_METHOD, ACCOUNT_LOGOUT_METHOD, ACCOUNT_READ_METHOD, CONFIG_READ_METHOD,
     CONFIG_REQUIREMENTS_READ_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD,
-    MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD,
+    MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD, THREAD_FORK_METHOD,
+    THREAD_RESUME_METHOD, THREAD_START_METHOD,
 };
 use crate::event_normalizer::CODEX_OPT_OUT_NOTIFICATION_METHODS;
 use crate::server_requests::{CodexAskKind, CodexServerRequestResponder, CodexTokenRefresher};
@@ -163,6 +164,7 @@ struct ConnectionState {
 /// until the socket has queued the request.
 struct PendingRequest {
     is_private: bool,
+    loads_thread: bool,
     answer_sender: oneshot::Sender<RequestAnswer>,
     sent_at: Option<(u64, Instant)>,
     on_answered: Option<CodexAnswerHook>,
@@ -205,6 +207,9 @@ pub(crate) trait CodexConnectionEvents: Send + Sync {
     /// A notification, with its params as sent (`null` when it sent none). Called on the
     /// connection's reader, in arrival order.
     fn notification(&self, method: &str, params: Box<RawValue>);
+
+    /// The effective settings returned with a started, resumed or forked thread, in wire order.
+    fn thread_loaded(&self, _reply: &RawValue) {}
 
     /// The socket closed without the daemon closing it: the connection dropped or the service
     /// ended. `reason` says how, in words.
@@ -746,6 +751,10 @@ impl ConnectionShared {
             request_id,
             PendingRequest {
                 is_private: !permits_recording(method),
+                loads_thread: matches!(
+                    method,
+                    THREAD_START_METHOD | THREAD_RESUME_METHOD | THREAD_FORK_METHOD
+                ),
                 answer_sender,
                 sent_at: None,
                 on_answered,

@@ -366,6 +366,8 @@ impl HookToolServer for CodexSessionHookTools {
                         serde_json::json!({"decision":"block", "reason":answers}).to_string()
                     });
                 }
+                let origin = answer_turn(&call).map(|_| self.proxy.as_ref());
+                let status = call.arguments.remove("status");
                 let Ok(attempt) =
                     serde_json::from_value::<CodexRequestAttempt>(Value::Object(call.arguments))
                 else {
@@ -375,11 +377,19 @@ impl HookToolServer for CodexSessionHookTools {
                     return HookToolAnswer::NoSuchTool;
                 }
                 if hook == CodexHook::PreModelRequest {
-                    if !self.service.begin_model_request(attempt, token).await {
+                    if !self
+                        .service
+                        .begin_model_request(attempt, origin, token)
+                        .await
+                    {
                         return HookToolAnswer::Canceled;
                     }
                 } else {
-                    self.service.end_model_request(&attempt);
+                    self.service.end_model_request(
+                        &attempt,
+                        origin,
+                        status.as_ref().and_then(Value::as_str),
+                    );
                 }
                 return HookToolAnswer::Answered(String::new());
             };

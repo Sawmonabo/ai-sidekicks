@@ -1,14 +1,13 @@
-//! A switch's first account read can provoke a token refresh. If the new
-//! login cannot be renewed, refuse that refresh before trying the previous
-//! account as a fresh login. Only its typed acknowledgment moves sessions.
-//! A new hand, disconnection or an inconclusive read closes the window.
+//! A switch's account read can provoke a token refresh. Only a model request
+//! can establish whether the new API key works. A definitive refusal causes
+//! a fresh login on the previous account. Only its acknowledgment moves sessions.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::future::join_all;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -18,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::account::CodexAccountLegs;
 use crate::account::switch::move_detached;
-use crate::auth_status::{CodexAccountReading, read_codex_account};
+use crate::auth_status::{CodexAccountReading, read_codex_account_state, read_codex_auth_mode};
 use crate::lifecycle::account_move::{CodexMoveBindings, CommittedMove};
 use crate::service::supervisor::CodexService;
 use crate::service::switching::{
@@ -30,8 +29,11 @@ use crate::session::inbound::CodexSessionInbound;
 use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::transport::connection::CodexAppServerConnection;
 
-/// How long the window's check waits for its `account/read`, inside which Codex asks for fresh
-/// tokens and retries with them.
+mod model;
+pub(in crate::service) use model::KeyRequest;
+
+/// The account read and any later login lock acquisition each get this long.
+/// Time spent draining admitted requests uses neither budget.
 const CODEX_HAND_BACK_CHECK_WAIT: Duration = Duration::from_secs(20);
 
 /// Where a moved session's first request on the account it moved to settles.
@@ -70,6 +72,7 @@ struct HandBackWindow {
     to: ProviderAccountId,
     service: Weak<CodexService>,
     connection: Weak<CodexAppServerConnection>,
+    model: Option<model::KeyCheck>,
     sessions: Vec<WatchedSession>,
 }
 
@@ -84,6 +87,12 @@ impl HandBackWindows {
         connection: Weak<CodexAppServerConnection>,
         sessions: Vec<WatchedSession>,
     ) {
+        // Arm the key check before releasing parked pre-hooks at the login acknowledgment.
+        let model = service
+            .dependencies()
+            .switching
+            .key_start(service, &to)
+            .map(model::KeyCheck::new);
         let closed = {
             let mut slot = lock(&self.0);
             slot.revision += 1;
@@ -93,6 +102,7 @@ impl HandBackWindows {
                 to,
                 service: Arc::downgrade(service),
                 connection,
+                model,
                 sessions,
             };
             slot.open.replace(window)
@@ -149,10 +159,14 @@ impl HandBackWindows {
         }
     }
 
-    // Takes the window open onto `to`.
+    // A token refresh can claim only a switch onto tokens.
     fn take_onto(&self, to: &ProviderAccountId) -> Option<HandBackWindow> {
         let mut slot = lock(&self.0);
-        if slot.open.as_ref().is_some_and(|window| window.to == *to) {
+        if slot
+            .open
+            .as_ref()
+            .is_some_and(|window| window.to == *to && window.model.is_none())
+        {
             return slot.open.take();
         }
         None
@@ -177,10 +191,8 @@ impl HandBackWindow {
 }
 
 impl CodexSwitchingAccount {
-    /// Checks the window `serial` names on `service`'s `connection` on a task of its own: one
-    /// `account/read`, which Codex answers with the new login's workspace check run. An account
-    /// named settles every watch as run, and no account or no answer as unobserved; a hand-back
-    /// made meanwhile took the window, so the read's end touches nothing.
+    /// One account read checks a `ChatGPT` workspace. Codex answers it locally for a key,
+    /// so leave that window to the model hooks until the key or its connection goes away.
     pub(crate) fn check_window(
         &self,
         service: &CodexService,
@@ -188,14 +200,46 @@ impl CodexSwitchingAccount {
         serial: u64,
     ) {
         let windows = Arc::clone(&self.windows);
+        let key = lock(&windows.0)
+            .open
+            .as_ref()
+            .filter(|window| window.serial == serial)
+            .and_then(|window| window.model.as_ref())
+            .map(model::KeyCheck::watch);
         service.dependencies().tasks.spawn(async move {
-            let checked = read_codex_account(&connection, CODEX_HAND_BACK_CHECK_WAIT).await;
+            let checked = read_codex_account_state(&connection, CODEX_HAND_BACK_CHECK_WAIT).await;
+            if let Some((settled, superseded)) = key {
+                // The default provider may report its own account or none. Only a provider
+                // requiring OpenAI authentication can contradict the loaded thread's key.
+                let mismatch = match checked {
+                    Ok((account, Some(true))) => match account {
+                        CodexAccountReading::SignedIn { kind, .. } => {
+                            read_codex_auth_mode(&kind) != ProviderAuthMode::ApiKey
+                        }
+                        CodexAccountReading::SignedOut => true,
+                        CodexAccountReading::Unreadable => false,
+                    },
+                    Ok((_, Some(false) | None)) | Err(_) => false,
+                };
+                if mismatch {
+                    windows.close_checked(serial, FirstRequestAfterMove::Unobserved);
+                    return;
+                }
+                let disconnected = connection.disconnected();
+                drop(connection);
+                tokio::select! {
+                    () = settled.cancelled() => return,
+                    () = superseded.cancelled() => {},
+                    () = disconnected.cancelled() => {},
+                }
+                windows.close_checked(serial, FirstRequestAfterMove::Unobserved);
+                return;
+            }
             // A read that failed says nothing of the login, so it never hands back.
             let first_request = match checked {
-                Ok(CodexAccountReading::SignedIn { .. }) => FirstRequestAfterMove::Ran,
-                Ok(CodexAccountReading::SignedOut | CodexAccountReading::Unreadable) | Err(_) => {
-                    FirstRequestAfterMove::Unobserved
-                }
+                Ok((CodexAccountReading::SignedIn { .. }, _)) => FirstRequestAfterMove::Ran,
+                Ok((CodexAccountReading::SignedOut | CodexAccountReading::Unreadable, _))
+                | Err(_) => FirstRequestAfterMove::Unobserved,
             };
             windows.close_checked(serial, first_request);
         });
@@ -214,6 +258,14 @@ impl CodexSwitchingAccount {
             window.settle(FirstRequestAfterMove::Unobserved);
             return None;
         }
+        self.queue_hand_back(window, superseded)
+    }
+
+    fn queue_hand_back(
+        &self,
+        window: HandBackWindow,
+        superseded: CancellationToken,
+    ) -> Option<impl FnOnce() + Send + 'static + use<>> {
         let service = window.service.upgrade()?;
         let switching = Arc::clone(&service.dependencies().switching);
         let hold = self.hold_requests();
@@ -241,12 +293,15 @@ impl CodexSwitchingAccount {
             .account_home_lock
             .require_port()
             .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
-        let (_home, change) = tokio::time::timeout(
-            CODEX_HAND_BACK_CHECK_WAIT,
-            self.take_home_and_hand(service, homes, &account),
-        )
-        .await
-        .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))??;
+        let disconnected = connection.disconnected();
+        let (_home, change) = tokio::select! {
+            biased;
+            () = disconnected.cancelled() => return Ok(()),
+            () = self.withdrawing.cancelled() => return Ok(()),
+            locks = self.take_home_and_hand(
+                service, homes, &account, CODEX_HAND_BACK_CHECK_WAIT,
+            ) => locks?,
+        };
         let current = || {
             self.windows.revision() == revision
                 && self.carried_account().is_none()
@@ -329,19 +384,28 @@ impl CodexSwitchingAccount {
         let (Some(legs), Some(homes)) = (renewer.account_legs(), renewer.home_lock()) else {
             return;
         };
-        let (_home, hand) = match tokio::time::timeout(
-            CODEX_HAND_BACK_CHECK_WAIT,
-            self.take_home_and_hand(&service, &homes, &window.previous),
-        )
-        .await
-        {
-            Ok(Ok(home)) => home,
-            Ok(Err(error)) => {
+        let Some(payment) = self.current_payment(&window.to) else {
+            window.settle(FirstRequestAfterMove::Unobserved);
+            return;
+        };
+        let disconnected = connection.disconnected();
+        let acquired = tokio::select! {
+            biased;
+            () = disconnected.cancelled() => None,
+            () = superseded.cancelled() => None,
+            () = payment.cancelled() => None,
+            locks = self.take_home_and_hand(
+                &service, &homes, &window.previous, CODEX_HAND_BACK_CHECK_WAIT,
+            ) => Some(locks),
+        };
+        let (_home, hand) = match acquired {
+            Some(Ok(locks)) => locks,
+            Some(Err(error)) => {
                 window.fail(error.into());
                 return;
             }
-            Err(error) => {
-                window.fail(DriverError::Internal(Box::new(error)));
+            None => {
+                window.settle(FirstRequestAfterMove::Unobserved);
                 return;
             }
         };

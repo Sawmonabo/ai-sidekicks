@@ -30,7 +30,7 @@ const TOOL_EVENT_MEMBERS: [&str; 7] = [
     "cwd",
 ];
 
-/// Only the attempt's identity crosses the hook, never the request or its answer.
+/// The identity shared by both hooks. Only the post hook adds the outcome, never the answer.
 const REQUEST_EVENT_MEMBERS: [&str; 6] = [
     "kind",
     "hook_event_name",
@@ -83,6 +83,9 @@ pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
                 .iter()
                 .map(|member| ((*member).to_owned(), Value::from(format!("${{{member}}}"))))
                 .collect();
+            if event == CodexHook::PostModelRequest {
+                input.insert("status".to_owned(), Value::from("${status}"));
+            }
             if event == CodexHook::Tool(CodexHookEvent::PostToolUse) {
                 input.insert(
                     TOOL_RESPONSE_MEMBER.to_owned(),

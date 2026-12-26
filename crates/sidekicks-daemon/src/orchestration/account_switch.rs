@@ -58,6 +58,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all};
+use sidekicks_contracts::agent::provider_binding::{SwitchId, mint_switch_id};
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::provider::account::methods::{
     ProviderAccountCurrentUpdate, ProviderAccountRegister,
@@ -194,6 +195,8 @@ pub(crate) struct CurrentAccountMade {
 
 // One lead whose move lands: its session, the lead, and its declared binding.
 struct LandingLead {
+    // A later hand-back corrects this landing, even after it has been recorded.
+    switch_id: SwitchId,
     session_id: SessionId,
     lead: SessionLead,
 }
@@ -513,6 +516,7 @@ impl AccountSwitch {
                         }
                         leads.push(LeadToMove {
                             landing: LandingLead {
+                                switch_id: mint_switch_id(),
                                 session_id: standing.session_id,
                                 lead: standing.lead,
                             },

@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::provider_binding::mint_switch_id;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::contract::account::{
     SessionAccountMove, SessionAccountMoveOutcome,
@@ -75,7 +76,11 @@ impl SessionAccountMoveRecord {
                     let Some(lead) = read_session_lead(reader, &session_id, read_bound)? else {
                         return Ok(None);
                     };
-                    Ok(Some(LandingLead { session_id, lead }))
+                    Ok(Some(LandingLead {
+                        switch_id: mint_switch_id(),
+                        session_id,
+                        lead,
+                    }))
                 },
             )
             .await;

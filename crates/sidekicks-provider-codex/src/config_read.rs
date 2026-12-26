@@ -63,7 +63,7 @@ pub(crate) const OPENAI_REGION_PREFIXES: [&str; 10] =
     ["us", "eu", "ae", "au", "ca", "jp", "in", "sg", "kr", "gb"];
 
 /// Codex's built-in model provider, whose base URL is `openai_base_url`.
-const OPENAI_PROVIDER_ID: &str = "openai";
+pub(crate) const OPENAI_PROVIDER_ID: &str = "openai";
 
 /// Why a Codex `config.toml` could not be read. No variant quotes the file's text, which can hold
 /// an MCP server's token: a parse failure keeps the line and the TOML reader's own words alone.

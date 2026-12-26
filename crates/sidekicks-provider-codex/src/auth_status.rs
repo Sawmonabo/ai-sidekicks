@@ -35,6 +35,8 @@ struct AccountReadReply {
         reason = "an absent account and a `null` one are two different answers"
     )]
     account: Option<Option<Box<RawValue>>>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    requires_openai_auth: Option<bool>,
 }
 
 /// The members of an account the readers take: its sign-in kind, a closed tag, its email and its
@@ -86,11 +88,21 @@ pub(crate) async fn read_codex_account(
     connection: &CodexAppServerConnection,
     timeout: Duration,
 ) -> Result<CodexAccountReading, CodexError> {
+    let (account, _) = read_codex_account_state(connection, timeout).await?;
+    Ok(account)
+}
+
+/// Read the account and whether the default provider requires OpenAI authentication.
+/// Fails as the request does. A missing or malformed requirement stays unknown.
+pub(crate) async fn read_codex_account_state(
+    connection: &CodexAppServerConnection,
+    timeout: Duration,
+) -> Result<(CodexAccountReading, Option<bool>), CodexError> {
     let reply = request_account(connection, false, timeout).await?;
     let Some(reply) = read_codex_object::<AccountReadReply>(reply.get()) else {
-        return Ok(CodexAccountReading::Unreadable);
+        return Ok((CodexAccountReading::Unreadable, None));
     };
-    Ok(match reply.account {
+    let account = match reply.account {
         Some(Some(account)) => match read_codex_object::<AccountKind>(account.get()) {
             Some(AccountKind {
                 kind: Some(Value::String(kind)),
@@ -105,7 +117,8 @@ pub(crate) async fn read_codex_account(
         },
         Some(None) => CodexAccountReading::SignedOut,
         None => CodexAccountReading::Unreadable,
-    })
+    };
+    Ok((account, reply.requires_openai_auth))
 }
 
 /// Asks `connection`'s service to renew the sign-in it holds, waiting at most `timeout`: Codex

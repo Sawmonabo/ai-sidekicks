@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -15,10 +16,10 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{oneshot, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::api_key::{connection_once_back, log_in_with_api_key};
-use crate::service::command::changed_command_home;
 use crate::service::home::CodexHomeKind;
 use crate::service::process::LaunchFolders;
 use crate::service::supervisor::CodexService;
@@ -347,24 +348,33 @@ impl CodexSwitchingAccount {
         }
     }
 
-    /// Wait for the service before taking a home that an active request might
-    /// itself need to refresh. Observe the account-before-login lock order.
-    /// Refuse a hand on a home whose previous writer could still be running.
+    /// Drain answers before taking the home and then the login lock. Refuse a home with an
+    /// unconfirmed writer or lock contention exceeding one budget across idle races.
     pub(super) async fn take_home_and_hand<'a>(
         &'a self,
         service: &CodexService,
         homes: &'a AccountHomeLock,
         account: &ProviderAccountId,
+        mut lock_wait: Duration,
     ) -> Result<(KeyHold<'a, ProviderAccountId>, LoginChange<'a>), CodexError> {
         loop {
             service.wait_for_no_model_requests().await;
-            let home = homes
-                .hold_after_sign_in(account)
-                .await
-                .map_err(|_| changed_command_home())?;
-            let hand = self.hands.lock().await;
+            let start = Instant::now();
+            let (home, hand) = tokio::time::timeout(lock_wait, async {
+                let home = homes.hold_after_sign_in(account).await?;
+                Ok::<_, DriverError>((home, self.hands.lock().await))
+            })
+            .await
+            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?
+            .map_err(CodexError::Driver)?;
             if let Some(change) = self.begin_login_if_idle(service, hand) {
                 return Ok((home, change));
+            }
+            lock_wait = lock_wait.saturating_sub(start.elapsed());
+            if lock_wait.is_zero() {
+                return Err(CodexError::Driver(DriverError::Internal(
+                    "the Codex login locks could not be acquired while idle".into(),
+                )));
             }
         }
     }
@@ -470,8 +480,10 @@ impl CodexSwitchingAccount {
             }
         };
         self.windows.close();
+        let payment = self.current_payment(account);
         log_in_with_api_key(&connection, &selected, api_key).await?;
         if connection.is_closed()
+            || service.uses_handed_login() && !self.is_serving(service)
             || !service
                 .connection()
                 .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
@@ -480,6 +492,21 @@ impl CodexSwitchingAccount {
                 detail: "The Codex connection changed during the key replacement.".to_owned(),
                 cause: None,
             });
+        }
+        if service.uses_handed_login() {
+            // Custody keeps the replacement generation fixed through this receipt.
+            // Clear a refusal only on the exact login that received the new key.
+            let mut carried = lock(&self.carried);
+            let Some(login) = carried.as_mut().filter(|login| {
+                login.provider_account_id == *account
+                    && matches!(login.sign_in, super::CarriedSignIn::ApiKey)
+                    && payment
+                        .as_ref()
+                        .is_some_and(|receipt| !receipt.is_cancelled())
+            }) else {
+                return Err(CodexError::Driver(crate::account::switch::changed_service()));
+            };
+            login.rejected = false;
         }
         self.confirm_key(account);
         Ok(())

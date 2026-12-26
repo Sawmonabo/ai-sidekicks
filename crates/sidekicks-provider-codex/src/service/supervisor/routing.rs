@@ -415,6 +415,18 @@ impl CodexService {
         } = read_codex_frame_threads(method, &params);
         let (audience, has_rate_limits_changed) = {
             let mut routing = self.lock_routing();
+            // Reading the thread ids can span a redial. Never apply an old frame to
+            // the replacement connection's requests or effective provider.
+            if !self.is_routed_dial(dial) {
+                return;
+            }
+            if self.uses_handed_login()
+                && let Some(thread) = thread_id.as_deref()
+            {
+                routing
+                    .running_turns
+                    .observe_key(self, dial, thread, method, &params);
+            }
             routing.running_turns.observe(method, &params);
             // Only reported here, once per connection, when the method is outside the table; the
             // session's frame handler reads the route itself.

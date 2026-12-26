@@ -182,12 +182,16 @@ impl ConnectionShared {
         let Some(PendingRequest {
             answer_sender,
             on_answered,
+            loads_thread,
             ..
         }) = pending
         else {
             CodexTransportDiagnostic::UnknownResponseId { response_id }.report();
             return;
         };
+        if loads_thread && let Ok(reply) = &answer {
+            self.events.thread_loaded(reply);
+        }
         if let Some(on_answered) = on_answered {
             on_answered(answer.as_deref().ok());
         }

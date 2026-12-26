@@ -133,7 +133,7 @@ impl Renewal {
         let disconnected = self.connection.disconnected();
         let ready = async {
             let (home, change) = owner
-                .take_home_and_hand(&service, &homes, &self.account)
+                .take_home_and_hand(&service, &homes, &self.account, CODEX_REQUEST_TIMEOUT)
                 .await?;
             if !self.current(&service)
                 || owner.generation(&self.account).await? != generation

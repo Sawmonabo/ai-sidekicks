@@ -25,6 +25,12 @@ pub(super) struct ServiceConnectionEvents {
 pub(crate) struct DetachedConnectionEvents;
 
 impl CodexConnectionEvents for ServiceConnectionEvents {
+    fn thread_loaded(&self, reply: &RawValue) {
+        if let Some(service) = self.service.upgrade() {
+            service.thread_loaded(self.dial, reply);
+        }
+    }
+
     fn notification(&self, method: &str, params: Box<RawValue>) {
         if let Some(service) = self.service.upgrade() {
             service.route(self.dial, method, params);

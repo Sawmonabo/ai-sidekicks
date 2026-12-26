@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingChangeSource, AgentBindingContinuity, AgentBindingSwitchAccountState,
     AgentBindingSwitchFailureReason, AgentBindingSwitchTarget,
-    AgentProviderBindingChangeFailedPayload, AgentProviderBindingChangedPayload, mint_switch_id,
+    AgentProviderBindingChangeFailedPayload, AgentProviderBindingChangedPayload,
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -216,7 +216,7 @@ impl AccountSwitch {
                 session_id,
                 &SessionEvent::AgentProviderBindingChangeFailed(
                     AgentProviderBindingChangeFailedPayload {
-                        switch_id: mint_switch_id(),
+                        switch_id: lead.switch_id.clone(),
                         reason: AgentBindingSwitchFailureReason::AccountUnavailable,
                         account_state: Some(account_state),
                         session_id,
@@ -269,7 +269,7 @@ fn binding_changed(
     let from = landing.lead.binding.clone();
     SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
         inherited_from_parent: None,
-        switch_id: mint_switch_id(),
+        switch_id: landing.switch_id.clone(),
         source: AgentBindingChangeSource::CurrentAccount,
         declared_losses: Vec::new(),
         continuity: AgentBindingContinuity::InPlace,
