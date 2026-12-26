@@ -178,14 +178,16 @@ enum StageAccess<'a> {
 impl<'a> StageAccess<'a> {
     fn select(permissions: WritePermissions<'a>) -> io::Result<Self> {
         match permissions {
-            WritePermissions::Conditional(ConditionalWrite::Replace(file)) => {
+            WritePermissions::Conditional(ConditionalWrite::Replace(file), _) => {
                 Ok(Self::Preserve(file, FolderSecurity::read(file)?))
             }
-            WritePermissions::Conditional(ConditionalWrite::Create(bits)) if bits & 0o077 == 0 => {
+            WritePermissions::Conditional(ConditionalWrite::Create(bits), _)
+                if bits & 0o077 == 0 =>
+            {
                 Ok(Self::Private)
             }
             WritePermissions::Regular(_)
-            | WritePermissions::Conditional(ConditionalWrite::Create(_)) => Ok(Self::Inherit),
+            | WritePermissions::Conditional(ConditionalWrite::Create(_), _) => Ok(Self::Inherit),
         }
     }
 

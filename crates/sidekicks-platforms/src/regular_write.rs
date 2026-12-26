@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-use crate::atomic_write::TEMPORARY_SUFFIX;
+use crate::atomic_write::{Publishing, TEMPORARY_SUFFIX};
 use crate::held_folder::check_child_name;
 #[cfg(unix)]
 use crate::posix::file_system::remove_selected_file;
@@ -15,7 +15,7 @@ pub(crate) use crate::posix::file_system::write_regular_file;
 use crate::windows::file_system::remove_selected_file;
 #[cfg(target_os = "windows")]
 pub(crate) use crate::windows::file_system::write_regular_file;
-use crate::{AtomicWriteError, ConditionalWrite, HeldFolder, ReplacementMode};
+use crate::{AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileOpen, ReplacementMode};
 
 const STAGE_PREFIX: &str = ".write-";
 
@@ -24,8 +24,8 @@ const STAGE_PREFIX: &str = ".write-";
 pub(crate) enum WritePermissions<'a> {
     /// Ordinary publication uses the requested mode.
     Regular(ReplacementMode),
-    /// A conditional edit also preserves the selected file's access list.
-    Conditional(ConditionalWrite<'a>),
+    /// Keep the selected file's access list, even when restoring a saved mode.
+    Conditional(ConditionalWrite<'a>, Option<u32>),
 }
 
 impl WritePermissions<'_> {
@@ -33,8 +33,11 @@ impl WritePermissions<'_> {
     pub(crate) fn mode(self) -> io::Result<ReplacementMode> {
         match self {
             Self::Regular(mode) => Ok(mode),
-            Self::Conditional(ConditionalWrite::Create(bits)) => Ok(ReplacementMode::Create(bits)),
-            Self::Conditional(ConditionalWrite::Replace(file)) => {
+            Self::Conditional(_, Some(bits)) => Ok(ReplacementMode::Exact(bits)),
+            Self::Conditional(ConditionalWrite::Create(bits), None) => {
+                Ok(ReplacementMode::Create(bits))
+            }
+            Self::Conditional(ConditionalWrite::Replace(file), None) => {
                 crate::file_mode_of(file).map(ReplacementMode::Exact)
             }
         }
@@ -94,7 +97,8 @@ pub(crate) fn verify_parent(
 }
 
 /// Replace one regular file through a checked parent. Runs the final check after the
-/// write and flush. A skipped write or a lost creation race returns false. Any failure
+/// write and flush. An exact mode restores a saved version and must also match the
+/// entry selected before staging. A skipped write or a lost creation race returns false. Any failure
 /// to clean up an unused temporary is reported even after a skip.
 pub fn replace_regular_file_while(
     root: &Path,
@@ -103,14 +107,46 @@ pub fn replace_regular_file_while(
     write: impl FnOnce(&mut File) -> io::Result<()>,
     check: impl FnOnce() -> io::Result<RegularFileChange>,
 ) -> io::Result<bool> {
+    let selected;
+    let mut permissions = WritePermissions::Regular(mode);
+    let mut original = None;
+    if let ReplacementMode::Exact(bits) = mode {
+        selected = crate::open_regular_file(root, relative)?;
+        match &selected {
+            RegularFileOpen::Opened(file) => {
+                let Some(hold) = Publishing::take(file)? else {
+                    return Ok(false);
+                };
+                original = Some(hold);
+                permissions =
+                    WritePermissions::Conditional(ConditionalWrite::Replace(file), Some(bits));
+            }
+            RegularFileOpen::Gone => {
+                permissions =
+                    WritePermissions::Conditional(ConditionalWrite::Create(bits), Some(bits));
+            }
+            RegularFileOpen::Link | RegularFileOpen::SpecialFile => return Ok(false),
+        }
+    }
     regular_result(write_regular_file(
         root,
         relative,
-        WritePermissions::Regular(mode),
+        permissions,
         None,
         write,
-        check,
-        |_| Ok(true),
+        || {
+            let change = check()?;
+            if matches!(mode, ReplacementMode::Exact(_))
+                && (change == RegularFileChange::Replace) != original.is_some()
+            {
+                return Ok(RegularFileChange::Skip);
+            }
+            Ok(change)
+        },
+        |_| match &original {
+            Some(hold) => hold.permits(&root.join(relative)),
+            None => Ok(true),
+        },
     ))
 }
 

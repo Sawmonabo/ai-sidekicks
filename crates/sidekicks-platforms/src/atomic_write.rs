@@ -28,7 +28,11 @@ pub(crate) const TEMPORARY_SUFFIX: &str = ".tmp";
 // No lock on this set spans a filesystem call. Creation is already exclusive.
 static PUBLISHING: Mutex<Vec<EntryIdentity>> = Mutex::new(Vec::new());
 
-struct Publishing(EntryIdentity);
+pub(crate) struct Publishing<'a> {
+    file: &'a File,
+    facts: crate::FileFacts,
+    mode: u32,
+}
 
 /// Which publication a conditional write permits.
 #[derive(Clone, Copy)]
@@ -130,18 +134,17 @@ pub fn write_file_atomically_while(
     let original = match publication {
         ConditionalWrite::Create(_) => None,
         ConditionalWrite::Replace(file) => {
-            let facts = crate::file_facts_of(file)?;
-            let Some(hold) = Publishing::take(facts.identity) else {
+            let Some(hold) = Publishing::take(file)? else {
                 return Ok(None);
             };
-            Some((hold, file, facts))
+            Some(hold)
         }
     };
     let mut staged = None;
     let written = write_regular_file(
         folder,
         name,
-        WritePermissions::Conditional(publication),
+        WritePermissions::Conditional(publication, None),
         Some(parent),
         |file| {
             staged = Some(crate::open_file_identity(file)?);
@@ -157,19 +160,11 @@ pub fn write_file_atomically_while(
             })
         },
         |mode| {
-            if let Some((_, file, facts)) = &original {
-                match crate::entry_identity::require_named_entry(target, file) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-                    Err(error) => return Err(error),
-                }
-                let current = crate::file_mode_of(file)?;
-                if facts.link_count != 1
-                    || crate::file_facts_of(file)? != *facts
-                    || !matches!(mode, ReplacementMode::Exact(bits) if bits == current)
-                {
-                    return Ok(false);
-                }
+            if let Some(original) = &original
+                && (!matches!(mode, ReplacementMode::Exact(bits) if bits == original.mode)
+                    || !original.permits(target)?)
+            {
+                return Ok(false);
             }
             Ok(ready())
         },
@@ -177,23 +172,41 @@ pub fn write_file_atomically_while(
     Ok(staged.filter(|_| written))
 }
 
-impl Publishing {
-    fn take(identity: EntryIdentity) -> Option<Self> {
+impl<'a> Publishing<'a> {
+    /// Hold this file against other app edits until publication or cleanup.
+    pub(crate) fn take(file: &'a File) -> io::Result<Option<Self>> {
+        let facts = crate::file_facts_of(file)?;
+        let mode = crate::file_mode_of(file)?;
         let mut publishing = PUBLISHING.lock().unwrap_or_else(PoisonError::into_inner);
-        if publishing.contains(&identity) {
-            return None;
+        if publishing.contains(&facts.identity) {
+            return Ok(None);
         }
-        publishing.push(identity);
-        Some(Self(identity))
+        publishing.push(facts.identity);
+        Ok(Some(Self { file, facts, mode }))
+    }
+
+    /// Check the selected handle and its name immediately before replacing it.
+    pub(crate) fn permits(&self, target: &Path) -> io::Result<bool> {
+        if self.facts.link_count != 1
+            || crate::file_mode_of(self.file)? != self.mode
+            || crate::file_facts_of(self.file)? != self.facts
+        {
+            return Ok(false);
+        }
+        match crate::entry_identity::require_named_entry(target, self.file) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
 
-impl Drop for Publishing {
+impl Drop for Publishing<'_> {
     fn drop(&mut self) {
         PUBLISHING
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|identity| *identity != self.0);
+            .retain(|identity| *identity != self.facts.identity);
     }
 }
 
