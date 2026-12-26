@@ -33,14 +33,18 @@ impl<'a> StagingFolder<'a> {
     }
 
     /// Create the payload under this stage, retaining a readable handle for
-    /// private copies. Only a filesystem refusal allows the byte fallback.
+    /// private copies. The copy owner selects when byte fallback is allowed.
     pub(super) fn create_payload(
         &self,
         permissions: WritePermissions<'_>,
         mode: ReplacementMode,
     ) -> Result<File, AtomicWriteError> {
+        // The new owner must be able to reopen the clone before protecting
+        // it. A source readable only through other grants needs a byte copy.
         #[cfg(target_os = "macos")]
-        if let WritePermissions::PrivateClone(source, cloned) = permissions {
+        if let WritePermissions::Clone(source, cloned, access) = permissions
+            && crate::file_mode_of(source)? & 0o400 != 0
+        {
             let name = Path::new(CONTENTS);
             match crate::macos::volume::clone_child(source, &self.folder, name) {
                 Ok(()) => {
@@ -65,7 +69,7 @@ impl<'a> StagingFolder<'a> {
                     return Ok(file);
                 }
                 Err(error) => {
-                    crate::read_clone_refusal(source, name, error)?;
+                    access.check_clone_failure(source, name, error)?;
                 }
             }
         }
@@ -101,7 +105,7 @@ impl WritePermissions<'_> {
         match self {
             Self::Conditional(ConditionalWrite::Private(_), _) => true,
             #[cfg(target_os = "macos")]
-            Self::PrivateClone(..) => true,
+            Self::Clone(_, _, crate::CopyAccess::Private { .. }) => true,
             _ => false,
         }
     }

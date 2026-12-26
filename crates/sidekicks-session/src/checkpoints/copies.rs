@@ -15,8 +15,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    HeldFolder, PathRules, RegularFileOpen, file_facts_of, file_mode_of, open_file_identity,
-    open_regular_file,
+    CopyAccess, HeldFolder, PathRules, RegularFileOpen, file_facts_of, file_mode_of,
+    open_file_identity, open_regular_file,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::clone_open_file::clone_bytes;
@@ -273,9 +273,11 @@ impl CopyStore {
         } else {
             let staged = self
                 .held
-                .create_private_file_while(
-                    &self.folder,
-                    name,
+                .copy_file_while(
+                    &self.folder.join(name),
+                    CopyAccess::Private {
+                        require_clone_refusal: true,
+                    },
                     source,
                     clone_bytes,
                     |copy, cloned| {
@@ -311,7 +313,6 @@ impl CopyStore {
                 if open_file_identity(&stage).map_err(FileCopyError::Io)? != opened.identity {
                     return Err(FileCopyError::Io(io::ErrorKind::InvalidData.into()));
                 }
-                // Windows can settle timestamps as the last writer closes.
                 drop(stage);
             }
             let facts = file_facts_of(&file).map_err(FileCopyError::Io)?;

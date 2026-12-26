@@ -31,7 +31,7 @@ use sidekicks_provider::runtime_binding::store::metadata::discard_restored_route
 use sidekicks_session::checkpoints::shadows::large_folder;
 use sidekicks_session::checkpoints::volume_folders::RESTORED_CLONES_SEGMENT;
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::file::clone_or_copy::clone_or_copy;
+use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 use sidekicks_std::file::manifest::manifest_reader;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::time_precision::probe_time_precision;
@@ -58,7 +58,6 @@ use sidekicks_store::events::log_service::{
 use sidekicks_store::events::session::appender::{SessionEventDraft, UnsequencedEventEnvelope};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
-use tempfile::NamedTempFile;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
@@ -568,6 +567,8 @@ fn stage_database(
     backup: &Path,
     data_folder: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    let from = CopyRoot::parent_of(backup)?;
+    let database = from.source(backup)?;
     if !standalone_database(backup)? {
         return Err("the backup must be a regular database copy without an active journal".into());
     }
@@ -581,24 +582,26 @@ fn stage_database(
     ) {
         return Err("the backup is inside the restore's staging folder".into());
     }
+    let data = HeldFolder::open_stored(data_folder, data_folder)?;
     check_restore_path(data_folder, &staging_path)?;
     // A crash before the first write or after the final unlink leaves only the empty directory.
-    // remove_dir cannot remove a backup, even if one appeared since preflight.
-    fs::remove_dir(&staging_path).none_if_missing()?;
-    let staging = tempfile::Builder::new()
-        .prefix(staging_name)
-        .rand_bytes(0)
-        .tempdir_in(data_folder)?;
-    // From this point only a matching ownership record may authorize cleanup.
-    // An automatic temporary-folder destructor would also delete a substitute.
-    let staging = staging.keep();
-    mark_staging_folder(&staging)?;
+    if let Some(empty) = HeldFolder::open_stored(data_folder, &staging_path).none_if_missing()? {
+        empty.remove_empty(&staging_path)?;
+    }
+    let held = data.create_held_private_child(data_folder, staging_name)?;
+    mark_staging_folder(&staging_path, &held)?;
+    let staging = staging_path;
+    let to = CopyRoot::from_held(&staging, held)?;
     let staged = staging.join(STAGED_DATABASE_FILE_NAME);
-    clone_or_copy(backup, &staged)?;
-    // A published store is writable even if the archive's file was read-only.
-    let writable = NamedTempFile::new_in(&staging)?;
-    fs::set_permissions(&staged, writable.as_file().metadata()?.permissions())?;
-    writable.close()?;
+    // Make the copy writable before publication, even for a read-only archive.
+    let copied = database.clone_or_copy(&to, &staged, CopyPolicy::Private, || {
+        data.require_named_entry(data_folder)?;
+        if !standalone_database(backup)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })?;
+    copied.into_readable_facts(&to)?;
     // The only staging sidecars SQLite may create are private to this restore.
     let connection = open_database_reader(&staged, RESTORE_STATEMENT_CAPACITY)?;
     let _state = read_session_state(&connection, &DAEMON_SCOPE_SENTINEL_SESSION_ID)?;

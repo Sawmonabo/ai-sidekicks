@@ -7,18 +7,16 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
 
-use sidekicks_platforms::{ProgramStart, Spawner, flush_file};
-use sidekicks_std::file::clone_or_copy::clone_or_copy;
+use sidekicks_platforms::{ProgramStart, Spawner};
+use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 use sidekicks_std::helper_mode::child::{
     HelperModeChildError, HelperModeEnd, run_helper_mode_child,
 };
 use sidekicks_std::helper_mode::input_watch::run_until_input_ends;
-use sidekicks_std::missing_entry::MissingEntry as _;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -140,14 +138,14 @@ pub fn run_database_copy() -> ExitCode {
     run_until_input_ends(|| copy_from_arguments(env::args_os().skip(1 + DATABASE_COPY_MODE.len())))
 }
 
-/// Copies `source` to `destination`, replacing it: a file already at `destination` is removed
-/// first, since the copy refuses an existing target; then the copy is made, as a clone where the
-/// file system makes one, and flushed to disk. Fails with the removal's, the copy's or the
-/// flush's error.
+/// Flush a whole replacement before retiring a previous copy. A concurrent
+/// creation or a change to the selected copy leaves the competing file alone.
 pub(crate) fn copy_file_replacing(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::remove_file(destination).none_if_missing()?;
-    clone_or_copy(source, destination)?;
-    flush_file(destination)
+    let from = CopyRoot::parent_of(source)?;
+    let to = CopyRoot::parent_of(destination)?;
+    from.source(source)?
+        .clone_or_copy(&to, destination, CopyPolicy::Replace, || Ok(()))?;
+    Ok(())
 }
 
 // Copies the file the arguments name.

@@ -130,7 +130,10 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
 
     write_mirror_list(
         &backups,
-        &json!([{ "name": "agent-memory", "source": format!("{}/agent-memory", data_folder_name.expect("data folder name")) }]),
+        &json!([{
+            "name": "agent-memory",
+            "source": format!("{}/agent-memory", data_folder_name.expect("data folder name"))
+        }]),
     );
     let memory = agent_memory_folder(&data_folder);
     let project = home.join("project");
@@ -162,7 +165,9 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
     fs::remove_file(custom).expect("the fixture is removed");
 
     // Stop after publishing the first tree by withholding the staged stop intent.
-    super::mark_staging_folder(&stage).expect("the restore owns this folder");
+    let held = super::HeldFolder::open(&stage).expect("the staging folder opens");
+    super::mark_staging_folder(&stage, &held).expect("the restore owns this folder");
+    drop(held);
     let next = super::native_copy(&stage, 0);
     fs::create_dir_all(&next).expect("the candidate folder is made");
     fs::write(next.join("notes.md"), b"candidate").expect("the candidate is written");

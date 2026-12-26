@@ -73,7 +73,8 @@ impl DirectoryIdentity {
             }
             Ok(())
         })?;
-        isolated_file(opened, || io::ErrorKind::InvalidData.into())
+        let child = regular_file(opened, || io::ErrorKind::InvalidData.into())?;
+        isolated_file(child, || io::ErrorKind::InvalidData.into())
     }
 }
 
@@ -170,11 +171,24 @@ impl HeldFolder {
         folder: &Path,
         name: &Path,
     ) -> io::Result<Option<(File, FileFacts)>> {
+        isolated_file(self.open_regular_file(folder, name)?, || {
+            io::ErrorKind::InvalidData.into()
+        })
+    }
+
+    /// Open a regular child on this folder's mount without following links.
+    /// Allow several names for files in a user tree. A missing child returns
+    /// none. A displaced parent, link or special entry fails the read.
+    pub fn open_regular_file(
+        &self,
+        folder: &Path,
+        name: &Path,
+    ) -> io::Result<Option<(File, FileFacts)>> {
         crate::held_folder::check_child_name(name.as_os_str())?;
         let opened = open_selected_child(folder, name, |parent| {
             crate::regular_write::verify_parent(Some(self), folder, parent)
         })?;
-        let child = isolated_file(opened, || io::ErrorKind::InvalidData.into())?;
+        let child = regular_file(opened, || io::ErrorKind::InvalidData.into())?;
         self.require_named_entry(folder)?;
         if let Some((file, _)) = &child {
             crate::entry_identity::require_named_entry(&folder.join(name), file)?;
@@ -186,7 +200,7 @@ impl HeldFolder {
 /// Requires an isolated service file to be absent or a regular file with no other names.
 /// Fails if a link, shared file, special entry or unreadable file occupies the path.
 pub fn check_isolated_file(folder: &Path, relative: &Path) -> io::Result<()> {
-    isolated_file(crate::open_regular_file(folder, relative)?, || {
+    let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -194,11 +208,25 @@ pub fn check_isolated_file(folder: &Path, relative: &Path) -> io::Result<()> {
                 folder.join(relative).display()
             ),
         )
-    })
-    .map(drop)
+    };
+    let child = regular_file(crate::open_regular_file(folder, relative)?, invalid)?;
+    isolated_file(child, invalid).map(drop)
 }
 
 fn isolated_file(
+    child: Option<(File, FileFacts)>,
+    invalid: impl FnOnce() -> io::Error,
+) -> io::Result<Option<(File, FileFacts)>> {
+    if child
+        .as_ref()
+        .is_some_and(|(_, facts)| facts.link_count != 1)
+    {
+        return Err(invalid());
+    }
+    Ok(child)
+}
+
+fn regular_file(
     opened: RegularFileOpen,
     invalid: impl FnOnce() -> io::Error,
 ) -> io::Result<Option<(File, FileFacts)>> {
@@ -206,9 +234,6 @@ fn isolated_file(
         RegularFileOpen::Gone => Ok(None),
         RegularFileOpen::Opened(file) => {
             let facts = crate::file_facts_of(&file)?;
-            if facts.link_count != 1 {
-                return Err(invalid());
-            }
             Ok(Some((file, facts)))
         }
         RegularFileOpen::Link | RegularFileOpen::SpecialFile => Err(invalid()),

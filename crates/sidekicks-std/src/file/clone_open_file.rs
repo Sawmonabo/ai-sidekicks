@@ -29,26 +29,6 @@ pub enum CloneOpenFileError {
     Failed(#[source] io::Error),
 }
 
-/// Clones the open file `source` into a new file at `destination`, which takes the source's
-/// permissions, never as a byte copy and never over an entry already there; a failed clone leaves
-/// nothing at the path unless removing the file it made fails. Fails with
-/// [`CloneOpenFileError::Refused`] when the copy's place is on another volume or the volume makes
-/// no clones, else with [`CloneOpenFileError::Failed`] holding the clone's error, of its own kind.
-/// Only a file the clone made is removed after a failure, never an entry already at the path; when
-/// that removal fails, the answer is `Failed`, a refused clone's included, wrapping the removal's
-/// failure beside the clone's. `source` is a regular file.
-pub fn clone_open_file(source: &File, destination: &Path) -> Result<(), CloneOpenFileError> {
-    let name = destination
-        .file_name()
-        .ok_or_else(|| CloneOpenFileError::Failed(io::ErrorKind::InvalidInput.into()))?;
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let held = HeldFolder::open(parent).map_err(CloneOpenFileError::Failed)?;
-    clone_open_file_in(source, &held, parent, Path::new(name))
-}
-
 /// Clone one private child through a retained parent. A failed cleanup is a
 /// storage failure even if the underlying clone was merely unsupported.
 pub fn clone_open_file_in(
@@ -88,9 +68,9 @@ mod tests {
     use std::io;
     use std::path::Path;
 
-    use sidekicks_platforms::{CloneRefusal, harness_test_name, scratch_volume};
+    use sidekicks_platforms::{CloneRefusal, HeldFolder, harness_test_name, scratch_volume};
 
-    use super::{CloneOpenFileError, clone_open_file};
+    use super::{CloneOpenFileError, clone_open_file_in};
 
     // Fails when a byte copy stands in for the clone, since a copy crosses volumes where a clone
     // cannot, when the refusal goes unread, and when a failed clone leaves a file at the path.
@@ -110,8 +90,9 @@ mod tests {
         let source = File::open(&source_path).expect("the source opens");
         let destination = volume.mount_point().join("copy");
 
-        let refusal =
-            clone_open_file(&source, &destination).expect_err("a clone never crosses volumes");
+        let held = HeldFolder::open(volume.mount_point()).expect("the destination folder opens");
+        let refusal = clone_open_file_in(&source, &held, volume.mount_point(), Path::new("copy"))
+            .expect_err("a clone never crosses volumes");
         assert!(
             matches!(
                 refusal,

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::path_from_program_output;
-use sidekicks_std::file::clone_or_copy::clone_or_copy;
+use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyPolicy, copy_tree};
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
@@ -537,16 +537,23 @@ pub(crate) async fn keep_lfs_objects(
     if lfs_object_ids.is_empty() {
         return Ok(());
     }
-    let (lfs_store, kept) = (lfs_store.to_path_buf(), kept_folder.join(KEPT_LFS_ENTRY));
+    let (lfs_store, kept_folder) = (lfs_store.to_path_buf(), kept_folder.to_owned());
     on_blocking_thread(move || {
+        let Some(from) = CopyRoot::open_if_present(&lfs_store).map_err(at(&lfs_store))? else {
+            return Ok(());
+        };
+        let to = CopyRoot::open(&kept_folder).map_err(at(&kept_folder))?;
+        let kept = kept_folder.join(KEPT_LFS_ENTRY);
         for lfs_object_id in lfs_object_ids {
             let source = lfs_object_path(&lfs_store, &lfs_object_id);
-            if !source.try_exists().map_err(at(&source))? {
+            let Some(file) = from.source_if_present(&source).map_err(at(&source))? else {
                 continue;
-            }
+            };
+            to.folder(&kept_folder).map_err(at(&kept_folder))?;
             fs::create_dir_all(&kept).map_err(at(&kept))?;
             let destination = kept.join(&lfs_object_id);
-            clone_or_copy(&source, &destination).map_err(at(&destination))?;
+            file.clone_or_copy(&to, &destination, CopyPolicy::Create, || Ok(()))
+                .map_err(at(&destination))?;
         }
         Ok(())
     })
@@ -562,13 +569,16 @@ fn pointed_lfs_object(blob: &[u8]) -> Option<String> {
     }
     text.lines()
         .filter_map(|line| line.strip_prefix(LFS_POINTER_OID_PREFIX))
-        .find(|id| {
-            id.len() == LFS_OBJECT_ID_LENGTH
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
+        .find(|id| is_lfs_id(id))
         .map(str::to_owned)
+}
+
+/// The same object name must be valid both in a pointer and in a kept folder.
+pub(crate) fn is_lfs_id(id: &str) -> bool {
+    id.len() == LFS_OBJECT_ID_LENGTH
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Where the LFS store `lfs_store` keeps one object: `objects/<aa>/<bb>/<id>`.

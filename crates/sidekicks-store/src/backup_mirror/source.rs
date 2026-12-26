@@ -22,13 +22,13 @@ use sidekicks_std::random_hex::random_hex;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-mod clones;
-
 use super::{
     LevelStop, Leveling, MirrorCopySource, MirrorError, MirrorReport, UnwrittenGitFolders,
     copy_file, in_progress_path, is_in_progress_name, is_unchanged_copy, level_with_git_folders,
 };
 use crate::data_folder::check_clone_volume;
+
+mod clones;
 
 // Inside the mirror's reserved interrupted-copy namespace.
 const SWAP: &str = "swap-";

@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use sidekicks_platforms::{Spawner, distribution_of};
+use sidekicks_platforms::{HeldFolder, Spawner, distribution_of};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::wsl::GuestHome;
-use sidekicks_std::file::clone_or_copy::clone_or_copy;
+use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot, PublishedCopy};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
@@ -156,7 +157,7 @@ pub(crate) enum ClaudeForkError {
     /// copied into it.
     #[error("the source conversation could not be copied into the fork's own folder")]
     Staging(#[source] io::Error),
-    /// The fork's file could not be copied beside its source; nothing is left there.
+    /// The fork's file could not be confirmed beside its source.
     #[error("the fork's conversation file could not be put beside its source")]
     Publishing(#[source] io::Error),
     /// bun did not run the fork to its end within its deadline, or the SDK refused the fork.
@@ -174,13 +175,25 @@ struct ForkAnswer {
     session_id: String,
 }
 
+struct WorkFolder {
+    path: PathBuf,
+    held: HeldFolder,
+}
+
 // The fork's own config folder, removed once the fork's processes have ended: awaited on every
 // answer the fork reaches, and on a task of its own when the fork's future is dropped first.
 struct WorkFolderRemoval {
     // `None` once the removal ran.
-    folder: Option<PathBuf>,
+    folder: Option<Arc<WorkFolder>>,
     // The tasks that end a failed run's processes.
     tree_ends: TaskTracker,
+}
+
+// The publishing worker owns the result until it reaches the caller,
+// including the wait for the scratch folder to be removed.
+struct PendingFork {
+    id: String,
+    publication: Option<(CopyRoot, PublishedCopy)>,
 }
 
 /// The fork's conversation id, exactly as the SDK named the fork's file, which then stands in the
@@ -197,17 +210,62 @@ pub(crate) async fn fork_claude_conversation(
     request: ClaudeForkRequest,
 ) -> Result<String, ClaudeForkError> {
     // A folder that stood already is not the fork's own, so it is never filled or removed.
-    tokio::fs::create_dir(&request.work_folder)
-        .await
-        .map_err(ClaudeForkError::Staging)?;
-    let tree_ends = TaskTracker::new();
-    let removal = WorkFolderRemoval {
-        folder: Some(request.work_folder.clone()),
-        tree_ends: tree_ends.clone(),
-    };
-    let forked = fork_in_work_folder(spawner, bun, module, request, &tree_ends).await;
+    let path = request.work_folder.clone();
+    let removal = tokio::task::spawn_blocking(move || {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let held =
+            HeldFolder::open_stored(parent, parent)?.create_held_private_child(parent, name)?;
+        Ok::<_, io::Error>(WorkFolderRemoval {
+            folder: Some(Arc::new(WorkFolder { path, held })),
+            tree_ends: TaskTracker::new(),
+        })
+    })
+    .await
+    .map_err(|error| ClaudeForkError::Staging(io::Error::other(error)))?
+    .map_err(ClaudeForkError::Staging)?;
+    let folder = removal
+        .folder
+        .as_ref()
+        .expect("the new work folder")
+        .clone();
+    let forked =
+        fork_in_work_folder(spawner, bun, module, request, &removal.tree_ends, folder).await;
     removal.remove().await;
-    forked
+    forked.map(PendingFork::accept)
+}
+
+impl PendingFork {
+    fn accept(mut self) -> String {
+        self.publication = None;
+        std::mem::take(&mut self.id)
+    }
+}
+
+impl Drop for PendingFork {
+    fn drop(&mut self) {
+        let Some(publication) = self.publication.take() else {
+            return;
+        };
+        // Keep rollback armed even if shutdown drops the queued cleanup.
+        struct Rollback(Option<(CopyRoot, PublishedCopy)>);
+        impl Drop for Rollback {
+            fn drop(&mut self) {
+                if let Some((root, copy)) = self.0.take()
+                    && let Err(error) = copy.remove(&root)
+                {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "the canceled fork could not be removed"
+                    );
+                }
+            }
+        }
+        let rollback = Rollback(Some(publication));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn_blocking(move || drop(rollback)));
+        }
+    }
 }
 
 impl WorkFolderRemoval {
@@ -226,12 +284,12 @@ impl Drop for WorkFolderRemoval {
         // The folder of a removal that has not finished, removed in place where it is dropped
         // first, as a shutting-down runtime drops the task it spawned unrun. The fork's processes
         // were signaled by their trees' drops already, and the removal may have been part done.
-        struct UnfinishedRemoval(Option<PathBuf>);
+        struct UnfinishedRemoval(Option<Arc<WorkFolder>>);
 
         impl Drop for UnfinishedRemoval {
             fn drop(&mut self) {
                 if let Some(folder) = self.0.take() {
-                    log_left_folder(&folder, remove_folder(&folder));
+                    log_left_folder(&folder.path, remove_folder(&folder));
                 }
             }
         }
@@ -254,7 +312,7 @@ impl Drop for WorkFolderRemoval {
 
 // Removes `folder` on a blocking thread once the processes `tree_ends` ends have ended, so none
 // writes into it after; a failure is logged, since no caller waits on it.
-async fn remove_work_folder(folder: PathBuf, tree_ends: TaskTracker) {
+async fn remove_work_folder(folder: Arc<WorkFolder>, tree_ends: TaskTracker) {
     tree_ends.close();
     tree_ends.wait().await;
     let removed = tokio::task::spawn_blocking({
@@ -264,16 +322,16 @@ async fn remove_work_folder(folder: PathBuf, tree_ends: TaskTracker) {
     .await
     .map_err(io::Error::other)
     .and_then(|removed| removed);
-    log_left_folder(&folder, removed);
+    log_left_folder(&folder.path, removed);
 }
 
 // Removes `folder` whole, once more where a write a killed process had in flight landed in it
 // during the first pass; a folder already gone, as a part-done removal leaves it, counts as
 // removed.
-fn remove_folder(folder: &Path) -> io::Result<()> {
-    let removed = match std::fs::remove_dir_all(folder) {
+fn remove_folder(folder: &WorkFolder) -> io::Result<()> {
+    let removed = match folder.held.remove_tree(&folder.path, None) {
         Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
-            std::fs::remove_dir_all(folder)
+            folder.held.remove_tree(&folder.path, None)
         }
         removed => removed,
     };
@@ -301,19 +359,27 @@ async fn fork_in_work_folder(
     module: &AgentSdkModule,
     request: ClaudeForkRequest,
     tree_ends: &TaskTracker,
-) -> Result<String, ClaudeForkError> {
+    work: Arc<WorkFolder>,
+) -> Result<PendingFork, ClaudeForkError> {
     let fork_project = request
         .work_folder
         .join(PROJECTS_FOLDER_NAME)
         .join(FORK_PROJECT_FOLDER_NAME);
     let project_folder = request.project_folder.clone();
-    copy_source(
-        project_folder.clone(),
-        fork_project.clone(),
-        request.source_conversation_id.clone(),
-    )
-    .await
-    .map_err(ClaudeForkError::Staging)?;
+    let (project, fork) = {
+        let source = request.source_conversation_id.clone();
+        let project = project_folder.clone();
+        let folder = fork_project.clone();
+        let work = work.clone();
+        let writing = tree_ends.token();
+        tokio::task::spawn_blocking(move || {
+            let _writing = writing;
+            copy_source(&work, &project, &folder, &source)
+        })
+        .await
+        .map_err(|error| ClaudeForkError::Staging(io::Error::other(error)))?
+        .map_err(ClaudeForkError::Staging)?
+    };
     let answer = run_agent_sdk_call(spawner, bun, module, fork_call(request), tree_ends)
         .await
         .map_err(ClaudeForkError::Run)?;
@@ -323,40 +389,79 @@ async fn fork_in_work_folder(
         fork_project.join(&file_name),
         project_folder.join(&file_name),
     );
-    // Never over a file already there, and a failed copy leaves nothing at the name.
-    tokio::task::spawn_blocking(move || clone_or_copy(&forked_file, &placed_file))
-        .await
-        .map_err(|error| ClaudeForkError::Publishing(io::Error::other(error)))?
-        .map_err(ClaudeForkError::Publishing)?;
-    Ok(fork_id)
-}
-
-// Copies the source conversation's file from `project_folder` into `fork_project`, made with its
-// parents, with the title Claude Code keeps beside it where there is one.
-async fn copy_source(
-    project_folder: PathBuf,
-    fork_project: PathBuf,
-    source_conversation_id: String,
-) -> io::Result<()> {
+    // Cleanup waits for the disk worker even if the caller drops this future.
+    let writing = tree_ends.token();
+    let stop = CancellationToken::new();
+    let _on_drop = stop.clone().drop_guard();
     tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&fork_project)?;
-        let file_name = conversation_file_name(&source_conversation_id);
-        clone_or_copy(
-            &project_folder.join(&file_name),
-            &fork_project.join(&file_name),
+        let _writing = writing;
+        work.held.require_named_entry(&work.path)?;
+        let copy = fork.source(&forked_file)?.clone_or_copy(
+            &project,
+            &placed_file,
+            CopyPolicy::Create,
+            || {
+                work.held.require_named_entry(&work.path)?;
+                if stop.is_cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
         )?;
-        let title = project_folder
-            .join(&source_conversation_id)
-            .join(TITLE_FILE_NAME);
-        let fork_title_folder = fork_project.join(&source_conversation_id);
-        std::fs::create_dir(&fork_title_folder)?;
-        match clone_or_copy(&title, &fork_title_folder.join(TITLE_FILE_NAME)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            copied => copied,
-        }
+        Ok(PendingFork {
+            id: fork_id,
+            publication: Some((project, copy)),
+        })
     })
     .await
-    .map_err(io::Error::other)?
+    .map_err(|error| ClaudeForkError::Publishing(io::Error::other(error)))?
+    .map_err(ClaudeForkError::Publishing)
+}
+
+// Retain both selected directories through the SDK call. An optional title
+// can be absent, but losing a selected title or its destination is an error.
+fn copy_source(
+    work: &WorkFolder,
+    project_folder: &Path,
+    fork_project: &Path,
+    source_conversation_id: &str,
+) -> io::Result<(CopyRoot, CopyRoot)> {
+    if Path::new(source_conversation_id).file_name() != Some(source_conversation_id.as_ref()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let project = CopyRoot::open(project_folder)?;
+    let projects = work
+        .held
+        .create_held_private_child(&work.path, PROJECTS_FOLDER_NAME.as_ref())?;
+    let projects_path = work.path.join(PROJECTS_FOLDER_NAME);
+    let selected =
+        projects.create_held_private_child(&projects_path, FORK_PROJECT_FOLDER_NAME.as_ref())?;
+    let fork = CopyRoot::open(fork_project)?;
+    selected.require_named_entry(fork_project)?;
+    let file_name = conversation_file_name(source_conversation_id);
+    let source = project_folder.join(&file_name);
+    let check = || work.held.require_named_entry(&work.path);
+    project.source(&source)?.clone_or_copy(
+        &fork,
+        &fork_project.join(&file_name),
+        CopyPolicy::Create,
+        check,
+    )?;
+    let title = project_folder
+        .join(source_conversation_id)
+        .join(TITLE_FILE_NAME);
+    let fork_title_folder = fork_project.join(source_conversation_id);
+    selected.create_private_child(fork_project, source_conversation_id.as_ref())?;
+    if let Some(file) = project.source_if_present(&title)? {
+        file.clone_or_copy(
+            &fork,
+            &fork_title_folder.join(TITLE_FILE_NAME),
+            CopyPolicy::Create,
+            check,
+        )?;
+    }
+    check()?;
+    Ok((project, fork))
 }
 
 // The name of the file Claude Code keeps conversation `conversation_id` in.

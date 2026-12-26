@@ -571,7 +571,8 @@ fn copy_store(
     for (root, destination) in destinations {
         verify()?;
         let mut selection = FolderChain::open(root, destination, false)?;
-        copy_entries(source, destination, |path, target, metadata| {
+        copy_entries(source, destination, |path, target, entry| {
+            let metadata = &entry.metadata;
             verify()?;
             if let Some(selection) = &selection {
                 selection.verify()?;
@@ -588,7 +589,7 @@ fn copy_store(
                 return Err(io::ErrorKind::InvalidData.into());
             };
             let facts = file_facts_of(&file)?;
-            if facts.link_count != 1 {
+            if facts.identity != entry.identity || facts.link_count != 1 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let parent = target.parent().ok_or(io::ErrorKind::InvalidData)?;

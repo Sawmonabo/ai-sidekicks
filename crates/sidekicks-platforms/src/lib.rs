@@ -553,7 +553,9 @@ pub use program_link::{ProgramLinkError, link_program};
 pub use program_start::{ProgramStart, program_start};
 pub use recreate_link::recreate_link;
 pub use regular_file_open::{RegularFileOpen, ReplacementMode, check_isolated_file};
-pub use regular_write::{RegularFileChange, is_regular_write_stage, replace_regular_file_while};
+pub use regular_write::{
+    CopyAccess, RegularFileChange, is_regular_write_stage, replace_regular_file_while,
+};
 pub use run_folder::{
     DaemonInstance, DaemonRunFolder, ISOLATED_HOME_OPTION, ISOLATED_SERVICE_MODE,
     IsolatedDaemonHome, RunFolderRefused, askpass_socket_path,

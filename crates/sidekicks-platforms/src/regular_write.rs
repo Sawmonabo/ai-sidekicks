@@ -42,7 +42,25 @@ pub(crate) enum WritePermissions<'a> {
     Conditional(ConditionalWrite<'a>, Option<u32>),
     /// On macOS a clone creates the staged file itself, before the writer runs.
     #[cfg(target_os = "macos")]
-    PrivateClone(&'a File, &'a std::cell::Cell<bool>),
+    Clone(&'a File, &'a std::cell::Cell<bool>, CopyAccess<'a>),
+}
+
+/// How to place a whole copy after the staged bytes and source are checked.
+#[derive(Clone, Copy)]
+pub enum CopyAccess<'a> {
+    /// Create an owner-only service record under a checked parent.
+    Private {
+        /// Require a recognized unsupported or cross-volume failure before
+        /// falling back to a byte copy.
+        require_clone_refusal: bool,
+    },
+    /// Copy with exact permissions, replacing only the selected file if supplied.
+    Exact {
+        /// Permission bits for the copy.
+        mode: u32,
+        /// A previous copy to replace. Without one the name must be vacant.
+        replacing: Option<&'a File>,
+    },
 }
 
 /// The result of checking the destination after the staged file is flushed.
@@ -54,6 +72,26 @@ pub enum RegularFileChange {
     Replace,
     /// Leave the destination untouched.
     Skip,
+}
+
+impl CopyAccess<'_> {
+    /// Only some callers need to distinguish clone failures from refusals.
+    pub(crate) fn check_clone_failure(
+        self,
+        source: &File,
+        target: &Path,
+        error: io::Error,
+    ) -> io::Result<()> {
+        if matches!(
+            self,
+            Self::Private {
+                require_clone_refusal: true
+            }
+        ) {
+            crate::read_clone_refusal(source, target, error)?;
+        }
+        Ok(())
+    }
 }
 
 impl WritePermissions<'_> {
@@ -68,7 +106,10 @@ impl WritePermissions<'_> {
             Self::RunFile(_) => Ok(ReplacementMode::Create(crate::RUN_FOLDER_FILE_MODE)),
             Self::Regular(mode) => Ok(mode),
             #[cfg(target_os = "macos")]
-            Self::PrivateClone(..) => Ok(ReplacementMode::Create(0o600)),
+            Self::Clone(_, _, access) => match access {
+                CopyAccess::Private { .. } => Ok(ReplacementMode::Create(0o600)),
+                CopyAccess::Exact { mode, .. } => Ok(ReplacementMode::Exact(mode)),
+            },
             Self::Conditional(ConditionalWrite::Private(_), _) => {
                 Ok(ReplacementMode::Create(0o600))
             }
@@ -188,14 +229,14 @@ pub fn replace_regular_file_while(
 }
 
 impl HeldFolder {
-    /// Create a private file without replacing any entry. A supported clone
-    /// initializes the stage before `fill`. Otherwise `fill` receives an empty
-    /// file. The final check follows the flush. Return the still-open file,
-    /// or none if another entry won. Preserve any cleanup error on failure.
-    pub fn create_private_file_while(
+    /// Stage a copy in this folder. A supported clone initializes the file before
+    /// `fill`. Otherwise `fill` receives an empty file. After flushing, check both
+    /// the source and the target. Return the handle for checking identity and
+    /// metadata, or none on a competing write. Preserve cleanup failures.
+    pub fn copy_file_while(
         &self,
-        parent: &Path,
-        name: &Path,
+        target: &Path,
+        access: CopyAccess<'_>,
         source: Option<&File>,
         clone_into: impl FnOnce(&File, &File) -> io::Result<()>,
         fill: impl FnOnce(&mut File, bool) -> io::Result<()>,
@@ -203,19 +244,53 @@ impl HeldFolder {
     ) -> Result<Option<File>, AtomicWriteError> {
         use std::io::Seek as _;
 
+        let parent = target
+            .parent()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let name = Path::new(
+            target
+                .file_name()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
+        );
         check_child_name(name.as_os_str())?;
-        self.verify_record_target(parent, name, None)?;
-        let permissions = WritePermissions::Conditional(ConditionalWrite::Private(None), None);
+        let (permissions, original) = match access {
+            CopyAccess::Private { .. } => {
+                self.verify_record_target(parent, name, None)?;
+                (
+                    WritePermissions::Conditional(ConditionalWrite::Private(None), None),
+                    None,
+                )
+            }
+            CopyAccess::Exact {
+                mode,
+                replacing: None,
+            } => (
+                WritePermissions::Regular(ReplacementMode::Exact(mode)),
+                None,
+            ),
+            CopyAccess::Exact {
+                mode,
+                replacing: Some(file),
+            } => {
+                let Some(original) = Publishing::take(file)? else {
+                    return Ok(None);
+                };
+                (
+                    WritePermissions::Conditional(ConditionalWrite::Replace(file), Some(mode)),
+                    Some(original),
+                )
+            }
+        };
         #[cfg(target_os = "macos")]
         let cloned = std::cell::Cell::new(false);
         #[cfg(target_os = "macos")]
         let permissions = {
             let _ = clone_into;
             source.map_or(permissions, |file| {
-                WritePermissions::PrivateClone(file, &cloned)
+                WritePermissions::Clone(file, &cloned, access)
             })
         };
-        let mut staged = None;
+        let staged = std::cell::OnceCell::new();
         let written = write_regular_file(
             parent,
             name,
@@ -229,7 +304,7 @@ impl HeldFolder {
                     match clone_into(source, file) {
                         Ok(()) => true,
                         Err(error) => {
-                            crate::read_clone_refusal(source, &parent.join(name), error)?;
+                            access.check_clone_failure(source, target, error)?;
                             file.set_len(0)?;
                             false
                         }
@@ -239,17 +314,36 @@ impl HeldFolder {
                 };
                 file.rewind()?;
                 fill(file, cloned)?;
-                staged = Some(file.try_clone()?);
+                #[cfg(unix)]
+                let selected = file.try_clone()?;
+                #[cfg(target_os = "windows")]
+                let selected = crate::windows::entry_identity::retain_attributes(file)?;
+                staged.set(selected).expect("the payload is written once");
                 Ok(())
             },
             || {
-                self.verify_record_target(parent, name, None)?;
+                match access {
+                    CopyAccess::Private { .. } => self.verify_record_target(parent, name, None)?,
+                    CopyAccess::Exact { mode, .. } => {
+                        let file = staged.get().expect("the payload is ready before the check");
+                        if crate::file_mode_of(file)? != mode {
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                    }
+                }
                 check()?;
-                Ok(RegularFileChange::Create)
+                Ok(if original.is_some() {
+                    RegularFileChange::Replace
+                } else {
+                    RegularFileChange::Create
+                })
             },
-            |_| Ok(true),
+            |_| match &original {
+                Some(original) => original.permits(target),
+                None => Ok(true),
+            },
         )?;
-        Ok(staged.filter(|_| written))
+        Ok(staged.into_inner().filter(|_| written))
     }
 
     /// Sweep only in a dedicated app directory where every writer uses

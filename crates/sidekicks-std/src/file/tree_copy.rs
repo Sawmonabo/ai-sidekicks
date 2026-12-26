@@ -9,9 +9,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
-use sidekicks_platforms::recreate_link;
+use sidekicks_platforms::{HeldFolder, IdentifiedEntry, entry_identity, recreate_link};
 
-use crate::file::clone_or_copy::clone_or_copy;
+use crate::file::clone_or_copy::{CopyPolicy, CopyRoot};
 
 /// What a copy does with what its destination already has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,9 +68,59 @@ pub fn copy_tree(
     policy: TreeCopyPolicy,
     follower: Option<&dyn TreeCopyFollower>,
 ) -> Result<(), TreeCopyError> {
+    let from = source.parent().ok_or_else(|| TreeCopyError::Entry {
+        path: source.to_owned(),
+        source: io::ErrorKind::InvalidInput.into(),
+    })?;
+    let to = destination.parent().ok_or_else(|| TreeCopyError::Entry {
+        path: destination.to_owned(),
+        source: io::ErrorKind::InvalidInput.into(),
+    })?;
+    copy_tree_beneath((from, source), (to, destination), policy, follower)
+}
+
+/// Copy as in [`copy_tree`], with the trusted root of each path supplied by
+/// the caller. A nested file must remain under its root through publication.
+pub fn copy_tree_beneath(
+    (source_root, source): (&Path, &Path),
+    (destination_root, destination): (&Path, &Path),
+    policy: TreeCopyPolicy,
+    follower: Option<&dyn TreeCopyFollower>,
+) -> Result<(), TreeCopyError> {
+    let select = |path: &Path| {
+        CopyRoot::open(path).map_err(|source| TreeCopyError::Entry {
+            path: path.to_owned(),
+            source,
+        })
+    };
+    let from = select(source_root)?;
+    let to = select(destination_root)?;
     let mut made_folders = Vec::new();
-    copy_entries(source, destination, |path, to, metadata| {
-        copy_entry(path, to, metadata, policy, follower, &mut made_folders)
+    let mut roots: Option<(HeldFolder, HeldFolder)> = None;
+    copy_entries(source, destination, |path, target, entry| {
+        let action = copy_entry(
+            (&from, path),
+            (&to, target),
+            entry,
+            policy,
+            follower,
+            &mut made_folders,
+            || {
+                if let Some((from, to)) = &roots {
+                    from.require_named_entry(source)?;
+                    to.require_named_entry(destination)?;
+                }
+                Ok(())
+            },
+        )?;
+        if path == source && entry.is_folder && matches!(action, EntryCopy::Copied) {
+            let held = from.folder(source)?;
+            if entry_identity(source)?.identity != entry.identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            roots = Some((held, to.folder(destination)?));
+        }
+        Ok(action)
     })?;
     // Apply folder modes deepest first so a read-only parent never blocks a child.
     for (folder, permissions) in made_folders.into_iter().rev() {
@@ -88,7 +138,7 @@ pub fn copy_tree(
 pub fn copy_entries(
     source: &Path,
     destination: &Path,
-    mut copy: impl FnMut(&Path, &Path, &Metadata) -> io::Result<EntryCopy>,
+    mut copy: impl FnMut(&Path, &Path, &IdentifiedEntry) -> io::Result<EntryCopy>,
 ) -> Result<(), TreeCopyError> {
     let landing = destination.parent().unwrap_or(destination);
     let mut visit = |path: &Path, to: &Path| {
@@ -96,15 +146,15 @@ pub fn copy_entries(
             path: path.to_owned(),
             source,
         };
-        let metadata = fs::symlink_metadata(path).map_err(failure)?;
-        let action = copy(path, to, &metadata).map_err(failure)?;
+        let entry = entry_identity(path).map_err(failure)?;
+        let action = copy(path, to, &entry).map_err(failure)?;
         if matches!(action, EntryCopy::Kept) {
             tracing::info!(
                 path = %to.strip_prefix(landing).unwrap_or(to).display(),
                 "A copy kept an entry the destination already has rather than copying over it"
             );
         }
-        Ok::<_, TreeCopyError>((metadata.is_dir(), action))
+        Ok::<_, TreeCopyError>((entry.is_folder, action))
     };
     if let (true, EntryCopy::Copied) = visit(source, destination)? {
         // Folders the destination kept as some other entry, whose entries are left out.
@@ -132,13 +182,15 @@ pub fn copy_entries(
 }
 
 fn copy_entry(
-    source: &Path,
-    destination: &Path,
-    metadata: &Metadata,
+    (from, source): (&CopyRoot, &Path),
+    (to, destination): (&CopyRoot, &Path),
+    entry: &IdentifiedEntry,
     policy: TreeCopyPolicy,
     follower: Option<&dyn TreeCopyFollower>,
     made_folders: &mut Vec<(PathBuf, Permissions)>,
+    check_roots: impl Fn() -> io::Result<()>,
 ) -> io::Result<EntryCopy> {
+    let metadata = &entry.metadata;
     let file_type = metadata.file_type();
     if file_type.is_dir() {
         return match fs::create_dir(destination) {
@@ -176,15 +228,21 @@ fn copy_entry(
             "the entry is neither a folder, a file nor a link",
         ));
     }
+    let times = (policy == TreeCopyPolicy::IntoEmpty)
+        .then(|| times_of(metadata))
+        .transpose()?;
+    check_roots()?;
+    let file = from.tree_source(source, entry, times)?;
+    let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let selected = to.folder(parent)?;
     if let Some(follower) = follower {
         follower.file_began(destination);
     }
-    if let Err(error) = clone_or_copy(source, destination) {
+    if let Err(error) = file.clone_or_copy(to, destination, CopyPolicy::Create, || {
+        check_roots()?;
+        selected.require_named_entry(parent)
+    }) {
         return keep_or_fail(error, policy);
-    }
-    // Set through the path, so a copy that kept a read-only mode takes its times too.
-    if policy == TreeCopyPolicy::IntoEmpty {
-        fs::set_times(destination, times_of(metadata)?)?;
     }
     if let Some(follower) = follower {
         follower.file_copied(metadata.len());

@@ -26,7 +26,7 @@ use sidekicks_platforms::{
 };
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::real_location::{resolve_real_location, resolve_real_path};
-use sidekicks_std::file::tree_copy::{TreeCopyPolicy, copy_tree};
+use sidekicks_std::file::tree_copy::{TreeCopyPolicy, copy_tree_beneath};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use tokio::io::AsyncRead;
@@ -300,8 +300,14 @@ pub(super) async fn copy_setup_file(
             Err(error) => return StepOutcome::failed(describe_error(&error)),
         }
     }
+    let (from, to) = (repository_root.to_owned(), tree.to_owned());
     let copied = tokio::task::spawn_blocking(move || {
-        copy_tree(&source, &destination, TreeCopyPolicy::KeepExisting, None)
+        copy_tree_beneath(
+            (&from, &source),
+            (&to, &destination),
+            TreeCopyPolicy::KeepExisting,
+            None,
+        )
     })
     .await;
     match copied {

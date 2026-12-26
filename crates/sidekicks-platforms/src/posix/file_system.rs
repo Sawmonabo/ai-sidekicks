@@ -467,7 +467,7 @@ pub(crate) fn write_regular_file(
     let mut file = staging.create_payload(permissions, mode)?;
     let written = (|| -> io::Result<bool> {
         #[cfg(target_os = "macos")]
-        if let WritePermissions::PrivateClone(_, cloned) = permissions
+        if let WritePermissions::Clone(_, cloned, _) = permissions
             && cloned.get()
         {
             staging.protect_clone(&file)?;

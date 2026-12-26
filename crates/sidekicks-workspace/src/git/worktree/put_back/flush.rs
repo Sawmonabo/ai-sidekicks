@@ -115,12 +115,13 @@ pub(super) async fn flush_put_back_writes(
     let files = [writes.target_folder.join(GIT_ENTRY_NAME)]
         .into_iter()
         .chain(record.files)
-        .chain(copied_tree.files)
-        .chain(restored.files.iter().cloned());
+        .chain(copied_tree.files);
+    // The object copies were already flushed through their selected handles.
     // A folder names what it holds: each restored object's folder and each folder made for one.
     let object_folders = restored
         .files
         .iter()
+        .map(|file| &file.path)
         .chain(&restored.made_folders)
         .filter_map(|path| path.parent().map(Path::to_path_buf))
         .collect::<Vec<_>>();

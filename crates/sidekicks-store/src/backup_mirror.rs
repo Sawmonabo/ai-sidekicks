@@ -328,9 +328,9 @@ pub fn prepare_mirror_folder(folder: &Path) -> io::Result<()> {
 /// Brings the mirror at `mirror_folder` level with `roots`, each a place under `home`: the folder
 /// made owner-only where it is missing and the precision of its times probed, then each changed
 /// file copied, each copy whose source is gone deleted, and every folder of a root no longer
-/// listed deleted. Selected conversations and clone stores use ordinary files. Elsewhere the refs and
-/// other files that name objects read first and staged beside their copies, then its objects
-/// copied under the hold `git_folders` gives it, then the staged files placed, and only then the
+/// listed deleted. Selected conversations and clone stores use ordinary files. Elsewhere the
+/// refs and other files that name objects are read first and staged beside their copies, then
+/// the objects copied under the hold `git_folders` gives them, the staged files placed, then the
 /// copies its source no longer lists removed, so a run cut short anywhere leaves refs over a
 /// superset of their objects. A git folder no hold covers has its refs read again after its
 /// objects' copy and its copied indexes checked against the copy through `git_folders`, and is

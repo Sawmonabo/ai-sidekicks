@@ -173,7 +173,8 @@ impl RestoreReplacement {
 
     /// Records ownership immediately after creating a private distribution folder.
     pub fn mark_staging_folder(&self) -> io::Result<()> {
-        mark_staging_folder(self.previous.parent().expect("each slot has a parent"))
+        let path = self.previous.parent().expect("each slot has a parent");
+        mark_staging_folder(path, &HeldFolder::open(path)?)
     }
 
     /// Before opening a lock file, distinguish an absent or emptied private slot from a live one.
@@ -445,8 +446,8 @@ fn owner_name(identity: DirectoryIdentity) -> io::Result<String> {
 
 // A single mkdir publishes the proof. A crash leaves either an empty
 // directory or a complete marker, never an unowned temporary file.
-pub(super) fn mark_staging_folder(folder: &Path) -> io::Result<()> {
-    let held = HeldFolder::open(folder)?;
+pub(super) fn mark_staging_folder(folder: &Path, held: &HeldFolder) -> io::Result<()> {
+    held.require_named_entry(folder)?;
     if fs::read_dir(folder)?.next().transpose()?.is_some() {
         return Err(io::ErrorKind::DirectoryNotEmpty.into());
     }
