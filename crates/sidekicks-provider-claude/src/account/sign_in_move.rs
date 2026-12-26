@@ -39,20 +39,22 @@ pub(crate) async fn remove_claude_sign_in_move_leftovers(
     let Some(mover) = sign_in_move() else {
         return Ok(Vec::new());
     };
-    let files: Vec<PathBuf> = registry
+    let accounts: Vec<_> = registry
         .list(Some(DESCRIPTOR.provider_id()))
         .await?
         .iter()
-        .map(|account| {
-            sign_in_file(&credential_home_folders(
-                Some(&DESCRIPTOR),
-                &account.credential_home,
-            ))
-        })
+        .map(|account| credential_home_folders(Some(&DESCRIPTOR), &account.credential_home))
         .collect();
-    tokio::task::spawn_blocking(move || mover.remove_leftovers(&files))
-        .await
-        .map_err(ClaudeLeftoverSweepError::Stopped)
+    tokio::task::spawn_blocking(move || {
+        accounts
+            .into_iter()
+            .flat_map(|folders| {
+                mover.remove_leftovers(&sign_in_file(&folders), || folders.verify_entry())
+            })
+            .collect()
+    })
+    .await
+    .map_err(ClaudeLeftoverSweepError::Stopped)
 }
 
 /// The keychain item a Claude Code process started in `environment` files the sign-in of the

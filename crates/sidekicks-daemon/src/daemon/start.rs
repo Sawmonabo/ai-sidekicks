@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use std::{fs, io};
 
+use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
 use sidekicks_contracts::daemon::data::{DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME};
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::service::{ServiceHold, is_connection_name_taken};
@@ -272,7 +273,15 @@ fn start_and_run(start: &ServiceStart) -> Result<ExitCode, ServiceStartError> {
     }
     create_missing_private_folders(&data_folder).map_err(folder_error)?;
     // Before the log opens, so a second start writes nothing to the first one's log.
-    let data_folder_lock = DataFolderLock::take(&data_folder).map_err(|error| match error {
+    let data_folder_lock = match start {
+        ServiceStart::SystemService => {
+            DataFolderLock::take_with_registration_wait(&data_folder, HANDSHAKE_DEADLINE)
+        }
+        ServiceStart::LoginSession | ServiceStart::Isolated(_) => {
+            DataFolderLock::take(&data_folder)
+        }
+    }
+    .map_err(|error| match error {
         DataFolderLockError::Held(held) => ServiceStartError::AlreadyRunning(held.into()),
         failure @ (DataFolderLockError::Lock { .. }
         | DataFolderLockError::RecordProcessId { .. }) => ServiceStartError::Lock(failure),

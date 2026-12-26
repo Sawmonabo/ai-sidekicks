@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::error::Error;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use secrecy::{ExposeSecret, SecretString};
@@ -23,7 +24,7 @@ pub(crate) mod file;
 pub use file::ITEMS_FILE_NAME;
 pub mod items;
 pub mod os;
-pub mod place;
+mod place;
 pub(crate) mod seal;
 pub mod seed_item;
 pub mod service;
@@ -108,12 +109,48 @@ pub trait SecretKeychain: Send + Sync {
     }
 }
 
-// A store publishes the disappearance of the credential from inside the
-// mutation that owns it, even if a timeout has already answered the caller.
+// Only a new copy confirmed by the writing store belongs to a move's rollback.
+enum CopyResult {
+    Occupied,
+    Created,
+    UnconfirmedPieces,
+}
+
+/// Recheck the original folder and selected record under the worker's hold,
+/// immediately before a change. This can block. Refuse a displaced selection.
+pub type RecordCheck = Arc<dyn Fn() -> Result<(), KeychainRefusal> + Send + Sync>;
+
+enum ItemWrite {
+    Replace(Option<RecordCheck>),
+    // A restore checks for the same value but needs no receipt of its own.
+    Copy(RecordCheck, Option<oneshot::Sender<CopyResult>>),
+}
+
+impl ItemWrite {
+    fn check_record(&self) -> Result<(), KeychainRefusal> {
+        match self {
+            Self::Replace(Some(check)) | Self::Copy(check, _) => check(),
+            Self::Replace(None) => Ok(()),
+        }
+    }
+}
+
+// The store confirms a change from inside the mutation that owns it, even
+// if a timeout has already answered the caller.
 trait StoredItems: SecretKeychain {
+    // A copy accepts an equal occupant without overwriting or claiming it.
+    fn write_held<'call>(
+        &'call self,
+        account: &'call str,
+        value: &'call SecretString,
+        change: ItemWrite,
+    ) -> BoxFuture<'call, Result<(), KeychainRefusal>>;
+
+    // A move can delete only the value read back at the opposite place.
     fn remove_confirming<'call>(
         &'call self,
         account: &'call str,
+        expected: Option<(&'call SecretString, RecordCheck)>,
         absent: oneshot::Sender<()>,
     ) -> BoxFuture<'call, Result<bool, KeychainRefusal>>;
 }
@@ -172,7 +209,7 @@ impl From<HeldWorkEnd> for KeychainRefusal {
 impl KeychainRefusal {
     /// A refusal for `cause`, with `reason` in words a person reads, which must hold no secret
     /// value.
-    pub(crate) fn new(cause: KeychainRefusalCause, reason: impl Into<Cow<'static, str>>) -> Self {
+    pub fn new(cause: KeychainRefusalCause, reason: impl Into<Cow<'static, str>>) -> Self {
         Self {
             cause,
             reason: reason.into(),

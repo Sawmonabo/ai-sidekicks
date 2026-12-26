@@ -18,7 +18,7 @@
 //! [`KeychainTurn`].
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -30,7 +30,11 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
 use crate::credential_store::seal::SecretSeal;
-use crate::credential_store::{KeychainRefusal, SecretKeychain, StoredItems, tracked_removal};
+use crate::credential_store::{
+    CopyResult, ItemWrite, KeychainRefusal, RecordCheck, SecretKeychain, StoredItems, holds_value,
+    tracked_removal,
+};
+use crate::data_folder::lock::{DataFolderAccess, DataFolderWork};
 
 /// How long one keychain call may take from its turn at the store, a prompt included; the
 /// platform's keychain tool is ended past it too, so it lives with the platform's store.
@@ -117,17 +121,29 @@ impl CredentialStoreAccess for PlainItemsFile {
 #[derive(Clone)]
 pub struct KeychainTurn {
     /// Held by each call until it ends, so one call reaches the store at a time.
-    lock: Arc<KeyedLock<()>>,
+    pub(super) lock: Arc<KeyedLock<()>>,
+    /// Only a standalone check has no owning folder. Queued calls must still
+    /// have permission when they actually reach the store.
+    folder: Option<Weak<DataFolderAccess>>,
     /// How long a caller waits for its call from its turn.
     call_timeout: Duration,
 }
 
 impl KeychainTurn {
-    /// A turn whose calls each have `call_timeout` from their turn.
+    /// A standalone turn without a data folder, for the login check.
     pub fn new(call_timeout: Duration) -> Self {
         Self {
             lock: Arc::new(KeyedLock::new()),
+            folder: None,
             call_timeout,
+        }
+    }
+
+    /// A daemon or offline turn admits work under the original data-folder lock.
+    pub(super) fn for_folder(call_timeout: Duration, folder: &Arc<DataFolderAccess>) -> Self {
+        Self {
+            folder: Some(Arc::downgrade(folder)),
+            ..Self::new(call_timeout)
         }
     }
 
@@ -147,19 +163,49 @@ impl KeychainTurn {
         work: impl Future<Output = Answer> + Send + 'static,
         is_answered: impl FnOnce(&Answer) -> bool + Send + 'static,
     ) -> Result<Answer, HeldWorkEnd> {
+        self.run_held(
+            service,
+            move |held| async move {
+                let _held = held;
+                work.await
+            },
+            is_answered,
+        )
+        .await?
+        .ok_or(HeldWorkEnd::Unanswered)
+    }
+
+    /// Run one call as in [`Self::run`], giving its worker the folder hold to
+    /// keep through completion, even if the runtime stops waiting. Only a
+    /// standalone turn supplies no hold. A withdrawn folder returns no answer
+    /// without running the call. Timeouts and interruptions return [`HeldWorkEnd`].
+    pub async fn run_held<Answer: Send + 'static, Work>(
+        &self,
+        service: &str,
+        work: impl FnOnce(Option<DataFolderWork>) -> Work + Send + 'static,
+        is_answered: impl FnOnce(&Answer) -> bool + Send + 'static,
+    ) -> Result<Option<Answer>, HeldWorkEnd>
+    where
+        Work: Future<Output = Answer> + Send + 'static,
+    {
+        let folder = self.folder.clone();
         let logged_service = service.to_owned();
         let (turn_taken, has_turn) = oneshot::channel::<()>();
         let held_call = self.lock.run_held(
             (),
             async move {
+                let held = match folder {
+                    Some(folder) => Some(folder.upgrade()?.admit().ok()?),
+                    None => None,
+                };
                 // A caller that stopped waiting just now has nothing left to tell.
                 turn_taken.send(()).unwrap_or(());
-                work.await
+                Some(work(held).await)
             },
             move |answer| {
                 tracing::warn!(
                     service = logged_service,
-                    is_answered = is_answered(answer),
+                    is_answered = answer.as_ref().is_some_and(is_answered),
                     "A credential store call landed after its caller stopped waiting"
                 );
             },
@@ -226,15 +272,23 @@ impl OsCredentialStore {
     /// Removes every item filed under `service`, each through its own handle, the pieces of a
     /// value larger than one entry included. Fails with [`KeychainRefusal`] when the store is
     /// locked or cannot be used, the items before the failure already gone.
+    /// Keep a changed selection separate from an optional store's refusal.
     pub(crate) async fn erase_items(
         self: &Arc<Self>,
         service: &str,
-    ) -> Result<(), KeychainRefusal> {
-        self.call(service, "", |credentials, service, _| {
+        check: RecordCheck,
+    ) -> Result<Result<(), KeychainRefusal>, KeychainRefusal> {
+        self.call(service, "", move |credentials, service, _| {
+            if let Err(changed) = check() {
+                return Ok(Err(changed));
+            }
             for item in credentials.entries(service)? {
+                if let Err(changed) = check() {
+                    return Ok(Err(changed));
+                }
                 item.remove()?;
             }
-            Ok(())
+            Ok(check())
         })
         .await
     }
@@ -254,10 +308,11 @@ impl OsCredentialStore {
         let (item_service, item_account) = (service.to_owned(), account.to_owned());
         let answered = self
             .turn
-            .run(
+            .run_held(
                 service,
-                async move {
+                move |held| async move {
                     tokio::task::spawn_blocking(move || {
+                        let _held = held;
                         operation(&store.opened_store()?, &item_service, &item_account)
                     })
                     .await
@@ -266,8 +321,9 @@ impl OsCredentialStore {
             )
             .await;
         match answered {
-            Ok(Ok(Ok(answer))) => Ok(answer),
-            Ok(Ok(Err(refused))) => {
+            Ok(None) => Err(HeldWorkEnd::Unanswered.into()),
+            Ok(Some(Ok(Ok(answer)))) => Ok(answer),
+            Ok(Some(Ok(Err(refused)))) => {
                 let cause = if refused.is_locked() {
                     KeychainRefusalCause::Locked
                 } else {
@@ -275,7 +331,7 @@ impl OsCredentialStore {
                 };
                 Err(KeychainRefusal::new(cause, refused.to_string()).with_failure(refused))
             }
-            Ok(Err(interrupted)) => Err(HeldWorkEnd::Interrupted(interrupted).into()),
+            Ok(Some(Err(interrupted))) => Err(HeldWorkEnd::Interrupted(interrupted).into()),
             Err(end @ HeldWorkEnd::Interrupted(_)) => Err(end.into()),
             // The turn skips the store only once this caller stopped waiting, so this arm is also
             // the answer the call time gives.
@@ -379,18 +435,81 @@ pub(crate) struct OsSecretKeychain {
 }
 
 impl StoredItems for OsSecretKeychain {
+    fn write_held<'call>(
+        &'call self,
+        account: &'call str,
+        value: &'call SecretString,
+        change: ItemWrite,
+    ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
+        let value = value.clone();
+        Box::pin(async move {
+            let accepted = self
+                .store
+                .call(
+                    &self.service,
+                    account,
+                    move |credentials, service, account| {
+                        if matches!(change, ItemWrite::Copy(..))
+                            && let Some(current) = credentials.read(service, account)?
+                        {
+                            if let ItemWrite::Copy(_, Some(receipt)) = change {
+                                receipt.send(CopyResult::Occupied).unwrap_or_else(drop);
+                            }
+                            return Ok(Ok(holds_value(Some(&current), &value)));
+                        }
+                        if let Err(changed) = change.check_record() {
+                            return Ok(Err(changed));
+                        }
+                        let result = credentials.write(service, account, &value);
+                        if let ItemWrite::Copy(_, Some(receipt)) = change {
+                            if result.is_ok() {
+                                receipt.send(CopyResult::Created).unwrap_or_else(drop);
+                            } else if credentials.uses_pieces(&value) {
+                                receipt
+                                    .send(CopyResult::UnconfirmedPieces)
+                                    .unwrap_or_else(drop);
+                            }
+                        }
+                        result?;
+                        Ok(Ok(true))
+                    },
+                )
+                .await??;
+            if !accepted {
+                return Err(super::place::item_changed());
+            }
+            Ok(())
+        })
+    }
+
     fn remove_confirming<'call>(
         &'call self,
         account: &'call str,
+        expected: Option<(&'call SecretString, RecordCheck)>,
         absent: oneshot::Sender<()>,
     ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        Box::pin(self.store.call(
-            &self.service,
-            account,
-            move |credentials, service, account| {
-                credentials.remove(service, account, || absent.send(()).unwrap_or(()))
-            },
-        ))
+        let expected = expected.map(|(value, check)| (value.clone(), check));
+        Box::pin(async move {
+            self.store
+                .call(
+                    &self.service,
+                    account,
+                    move |credentials, service, account| {
+                        if let Some((value, check)) = &expected {
+                            if !holds_value(credentials.read(service, account)?.as_ref(), value) {
+                                return Ok(Ok(false));
+                            }
+                            if let Err(changed) = check() {
+                                return Ok(Err(changed));
+                            }
+                        }
+                        credentials
+                            .remove(service, account, || absent.send(()).unwrap_or(()))
+                            .map(Ok)
+                    },
+                )
+                .await?
+        })
     }
 }
 
@@ -400,12 +519,7 @@ impl SecretKeychain for OsSecretKeychain {
         account: &'call str,
         value: &'call SecretString,
     ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
-        let value = value.clone();
-        Box::pin(self.store.call(
-            &self.service,
-            account,
-            move |credentials, service, account| credentials.write(service, account, &value),
-        ))
+        self.write_held(account, value, ItemWrite::Replace(None))
     }
 
     fn read<'call>(
@@ -422,7 +536,7 @@ impl SecretKeychain for OsSecretKeychain {
         &'call self,
         account: &'call str,
     ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        tracked_removal(move |absent| self.remove_confirming(account, absent))
+        tracked_removal(move |absent| self.remove_confirming(account, None, absent))
     }
 
     fn cleanup_accounts(

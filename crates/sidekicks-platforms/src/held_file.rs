@@ -58,6 +58,10 @@ pub(crate) enum TemporaryAccess {
     Mode(u32),
     /// Create and verify a private record before writing any contents.
     Private,
+    /// Create a private record among unrelated files. Its sweep can only
+    /// recognize retirements that retain the exact target.
+    #[cfg(target_os = "macos")]
+    MixedPrivate,
 }
 
 /// Reserve directory stages separately from ordinary file temporaries.
@@ -248,7 +252,7 @@ impl HeldTemporary {
         if crate::file_facts_of(&self.file)?.link_count != 1 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if matches!(self.access, TemporaryAccess::Private) {
+        if !matches!(self.access, TemporaryAccess::Mode(_)) {
             self.parent
                 .verify_record_target(folder, self.name(), Some(&self.file))?;
             #[cfg(unix)]
@@ -388,10 +392,42 @@ impl HeldFolder {
         flush: bool,
     ) -> io::Result<File> {
         check_child_name(name.as_os_str())?;
-        if matches!(access, TemporaryAccess::Private) {
+        if !matches!(access, TemporaryAccess::Mode(_)) {
             self.verify_record_target(folder, name, None)?;
         }
         self.create_temporary_child(folder, name, access, flush)
+    }
+
+    /// Remove a selected single-name file whose writer sweeps this exact target.
+    /// Keep any interrupted retirement in the same target's namespace. Return
+    /// false if the final check declines, and fail on a changed entry or parent.
+    pub fn remove_swept_file_while(
+        &self,
+        folder: &Path,
+        name: &Path,
+        file: &File,
+        check: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let approved = || {
+            if !check()? {
+                return Ok(false);
+            }
+            if crate::file_facts_of(file)?.link_count != 1 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(true)
+        };
+        #[cfg(unix)]
+        {
+            check_child_name(name.as_os_str())?;
+            let target = name.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            self.retire_atomic_file_while(folder, name, file, target, approved)
+        }
+        #[cfg(target_os = "windows")]
+        self.remove_regular_file_while(folder, name, file, approved)
     }
 
     /// Remove one idle temporary under the owner's exclusive claim. The

@@ -5,6 +5,8 @@
 use std::ffi::OsStr;
 use std::io;
 use std::process::{ExitStatus, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::process::Command;
 
@@ -19,8 +21,8 @@ const OSASCRIPT_PROGRAM: &str = "/usr/bin/osascript";
 
 // The AppleScript that runs its arguments as one command line as root: each argument quoted as one
 // word by AppleScript's own `quoted form`, so no value is ever part of the script's text. It
-// answers on its standard output an error number on the first line, 0 when the command succeeded,
-// and on the rest the command's output or macOS's error message.
+// reports a canceled prompt (-128) separately. Otherwise the first line names the
+// error number, 0 on success, and the rest is the output or macOS's error message.
 const PROMPT_SCRIPT: &str = r#"on run argv
     set commandLine to ""
     repeat with argumentIndex from 1 to count of argv
@@ -29,13 +31,11 @@ const PROMPT_SCRIPT: &str = r#"on run argv
     try
         set answer to do shell script commandLine with administrator privileges
     on error errorText number errorNumber
+        if errorNumber is -128 then return "canceled"
         return (errorNumber as text) & linefeed & errorText
     end try
     return "0" & linefeed & answer
 end run"#;
-
-// The error number AppleScript answers when the person cancels the prompt.
-const USER_CANCELED_NUMBER: i64 = -128;
 
 /// Why a step run as root failed, which the caller's own error takes over variant for variant.
 #[derive(Debug, thiserror::Error)]
@@ -123,17 +123,21 @@ async fn run_script(
     let stdout = run_to_end(spawner, step, osascript).await?;
     let answer = String::from_utf8_lossy(&stdout);
     let answer = answer.strip_suffix('\n').unwrap_or(&answer);
-    let (number, text) = answer.split_once('\n').unwrap_or((answer, ""));
-    let Ok(number) = number.parse::<i64>() else {
-        return Err(AdministratorPromptError::Refused {
-            step,
-            status: ExitStatus::default(),
-            message: format!("osascript answered no error number: {answer}"),
-        });
+    if answer == "canceled" {
+        return Err(AdministratorPromptError::Canceled);
+    }
+    let malformed = || AdministratorPromptError::Refused {
+        step,
+        status: ExitStatus::default(),
+        message: "The administrator prompt returned an incomplete answer.".to_owned(),
     };
+    let (code, text) = answer.split_once('\n').ok_or_else(malformed)?;
+    let number = code.parse::<i64>().map_err(|_invalid| malformed())?;
+    if code != number.to_string() {
+        return Err(malformed());
+    }
     match number {
         0 => Ok(text.to_owned()),
-        USER_CANCELED_NUMBER => Err(AdministratorPromptError::Canceled),
         _ => Err(AdministratorPromptError::AdministratorRefused {
             step,
             number,
@@ -156,16 +160,34 @@ async fn run_to_end(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     prepare_child_command(&mut command, std::process::id());
+    // Only rejection before the spawner attempts the command proves nothing ran.
+    // Tokio can fail to convert a pipe after the child has already started.
+    let lost_reply = |source: io::Error| AdministratorPromptError::Refused {
+        step,
+        status: ExitStatus::default(),
+        message: format!("Could not read the administrator's answer. {source}"),
+    };
+    let admitted = Arc::new(AtomicBool::new(false));
+    let starting = Arc::clone(&admitted);
     let child = spawner
-        .run(move || command.spawn())
+        .run(move || {
+            starting.store(true, Ordering::Release);
+            command.spawn()
+        })
         .await
-        .map_err(start_failure)?
-        .map_err(start_failure)?;
+        .map_err(|source| {
+            if admitted.load(Ordering::Acquire) {
+                lost_reply(source)
+            } else {
+                start_failure(source)
+            }
+        })?
+        .map_err(lost_reply)?;
     let Output {
         status,
         stdout,
         stderr,
-    } = child.wait_with_output().await.map_err(start_failure)?;
+    } = child.wait_with_output().await.map_err(lost_reply)?;
     if !status.success() {
         return Err(AdministratorPromptError::Refused {
             step,

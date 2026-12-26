@@ -146,7 +146,7 @@ impl CopyIdentity {
                         })
                         .map_err(io::Error::other)
                 });
-                let write = write.and_then(|published| published.then_some(()).ok_or_else(changed));
+                let write = write.and_then(|published| published.ok_or_else(changed));
                 if let Err(error) = write {
                     let cleanup = owner
                         .require_named_entry(parent)
@@ -277,7 +277,7 @@ impl CopyIdentity {
             },
         )
         .map_err(io::Error::other)?;
-        written.then_some(()).ok_or_else(changed)
+        written.map(drop).ok_or_else(changed)
     }
 
     fn bytes(&self) -> io::Result<Vec<u8>> {

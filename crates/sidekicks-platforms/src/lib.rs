@@ -339,11 +339,13 @@ pub use macos::read_environment_value_limits;
 #[cfg(target_os = "macos")]
 pub use macos::responsibility::become_own_root;
 #[cfg(target_os = "macos")]
-pub use macos::service_registration::{ServiceRegistration, service_registration};
+pub use macos::service_registration::{
+    LoginAgentSelection, ServiceRegistration, service_registration,
+};
 #[cfg(target_os = "macos")]
 pub use macos::session_child::{SessionChild, start_session_child};
 #[cfg(target_os = "macos")]
-pub use macos::sign_in_move::{SignInMove, sign_in_move};
+pub use macos::sign_in_move::{SignInMove, SignInTransfer, sign_in_move};
 #[cfg(target_os = "macos")]
 pub use macos::volume::read_volume;
 #[cfg(target_os = "macos")]
@@ -575,12 +577,12 @@ pub use running_program::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scratch_volume::{ScratchVolume, scratch_volume};
-pub use service_registration::{
-    ServiceInstall, ServiceOwner, ServiceRegistrationError, SystemServiceKickstart,
-    SystemServiceOwner, SystemServiceState,
-};
 #[cfg(not(target_os = "macos"))]
-pub use service_registration::{ServiceRegistration, service_registration};
+pub use service_registration::{LoginAgentSelection, ServiceRegistration, service_registration};
+pub use service_registration::{
+    ServiceInstall, ServiceOwner, ServiceRegistrationError, SystemServiceInstallError,
+    SystemServiceKickstart, SystemServiceOwner, SystemServiceState,
+};
 pub use session_child::SessionCommand;
 #[cfg(any(test, feature = "test-support"))]
 pub use shell_folder_start::ShellFolderProbe;
@@ -593,7 +595,7 @@ pub use shell_start::{DOES_SHELL_MODE_KEEP_ITS_FOLDER, SHELL_START_CONFIRMATION}
 pub use shell_start::{ShellLaunchFailure, ShellStart, ShellStartError, shell_prompt_folder};
 pub use sign_in_move::{CopyLeftCause, KeychainItemRefusal, KeychainSignIn, SignInMoveError};
 #[cfg(not(target_os = "macos"))]
-pub use sign_in_move::{SignInMove, sign_in_move};
+pub use sign_in_move::{SignInMove, SignInTransfer, sign_in_move};
 pub use socket::connection::{PinnedUnixDomainStream, found_no_listener};
 pub use socket::path::{LocalSocketAddress, SocketPathEntry, SocketPathRefused};
 pub use socket::{LocalSocketListener, LocalSocketListenerExt, LocalSocketStream};

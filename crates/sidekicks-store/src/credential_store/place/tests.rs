@@ -2,16 +2,25 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
-use sidekicks_contracts::daemon::secrets_place::{PlaceRecord, SecretsPlace, read_place_record};
+use sidekicks_contracts::daemon::secrets_place::{
+    PlaceRecord, SecretsMoveDestination, SecretsPlace,
+};
 use sidekicks_contracts::keychain::KeychainRefusalCause;
+use sidekicks_platforms::CredentialStore;
 
-use super::{move_items, record_path, write_record};
+use super::move_items;
+use crate::credential_store::items::{SecretItems, SecretItemsStart};
+use crate::credential_store::os::TestStoreAccess;
 use crate::credential_store::service::KeychainService;
-use crate::credential_store::{KeychainRefusal, SecretKeychain};
+use crate::credential_store::{
+    CopyResult, ItemWrite, KeychainRefusal, RecordCheck, SecretKeychain, StoredItems, holds_value,
+};
+use crate::data_folder::lock::DataFolderAccess;
 
 // How a place refuses an account's removal: before deleting its item, or after, as a delete that
 // outlived its caller's wait and landed anyway does.
@@ -46,11 +55,20 @@ struct ServiceItems {
 #[tokio::test]
 async fn a_move_refused_partway_is_put_back_at_its_start(#[case] removal_refusal: RemovalRefusal) {
     let folder = tempfile::tempdir().expect("the test makes a folder");
-    let path = record_path(folder.path());
+    let items = SecretItems::new(SecretItemsStart {
+        data_folder: DataFolderAccess::for_test(folder.path()),
+        access: TestStoreAccess::new(CredentialStore::in_memory()),
+        runs_while_logged_out: false,
+        call_timeout: Duration::from_secs(5),
+    })
+    .expect("the system gives random bytes");
     let start = PlaceRecord::settled(SecretsPlace::OperatingSystem);
-    write_record(&path, &start)
-        .await
-        .expect("the test writes the record");
+    let mut selected = Some(
+        items
+            .write_record(None, start)
+            .await
+            .expect("the test writes the record"),
+    );
     let keychain = PlaceItems {
         refused_removal: Some(("second", removal_refusal)),
         ..PlaceItems::default()
@@ -61,21 +79,31 @@ async fn a_move_refused_partway_is_put_back_at_its_start(#[case] removal_refusal
     let from = |service| Ok(keychain.keychain(service));
     let to = |service| Ok(files.keychain(service));
 
-    let stopped = move_items(&path, start, SecretsPlace::LoggedOutServiceFile, &from, &to)
-        .await
-        .expect_err("the refused delete stops the move");
+    let stopped: KeychainRefusal = move_items(
+        &items,
+        &mut selected,
+        SecretsMoveDestination::LoggedOutServiceFile,
+        SecretsMoveDestination::LoggedOutServiceFile,
+        &from,
+        &to,
+        &mut None,
+    )
+    .await
+    .expect_err("the refused delete stops the move")
+    .into();
 
-    assert_eq!(stopped.record, start);
+    let selected = selected.expect("the move keeps the selected record");
+    assert_eq!(selected.value, start);
     assert_eq!(
-        read_place_record(&path).expect("the record reads"),
+        items.record_snapshot().await.expect("the record reads"),
         Some(start)
     );
     assert_eq!(keychain.values(), before);
     assert!(files.values().is_empty(), "{:?}", files.values().keys());
     assert!(
-        !stopped.refusal.reason().contains("put back"),
+        !stopped.reason().contains("put back"),
         "{}",
-        stopped.refusal.reason()
+        stopped.reason()
     );
 }
 
@@ -86,11 +114,20 @@ async fn a_move_refused_partway_is_put_back_at_its_start(#[case] removal_refusal
 #[tokio::test]
 async fn a_copy_whose_item_cannot_be_written_back_stays_with_the_move_recorded() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
-    let path = record_path(folder.path());
+    let items = SecretItems::new(SecretItemsStart {
+        data_folder: DataFolderAccess::for_test(folder.path()),
+        access: TestStoreAccess::new(CredentialStore::in_memory()),
+        runs_while_logged_out: false,
+        call_timeout: Duration::from_secs(5),
+    })
+    .expect("the system gives random bytes");
     let start = PlaceRecord::settled(SecretsPlace::OperatingSystem);
-    write_record(&path, &start)
-        .await
-        .expect("the test writes the record");
+    let mut selected = Some(
+        items
+            .write_record(None, start)
+            .await
+            .expect("the test writes the record"),
+    );
     let keychain = PlaceItems {
         refused_removal: Some(("second", RemovalRefusal::BeforeDelete)),
         refused_write: Some("first"),
@@ -102,17 +139,28 @@ async fn a_copy_whose_item_cannot_be_written_back_stays_with_the_move_recorded()
     let from = |service| Ok(keychain.keychain(service));
     let to = |service| Ok(files.keychain(service));
 
-    let stopped = move_items(&path, start, SecretsPlace::LoggedOutServiceFile, &from, &to)
-        .await
-        .expect_err("the refused delete stops the move");
+    let stopped: KeychainRefusal = move_items(
+        &items,
+        &mut selected,
+        SecretsMoveDestination::LoggedOutServiceFile,
+        SecretsMoveDestination::LoggedOutServiceFile,
+        &from,
+        &to,
+        &mut None,
+    )
+    .await
+    .expect_err("the refused delete stops the move")
+    .into();
 
     let moving = PlaceRecord::moving(
         SecretsPlace::OperatingSystem,
         SecretsPlace::LoggedOutServiceFile,
-    );
-    assert_eq!(stopped.record, moving);
+    )
+    .expect("the move leaves the login keychain for the service file");
+    let selected = selected.expect("the move keeps the selected record");
+    assert_eq!(selected.value, moving);
     assert_eq!(
-        read_place_record(&path).expect("the record reads"),
+        items.record_snapshot().await.expect("the record reads"),
         Some(moving)
     );
     assert_eq!(
@@ -125,11 +173,10 @@ async fn a_copy_whose_item_cannot_be_written_back_stays_with_the_move_recorded()
     );
     assert!(
         stopped
-            .refusal
             .reason()
             .contains("the move could not be put back whole"),
         "{}",
-        stopped.refusal.reason()
+        stopped.reason()
     );
 }
 
@@ -148,7 +195,7 @@ impl PlaceItems {
         self
     }
 
-    fn keychain(&self, service: KeychainService) -> Box<dyn SecretKeychain> {
+    fn keychain(&self, service: KeychainService) -> Box<dyn StoredItems> {
         Box::new(ServiceItems {
             place: self.clone(),
             service: service.as_str(),
@@ -162,22 +209,68 @@ impl ServiceItems {
     }
 }
 
+impl StoredItems for ServiceItems {
+    fn write_held<'call>(
+        &'call self,
+        account: &'call str,
+        value: &'call SecretString,
+        change: ItemWrite,
+    ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
+        Box::pin(async move {
+            let key = (self.service, account.to_owned());
+            let mut items = self.items();
+            if matches!(change, ItemWrite::Copy(..))
+                && let Some(current) = items.get(&key)
+            {
+                if let ItemWrite::Copy(_, Some(receipt)) = change {
+                    receipt.send(CopyResult::Occupied).unwrap_or_else(drop);
+                }
+                if !holds_value(Some(&SecretString::from(current.clone())), value) {
+                    return Err(super::item_changed());
+                }
+                return Ok(());
+            }
+            if self.place.refused_write == Some(account) {
+                return Err(KeychainRefusal::of_test_keychain(
+                    KeychainRefusalCause::Unavailable,
+                ));
+            }
+            change.check_record()?;
+            items.insert(key, value.expose_secret().to_owned());
+            if let ItemWrite::Copy(_, Some(receipt)) = change {
+                receipt.send(CopyResult::Created).unwrap_or_else(drop);
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_confirming<'call>(
+        &'call self,
+        account: &'call str,
+        expected: Option<(&'call SecretString, RecordCheck)>,
+        absent: tokio::sync::oneshot::Sender<()>,
+    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
+        Box::pin(async move {
+            if let Some((value, check)) = expected {
+                if !holds_value(self.read(account).await?.as_ref(), value) {
+                    return Ok(false);
+                }
+                check()?;
+            }
+            let removed = self.remove(account).await?;
+            absent.send(()).unwrap_or(());
+            Ok(removed)
+        })
+    }
+}
+
 impl SecretKeychain for ServiceItems {
     fn write<'call>(
         &'call self,
         account: &'call str,
         value: &'call SecretString,
     ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
-        if self.place.refused_write == Some(account) {
-            return Box::pin(async {
-                Err(KeychainRefusal::of_test_keychain(
-                    KeychainRefusalCause::Unavailable,
-                ))
-            });
-        }
-        let key = (self.service, account.to_owned());
-        self.items().insert(key, value.expose_secret().to_owned());
-        Box::pin(async { Ok(()) })
+        self.write_held(account, value, ItemWrite::Replace(None))
     }
 
     fn read<'call>(

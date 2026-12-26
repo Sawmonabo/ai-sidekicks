@@ -25,8 +25,6 @@ use sidekicks_session::search::index::live::{LiveIndex, LiveIndexOptions};
 use sidekicks_session::waiting_changes::clear_waiting_changes;
 use sidekicks_shell::orphan::guard::open_orphan_guard;
 use sidekicks_std::scheduler::Scheduler;
-use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
-use sidekicks_store::credential_store::os::KEYCHAIN_CALL_TIMEOUT;
 use sidekicks_store::data_folder::program_link_folder;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME,
@@ -300,13 +298,15 @@ impl DaemonProcess {
             missed_since,
         })?);
         let authorizer = Arc::new(Authorizer::load_built_in()?);
-        let secret_items = SecretItems::new(SecretItemsStart {
-            data_folder: secrets_folder,
+        let secret_items = crate::data_acts::secrets_move::start_secret_items(
+            secrets_folder,
             runs_while_logged_out,
-            access: credential_store,
-            call_timeout: KEYCHAIN_CALL_TIMEOUT,
-        })
-        .map_err(DaemonStartError::SecretItems)?;
+            credential_store,
+            &removal_root,
+            home_folder,
+            (!is_isolated).then_some((&self.spawner, &base_environment)),
+        )
+        .await?;
         // Start the tool key first so registration gets the first turns on the keychain.
         self.tool_server_key_read = Some(tokio::spawn(read_tool_server_key(Arc::clone(
             &secret_items,

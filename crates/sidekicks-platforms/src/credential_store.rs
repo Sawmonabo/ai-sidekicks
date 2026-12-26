@@ -208,6 +208,12 @@ impl CredentialStore {
             )));
     }
 
+    /// Whether writing this value uses the store's head and pieces format.
+    /// A refused write in that format may leave pieces without a readable head.
+    pub fn uses_pieces(&self, value: &SecretString) -> bool {
+        pieces::is_pieced(value.expose_secret().as_bytes(), self.entry_capacity)
+    }
+
     /// Writes `value` under `service` and `account`, replacing any value held there, as its UTF-8
     /// bytes. A value larger than one entry is written as pieces under a fresh generation first and
     /// its head last, so a write cut short leaves the old value whole; then every other
@@ -219,13 +225,13 @@ impl CredentialStore {
         account: &str,
         value: &SecretString,
     ) -> Result<(), CredentialStoreError> {
-        let value = value.expose_secret().as_bytes();
-        if !pieces::is_pieced(value, self.entry_capacity) {
+        if !self.uses_pieces(value) {
             self.entry(service, account)?
-                .set_secret(value)
+                .set_secret(value.expose_secret().as_bytes())
                 .map_err(CredentialStoreError::from_store_error)?;
             return self.remove_pieces(service, account, None);
         }
+        let value = value.expose_secret().as_bytes();
         let generation = pieces::fresh_generation().map_err(CredentialStoreError::no_generation)?;
         let (head, item_pieces) = pieces::lay_out(value, self.entry_capacity, generation);
         for (number, piece) in (1..).zip(item_pieces) {

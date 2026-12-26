@@ -6,8 +6,9 @@
 //! database, since `sudo` may keep or replace `HOME`.
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -19,12 +20,19 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::app_identity::DAEMON_LAUNCHD_LABEL;
 use sidekicks_contracts::daemon::lifecycle::{DAEMON_KILL_GRACE_MS, DAEMON_STOP_DRAIN_BOUND_MS};
 
+use crate::macos::access_control_list::{FolderRights, grants_others};
 use crate::macos::login_items::{LoginItemStatus, LoginItemStatusError, read_login_item_status};
 use crate::service_registration::{ServiceInstall, ServiceOwner, ServiceRegistrationError};
-use crate::{LeftoverSweep, current_user_id, replace_file_atomically};
+use crate::{
+    FileFacts, HeldFolder, LeftoverSweep, current_user_id, file_facts_of, replace_file_atomically,
+};
 
 // The service manager, by its full path so no `PATH` entry stands in for it.
 const LAUNCHCTL_PROGRAM: &str = "/bin/launchctl";
+
+/// An absent service in an existing domain, as answered by `launchctl print`.
+/// The separate `bootout` command uses ESRCH for a service already gone.
+pub(crate) const PRINT_NO_SERVICE_STATUS: i32 = 113;
 
 // The program a run with root's rights starts a program as the account through, by its full path.
 const SUDO_PROGRAM: &str = "/usr/bin/sudo";
@@ -102,7 +110,142 @@ impl AgentList {
     }
 }
 
+/// This takeover's exact command-line registration. Holding both handles
+/// prevents a later file or folder from reusing the original identity.
+#[derive(Debug)]
+pub struct LoginAgentSelection {
+    registration: ServiceRegistration,
+    path: PathBuf,
+    parent: HeldFolder,
+    file: File,
+    facts: FileFacts,
+    program: PathBuf,
+}
+
+impl LoginAgentSelection {
+    /// The program read from the selected command-line registration.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Confirm the selected account, folder, file and original contents.
+    /// Refuse any change, including a new list at the same path.
+    pub fn verify(&self) -> Result<(), ServiceRegistrationError> {
+        let current = self.registration.select_login_agent()?;
+        if self.path != current.path
+            || self.facts != current.facts
+            || self.program.as_os_str() != current.program.as_os_str()
+        {
+            return Err(self.changed(io::ErrorKind::InvalidData.into()));
+        }
+        self.parent
+            .require_named_entry(self.folder())
+            .map_err(|source| self.changed(source))
+    }
+
+    /// Remove only the selected, unloaded registration. Never stop another
+    /// agent. Fail if the login session is unavailable or the selection changed.
+    pub fn retire(self) -> Result<(), ServiceRegistrationError> {
+        if self.registration.runs_as_root() || !self.registration.has_screen_session()? {
+            return Err(self.changed(io::ErrorKind::PermissionDenied.into()));
+        }
+        let name = Path::new(self.path.file_name().expect("the selected list has a name"));
+        let remove = |source| ServiceRegistrationError::Remove {
+            path: self.path.clone(),
+            source,
+        };
+        let removed = self
+            .parent
+            .remove_regular_file_while(self.folder(), name, &self.file, || {
+                self.verify().map_err(io::Error::other)?;
+                // A failed discovery can mean the login session is gone or
+                // inaccessible. Only an explicit missing label permits removal.
+                let reply = self.registration.print_agent().map_err(io::Error::other)?;
+                if reply.status.code() != Some(PRINT_NO_SERVICE_STATUS) {
+                    reply.succeeded("print").map_err(io::Error::other)?;
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .map_err(remove)?;
+        if !removed {
+            return Err(remove(io::ErrorKind::ResourceBusy.into()));
+        }
+        self.parent.flush(self.folder()).map_err(remove)
+    }
+
+    fn folder(&self) -> &Path {
+        self.path.parent().expect("a login list has a folder")
+    }
+
+    fn changed(&self, source: io::Error) -> ServiceRegistrationError {
+        ServiceRegistrationError::Read {
+            path: self.path.clone(),
+            source,
+        }
+    }
+}
+
 impl ServiceRegistration {
+    /// Select the original command-line login list before a takeover.
+    /// Fail for an absent, displaced, foreign or modified registration.
+    pub fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError> {
+        let home = self.account_home()?;
+        let path = self.agent_list_path()?;
+        let read = |source| ServiceRegistrationError::Read {
+            path: path.clone(),
+            source,
+        };
+        if !self.is_account_home()? {
+            return Err(read(io::ErrorKind::PermissionDenied.into()));
+        }
+        let folder = path.parent().expect("a login list has a folder");
+        let name = Path::new(path.file_name().expect("a login list has a name"));
+        let parent = HeldFolder::open_stored(&home, folder).map_err(read)?;
+        let (mut file, facts) = parent
+            .open_isolated_file(folder, name)
+            .map_err(read)?
+            .ok_or_else(|| read(io::ErrorKind::NotFound.into()))?;
+        let user = self.account_user_id()?;
+        for handle in [&parent.folder, &file] {
+            let metadata = handle.metadata().map_err(read)?;
+            if metadata.uid() != user
+                || metadata.mode() & 0o022 != 0
+                || grants_others(handle, user, FolderRights::Any).map_err(read)?
+            {
+                return Err(read(io::ErrorKind::PermissionDenied.into()));
+            }
+        }
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).map_err(read)?;
+        let list: AgentList = plist::from_bytes(&contents)
+            .map_err(|error| read(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        let program = list
+            .program_arguments
+            .into_iter()
+            .next()
+            .filter(|program| program.is_absolute())
+            .ok_or_else(|| read(io::ErrorKind::InvalidData.into()))?;
+        if launchd_list_text(&AgentList::naming(&program))
+            .map_err(read)?
+            .as_bytes()
+            != contents
+            || file_facts_of(&file).map_err(read)? != facts
+        {
+            return Err(read(io::ErrorKind::InvalidData.into()));
+        }
+        parent.require_named_entry(folder).map_err(read)?;
+        crate::entry_identity::require_named_entry(&path, &file).map_err(read)?;
+        Ok(LoginAgentSelection {
+            registration: *self,
+            path,
+            parent,
+            file,
+            facts,
+            program,
+        })
+    }
+
     /// Which registration starts the service at login: none when `$HOME` is not the account's
     /// home in the user database, since the agent's service runs with that home and listens under
     /// it, a check skipped under root's rights; else the command line's when its own list is in
@@ -239,10 +382,13 @@ impl ServiceRegistration {
     /// came from. Fails when `launchctl` cannot start, and with
     /// [`ServiceRegistrationError::NoInvokingAccount`] under root's rights with no account named.
     pub fn is_agent_loaded(&self) -> Result<bool, ServiceRegistrationError> {
+        Ok(self.print_agent()?.status.success())
+    }
+
+    // Discovery accepts a missing login session. Retirement needs the exact reply.
+    fn print_agent(&self) -> Result<LaunchctlAnswer, ServiceRegistrationError> {
         let service_target = self.service_target()?;
-        Ok(run_launchctl("print", ["print", &service_target])?
-            .status
-            .success())
+        run_launchctl("print", ["print", &service_target])
     }
 
     /// Unloads the agent from the account's login session and waits for the service to exit, so a
@@ -434,7 +580,7 @@ pub(crate) fn run_launchctl(
         status,
         stdout,
         stderr,
-    } = crate::macos::secret_pipe::spawn_tool(command)
+    } = crate::macos::secret_pipe::spawn_tool(command, None)
         .and_then(std::process::Child::wait_with_output)
         .map_err(|source| ServiceRegistrationError::Start { step, source })?;
     Ok(LaunchctlAnswer {

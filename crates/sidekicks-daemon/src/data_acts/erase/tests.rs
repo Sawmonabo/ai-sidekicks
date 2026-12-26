@@ -11,7 +11,9 @@ use sidekicks_contracts::daemon::data::{
     DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME, DAEMON_LOCK_FILE_NAME, DaemonDataEraseResponse,
     DataEraseAccountFailure, DataEraseAccountListing, DataEraseSignOutFailure,
 };
-use sidekicks_contracts::daemon::secrets_place::{PlaceRecord, SecretsPlace};
+use sidekicks_contracts::daemon::secrets_place::{
+    PlaceRecord, SECRETS_PLACE_RECORD_FILE_NAME, SecretsPlace,
+};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::methods::ProviderSignOutOutcome;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -27,7 +29,6 @@ use sidekicks_provider::driver::test_registry::{first_provider, registry_of_firs
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart, os_service_name};
 use sidekicks_store::credential_store::os::TestStoreAccess;
-use sidekicks_store::credential_store::place::{record_path, write_record};
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::database::connection::writer_open::{
@@ -293,11 +294,11 @@ async fn a_refused_item_keeps_the_data_folder_and_is_answered_as_kept() {
     let data = data_folder.path().join(".ai-sidekicks");
     write_file(&data.join("daemon.db"));
     // The record names the operating system's store, so the erase must empty it.
-    write_record(
-        &record_path(&data),
-        &PlaceRecord::settled(SecretsPlace::OperatingSystem),
+    fs::write(
+        data.join(SECRETS_PLACE_RECORD_FILE_NAME),
+        serde_json::to_vec(&PlaceRecord::settled(SecretsPlace::OperatingSystem))
+            .expect("the record encodes"),
     )
-    .await
     .expect("the record is written");
     let credentials = CredentialStore::in_memory();
     let secret_service = os_service_name(&data, KeychainService::WorkflowSecrets);

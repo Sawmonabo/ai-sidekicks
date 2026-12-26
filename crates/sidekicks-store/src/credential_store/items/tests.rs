@@ -13,11 +13,11 @@ use sidekicks_platforms::{
 use sidekicks_std::random_hex::random_hex;
 
 use super::{SecretItems, SecretItemsStart, os_service_name};
-use crate::credential_store::SecretKeychain;
 use crate::credential_store::file::SecretItemsFile;
 use crate::credential_store::os::{SystemCredentialStore, TestStoreAccess};
 use crate::credential_store::seal::{TestSeal, TestSealAnswer};
 use crate::credential_store::service::KeychainService;
+use crate::credential_store::{KeychainRefusal, SecretKeychain};
 use crate::data_folder::lock::DataFolderLock;
 
 mod place_move;
@@ -170,7 +170,7 @@ async fn the_start_picks_and_keeps_the_secrets_place(
 }
 
 /// A move whose store is gone again refuses each call with the cause, leaving the file and the
-/// record, and the first call after the store returns finishes it. Mutation: serve a recorded move
+/// record, and startup finishes it once the store returns. Mutation: serve a recorded move
 /// from its source, which may have lost items already.
 #[tokio::test]
 async fn a_move_whose_store_is_gone_waits_and_finishes_once_it_returns() {
@@ -188,10 +188,28 @@ async fn a_move_whose_store_is_gone_waits_and_finishes_once_it_returns() {
     let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
     let keychain = items.keychain(KeychainService::WorkflowSecrets);
 
-    let refused = keychain.read("secret").await.expect_err("the move waits");
+    let direction = items
+        .pending_move()
+        .await
+        .expect("the record reads")
+        .expect("the move is pending");
+    let refused: KeychainRefusal = items
+        .move_to(direction, None)
+        .await
+        .expect_err("the move waits")
+        .into();
     assert_eq!(refused.cause(), KeychainRefusalCause::Unavailable);
     assert!(folder.path().join(ITEMS).exists());
     access.opens.store(true, Ordering::SeqCst);
+    let refused = keychain
+        .read("secret")
+        .await
+        .expect_err("a read cannot finish the pending move");
+    assert_eq!(refused.cause(), KeychainRefusalCause::Unavailable);
+    items
+        .move_to(direction, None)
+        .await
+        .expect("startup finishes the move");
     let moved = keychain.read("secret").await.expect("the move finishes");
 
     assert_eq!(
@@ -243,6 +261,12 @@ async fn a_place_whose_record_cannot_be_written_serves_no_call(#[case] place: Fi
     let data_lock = DataFolderLock::take(&data_folder).expect("the test holds the folder");
     let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
     if place == FirstPlace::OperatingSystem {
+        let mut state = items.state.write().await;
+        items
+            .read_record_once(&mut state)
+            .await
+            .expect("the place was absent before the folder moved");
+        drop(state);
         std::fs::rename(&data_folder, folder.path().join("moved")).expect("the data folder moves");
     }
     let release = seal.hold_next_seal();

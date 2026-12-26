@@ -7,36 +7,56 @@
 //!   its keychain item going to the keychain. It then moves every item into the place it names,
 //!   each written, read back and then deleted from its source, the place record naming the move
 //!   until the last delete. Each sign-in's move takes the keychain's one turn, as every call on
-//!   the items does, so no two calls meet one prompt. When either step is refused, it puts every
-//!   sign-in and every item it moved back where it was and the place record back at the move's
-//!   start before it answers, naming beside the refusal anything it could not put back, so a
-//!   later start finishes nothing.
+//!   the items does, so no two calls meet one prompt. On refusal it tries to put each transfer
+//!   back. The caller needs to know whether that succeeded before restarting the login agent,
+//!   since a start resumes the direction recorded for unfinished item moves.
 //! - **`secrets check keychain`** takes no lock and changes nothing the service keeps: it writes,
 //!   reads back and deletes one value under an account of its own, so it runs while the service
 //!   that runs while the person is logged out holds the folder.
 //!
-//! Each installs no log and answers one JSON object on its standard output.
+//! The installer's registration move first reports that the copies are ready. It keeps
+//! the original lock and transfer receipts until the installer makes its decision.
+//! Each mode reports its final outcome as one JSON line and installs no log.
 
-use std::fmt::Write as _;
+use std::io::{self, Read as _};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
-use sidekicks_contracts::daemon::secrets_place::SecretsMoveDestination;
+use futures::future::BoxFuture;
+use sidekicks_contracts::daemon::mode_outcome::{
+    DaemonModeOutcome, SecretsMoveRefusalDetails, SecretsMoveRollback,
+};
+use sidekicks_contracts::daemon::secrets_place::{
+    RegistrationDecision, RegistrationStage, SecretsMoveDestination,
+};
 use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_platforms::{
-    KeychainItemRefusal, KeychainSignIn, SignInMoveError, Spawner, sign_in_move,
+    KeychainItemRefusal, KeychainSignIn, LoginEnvironment, SignInMove, SignInMoveError,
+    SignInTransfer, Spawner, sign_in_move,
 };
-use sidekicks_provider::driver::ProviderDescriptor;
+use sidekicks_provider::driver::{ProviderAccountFolders, ProviderDescriptor};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::HeldWorkEnd;
-use sidekicks_store::credential_store::items::SecretItems;
+use sidekicks_std::standard_output::write_json_line;
+use sidekicks_store::credential_store::items::{
+    MoveRefusal, ProviderMove, SecretItems, SecretItemsStart,
+};
+use sidekicks_store::credential_store::os::{
+    CredentialStoreAccess, KEYCHAIN_CALL_TIMEOUT, KeychainTurn,
+};
+use sidekicks_store::credential_store::{KeychainRefusal, RecordCheck};
+use sidekicks_store::data_folder::lock::{DataFolderAccess, DataFolderWork};
+use sidekicks_store::data_folder::removal::RemovalRoot;
 
+use crate::daemon::process::start::error::DaemonStartError;
 use crate::data_acts::mode_outcome::{
     ModeFolders, hold_data_folder, keychain_unavailable, login_session_secret_items,
     login_session_store, not_started, run_data_folder_mode, store_unavailable, write_mode_outcome,
 };
-use crate::data_acts::provider_accounts::{helper_mode_services, read_account_homes};
+use crate::data_acts::provider_accounts::{
+    helper_mode_services, helper_services_with_login, read_account_homes,
+};
 use crate::provider_table::{PROVIDER_REGISTRATIONS, table_descriptor_lookup};
 
 // One registered account's provider sign-in kept in the login keychain, with its provider, which
@@ -44,6 +64,7 @@ use crate::provider_table::{PROVIDER_REGISTRATIONS, table_descriptor_lookup};
 struct ProviderSignIn {
     provider: &'static ProviderDescriptor,
     sign_in: KeychainSignIn,
+    folders: ProviderAccountFolders,
 }
 
 /// Runs `secrets move <destination>`. Exits 0 once every provider sign-in and every item is in
@@ -51,7 +72,7 @@ struct ProviderSignIn {
 /// held, `daemon.data.storeUnavailable` when a place refuses, a provider's sign-ins cannot be
 /// moved or the secrets sit outside the pair, an internal error for a word no destination has, or,
 /// when the outcome cannot be written, that failure on standard error.
-pub(crate) fn run_secrets_move_mode(destination: &str) -> ExitCode {
+pub(crate) fn run_secrets_move_mode(destination: &str, register: bool) -> ExitCode {
     let Some(destination) = SecretsMoveDestination::from_word(destination) else {
         return write_mode_outcome::<()>(
             "move",
@@ -59,7 +80,7 @@ pub(crate) fn run_secrets_move_mode(destination: &str) -> ExitCode {
         );
     };
     run_data_folder_mode("move", None, move |folders| {
-        move_secrets(folders, destination)
+        move_secrets(folders, destination, register)
     })
 }
 
@@ -85,6 +106,7 @@ pub(crate) fn run_keychain_check_mode() -> ExitCode {
 async fn move_secrets(
     folders: ModeFolders,
     destination: SecretsMoveDestination,
+    register: bool,
 ) -> DaemonModeOutcome<()> {
     let lock = match hold_data_folder(&folders.data_folder).await {
         Ok(lock) => lock,
@@ -94,69 +116,341 @@ async fn move_secrets(
         Ok(secret_items) => secret_items,
         Err(outcome) => return outcome,
     };
-    let move_secret_items = async {
-        match secret_items.move_to(destination).await {
-            Ok(()) => DaemonModeOutcome::Result(()),
-            Err(refusal) => store_unavailable(refusal),
-        }
+    if let Err(refusal) = secret_items.check_move().await {
+        return move_outcome(Err(MoveRefusal::Unchanged(refusal)));
+    }
+    let mut providers = match ProviderTransfers::prepare(
+        &secret_items,
+        lock.root(),
+        &folders,
+        None,
+        sign_in_move().map(Arc::new),
+        register,
+    )
+    .await
+    {
+        Ok(providers) => providers,
+        Err(failure) => return DaemonModeOutcome::failed(failure.to_string()),
     };
-    let Some(sign_in_move) = sign_in_move().map(Arc::new) else {
-        return move_secret_items.await;
-    };
-    let (spawner, sign_ins) = match name_keychain_sign_ins(&folders).await {
-        Ok(Some(named)) => named,
-        Ok(None) => return move_secret_items.await,
-        Err(outcome) => return outcome,
-    };
-    let turn = secret_items.keychain_turn();
-    // One sign-in's move is one call in the keychain's turn, each of its steps held to the turn's
-    // call time; past that time from its turn the move answers as overran, its turn kept until it
-    // ends, so the put-back behind it never meets it.
-    let move_one = |toward: SecretsMoveDestination, sign_in: KeychainSignIn| {
-        let (sign_in_move, spawner, turn) = (sign_in_move.clone(), spawner.clone(), turn.clone());
-        async move {
-            let service = sign_in.service.clone();
-            let step_bound = turn.call_timeout();
-            let moving = async move {
-                let sign_ins = [sign_in];
-                match toward {
-                    SecretsMoveDestination::LoggedOutServiceFile => {
-                        sign_in_move
-                            .move_into_files(&spawner, &sign_ins, step_bound)
-                            .await
-                    }
-                    SecretsMoveDestination::OperatingSystem => {
-                        sign_in_move
-                            .move_into_keychain(&spawner, &sign_ins, step_bound)
-                            .await
-                    }
-                }
-            };
-            match turn.run(&service, moving, Result::is_ok).await {
-                Ok(moved) => moved,
-                Err(HeldWorkEnd::Unanswered) => Err(SignInMoveError::Overran),
-                Err(HeldWorkEnd::Interrupted(stopped)) => Err(SignInMoveError::Stopped(stopped)),
-            }
-        }
-    };
-    move_sign_ins_then(&sign_ins, destination, move_one, move_secret_items).await
+    move_outcome(
+        secret_items
+            .move_to(destination, Some(&mut providers))
+            .await,
+    )
 }
 
-// The spawner the moves start the keychain tool on and every registered account's provider
-// sign-in kept in the login keychain, named before any moves; `None` with no account registered.
-// Fails as an internal error when the accounts cannot be read or a sign-in cannot be named.
+/// Resume a recorded move before any feature reads credentials. Only a normal start
+/// on a system supporting sign-in moves can have registered login keychain items.
+/// Fail startup if recovery cannot verify the original record or finish the move.
+pub(crate) async fn start_secret_items(
+    data_folder: DataFolderAccess,
+    runs_while_logged_out: bool,
+    access: Arc<dyn CredentialStoreAccess>,
+    root: &RemovalRoot,
+    home: &Path,
+    login: Option<(&Spawner, &LoginEnvironment)>,
+) -> Result<Arc<SecretItems>, DaemonStartError> {
+    let items = SecretItems::new(SecretItemsStart {
+        data_folder,
+        runs_while_logged_out,
+        access,
+        call_timeout: KEYCHAIN_CALL_TIMEOUT,
+    })
+    .map_err(DaemonStartError::SecretItems)?;
+    if login.is_some()
+        && let Some(moves) = sign_in_move().map(Arc::new)
+        && let Some(destination) = items
+            .pending_move()
+            .await
+            .map_err(DaemonStartError::SecretsMove)?
+    {
+        let folders = ModeFolders {
+            home_folder: home.to_owned(),
+            data_folder: root.path().to_owned(),
+        };
+        let mut providers =
+            ProviderTransfers::prepare(&items, root, &folders, login, Some(moves), false)
+                .await
+                .map_err(DaemonStartError::SecretsMove)?;
+        items
+            .move_to(destination, Some(&mut providers))
+            .await
+            .map_err(|failure| DaemonStartError::SecretsMove(failure.into()))?;
+    }
+    Ok(items)
+}
+
+struct ProviderTransfers {
+    accounts: Option<Accounts>,
+    register: bool,
+}
+
+struct Accounts {
+    root: RemovalRoot,
+    turn: KeychainTurn,
+    spawner: Spawner,
+    moves: Arc<SignInMove>,
+    sign_ins: Vec<ProviderSignIn>,
+    transfers: Vec<(usize, SignInTransfer)>,
+}
+
+impl ProviderTransfers {
+    async fn prepare(
+        items: &SecretItems,
+        root: &RemovalRoot,
+        folders: &ModeFolders,
+        login: Option<(&Spawner, &LoginEnvironment)>,
+        moves: Option<Arc<SignInMove>>,
+        register: bool,
+    ) -> Result<Self, KeychainRefusal> {
+        let mut accounts = None;
+        if let Some(moves) = moves
+            && let Some((spawner, sign_ins)) = name_keychain_sign_ins(folders, login).await?
+        {
+            accounts = Some(Accounts {
+                root: root.clone(),
+                turn: items.keychain_turn(),
+                spawner,
+                moves,
+                sign_ins,
+                transfers: Vec::new(),
+            });
+        }
+        Ok(Self { accounts, register })
+    }
+}
+
+impl ProviderMove for ProviderTransfers {
+    fn has_sign_ins(&self) -> bool {
+        self.accounts
+            .as_ref()
+            .is_some_and(|accounts| !accounts.sign_ins.is_empty())
+    }
+
+    fn transfer(
+        &mut self,
+        destination: SecretsMoveDestination,
+        _resumed: bool,
+        check: RecordCheck,
+    ) -> BoxFuture<'_, Result<(), MoveRefusal>> {
+        Box::pin(async move {
+            let Some(accounts) = &mut self.accounts else {
+                return Ok(());
+            };
+            // An older direction may have just settled. None of its receipts belongs
+            // to a new request in the opposite direction.
+            accounts.transfers.clear();
+            let turn = &accounts.turn;
+            let step_bound = turn.call_timeout();
+            transfer_all(
+                &accounts.sign_ins,
+                &mut accounts.transfers,
+                async |named: &ProviderSignIn| {
+                    let moves = Arc::clone(&accounts.moves);
+                    let spawner = accounts.spawner.clone();
+                    let selection = Selection::new(&accounts.root, named, &check);
+                    let sign_in = named.sign_in.clone();
+                    sign_in_turn(turn, &named.sign_in.service, move |hold| async move {
+                        let verify = selection.verifier(hold);
+                        match destination {
+                            SecretsMoveDestination::LoggedOutServiceFile => {
+                                moves
+                                    .move_into_file(&spawner, &sign_in, step_bound, verify)
+                                    .await
+                            }
+                            SecretsMoveDestination::OperatingSystem => {
+                                moves
+                                    .move_into_keychain(&spawner, &sign_in, step_bound, verify)
+                                    .await
+                            }
+                        }
+                    })
+                    .await
+                },
+            )
+            .await
+        })
+    }
+
+    fn confirm(
+        &mut self,
+        _destination: SecretsMoveDestination,
+        _resumed: bool,
+        check: RecordCheck,
+    ) -> BoxFuture<'_, Result<(), MoveRefusal>> {
+        Box::pin(async move {
+            if !self.register {
+                return Ok(());
+            }
+            // Keep the original receipts across the prompt. A changed sign-in
+            // permits neither committing the move nor putting the copies back.
+            let accounts = self.accounts.take();
+            let (decision, accounts) = tokio::task::spawn_blocking(move || {
+                let verify = || -> Result<(), KeychainRefusal> {
+                    check()?;
+                    let Some(accounts) = &accounts else {
+                        return Ok(());
+                    };
+                    for account in &accounts.sign_ins {
+                        account.folders.verify_entry().map_err(|_| {
+                            unavailable("a registered sign-in folder changed during installation")
+                        })?;
+                    }
+                    for (_, transfer) in &accounts.transfers {
+                        transfer.verify().map_err(|_| {
+                            unavailable(
+                                "a transferred sign-in could not be verified during installation",
+                            )
+                        })?;
+                    }
+                    Ok(())
+                };
+                verify()?;
+                let decision = registration_decision().map_err(|_| {
+                    unavailable(
+                        "the installer did not confirm whether the system service was registered",
+                    )
+                })?;
+                verify()?;
+                Ok::<_, KeychainRefusal>((decision, accounts))
+            })
+            .await
+            .map_err(|_| {
+                MoveRefusal::Unresolved(unavailable("the registration decision was interrupted"))
+            })?
+            .map_err(MoveRefusal::Unresolved)?;
+            self.accounts = accounts;
+            match decision {
+                RegistrationDecision::Commit => Ok(()),
+                RegistrationDecision::RollBack => Err(MoveRefusal::Unchanged(unavailable(
+                    "the installer declined the credential move",
+                ))),
+            }
+        })
+    }
+
+    fn rollback(&mut self, check: RecordCheck) -> BoxFuture<'_, Result<(), KeychainRefusal>> {
+        Box::pin(async move {
+            let Some(accounts) = &mut self.accounts else {
+                return Ok(());
+            };
+            let turn = &accounts.turn;
+            let step_bound = turn.call_timeout();
+            put_back_all(
+                &accounts.sign_ins,
+                &mut accounts.transfers,
+                async |named: &ProviderSignIn, transfer| {
+                    let moves = Arc::clone(&accounts.moves);
+                    let spawner = accounts.spawner.clone();
+                    let selection = Selection::new(&accounts.root, named, &check);
+                    sign_in_turn(turn, &named.sign_in.service, move |hold| async move {
+                        moves
+                            .put_back(&spawner, transfer, step_bound, selection.verifier(hold))
+                            .await
+                    })
+                    .await
+                },
+            )
+            .await
+        })
+    }
+}
+
+// The installer closes its pipe after one decision. EOF without a decision,
+// interruption and malformed input cannot authorize a reversal.
+fn registration_decision() -> io::Result<RegistrationDecision> {
+    const DECISION_LIMIT: usize = 32;
+    write_json_line(&DaemonModeOutcome::Result(RegistrationStage::Ready))?;
+    // Both decisions are short JSON strings. Reject extra input without waiting for
+    // an arbitrarily long stream to close.
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take(DECISION_LIMIT as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() == DECISION_LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+// The account, data root and direction selected before queueing travel with every
+// blocking operation. The lock itself remains held even after a timed-out call.
+struct Selection {
+    root: RemovalRoot,
+    folders: ProviderAccountFolders,
+    check: RecordCheck,
+}
+
+impl Selection {
+    fn new(root: &RemovalRoot, named: &ProviderSignIn, check: &RecordCheck) -> Self {
+        Self {
+            root: root.clone(),
+            folders: named.folders.clone(),
+            check: Arc::clone(check),
+        }
+    }
+
+    fn verifier(self, held: DataFolderWork) -> impl Fn(&Path) -> io::Result<()> {
+        move |parent| {
+            let _hold = &held;
+            if parent != self.folders.credential_store_folder {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            (self.check)().map_err(io::Error::other)?;
+            let selected = self.root.select(parent)?;
+            self.folders.verify_entry()?;
+            selected.held().map(|_| ())
+        }
+    }
+}
+
+// A standalone keychain check has no folder admission. A transfer requires one,
+// and even after a timeout the next keychain call must wait for the turn.
+async fn sign_in_turn<Answer: Send + 'static, Work>(
+    turn: &KeychainTurn,
+    service: &str,
+    work: impl FnOnce(DataFolderWork) -> Work + Send + 'static,
+) -> Result<Answer, SignInMoveError>
+where
+    Work: Future<Output = Result<Answer, SignInMoveError>> + Send + 'static,
+{
+    let unavailable = || SignInMoveError::File(io::ErrorKind::NotConnected.into());
+    let call = turn.run_held(
+        service,
+        move |held| async move {
+            let held = held.ok_or_else(unavailable)?;
+            work(held).await
+        },
+        Result::is_ok,
+    );
+    match call.await {
+        Ok(Some(answer)) => answer,
+        Ok(None) => Err(unavailable()),
+        Err(HeldWorkEnd::Unanswered) => Err(SignInMoveError::Overran),
+        Err(HeldWorkEnd::Interrupted(stopped)) => Err(SignInMoveError::Stopped(stopped)),
+    }
+}
+
+// Resolve the registered accounts under the data lock. A service start has already
+// captured its login environment, whereas an offline move needs one of its own.
 async fn name_keychain_sign_ins(
     folders: &ModeFolders,
-) -> Result<Option<(Spawner, Vec<ProviderSignIn>)>, DaemonModeOutcome<()>> {
+    login: Option<(&Spawner, &LoginEnvironment)>,
+) -> Result<Option<(Spawner, Vec<ProviderSignIn>)>, KeychainRefusal> {
     let homes = read_account_homes(&folders.data_folder)
         .await
-        .map_err(|failure| DaemonModeOutcome::failed(describe_error(&failure)))?;
+        .map_err(|failure| unavailable(describe_error(&failure)))?;
     if homes.is_empty() {
         return Ok(None);
     }
-    let services = helper_mode_services(folders)
-        .await
-        .map_err(|failure| DaemonModeOutcome::failed(describe_error(&failure)))?;
+    let services = match login {
+        Some((spawner, environment)) => {
+            helper_services_with_login(folders, spawner.clone(), environment.clone()).await
+        }
+        None => helper_mode_services(folders).await,
+    }
+    .map_err(|failure| unavailable(describe_error(&failure)))?;
     let find_descriptor = table_descriptor_lookup();
     let mut sign_ins = Vec::new();
     for registration in PROVIDER_REGISTRATIONS {
@@ -165,85 +459,94 @@ async fn name_keychain_sign_ins(
             .iter()
             .filter(|home| home.provider == registration.descriptor.id)
         {
-            let account_folders = home
+            let folders = home
                 .folders(&find_descriptor)
-                .map_err(|failure| not_started("an account's folders are not known", &failure))?;
-            let sign_in = legs.keychain_sign_in(&account_folders).map_err(|failure| {
-                not_started("an account's sign-in could not be named", &failure)
-            })?;
-            sign_ins.extend(sign_in.map(|sign_in| ProviderSignIn {
-                provider: registration.descriptor,
-                sign_in,
-            }));
+                .map_err(|_| unavailable("an account's folders are not known"))?;
+            if let Some(sign_in) = legs
+                .keychain_sign_in(&folders)
+                .map_err(|_| unavailable("an account's sign-in could not be named"))?
+            {
+                sign_ins.push(ProviderSignIn {
+                    provider: registration.descriptor,
+                    sign_in,
+                    folders,
+                });
+            }
         }
     }
     Ok(Some((services.spawner, sign_ins)))
 }
 
-// Moves each of `sign_ins` toward `destination` through `move_one`, one at a time, and then runs
-// `then`. A refusal of either puts every sign-in moved before it back through `move_one` before
-// it is answered, so a refused move leaves each sign-in where it was; a sign-in that cannot be put
-// back is named in the refusal's message beside its cause. A sign-in with nothing to move counts
-// as moved, and the one refused is never put back, since its source still holds it whole or its
-// refusal names the copy it left.
-async fn move_sign_ins_then<MoveOne, Moving>(
-    sign_ins: &[ProviderSignIn],
-    destination: SecretsMoveDestination,
-    move_one: MoveOne,
-    then: impl Future<Output = DaemonModeOutcome<()>>,
-) -> DaemonModeOutcome<()>
-where
-    MoveOne: Fn(SecretsMoveDestination, KeychainSignIn) -> Moving,
-    Moving: Future<Output = Result<(), SignInMoveError>>,
-{
-    let mut moved = 0;
-    let mut refusal = loop {
-        let Some(provider_sign_in) = sign_ins.get(moved) else {
-            match then.await {
-                DaemonModeOutcome::Result(()) => return DaemonModeOutcome::Result(()),
-                refusal @ DaemonModeOutcome::Error(_) => break refusal,
-            }
-        };
-        if let Err(refusal) = move_one(destination, provider_sign_in.sign_in.clone()).await {
-            break sign_ins_refused(provider_sign_in.provider, &refusal);
-        }
-        moved += 1;
-    };
-    let back = match destination {
-        SecretsMoveDestination::LoggedOutServiceFile => SecretsMoveDestination::OperatingSystem,
-        SecretsMoveDestination::OperatingSystem => SecretsMoveDestination::LoggedOutServiceFile,
-    };
-    for provider_sign_in in &sign_ins[..moved] {
-        let Err(failure) = move_one(back, provider_sign_in.sign_in.clone()).await else {
-            continue;
-        };
-        if let DaemonModeOutcome::Error(error) = &mut refusal {
-            write!(
-                error.message,
-                "; a {} sign-in it had moved could not be put back: {}",
-                provider_sign_in.provider.name,
-                describe_error(&failure)
-            )
-            .expect("a string takes every write");
-        }
-    }
-    refusal
+fn unavailable(reason: impl Into<std::borrow::Cow<'static, str>>) -> KeychainRefusal {
+    KeychainRefusal::new(KeychainRefusalCause::Unavailable, reason)
 }
 
-// `daemon.data.storeUnavailable` naming the provider whose sign-ins did not move and why; the
-// cause is `locked` only for a locked keychain.
-fn sign_ins_refused(
-    provider: &ProviderDescriptor,
-    refusal: &SignInMoveError,
-) -> DaemonModeOutcome<()> {
+fn move_outcome(result: Result<(), MoveRefusal>) -> DaemonModeOutcome<()> {
+    let (refusal, rollback) = match result {
+        Ok(()) => return DaemonModeOutcome::Result(()),
+        Err(MoveRefusal::Unchanged(refusal)) => (refusal, SecretsMoveRollback::Confirmed),
+        Err(MoveRefusal::Unresolved(refusal)) => (refusal, SecretsMoveRollback::Unconfirmed),
+    };
     keychain_unavailable(
-        sign_in_refusal_cause(refusal),
-        format!(
-            "the {} sign-ins could not be moved: {}",
-            provider.name,
-            describe_error(refusal)
-        ),
+        SecretsMoveRefusalDetails {
+            cause: refusal.cause(),
+            rollback,
+        },
+        describe_error(&refusal),
     )
+}
+
+// A missing source may have a preexisting destination. Record only completed transfers.
+async fn transfer_all<Transfer>(
+    sign_ins: &[ProviderSignIn],
+    transfers: &mut Vec<(usize, Transfer)>,
+    move_one: impl AsyncFn(&ProviderSignIn) -> Result<Option<Transfer>, SignInMoveError>,
+) -> Result<(), MoveRefusal> {
+    for (index, named) in sign_ins.iter().enumerate() {
+        match move_one(named).await {
+            Ok(Some(transfer)) => transfers.push((index, transfer)),
+            Ok(None) => {}
+            Err(failure) => {
+                let refusal = KeychainRefusal::new(
+                    sign_in_refusal_cause(&failure),
+                    format!(
+                        "the {} sign-ins could not be moved: {}",
+                        named.provider.name,
+                        describe_error(&failure)
+                    ),
+                );
+                return Err(if failure.is_rollback_confirmed() {
+                    MoveRefusal::Unchanged(refusal)
+                } else {
+                    MoveRefusal::Unresolved(refusal)
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn put_back_all<Transfer>(
+    sign_ins: &[ProviderSignIn],
+    transfers: &mut Vec<(usize, Transfer)>,
+    put_back: impl AsyncFn(&ProviderSignIn, Transfer) -> Result<(), SignInMoveError>,
+) -> Result<(), KeychainRefusal> {
+    let mut failures = Vec::new();
+    while let Some((index, transfer)) = transfers.pop() {
+        let named = &sign_ins[index];
+        if let Err(failure) = put_back(named, transfer).await {
+            failures.push(format!(
+                "a {} sign-in it had moved could not be put back: {}",
+                named.provider.name,
+                describe_error(&failure)
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(unavailable(failures.join("; ")))
+    }
 }
 
 // `locked` for a move a locked keychain refused, a copy left behind by one included, else
@@ -272,13 +575,14 @@ mod tests {
     use std::sync::Mutex;
 
     use rstest::rstest;
-    use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
     use sidekicks_contracts::daemon::secrets_place::SecretsMoveDestination;
     use sidekicks_contracts::keychain::KeychainRefusalCause;
     use sidekicks_platforms::{KeychainItemRefusal, KeychainSignIn, SignInMoveError};
+    use sidekicks_provider::driver::ProviderAccountFolders;
+    use sidekicks_store::credential_store::KeychainRefusal;
+    use sidekicks_store::credential_store::items::MoveRefusal;
 
-    use super::{ProviderSignIn, move_sign_ins_then};
-    use crate::data_acts::mode_outcome::keychain_unavailable;
+    use super::{ProviderSignIn, put_back_all, transfer_all};
     use crate::provider_table::PROVIDER_REGISTRATIONS;
 
     // Two accounts' sign-ins move toward the files and either the second's keychain read or the
@@ -298,6 +602,11 @@ mod tests {
         let provider = PROVIDER_REGISTRATIONS[0].descriptor;
         let sign_ins = ["first", "second"].map(|account| ProviderSignIn {
             provider,
+            folders: ProviderAccountFolders {
+                configuration_folder: PathBuf::from(account),
+                credential_store_folder: PathBuf::from(account),
+                identity: None,
+            },
             sign_in: KeychainSignIn {
                 service: "service".to_owned(),
                 account: account.to_owned(),
@@ -331,15 +640,27 @@ mod tests {
             }
         };
 
-        let outcome = move_sign_ins_then(
+        let mut transfers = Vec::new();
+        let moved = transfer_all(&sign_ins, &mut transfers, async |named: &ProviderSignIn| {
+            move_one(
+                SecretsMoveDestination::LoggedOutServiceFile,
+                named.sign_in.clone(),
+            )
+            .await?;
+            Ok(Some(named.sign_in.clone()))
+        })
+        .await;
+        let refusal = moved.err().unwrap_or_else(|| {
+            MoveRefusal::Unchanged(KeychainRefusal::new(
+                KeychainRefusalCause::Locked,
+                "the login keychain is locked",
+            ))
+        });
+        let reversal = put_back_all(
             &sign_ins,
-            SecretsMoveDestination::LoggedOutServiceFile,
-            move_one,
-            async {
-                keychain_unavailable(
-                    KeychainRefusalCause::Locked,
-                    "the login keychain is locked".to_owned(),
-                )
+            &mut transfers,
+            async |_: &ProviderSignIn, sign_in| {
+                move_one(SecretsMoveDestination::OperatingSystem, sign_in).await
             },
         )
         .await;
@@ -353,22 +674,23 @@ mod tests {
             };
             assert_eq!(places[account], expected, "the {account} sign-in");
         }
-        let DaemonModeOutcome::Error(refusal) = outcome else {
-            panic!("a refused sign-in answered a moved one");
+        let MoveRefusal::Unchanged(refusal) = refusal else {
+            panic!("a locked keychain changed the refused sign-in");
         };
-        let put_back_failure = "sign-in it had moved could not be put back";
+        assert!(
+            refusal
+                .to_string()
+                .ends_with("the login keychain is locked")
+        );
         if refused_put_back.is_some() {
+            let failure = reversal.expect_err("the put-back was refused");
             assert!(
-                refusal.message.contains(put_back_failure),
-                "{}",
-                refusal.message
+                failure
+                    .to_string()
+                    .contains("sign-in it had moved could not be put back")
             );
         } else {
-            assert!(
-                refusal.message.ends_with("the login keychain is locked"),
-                "{}",
-                refusal.message
-            );
+            reversal.expect("every moved sign-in was put back");
         }
     }
 }

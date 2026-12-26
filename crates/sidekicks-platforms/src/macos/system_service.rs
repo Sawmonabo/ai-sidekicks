@@ -6,48 +6,191 @@
 //! file the account can still change is what root installs.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::app_identity::{APP_BUNDLE_IDENTIFIER, DAEMON_LAUNCHD_LABEL};
 use sidekicks_contracts::daemon::lifecycle::SYSTEM_SERVICE_MODE;
 
-use super::administrator_prompt::{SHELL_PROGRAM, run_root_step};
+use super::administrator_prompt::{AdministratorPromptError, SHELL_PROGRAM, run_root_step};
 use super::service_registration::{
-    EXIT_TIME_OUT_SECONDS, SYSTEM_LIST_FOLDER, ServiceRegistration, is_list_turned_off,
-    launchd_list_text, not_loaded_status, read_launchd_list, run_launchctl,
+    EXIT_TIME_OUT_SECONDS, PRINT_NO_SERVICE_STATUS, SYSTEM_LIST_FOLDER, ServiceRegistration,
+    is_list_turned_off, launchd_list_text, not_loaded_status, read_launchd_list, run_launchctl,
 };
 use crate::service_registration::{
-    ServiceRegistrationError, SystemServiceKickstart, SystemServiceOwner, SystemServiceState,
+    ServiceRegistrationError, SystemServiceInstallError, SystemServiceKickstart,
+    SystemServiceOwner, SystemServiceState,
 };
 use crate::spawner::Spawner;
+use crate::{HeldFolder, file_facts_of};
 
 // Why this build refuses to install the system service, a cause the refusal names; `None` where
 // the probes passed and the build installs it.
 const SYSTEM_SERVICE_REFUSAL: Option<&str> = None;
 
-// The install's staging: a folder only its owner (root) can reach made in the system's temporary
-// folder and removed when the step ends, and the list's text (`$1`) written into it.
-macro_rules! stage_list {
-    () => {
-        concat!(
-            r#"staging="$(/usr/bin/mktemp -d /private/tmp/sidekicks-system-service.XXXXXXXX)" && "#,
-            r#"trap '/bin/rm -rf "$staging"' EXIT && "#,
-            r#"/usr/bin/printf '%s' "$1" > "$staging/list" && "#,
-        )
-    };
-}
+const INSTALL_ACTION: &str = "install the system service";
 
-// The install's root step: the staging, then the staged list put in place (`$2`) owned by root
-// and readable by all, as launchd requires, the service (`$3`) unloaded if loaded, waiting for it
-// to exit, an exit status of `$4` meaning it was not, then enabled, since a label once turned off
-// is refused by `bootstrap`, and loaded into the system domain.
-const INSTALL_STEP: &str = concat!(
-    stage_list!(),
-    r#"/usr/bin/install -o root -g wheel -m 644 "$staging/list" "$2" && "#,
-    r#"{ /bin/launchctl bootout --wait "$3" || test $? -eq "$4"; } && "#,
-    r#"/bin/launchctl enable "$3" && /bin/launchctl bootstrap system "$2""#,
-);
+// Keep the old list on its volume until launchd answers. Only a complete,
+// successful step can attest to a restored selection. A signal, a lost answer
+// or a changed selection leaves the caller unable to infer the result.
+const INSTALL_STEP: &str = r#"
+list=$2
+folder=${list%/*}
+target=$3
+not_loaded=$4
+directory=$5
+prior=$6
+digest=$7
+missing=$8
+identity() {
+    /usr/bin/stat -f '%d:%i:%u:%g:%Op' "$1"
+}
+selected_folder() {
+    test ! -L "$folder" && test "$(identity "$folder")" = "$directory"
+}
+absent() {
+    test ! -e "$list" && test ! -L "$list"
+}
+original() {
+    selected_folder || return 1
+    if test -z "$prior"; then absent; return; fi
+    test ! -L "$1" && test -f "$1" && test "$(identity "$1")" = "$prior" &&
+        test "$(/usr/bin/stat -f '%l' "$1")" = 1 &&
+        /usr/bin/printf '%s  %s\n' "$digest" "$1" | /usr/bin/shasum -a 256 -c -s
+}
+ours() {
+    selected_folder && test ! -L "$1" && test -f "$1" &&
+        test "$(/usr/bin/stat -f '%l' "$1")" = 1 &&
+        test "$(identity "$1")" = "$attempt" && /usr/bin/cmp -s "$source" "$1"
+}
+park() {
+    selected_folder && "$2" "$list" || exit 1
+    /bin/mv -n "$list" "$1" || return $?
+    if ! "$2" "$1"; then
+        selected_folder && absent && /bin/mv -n "$1" "$list"
+        exit 1
+    fi
+}
+unchanged() {
+    original "$list" || exit 1
+    /usr/bin/printf 'unchanged\t%d\t%s\tconfirmed' "$1" "$2"
+    exit $?
+}
+original "$list" || exit 1
+stage=$(/usr/bin/mktemp -d "$list.XXXXXXXX") ||
+    unchanged $? "Could not prepare the system service folder."
+source=$stage/source
+previous=$stage/previous
+next=$stage/next
+retired=$stage/retired
+stage_id=$(identity "$stage") || exit 1
+cleanup() {
+    selected_folder && test "$(identity "$stage")" = "$stage_id" || return 1
+    /bin/rm -f "$source" "$next"
+    if test ! -e "$previous" && test ! -e "$retired"; then /bin/rmdir "$stage"; fi
+}
+trap cleanup EXIT
+/usr/bin/printf '%s' "$1" > "$source" &&
+    /usr/bin/install -o root -g wheel -m 644 "$source" "$next" &&
+    attempt=$(identity "$next") || unchanged $? "Could not prepare the system service file."
+# The label can stay disabled without any list. Only an explicit disabled
+# entry authorizes changing that override. Leave the default unset.
+override() {
+    settings=$(/bin/launchctl print-disabled system) || return 1
+    test -n "$settings" || return 1
+    state=default
+    while read -r key arrow value extra; do
+        test "$key" = "\"${target#system/}\"" || continue
+        test "$state" = default && test "$arrow" = '=>' && test -z "$extra" || return 1
+        case "$value" in
+            disabled|true) state=disabled ;;
+            enabled|false) state=enabled ;;
+            *) return 1 ;;
+        esac
+    done <<END_SETTINGS
+$settings
+END_SETTINGS
+    /usr/bin/printf '%s' "$state"
+}
+original "$list" || exit 1
+prior_override=$(override) || unchanged $? "Could not check the service's launch setting."
+/bin/launchctl print "$target" >/dev/null 2>&1
+before=$?
+test "$before" -eq 0 || test "$before" -eq "$missing" || exit 1
+if test -z "$prior" && test "$before" -eq 0; then exit 1; fi
+loaded=false
+if notice=$(/bin/launchctl bootout --wait "$target" 2>&1); then
+    test -n "$prior" && test "$before" -eq 0 || exit 1
+    loaded=true
+else
+    status=$?
+    if test "$status" -ne "$not_loaded"; then
+        /bin/launchctl print "$target" >/dev/null 2>&1
+        test $? -eq "$before" && test "$status" -lt 126 || exit 1
+        unchanged "$status" "$notice"
+    fi
+    test "$before" -eq "$missing" || exit 1
+fi
+unloaded() {
+    /bin/launchctl print "$target" >/dev/null 2>&1
+    test $? -eq "$missing"
+}
+restore() {
+    test "$1" -lt 126 && unloaded && original "$list" || exit 1
+    restored=true
+    if "$loaded"; then
+        /bin/launchctl bootstrap system "$list" >&2 || restored=false
+    fi
+    if test "$prior_override" = disabled; then
+        original "$list" && /bin/launchctl disable "$target" >&2 || exit 1
+    fi
+    test "$(override)" = "$prior_override" || exit 1
+    if "$loaded"; then
+        "$restored" && /bin/launchctl print "$target" >/dev/null || exit 1
+    else
+        unloaded || exit 1
+    fi
+    if test -e "$retired"; then
+        ours "$retired" && /bin/rm "$retired" || exit 1
+    fi
+    unchanged "$1" "$2"
+}
+original "$list" && unloaded && test "$(override)" = "$prior_override" || exit 1
+if test "$prior_override" = disabled; then
+    notice=$(/bin/launchctl enable "$target" 2>&1) || restore $? "$notice"
+    original "$list" && unloaded || exit 1
+fi
+if test -n "$prior"; then
+    park "$previous" original || restore $? "Could not keep the previous service file."
+fi
+restore_list() {
+    absent && selected_folder || exit 1
+    if test -n "$prior"; then
+        original "$previous" && /bin/mv -n "$previous" "$list" || exit 1
+    fi
+    restore "$1" "$2"
+}
+selected_folder && absent || exit 1
+if ! /bin/mv -n "$next" "$list"; then
+    restore_list 1 "Could not put the system service file in place."
+fi
+ours "$list" && unloaded || exit 1
+if notice=$(/bin/launchctl bootstrap system "$list" 2>&1); then
+    ours "$list" && /bin/launchctl print "$target" >/dev/null || exit 1
+    if test -n "$prior"; then
+        original "$previous" && /bin/rm "$previous" || exit 1
+    fi
+    /usr/bin/printf 'installed\t%s' "$attempt"
+else
+    status=$?
+    test "$status" -lt 126 && unloaded && park "$retired" ours || exit 1
+    restore_list "$status" "$notice"
+fi
+"#;
 
 // The uninstall's root step: the service (`$1`) unloaded, waiting for it to exit, an exit status of
 // `$2` meaning it was not loaded, then its list (`$3`) deleted.
@@ -71,6 +214,7 @@ struct SystemServiceList {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct InstalledSystemServiceList {
+    label: Option<String>,
     user_name: Option<String>,
     program_arguments: Option<Vec<PathBuf>>,
 }
@@ -163,25 +307,26 @@ impl ServiceRegistration {
 
     /// Installs the system service running `daemon_program` as this account while it is logged
     /// out, attributed to the app in System Settings when `is_attributed_to_app`: the list's text
-    /// handed to root, which writes it into a folder of its own, copies it into
-    /// `/Library/LaunchDaemons`, unloads any service loaded under the label, enables the label and
+    /// handed to root, which stages it privately under `/Library/LaunchDaemons`,
+    /// unloads the previous service, enables a disabled label, publishes the new list and
     /// loads it into the system domain, behind the administrator password prompt unless this run
-    /// has root's rights, the command started on `spawner`'s thread. Fails with
-    /// [`ServiceRegistrationError::Canceled`] when the prompt is canceled, and otherwise with the
-    /// step's cause and macOS's own message.
+    /// has root's rights, the command started on `spawner`'s thread. A failure distinguishes
+    /// a canceled or reversed attempt from one that might have installed the service.
     pub async fn install_system_service(
         &self,
         spawner: &Spawner,
         daemon_program: &Path,
         is_attributed_to_app: bool,
-    ) -> Result<(), ServiceRegistrationError> {
+    ) -> Result<(), SystemServiceInstallError> {
+        use SystemServiceInstallError::{Unchanged, Unresolved};
+
         let list = SystemServiceList {
             label: DAEMON_LAUNCHD_LABEL.to_owned(),
             program_arguments: vec![
                 daemon_program.to_owned(),
                 PathBuf::from(SYSTEM_SERVICE_MODE),
             ],
-            user_name: self.account()?.name,
+            user_name: self.account().map_err(Unchanged)?.name,
             associated_bundle_identifiers: is_attributed_to_app
                 .then(|| vec![APP_BUNDLE_IDENTIFIER.to_owned()]),
             run_at_load: true,
@@ -189,13 +334,17 @@ impl ServiceRegistration {
         };
         let path = system_service_list_path();
         let list_text = OsString::from(launchd_list_text(&list).map_err(|source| {
-            ServiceRegistrationError::Write {
+            Unchanged(ServiceRegistrationError::Write {
                 path: path.clone(),
                 source,
-            }
+            })
         })?);
+        let original = OriginalList::read(*self, &list.user_name)
+            .await
+            .map_err(Unchanged)?;
         let service_target = system_service_target();
         let not_loaded_status = not_loaded_status();
+        let missing = OsString::from(PRINT_NO_SERVICE_STATUS.to_string());
         let command = [
             OsStr::new(SHELL_PROGRAM),
             OsStr::new("-c"),
@@ -205,15 +354,36 @@ impl ServiceRegistration {
             path.as_os_str(),
             &service_target,
             &not_loaded_status,
+            &original.directory,
+            &original.identity,
+            &original.digest,
+            &missing,
         ];
-        run_root_step(
-            spawner,
-            "install the system service",
-            &command,
-            self.runs_as_root(),
-        )
-        .await?;
-        Ok(())
+        let answer = run_root_step(spawner, INSTALL_ACTION, &command, self.runs_as_root()).await;
+        let result = install_answer(answer)?;
+        let current = OriginalList::read(*self, &list.user_name)
+            .await
+            .map_err(Unresolved)?;
+        let confirmed = original.directory == current.directory
+            && match &result {
+                InstallReply::Unchanged(_) => {
+                    original.identity == current.identity
+                        && original.digest == current.digest
+                        && original.turned_off_in_login_items == current.turned_off_in_login_items
+                }
+                InstallReply::Installed(identity) => {
+                    !current.turned_off_in_login_items
+                        && current.identity == *identity
+                        && current.digest == list_digest(list_text.as_encoded_bytes())
+                }
+            };
+        if !confirmed {
+            return Err(Unresolved(invalid_reply()));
+        }
+        match result {
+            InstallReply::Unchanged(failure) => Err(Unchanged(failure)),
+            InstallReply::Installed(_) => Ok(()),
+        }
     }
 
     /// Removes the system service: `launchctl bootout` of it in the system domain, which waits for
@@ -246,6 +416,156 @@ impl ServiceRegistration {
         .await?;
         Ok(())
     }
+}
+
+enum InstallReply {
+    Installed(OsString),
+    Unchanged(ServiceRegistrationError),
+}
+
+// A successful transport may report a confirmed refusal. No other failure
+// implies that root put the registration back.
+fn install_answer(
+    answer: Result<String, AdministratorPromptError>,
+) -> Result<InstallReply, SystemServiceInstallError> {
+    use SystemServiceInstallError::Unresolved;
+
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(
+            failure @ (AdministratorPromptError::Canceled | AdministratorPromptError::Start { .. }),
+        ) => {
+            return Ok(InstallReply::Unchanged(failure.into()));
+        }
+        Err(
+            failure @ (AdministratorPromptError::Refused { .. }
+            | AdministratorPromptError::AdministratorRefused { .. }),
+        ) => {
+            return Err(Unresolved(failure.into()));
+        }
+    };
+    if let Some(identity) = answer.strip_prefix("installed\t") {
+        return Ok(InstallReply::Installed(identity.into()));
+    }
+    let uncertain = || Unresolved(invalid_reply());
+    let (status, message) = answer
+        .strip_prefix("unchanged\t")
+        .and_then(|body| body.strip_suffix("\tconfirmed"))
+        .and_then(|failure| failure.split_once('\t'))
+        .ok_or_else(uncertain)?;
+    let number = status
+        .parse::<u8>()
+        .ok()
+        .filter(|code| (1..126).contains(code) && status == code.to_string())
+        .ok_or_else(uncertain)?;
+    Ok(InstallReply::Unchanged(
+        ServiceRegistrationError::AdministratorRefused {
+            step: INSTALL_ACTION,
+            number: number.into(),
+            message: message.trim().to_owned(),
+        },
+    ))
+}
+
+fn invalid_reply() -> ServiceRegistrationError {
+    ServiceRegistrationError::Read {
+        path: system_service_list_path(),
+        source: io::ErrorKind::InvalidData.into(),
+    }
+}
+
+fn list_digest(contents: &[u8]) -> OsString {
+    base16ct::lower::encode_string(&Sha256::digest(contents)).into()
+}
+
+// Keep both handles across the prompt so a displaced selection's inode cannot
+// be reused. The root step compares both identity and contents before acting.
+struct OriginalList {
+    _folder: HeldFolder,
+    _file: Option<File>,
+    directory: OsString,
+    identity: OsString,
+    digest: OsString,
+    turned_off_in_login_items: bool,
+}
+
+impl OriginalList {
+    async fn read(
+        registration: ServiceRegistration,
+        account: &str,
+    ) -> Result<Self, ServiceRegistrationError> {
+        let account = account.to_owned();
+        let read_failure = |source| ServiceRegistrationError::Read {
+            path: system_service_list_path(),
+            source,
+        };
+        tokio::task::spawn_blocking(move || {
+            // Login Items consent belongs to an installed list. The launchd override
+            // for the label is a separate setting checked inside the root step.
+            let turned_off_in_login_items = registration.is_system_service_turned_off()?;
+            Self::select(
+                &system_service_list_path(),
+                &account,
+                turned_off_in_login_items,
+            )
+            .map_err(read_failure)
+        })
+        .await
+        .map_err(|error| read_failure(io::Error::other(error)))?
+    }
+
+    fn select(path: &Path, account: &str, turned_off_in_login_items: bool) -> io::Result<Self> {
+        let folder = Path::new(SYSTEM_LIST_FOLDER);
+        let held = HeldFolder::open_stored(Path::new("/Library"), folder)?;
+        let directory = root_identity(&held.folder)?;
+        let name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        let Some((mut file, facts)) = held.open_isolated_file(folder, name)? else {
+            return Ok(Self {
+                _folder: held,
+                _file: None,
+                directory,
+                identity: OsString::new(),
+                digest: OsString::new(),
+                turned_off_in_login_items,
+            });
+        };
+        let identity = root_identity(&file)?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        let installed: InstalledSystemServiceList = plist::from_bytes(&contents)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if installed.label.as_deref() != Some(DAEMON_LAUNCHD_LABEL)
+            || installed.user_name.as_deref() != Some(account)
+            || file_facts_of(&file)? != facts
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        held.require_named_entry(folder)?;
+        crate::entry_identity::require_named_entry(path, &file)?;
+        Ok(Self {
+            _folder: held,
+            _file: Some(file),
+            directory,
+            identity,
+            digest: list_digest(&contents),
+            turned_off_in_login_items,
+        })
+    }
+}
+
+fn root_identity(file: &File) -> io::Result<OsString> {
+    let metadata = file.metadata()?;
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 || !HeldFolder::has_no_file_acl(file)? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(OsString::from(format!(
+        "{}:{}:{}:{}:{:o}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.uid(),
+        metadata.gid(),
+        metadata.mode()
+    )))
 }
 
 // The system service's list: `/Library/LaunchDaemons/<label>.plist`.

@@ -7,7 +7,7 @@ use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,13 @@ use sidekicks_contracts::daemon::data::{
     DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME, write_data_folder_held,
 };
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
+use sidekicks_contracts::daemon::secrets_place::SECRETS_REGISTER_MODE;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::AnyValue;
-use sidekicks_platforms::{LeftoverSweep, replace_file_atomically_without_flush};
+use sidekicks_platforms::{
+    LeftoverSweep, read_process_start, replace_file_atomically_without_flush,
+};
+use sidekicks_std::mutex_lock::lock;
 
 use super::removal::RemovalRoot;
 
@@ -101,13 +105,35 @@ struct LockOwner {
 
 /// Access to the selected folder for services that can outlive the daemon's hold.
 pub struct DataFolderAccess {
-    owner: Weak<LockOwner>,
+    owner: Mutex<Weak<LockOwner>>,
     root: RemovalRoot,
     #[cfg(any(test, feature = "test-support"))]
     _test_lock: Option<DataFolderLock>,
 }
 
+/// One admitted operation keeps the actual lock file open, without being
+/// able to admit a second operation on the original owner's behalf.
+pub struct DataFolderWork {
+    _file: Arc<File>,
+}
+
 impl DataFolderAccess {
+    /// Start one operation while this service and the original lock owner are live.
+    /// Fail after either has withdrawn access.
+    pub(crate) fn admit(&self) -> io::Result<DataFolderWork> {
+        let owner = lock(&self.owner)
+            .upgrade()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        Ok(DataFolderWork {
+            _file: Arc::clone(&owner.file),
+        })
+    }
+
+    /// End only this service's access. Other users of the original lock are unaffected.
+    pub(crate) fn withdraw(&self) {
+        *lock(&self.owner) = Weak::new();
+    }
+
     /// The original directory, independent of the lifetime of its file lock.
     pub(crate) fn root(&self) -> &RemovalRoot {
         &self.root
@@ -119,12 +145,10 @@ impl DataFolderAccess {
         &self,
         work: impl FnOnce(&RemovalRoot) -> T + Send + 'static,
     ) -> io::Result<T> {
-        let owner = self.owner.upgrade().ok_or(io::ErrorKind::NotConnected)?;
-        let file = Arc::clone(&owner.file);
-        drop(owner);
+        let held = self.admit()?;
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
-            let _lock = file;
+            let _lock = held;
             work(&root)
         })
         .await
@@ -147,7 +171,7 @@ impl DataFolderLock {
     /// Give a service access to this folder without extending the lock's lifetime.
     pub fn downgrade(&self) -> DataFolderAccess {
         DataFolderAccess {
-            owner: Arc::downgrade(&self.owner),
+            owner: Mutex::new(Arc::downgrade(&self.owner)),
             root: self.root.clone(),
             #[cfg(any(test, feature = "test-support"))]
             _test_lock: None,
@@ -165,6 +189,17 @@ impl DataFolderLock {
     /// cannot be opened or locked or the id cannot be written. Blocking, so it runs through
     /// `spawn_blocking`.
     pub fn take(data_folder: &Path) -> Result<Self, DataFolderLockError> {
+        Self::take_with_registration_wait(data_folder, Duration::ZERO)
+    }
+
+    /// Take the lock for a system service that can start during its own installation.
+    /// The move child holds it through commit or rollback. Only that invocation may
+    /// extend the normal retry, and only within the startup bound. Otherwise the
+    /// same failures apply as for [`Self::take`].
+    pub fn take_with_registration_wait(
+        data_folder: &Path,
+        start_bound: Duration,
+    ) -> Result<Self, DataFolderLockError> {
         let lock_path = data_folder.join(DAEMON_LOCK_FILE_NAME);
         let lock_error = |source| DataFolderLockError::Lock {
             path: lock_path.clone(),
@@ -179,18 +214,28 @@ impl DataFolderLock {
             .truncate(false)
             .open(&lock_path)
             .map_err(lock_error)?;
-        let retry_until = Instant::now() + HELD_RETRY_BOUND;
+        let started = Instant::now();
         loop {
+            // Check the holder before the final lock attempt. The child can
+            // exit and release the lock while its arguments are being read.
+            let elapsed = started.elapsed();
+            let (retry, process_id) = if elapsed < HELD_RETRY_BOUND {
+                (true, None)
+            } else {
+                let id = read_holder_process_id(data_folder);
+                (
+                    elapsed < start_bound && id.is_some_and(is_registration_move),
+                    id,
+                )
+            };
             match file.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::Error(source)) => return Err(lock_error(source)),
-                Err(TryLockError::WouldBlock) if Instant::now() < retry_until => {
-                    thread::sleep(HELD_RETRY_INTERVAL);
-                }
+                Err(TryLockError::WouldBlock) if retry => thread::sleep(HELD_RETRY_INTERVAL),
                 Err(TryLockError::WouldBlock) => {
                     return Err(HeldDataFolder {
                         path: data_folder.to_path_buf(),
-                        process_id: read_holder_process_id(data_folder),
+                        process_id,
                         source: io::Error::from(io::ErrorKind::WouldBlock),
                     }
                     .into());
@@ -217,6 +262,20 @@ impl DataFolderLock {
             root,
         })
     }
+}
+
+// Recheck the current holder at each extended retry. An ordinary second
+// daemon or an immediate move gets no extra wait, even after a handoff.
+fn is_registration_move(process_id: u32) -> bool {
+    let Ok(Some(holder)) = read_process_start(process_id) else {
+        return false;
+    };
+    holder
+        .arguments
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .eq(SECRETS_REGISTER_MODE)
 }
 
 /// The process id the holder recorded beside the lock, or `None` when the record is missing or

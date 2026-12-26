@@ -8,14 +8,18 @@
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write as _};
+use std::os::fd::{AsFd, AsRawFd as _};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 use secrecy::zeroize::Zeroizing;
+use tokio::runtime::Handle;
 
-use crate::KeychainItemRefusal;
+use super::secret_pipe::spawn_tool;
+use crate::{KeychainItemRefusal, Spawner};
 
 pub(crate) mod printed_form;
 
@@ -113,18 +117,16 @@ pub(crate) fn add_line(
     Ok((line.len() <= INTERACTIVE_LINE_LIMIT).then_some(line))
 }
 
-/// Runs `program` through `start` with `arguments`, `line` written to its standard input and
-/// closed, and reads the stream `capture` names to its end, all within `bound`. Blocks. Fails with
-/// [`KeychainItemRefusal::Unanswered`] past the bound, the tool ended and reaped first, as while a
-/// prompt stays open, and with [`KeychainItemRefusal::Unreachable`] when the tool cannot be started
-/// or a stream fails.
+/// Run the tool directly or on the daemon's spawner. One deadline covers queueing,
+/// starting, both pipes and exit. Fail with Unanswered on timeout or Unreachable on
+/// an operating system failure. Keep the caller's turn until the child is reaped.
 pub(crate) fn run_tool(
-    start: impl FnOnce(Command) -> io::Result<Child>,
+    spawner: Option<&Spawner>,
     program: &Path,
     arguments: &[&OsStr],
     line: Option<&[u8]>,
     capture: Capture,
-    bound: Duration,
+    deadline: Instant,
 ) -> Result<ToolEnd, KeychainItemRefusal> {
     let piped_if = |is_piped: bool| {
         if is_piped {
@@ -139,61 +141,134 @@ pub(crate) fn run_tool(
         .stdin(piped_if(line.is_some()))
         .stdout(piped_if(matches!(capture, Capture::Output)))
         .stderr(piped_if(matches!(capture, Capture::Errors)));
-    let mut child = start(command).map_err(KeychainItemRefusal::Unreachable)?;
-    let input = child.stdin.take();
-    let printed: Box<dyn Read + Send> = match capture {
-        Capture::Output => Box::new(child.stdout.take().expect("the output is piped")),
-        Capture::Errors => Box::new(child.stderr.take().expect("the errors are piped")),
+    let run = || -> io::Result<ToolEnd> {
+        remaining(deadline)?;
+        let start = move || spawn_tool(command, Some(deadline));
+        let mut child = match spawner {
+            Some(spawner) => Handle::current().block_on(spawner.run(start))??,
+            None => start()?,
+        };
+        let answer = finish(&mut child, line, capture, deadline);
+        if answer.is_err() {
+            end_child(&mut child);
+        }
+        answer
     };
-    std::thread::scope(|scope| {
-        let (sender, talked) = mpsc::sync_channel(1);
-        // The stream closes when the tool exits, or once it is ended past the bound, so this
-        // thread always ends before the scope does.
-        scope.spawn(move || {
-            // A call past its bound has stopped listening.
-            sender.send(talk(input, line, printed)).unwrap_or(());
-        });
-        match talked.recv_timeout(bound) {
-            Ok(talked) => {
-                let status = child.wait().map_err(KeychainItemRefusal::Unreachable)?;
-                Ok(ToolEnd {
-                    status,
-                    printed: talked.map_err(KeychainItemRefusal::Unreachable)?,
-                })
-            }
-            Err(_unanswered) => {
-                end_child(&mut child);
-                Err(KeychainItemRefusal::Unanswered)
-            }
+    run().map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            KeychainItemRefusal::Unanswered
+        } else {
+            KeychainItemRefusal::Unreachable(error)
         }
     })
 }
 
-// Writes `line` to the tool's standard input and closes it, then reads `printed` to its end.
-fn talk(
-    input: Option<ChildStdin>,
-    line: Option<&[u8]>,
-    mut printed: Box<dyn Read + Send>,
-) -> io::Result<Zeroizing<Vec<u8>>> {
-    if let (Some(mut input), Some(line)) = (input, line) {
-        input.write_all(line)?;
-    }
-    read_wiped(&mut printed)
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|time| !time.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
 }
 
-// Ends and reaps a run past its bound; a failure is logged, since the call already answers.
+// EOF may precede exit, and a descendant may keep a pipe open after the tool exits.
+// A failure in either stream ends the run without waiting for the other side.
+fn finish(
+    child: &mut Child,
+    line: Option<&[u8]>,
+    capture: Capture,
+    deadline: Instant,
+) -> io::Result<ToolEnd> {
+    if let (Some(mut input), Some(mut bytes)) = (child.stdin.take(), line) {
+        nonblocking(&input)?;
+        while !bytes.is_empty() {
+            let sent = transfer(&mut input, EventFilter::EVFILT_WRITE, deadline, |pipe| {
+                pipe.write(bytes)
+            })?;
+            if sent == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[sent..];
+        }
+    }
+    let printed = match capture {
+        Capture::Output => read_wiped(child.stdout.take().expect("the output is piped"), deadline)?,
+        Capture::Errors => {
+            read_wiped(child.stderr.take().expect("the errors are piped"), deadline)?
+        }
+    };
+    if !crate::wait_for_exit(child.id(), Some(remaining(deadline)?))? {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let status = child.wait()?;
+    remaining(deadline)?;
+    Ok(ToolEnd { status, printed })
+}
+
+fn nonblocking(pipe: &impl AsFd) -> io::Result<()> {
+    fcntl(pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(io::Error::from)?;
+    Ok(())
+}
+
+// Never leave a blocking pipe operation on a detached thread. A readiness
+// notification permits one more attempt within the same deadline.
+fn transfer<P: AsFd>(
+    pipe: &mut P,
+    filter: EventFilter,
+    deadline: Instant,
+    mut operation: impl FnMut(&mut P) -> io::Result<usize>,
+) -> io::Result<usize> {
+    loop {
+        remaining(deadline)?;
+        match operation(pipe) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            answer => return answer,
+        }
+        let queue = Kqueue::new().map_err(io::Error::from)?;
+        let event = KEvent::new(
+            usize::try_from(pipe.as_fd().as_raw_fd()).map_err(io::Error::other)?,
+            filter,
+            EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
+            FilterFlag::empty(),
+            0,
+            0,
+        );
+        queue
+            .kevent(&[event], &mut [], None)
+            .map_err(io::Error::from)?;
+        let budget = remaining(deadline)?;
+        let timeout = libc::timespec {
+            tv_sec: libc::time_t::try_from(budget.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_nsec: libc::c_long::from(budget.subsec_nanos()),
+        };
+        match queue.kevent(&[], &mut [event], Some(timeout)) {
+            Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+// A failed signal does not release ownership of an unreaped child.
 fn end_child(child: &mut Child) {
-    if let Err(error) = child.kill().and_then(|()| child.wait().map(drop)) {
+    if let Err(error) = child.kill() {
         tracing::warn!(
             error = &error as &(dyn std::error::Error + 'static),
-            "a keychain call past its bound could not be ended"
+            "the keychain tool could not be ended"
+        );
+    }
+    if let Err(error) = child.wait() {
+        tracing::warn!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "the keychain tool could not be reaped"
         );
     }
 }
 
 // Reads `reader` to its end into a buffer wiped when dropped; a full buffer is copied into one of
 // twice its size and wiped, so no copy of the output is left behind in freed memory.
-fn read_wiped(reader: &mut impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
+fn read_wiped(mut reader: impl Read + AsFd, deadline: Instant) -> io::Result<Zeroizing<Vec<u8>>> {
+    nonblocking(&reader)?;
     let mut held = Zeroizing::new(Vec::with_capacity(OUTPUT_START_CAPACITY));
     loop {
         if held.len() == held.capacity() {
@@ -204,13 +279,12 @@ fn read_wiped(reader: &mut impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
         let filled = held.len();
         let capacity = held.capacity();
         held.resize(capacity, 0);
-        let read = reader.read(&mut held[filled..]);
-        held.truncate(filled + read.as_ref().map_or(0, |read| *read));
-        match read {
-            Ok(0) => return Ok(held),
-            Ok(_) => {}
-            Err(interrupted) if interrupted.kind() == io::ErrorKind::Interrupted => {}
-            Err(failure) => return Err(failure),
+        let read = transfer(&mut reader, EventFilter::EVFILT_READ, deadline, |pipe| {
+            pipe.read(&mut held[filled..])
+        })?;
+        held.truncate(filled + read);
+        if read == 0 {
+            return Ok(held);
         }
     }
 }

@@ -4,7 +4,6 @@
 //! logged out, and check the keychain, which the command line runs in the person's login session.
 
 use std::io;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,8 +12,38 @@ use crate::daemon::status::DaemonSecretsPlainReason;
 /// The record's file name in the data folder.
 pub const SECRETS_PLACE_RECORD_FILE_NAME: &str = "secrets-place.json";
 
+/// A place and optional destination contain only fixed enum tags. Allow space
+/// for whitespace but never read an arbitrary file as this record.
+pub const PLACE_RECORD_BYTES: usize = 8 * 1024;
+
 /// The arguments that move the daemon's secrets, followed by the destination's word.
 pub const SECRETS_MOVE_MODE: [&str; 2] = ["secrets", "move"];
+
+/// The installer's move keeps the transfer open for its registration decision.
+pub const SECRETS_REGISTER_MODE: [&str; 4] = [
+    SECRETS_MOVE_MODE[0],
+    SECRETS_MOVE_MODE[1],
+    SecretsMoveDestination::LoggedOutServiceFile.word(),
+    "register",
+];
+
+/// The install move has verified the copies and is waiting for the registration step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RegistrationStage {
+    /// Keep the same child and lock until the installer reports the result.
+    Ready,
+}
+
+/// The registration result sent on the move child's standard input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RegistrationDecision {
+    /// Settle the recorded move.
+    Commit,
+    /// Undo this attempt's transfers after a known registration refusal.
+    RollBack,
+}
 
 /// The arguments that check, without holding the data folder, that the login keychain takes a
 /// value now.
@@ -66,11 +95,21 @@ impl PlaceRecord {
         }
     }
 
-    /// The record of a move under way from `place` to `destination`.
-    pub fn moving(place: SecretsPlace, destination: SecretsPlace) -> Self {
-        Self {
-            place,
-            moving_to: Some(destination),
+    /// Record a move between the login keychain and the logged-out service file.
+    /// Refuse any other direction, including a move into its own source.
+    pub fn moving(
+        place: SecretsPlace,
+        destination: SecretsPlace,
+    ) -> Result<Self, PlaceRecordReadError> {
+        use SecretsPlace::{LoggedOutServiceFile, OperatingSystem};
+        match (place, destination) {
+            (OperatingSystem, LoggedOutServiceFile) | (LoggedOutServiceFile, OperatingSystem) => {
+                Ok(Self {
+                    place,
+                    moving_to: Some(destination),
+                })
+            }
+            _ => Err(PlaceRecordReadError::Direction),
         }
     }
 
@@ -112,19 +151,18 @@ pub enum PlaceRecordReadError {
     /// The file is not such a record.
     #[error("the record of where the secrets are does not parse")]
     Parse(#[source] serde_json::Error),
+    /// The record names a move outside the two supported directions.
+    #[error("the record names an invalid move of the secrets")]
+    Direction,
 }
 
-/// The place record at `path`, `None` when there is none: the store's and the command line's one
-/// reader. Blocking. Fails when the file cannot be read or is not a record.
-pub fn read_place_record(path: &Path) -> Result<Option<PlaceRecord>, PlaceRecordReadError> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(failure) => return Err(PlaceRecordReadError::Read(failure)),
-    };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(PlaceRecordReadError::Parse)
+/// Parse the bytes selected by the store or the command line. Fail on a malformed record.
+pub fn parse_place_record(bytes: &[u8]) -> Result<PlaceRecord, PlaceRecordReadError> {
+    let record: PlaceRecord = serde_json::from_slice(bytes).map_err(PlaceRecordReadError::Parse)?;
+    match record.moving_to {
+        Some(destination) => PlaceRecord::moving(record.place, destination),
+        None => Ok(record),
+    }
 }
 
 /// Where a move takes the daemon's secrets.

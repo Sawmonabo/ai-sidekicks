@@ -12,6 +12,8 @@
 #[cfg(not(target_os = "macos"))]
 use std::future::Ready;
 use std::io;
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
@@ -29,11 +31,8 @@ pub struct KeychainSignIn {
     pub file: PathBuf,
 }
 
-/// Why a sign-in move stopped; every sign-in before it is moved, and it and every one after it
-/// are where they were, the one it stopped at in both places where [`SignInMoveError::CopyLeft`]
-/// says so or where a write that outlasted its bound lands after the move stopped. It never
-/// carries a sign-in's bytes, the keychain tool's output, nor its file's path, which names the
-/// account's home.
+/// A refused move. An unconfirmed change requires recovery under the original move record.
+/// No error includes a sign-in, the keychain tool's output or the path to the account home.
 #[derive(Debug, thiserror::Error)]
 pub enum SignInMoveError {
     /// The keychain refused or could not answer a call on the item.
@@ -63,8 +62,8 @@ pub enum SignInMoveError {
     /// error is not kept, since it can name the file's folder.
     #[error("the sign-in file could not be written: {0}")]
     Write(io::ErrorKind),
-    /// The copy read back from the destination differs from the source, so the source is kept.
-    #[error("the sign-in copied to {destination} read back differently")]
+    /// A place no longer holds the expected sign-in or holds another one.
+    #[error("{destination} does not hold the expected sign-in")]
     CopyDiffers {
         /// The destination in words: a keychain item's service and account, or the sign-in file,
         /// never its path.
@@ -77,11 +76,8 @@ pub enum SignInMoveError {
     /// The task that ran the move ended before the move finished.
     #[error("the sign-in move's task ended before the move finished")]
     Stopped(#[source] tokio::task::JoinError),
-    /// The move was refused after the sign-in's copy was written, and the copy stays at its
-    /// destination for the reason `cause` names.
-    #[error(
-        "the sign-in copied to {destination} stays there after the move was refused, since {cause}"
-    )]
+    /// Whether the move left a copy or removed its source could not be confirmed.
+    #[error("the sign-in move to {destination} could not be undone because {cause}")]
     CopyLeft {
         /// The destination in words, as [`SignInMoveError::CopyDiffers`] names it.
         destination: String,
@@ -93,8 +89,7 @@ pub enum SignInMoveError {
     },
 }
 
-/// Why a refused move's copy stays at its destination, with the failure that kept it where one
-/// did.
+/// Why restoring the original sign-in locations was unsafe or failed.
 #[derive(Debug, thiserror::Error)]
 pub enum CopyLeftCause {
     /// The source no longer holds the sign-in the copy was made from, so the copy may be the only
@@ -104,6 +99,12 @@ pub enum CopyLeftCause {
     /// The source could not be read again, so whether it still holds the sign-in is not known.
     #[error("its source could not be read ({0})")]
     SourceUnreadable(Box<SignInMoveError>),
+    /// The destination may have changed independently of this move.
+    #[error("the destination no longer holds the same sign-in")]
+    CopyNotSame,
+    /// A failed write could have landed. Never delete an item without proof of creation.
+    #[error("the write could not be confirmed")]
+    WriteUnconfirmed,
     /// The copy's delete failed.
     #[error("the copy could not be deleted ({0})")]
     CopyUndeletable(Box<SignInMoveError>),
@@ -138,6 +139,34 @@ pub enum KeychainItemRefusal {
     Unanswered,
 }
 
+impl SignInMoveError {
+    /// Whether a refused forward move left both places unchanged or restored them.
+    /// Any refusal of a put-back itself requires recovery.
+    pub fn is_rollback_confirmed(&self) -> bool {
+        match self {
+            Self::CopyLeft { .. } | Self::Overran | Self::Stopped(_) => false,
+            Self::Keychain { .. }
+            | Self::TooLongForTheKeychainTool { .. }
+            | Self::File(_)
+            | Self::Write(_)
+            | Self::CopyDiffers { .. } => true,
+        }
+    }
+}
+
+/// A transfer cannot be produced on a system without a sign-in move.
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+pub enum SignInTransfer {}
+
+#[cfg(not(target_os = "macos"))]
+impl SignInTransfer {
+    /// Check the selected sign-in file. No transfer can exist here.
+    pub fn verify(&self) -> io::Result<()> {
+        match *self {}
+    }
+}
+
 /// The sign-in move on a system with none built: the type has no value, so no method is ever
 /// called.
 #[cfg(not(target_os = "macos"))]
@@ -147,12 +176,13 @@ pub enum SignInMove {}
 #[cfg(not(target_os = "macos"))]
 impl SignInMove {
     /// Moves sign-ins into files; never called, since no value exists.
-    pub fn move_into_files(
+    pub fn move_into_file(
         &self,
         _spawner: &crate::Spawner,
-        _sign_ins: &[KeychainSignIn],
-        _step_bound: std::time::Duration,
-    ) -> Ready<Result<(), SignInMoveError>> {
+        _sign_in: &KeychainSignIn,
+        _bound: std::time::Duration,
+        _verify: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Ready<Result<Option<SignInTransfer>, SignInMoveError>> {
         match *self {}
     }
 
@@ -160,14 +190,30 @@ impl SignInMove {
     pub fn move_into_keychain(
         &self,
         _spawner: &crate::Spawner,
-        _sign_ins: &[KeychainSignIn],
-        _step_bound: std::time::Duration,
+        _sign_in: &KeychainSignIn,
+        _bound: std::time::Duration,
+        _verify: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Ready<Result<Option<SignInTransfer>, SignInMoveError>> {
+        match *self {}
+    }
+
+    /// Restores a transfer. No transfer exists here.
+    pub fn put_back(
+        &self,
+        _spawner: &crate::Spawner,
+        _transfer: SignInTransfer,
+        _bound: std::time::Duration,
+        _verify: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static,
     ) -> Ready<Result<(), SignInMoveError>> {
         match *self {}
     }
 
     /// Removes a stopped move's leftovers; never called, since no value exists.
-    pub fn remove_leftovers(&self, _sign_in_files: &[PathBuf]) -> Vec<io::Error> {
+    pub fn remove_leftovers(
+        &self,
+        _file: &Path,
+        _verify: impl Fn() -> io::Result<()>,
+    ) -> Vec<io::Error> {
         match *self {}
     }
 

@@ -71,6 +71,17 @@ pub enum ServiceInstall {
     AtNextLogin,
 }
 
+/// Whether an unsuccessful administrator step left the old registration in place.
+#[derive(Debug, thiserror::Error)]
+pub enum SystemServiceInstallError {
+    /// Installation never started or the prior selection was confirmed after refusal.
+    #[error(transparent)]
+    Unchanged(ServiceRegistrationError),
+    /// The new service might have been installed. Keep the move in its current direction.
+    #[error(transparent)]
+    Unresolved(ServiceRegistrationError),
+}
+
 /// Why reading, installing, starting or removing the service's registration failed, with its
 /// cause.
 #[derive(Debug, thiserror::Error)]
@@ -195,8 +206,36 @@ impl From<AdministratorPromptError> for ServiceRegistrationError {
 #[derive(Clone, Copy, Debug)]
 pub enum ServiceRegistration {}
 
+/// A login list selected for takeover. No such selection exists on this platform.
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+pub enum LoginAgentSelection {}
+
+#[cfg(not(target_os = "macos"))]
+impl LoginAgentSelection {
+    /// The selected list's program. No selection can be made here.
+    pub fn program(&self) -> &std::path::Path {
+        match *self {}
+    }
+
+    /// Verify the selection. No selection can be made here.
+    pub fn verify(&self) -> Result<(), ServiceRegistrationError> {
+        match *self {}
+    }
+
+    /// Remove the verified list. No selection can be made here.
+    pub fn retire(self) -> Result<(), ServiceRegistrationError> {
+        match self {}
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 impl ServiceRegistration {
+    /// Select the command line's login list. No registration exists here.
+    pub fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError> {
+        match *self {}
+    }
+
     /// Which registration starts the service at login; never called, since no value exists.
     pub fn owner(&self) -> Result<ServiceOwner, ServiceRegistrationError> {
         match *self {}
@@ -294,7 +333,7 @@ impl ServiceRegistration {
         _spawner: &crate::Spawner,
         _daemon_program: &std::path::Path,
         _is_attributed_to_app: bool,
-    ) -> Result<(), ServiceRegistrationError> {
+    ) -> Result<(), SystemServiceInstallError> {
         match *self {}
     }
 

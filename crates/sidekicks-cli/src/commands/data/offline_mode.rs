@@ -11,7 +11,11 @@ use anyhow::Context as _;
 use serde::de::DeserializeOwned;
 use sidekicks_client::daemon_connection::DaemonEndpoint;
 use sidekicks_client::error::{ClientError, RemoteError};
-use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
+use sidekicks_contracts::daemon::mode_outcome::{
+    DaemonModeOutcome, SecretsMoveRefusalDetails, SecretsMoveRollback,
+};
+use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_platforms::{
     DaemonInstance, ISOLATED_HOME_OPTION, prepare_windowless_command, read_child_exit,
 };
@@ -93,16 +97,50 @@ pub(crate) async fn run_offline_mode<T: DeserializeOwned>(
             program.display()
         )
     })?;
-    match serde_json::from_slice::<DaemonModeOutcome<T>>(&output.stdout) {
-        Ok(DaemonModeOutcome::Result(value)) => Ok(value),
-        Ok(DaemonModeOutcome::Error(error)) => {
-            Err(ClientError::Remote(RemoteError::from(error)).into())
-        }
-        Err(unread) => Err(anyhow::Error::from(unread).context(format!(
+    let answer = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
             "the background service's program ended {} with no answer that reads",
             describe_child_ending(&read_child_exit(&output.status, None))
-        ))),
+        )
+    })?;
+    mode_result(answer)
+}
+
+/// Preserve the service's refusal and exit category on both offline mode transports.
+pub(crate) fn mode_result<T>(answer: DaemonModeOutcome<T>) -> anyhow::Result<T> {
+    match answer {
+        DaemonModeOutcome::Result(value) => Ok(value),
+        DaemonModeOutcome::Error(error) => {
+            Err(ClientError::Remote(RemoteError::from(error)).into())
+        }
     }
+}
+
+/// Read a store refusal using the fields of the mode that sent it.
+pub(crate) fn store_details<T: DeserializeOwned>(failure: &anyhow::Error) -> Option<T> {
+    let ClientError::Remote(remote) = failure.downcast_ref::<ClientError>()? else {
+        return None;
+    };
+    if remote.code != i64::from(JsonRpcErrorCode::DomainRefusal.code())
+        || !remote.is_refusal(RefusalCode::DaemonDataStoreUnavailable)
+    {
+        return None;
+    }
+    let fields = remote.data.as_ref()?.fields.as_ref()?;
+    serde_json::from_value(serde_json::to_value(fields).ok()?).ok()
+}
+
+/// Before registration, the mode can refuse a lock or fail during setup without
+/// changing anything. A store error needs explicit confirmation of rollback.
+pub(crate) fn can_restore_after_move_refusal(failure: &anyhow::Error) -> bool {
+    let Some(ClientError::Remote(remote)) = failure.downcast_ref::<ClientError>() else {
+        return false;
+    };
+    (remote.data.is_none() && remote.code == i64::from(JsonRpcErrorCode::InternalError.code()))
+        || (remote.code == i64::from(JsonRpcErrorCode::DomainRefusal.code())
+            && remote.is_refusal(RefusalCode::DaemonDataFolderHeld))
+        || store_details::<SecretsMoveRefusalDetails>(failure)
+            .is_some_and(|details| details.rollback == SecretsMoveRollback::Confirmed)
 }
 
 /// Allow the offline command only for an absent listener. Any answer, including a
@@ -139,8 +177,8 @@ mod tests {
 
     use super::run_offline_mode;
 
-    // The installer can trust a reported refusal to have put its changes back. If the process
-    // exits without a reply, the installer must restore the prior state itself.
+    // The installer can inspect a reported refusal. An exit without an answer supplies
+    // no evidence that the previous state was restored.
     #[tokio::test]
     async fn only_a_reported_offline_refusal_is_the_services_answer() {
         let refusal = serde_json::to_string(&DaemonModeOutcome::<()>::failed(

@@ -15,7 +15,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keyring_core::api::{CredentialApi, CredentialStoreApi};
 use keyring_core::{Credential, Entry};
@@ -28,7 +28,6 @@ use crate::macos::keychain_tool::{
     Capture, INTERACTIVE_LINE_LIMIT, SECURITY_PROGRAM, ToolAnswer, ToolEnd, add_line, run_tool,
     tool_answer,
 };
-use crate::macos::secret_pipe::spawn_tool;
 
 /// What holds the items, for the service log.
 pub(crate) const DESCRIPTION: &str = "the login keychain, through the security tool";
@@ -128,12 +127,12 @@ impl CredentialStoreApi for KeychainToolStore {
             ));
         };
         let ended = run_tool(
-            spawn_tool,
+            None,
             &self.program,
             &[OsStr::new("dump-keychain")],
             None,
             Capture::Output,
-            self.run_bound,
+            Instant::now() + self.run_bound,
         )
         .map_err(store_error)?;
         if tool_answer(ended.status).map_err(store_error)? == ToolAnswer::NoItem {
@@ -162,12 +161,12 @@ impl ToolItem {
         let names = [command, "-a", &self.account, "-s", &self.service];
         let arguments: Vec<&OsStr> = names.iter().chain(rest).map(OsStr::new).collect();
         run_tool(
-            spawn_tool,
+            None,
             &self.program,
             &arguments,
             None,
             capture,
-            self.run_bound,
+            Instant::now() + self.run_bound,
         )
     }
 
@@ -194,12 +193,12 @@ impl CredentialApi for ToolItem {
             .expect("the buffer holds twice the value's bytes");
         let line = self.add_line(hex)?;
         let status = run_tool(
-            spawn_tool,
+            None,
             &self.program,
             &[OsStr::new("-i")],
             Some(&line),
             Capture::Output,
-            self.run_bound,
+            Instant::now() + self.run_bound,
         )
         .map_err(store_error)?
         .status;

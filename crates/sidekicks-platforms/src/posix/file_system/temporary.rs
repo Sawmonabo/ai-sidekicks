@@ -22,9 +22,10 @@ impl HeldFolder {
         _flush: bool,
     ) -> io::Result<File> {
         self.require_named_entry(folder)?;
-        let mode = match access {
-            TemporaryAccess::Private => Mode::S_IRUSR | Mode::S_IWUSR,
-            TemporaryAccess::Mode(bits) => Mode::from_bits_truncate(bits),
+        let mode = if let TemporaryAccess::Mode(bits) = access {
+            Mode::from_bits_truncate(bits)
+        } else {
+            Mode::S_IRUSR | Mode::S_IWUSR
         };
         self.create_file(name, OFlag::O_WRONLY, mode)
     }
@@ -69,7 +70,8 @@ impl HeldFolder {
             }
             Ok(true)
         };
-        if let TemporaryAccess::Mode(_) = access
+        // Only a dedicated private folder sweeps generic retirement stages.
+        if !matches!(access, TemporaryAccess::Private)
             && let Some(target) = name.to_str().and_then(crate::atomic_write_target_of)
         {
             return self

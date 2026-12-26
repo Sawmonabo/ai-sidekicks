@@ -5,8 +5,9 @@
 //! <marker>`, `banners`, `wsl [stop <process>]`, `mcp-stdio`, `index`,
 //! `minidump <socket> <data identity> <socket folder identity>`,
 //! `database copy`, `database backups [folder]`, `database restore <folder> [id]`,
-//! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell`,
-//! `ingest measure|draw <file bytes>` or `hook provider --provider <id> --event <event> [--hooks <file>]`.
+//! `data erase`, `secrets move files [register]|keychain`, `secrets check keychain`,
+//! `database shell`, `ingest measure|draw <file bytes>` or
+//! `hook provider --provider <id> --event <event> [--hooks <file>]`.
 //! With no words it runs in the person's login session. `system-service` runs the Mac's system
 //! service, which runs while the person is logged out, and with `isolated-service` it is the
 //! service on its own private home. Test builds also accept that home for offline erase,
@@ -21,7 +22,9 @@ use sidekicks_artifact::ingest_worker::{INGEST_MODE, run_ingest_worker};
 use sidekicks_contracts::daemon::backup::{DATABASE_BACKUPS_MODE, DATABASE_RESTORE_MODE};
 use sidekicks_contracts::daemon::data::DATA_ERASE_MODE;
 use sidekicks_contracts::daemon::lifecycle::{SYSTEM_SERVICE_MODE, WSL_UNINSTALL_MODE};
-use sidekicks_contracts::daemon::secrets_place::{SECRETS_KEYCHAIN_CHECK_MODE, SECRETS_MOVE_MODE};
+use sidekicks_contracts::daemon::secrets_place::{
+    SECRETS_KEYCHAIN_CHECK_MODE, SECRETS_MOVE_MODE, SECRETS_REGISTER_MODE,
+};
 use sidekicks_mcp::client::{STDIO_SERVER_MODE, run_stdio_server};
 #[cfg(feature = "test-support")]
 use sidekicks_platforms::ISOLATED_HOME_OPTION;
@@ -134,7 +137,10 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         }
         [first, second] if [*first, *second] == DATA_ERASE_MODE => run_data_erase_mode(None),
         [first, second, destination] if [*first, *second] == SECRETS_MOVE_MODE => {
-            run_secrets_move_mode(destination)
+            run_secrets_move_mode(destination, false)
+        }
+        [_, _, destination, _] if words == SECRETS_REGISTER_MODE => {
+            run_secrets_move_mode(destination, true)
         }
         [first, second, third] if [*first, *second, *third] == SECRETS_KEYCHAIN_CHECK_MODE => {
             run_keychain_check_mode()

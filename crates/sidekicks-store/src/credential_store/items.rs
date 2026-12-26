@@ -55,13 +55,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use sidekicks_contracts::daemon::secrets_place::{PlaceRecord, SecretsPlace};
 use sidekicks_contracts::daemon::status::{DaemonSecretsFileUnopened, DaemonSecretsPlainReason};
 use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_platforms::SealFailure;
 use sidekicks_std::random_hex::random_hex;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use self::sealed_file::{Probe, is_definite_refusal, log_boot_bound};
 use self::state::{PlaceState, PlaceView, Readiness, RecordState, Verdict};
@@ -72,11 +72,12 @@ use crate::credential_store::os::{
     CredentialStoreAccess, KeychainTurn, OsCredentialStore, OsSecretKeychain,
     SEAL_CHECK_TIMEOUT_DIVISOR, SecretsOffer,
 };
-use crate::credential_store::place;
+pub use crate::credential_store::place::{MoveRefusal, ProviderMove};
 use crate::credential_store::seal::SecretSeal;
 use crate::credential_store::service::KeychainService;
 use crate::credential_store::{
-    KeychainRefusal, SecretKeychain, StoredItems, holds_value, tracked_removal,
+    ItemWrite, KeychainRefusal, RecordCheck, SecretKeychain, StoredItems, holds_value,
+    tracked_removal,
 };
 use crate::data_folder::lock::DataFolderAccess;
 
@@ -89,6 +90,7 @@ mod status;
 // The random bytes of the check's value and of its probe account's name.
 const PROBE_VALUE_BYTES: usize = 32;
 const PROBE_ACCOUNT_BYTES: usize = 8;
+const PROBE_PREFIX: &str = "store-verify-";
 
 // The bytes of the data folder's digest that mark an install's names in the operating system's
 // store.
@@ -112,8 +114,6 @@ pub struct SecretItemsStart {
 pub struct SecretItems {
     /// The data folder, whose path marks this install's names in the operating system's store.
     data_folder: PathBuf,
-    /// The place record's path.
-    record_path: PathBuf,
     /// Whether this is a Mac's service running while the person is logged out.
     runs_while_logged_out: bool,
     /// What holds the secrets, in words for the service log.
@@ -126,7 +126,9 @@ pub struct SecretItems {
     seal: Option<Arc<dyn SecretSeal>>,
     /// The items file, kept plain or sealed through `seal` as the place says; the file's lock is
     /// held over the one pass that turns it sealed.
-    items_file: Arc<SecretItemsFile>,
+    pub(super) items_file: Arc<SecretItemsFile>,
+    /// Orders place record changes and selections even after a caller times out.
+    pub(super) record_calls: Arc<AsyncMutex<bool>>,
     /// The check's account for this run, fresh at each start, so a leftover from another build is
     /// never touched.
     probe_account: String,
@@ -188,7 +190,8 @@ impl SecretItems {
             call_timeout,
         } = start;
         let probe_account = probe_account()?;
-        let keychain_turn = KeychainTurn::new(call_timeout);
+        let items_file = SecretItemsFile::new(data_folder);
+        let keychain_turn = KeychainTurn::for_folder(call_timeout, &items_file.data_folder);
         let (os_store, seal) = match access.offer() {
             SecretsOffer::OperatingSystem(open) => (
                 Some(OsCredentialStore::new(open, keychain_turn.clone())),
@@ -199,13 +202,13 @@ impl SecretItems {
         };
         let view = Arc::new(Mutex::new(PlaceView::default()));
         Ok(Arc::new(Self {
-            record_path: place::record_path(data_folder.root().path()),
             runs_while_logged_out,
             description: access.description(),
             keychain_turn,
             os_store,
-            data_folder: data_folder.root().path().to_owned(),
-            items_file: SecretItemsFile::new(data_folder),
+            data_folder: items_file.data_folder.root().path().to_owned(),
+            items_file,
+            record_calls: Arc::new(AsyncMutex::new(false)),
             seal,
             probe_account,
             call_timeout,
@@ -304,41 +307,72 @@ impl SecretItems {
         )
     }
 
+    /// Runs `step`, a file step nothing else bounds, within one call's time. Fails with
+    /// [`KeychainRefusal`] when it runs out.
+    pub(super) async fn within_call_time<Answer>(
+        &self,
+        step: impl Future<Output = Answer>,
+    ) -> Result<Answer, KeychainRefusal> {
+        tokio::time::timeout(self.call_timeout, step)
+            .await
+            .map_err(|elapsed| {
+                KeychainRefusal::new(
+                    KeychainRefusalCause::Unavailable,
+                    format!(
+                        "a step on the secrets gave no answer within {:?}",
+                        self.call_timeout
+                    ),
+                )
+                .with_failure(elapsed)
+            })
+    }
+
     // Reads the place record into `state` when this run has not read it yet.
-    async fn read_record_once(&self, state: &mut PlaceState) {
+    async fn read_record_once(&self, state: &mut PlaceState) -> Result<(), KeychainRefusal> {
         if !matches!(state.record, RecordState::Unread) {
-            return;
+            return Ok(());
         }
-        state.record = match place::read_record(&self.record_path).await {
-            Ok(Some(record)) => RecordState::Present(record),
-            Ok(None) => RecordState::Absent,
+        let Some(file) = self.select_record().await? else {
+            state.record = RecordState::Absent;
+            return Ok(());
+        };
+        state.record = match self.parse_record(Arc::clone(&file)) {
+            Ok(record) => RecordState::Present(record),
             Err(refusal) => {
                 tracing::error!(
                     error = &refusal as &(dyn Error + 'static),
                     "the secrets' place record cannot be read, so every secret call is refused \
                      until it is fixed"
                 );
-                RecordState::Unreadable(refusal.reason().to_owned())
+                RecordState::Unreadable(refusal.reason().to_owned(), file)
             }
         };
+        Ok(())
     }
 
     // Reads the record, picks the place and checks it, as far as each is not done yet, and answers
     // the place calls go to. Fails with the refusal the caller answers with.
     async fn settle_held(&self, state: &mut PlaceState) -> Result<SecretsPlace, KeychainRefusal> {
-        self.read_record_once(state).await;
+        self.read_record_once(state).await?;
         match state.readiness() {
             Readiness::Ready(place) => return Ok(place),
             Readiness::Refused(refusal) => return Err(refusal),
             Readiness::Unsettled => {}
         }
         let record = match &state.record {
-            RecordState::Present(record) => Some(*record),
-            RecordState::Unread | RecordState::Unreadable(_) | RecordState::Absent => None,
+            RecordState::Present(record) => Some(record.value),
+            RecordState::Unread | RecordState::Unreadable(..) | RecordState::Absent => None,
         };
         let place = match record {
             Some(record) => match record.moving_to() {
-                Some(destination) => self.finish_move(state, record, destination).await?,
+                // Only startup or the move command can include the registered
+                // provider sign-ins. A feature reading one item cannot settle them.
+                Some(_) => {
+                    return Err(KeychainRefusal::new(
+                        KeychainRefusalCause::Unavailable,
+                        "the move of sign-ins and secrets has not finished",
+                    ));
+                }
                 None => self.settle_recorded(state, record.place()).await?,
             },
             None => self.settle_first(state).await?,
@@ -521,7 +555,7 @@ impl SecretItems {
         state: &mut PlaceState,
         place: SecretsPlace,
     ) -> Result<(), KeychainRefusal> {
-        match self.check(place).await {
+        match self.check(place, None).await {
             Check::Accepted => Ok(()),
             Check::Mismatch => {
                 state.verdict = Verdict::Mismatch;
@@ -539,75 +573,54 @@ impl SecretItems {
         place: SecretsPlace,
     ) -> Result<(), KeychainRefusal> {
         let record = PlaceRecord::settled(place);
-        if !matches!(&state.record, RecordState::Present(present) if *present == record) {
-            place::write_record(&self.record_path, &record).await?;
-            state.record = RecordState::Present(record);
-        }
+        let previous = match &state.record {
+            RecordState::Present(present) if present.value == record => return Ok(()),
+            RecordState::Present(present) => Some(present.clone()),
+            RecordState::Absent => None,
+            RecordState::Unreadable(reason, _) => return Err(unreadable_record(reason)),
+            RecordState::Unread => unreachable!("the place was read before recording it"),
+        };
+        // An abandoned wait may still publish. The next decision must read
+        // behind that worker instead of using the earlier record.
+        state.reset(RecordState::Unread);
+        let written = self.write_record(previous.as_ref(), record).await?;
+        state.record = RecordState::Present(written);
         Ok(())
-    }
-
-    // Finishes the move `record` names into `destination`, checked first. On success the
-    // destination serves, checked, and a file left behind is deleted. Fails with the refusal,
-    // leaving `state` as it was when the move stopped before recording its direction or a move
-    // from a settled record was put back whole, and otherwise the recorded move, which the next
-    // call finishes.
-    async fn finish_move(
-        &self,
-        state: &mut PlaceState,
-        record: PlaceRecord,
-        destination: SecretsPlace,
-    ) -> Result<SecretsPlace, KeychainRefusal> {
-        match self.check(destination).await {
-            Check::Accepted => {}
-            Check::Mismatch => return Err(mismatch()),
-            Check::Refused(refusal) => return Err(refusal),
-        }
-        let from = |service| self.place_keychain(record.place(), service);
-        let to = |service| self.place_keychain(destination, service);
-        if let Err(stopped) =
-            place::move_items(&self.record_path, record, destination, &from, &to).await
-        {
-            if stopped.record != record {
-                state.reset(RecordState::Present(stopped.record));
-            }
-            return Err(stopped.refusal);
-        }
-        if matches!(record.place(), SecretsPlace::LoggedOutServiceFile)
-            && let Err(refusal) = self.items_file.remove_all().await
-        {
-            tracing::warn!(
-                error = &refusal as &(dyn Error + 'static),
-                "the items file the secrets left could not be deleted"
-            );
-        }
-        state.record = RecordState::Present(PlaceRecord::settled(destination));
-        tracing::info!(place = ?destination, "the daemon's secrets moved");
-        Ok(state.accept(destination))
     }
 
     // Writes a random value under this run's probe account in `place`, reads it back, compares
     // and deletes it.
-    async fn check(&self, place: SecretsPlace) -> Check {
+    async fn check(&self, place: SecretsPlace, record: Option<RecordCheck>) -> Check {
         let keychain = match self.place_keychain(place, KeychainService::Probe) {
             Ok(keychain) => keychain,
             Err(refusal) => return Check::Refused(refusal),
         };
-        Self::check_keychain(keychain.as_ref(), &self.probe_account).await
+        Self::check_keychain(keychain.as_ref(), &self.probe_account, record).await
     }
 
-    async fn check_keychain(keychain: &dyn SecretKeychain, account: &str) -> Check {
+    async fn check_keychain(
+        keychain: &dyn StoredItems,
+        account: &str,
+        record: Option<RecordCheck>,
+    ) -> Check {
         let value = match random_value() {
             Ok(value) => value,
             Err(refusal) => return Check::Refused(refusal),
         };
-        if let Err(refusal) = keychain.write(account, &value).await {
+        if let Err(refusal) = keychain
+            .write_held(account, &value, ItemWrite::Replace(record.clone()))
+            .await
+        {
             return Check::Refused(refusal);
         }
         let kept = match keychain.read(account).await {
             Ok(kept) => kept,
             Err(refusal) => return Check::Refused(refusal),
         };
-        if let Err(refusal) = keychain.remove(account).await {
+        let expected = record.map(|check| (&value, check));
+        if let Err(refusal) =
+            tracked_removal(|absent| keychain.remove_confirming(account, expected, absent)).await
+        {
             tracing::warn!(
                 error = &refusal as &(dyn Error + 'static),
                 "the store check's item could not be deleted; an erase removes it"
@@ -626,7 +639,7 @@ impl SecretItems {
         &self,
         place: SecretsPlace,
         service: KeychainService,
-    ) -> Result<Box<dyn SecretKeychain>, KeychainRefusal> {
+    ) -> Result<Box<dyn StoredItems>, KeychainRefusal> {
         Ok(match place {
             SecretsPlace::OperatingSystem => Box::new(
                 self.os_store
@@ -690,7 +703,7 @@ impl SecretKeychain for ItemsKeychain {
     ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
         tracked_removal(move |absent| {
             Box::pin(self.items.serve(self, move |keychain| {
-                keychain.remove_confirming(account, absent)
+                keychain.remove_confirming(account, None, absent)
             }))
         })
     }
@@ -712,7 +725,24 @@ impl SecretKeychain for ItemsKeychain {
 }
 
 fn probe_account() -> Result<String, getrandom::Error> {
-    Ok(format!("store-verify-{}", random_hex(PROBE_ACCOUNT_BYTES)?))
+    Ok(format!(
+        "{PROBE_PREFIX}{}",
+        random_hex(PROBE_ACCOUNT_BYTES)?
+    ))
+}
+
+/// Recognize the exact names and values this store writes for a check.
+pub(super) fn is_probe(account: &str, value: &SecretString) -> bool {
+    fn is_random_hex(text: &str, bytes: usize) -> bool {
+        text.len() == 2 * bytes
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    }
+    account
+        .strip_prefix(PROBE_PREFIX)
+        .is_some_and(|suffix| is_random_hex(suffix, PROBE_ACCOUNT_BYTES))
+        && is_random_hex(value.expose_secret(), PROBE_VALUE_BYTES)
 }
 
 // A random value for a check.

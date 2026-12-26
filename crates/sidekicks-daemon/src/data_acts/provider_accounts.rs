@@ -10,10 +10,11 @@ use std::sync::Arc;
 
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_platforms::{Spawner, entry_identity, wsl};
+use sidekicks_platforms::{LoginEnvironment, Spawner, entry_identity, wsl};
 use sidekicks_provider::account::homes::{
     AccountHome, HomeToErase, homes_to_erase, query_account_homes,
 };
+use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::HelperModeServices;
 use sidekicks_provider::installation::preferred_distribution;
 use sidekicks_provider::scratch_folder::provider_scratch_folder;
@@ -154,6 +155,27 @@ pub(crate) async fn helper_mode_services_with_spawner(
         )
         .await
         .map_err(ModeAccountsError::Environment)?;
+    helper_services(folders, spawner, LoginEnvironment::new(&login), search).await
+}
+
+/// Build provider helper legs with the login capture from the current service start.
+/// Fail as the offline helper's installation lookup does.
+pub(crate) async fn helper_services_with_login(
+    folders: &ModeFolders,
+    spawner: Spawner,
+    login: LoginEnvironment,
+) -> Result<HelperModeServices, ModeAccountsError> {
+    let search = ProviderCommandSearch::new(spawner.clone(), folders.data_folder.clone())
+        .with_native_paths(login.clone());
+    helper_services(folders, spawner, login, search).await
+}
+
+async fn helper_services(
+    folders: &ModeFolders,
+    spawner: Spawner,
+    login: LoginEnvironment,
+    search: ProviderCommandSearch,
+) -> Result<HelperModeServices, ModeAccountsError> {
     let settings = Arc::new(
         crate::daemon::machine_settings::file::MachineSettingsFile::new(
             crate::daemon::machine_settings::file::machine_settings_file_path(&folders.home_folder),
@@ -166,7 +188,7 @@ pub(crate) async fn helper_mode_services_with_spawner(
         data_folder: folders.data_folder.clone(),
         provider_scratch_folder: provider_scratch_folder(&folders.data_folder),
         home_folder: folders.home_folder.clone(),
-        base_environment: sidekicks_platforms::LoginEnvironment::new(&login),
+        base_environment: login,
         reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
     })
 }

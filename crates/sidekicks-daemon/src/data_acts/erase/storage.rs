@@ -140,8 +140,6 @@ fn file_paths(data: &Path) -> Vec<PathBuf> {
         data.join(RUNNING_EXPORT_RECORD_FILE_NAME),
         data.join(REPORT_KEY_FILE_NAME),
         data.join(DAEMON_PROCESS_ID_FILE_NAME),
-        data.join(ITEMS_FILE_NAME),
-        data.join(SECRETS_PLACE_RECORD_FILE_NAME),
         settings.with_added_extension(BROKEN_FILE_EXTENSION),
         settings.with_added_extension(LAST_GOOD_COPY_EXTENSION),
         settings,
@@ -155,6 +153,8 @@ pub(crate) fn check_backup_folder(data: &Path, folder: &Path) -> io::Result<()> 
     let mut names = folder_names();
     names.push(entry_name(&restore_staging_folder(data)));
     names.extend(file_paths(data).iter().map(|path| entry_name(path)));
+    // The credential store removes these under its own hold before storage cleanup.
+    names.extend([ITEMS_FILE_NAME, SECRETS_PLACE_RECORD_FILE_NAME].map(str::to_owned));
     let destination = real_location(folder)?;
     let guest_storage = match sidekicks_platforms::distribution_of(&destination) {
         Some(guest) => overlaps_guest_storage(&read_installations(data)?, &guest, &names),

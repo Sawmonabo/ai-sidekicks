@@ -5,6 +5,7 @@
 //! [`remove_file_durably`] removes a file with the same folder flush, so no power loss brings it
 //! back.
 
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -206,18 +207,18 @@ pub fn write_and_flush(target: &Path, contents: &[u8], mode: u32) -> Result<(), 
 }
 
 /// Create or replace through a locked temporary in the selected parent.
-/// Return false on a skip and report a failed directory flush after publication.
+/// Return the published handle or none on a skip. Report a failed directory flush.
 pub fn write_and_flush_swept(
     parent: &HeldFolder,
     target: &Path,
     contents: &[u8],
     mode: u32,
     check: impl FnOnce() -> io::Result<RegularFileChange>,
-) -> Result<bool, AtomicWriteError> {
+) -> Result<Option<File>, AtomicWriteError> {
     let written = parent
         .write_swept_file_while(target, contents, mode, check)
         .map_err(|error| write_failure(target, error))?;
-    if written {
+    if written.is_some() {
         let folder = target.parent().expect("the published file has a parent");
         parent
             .flush(folder)

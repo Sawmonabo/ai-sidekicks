@@ -1,6 +1,5 @@
 //! Whether a background service holds an account's data folder, read without changing it, and
-//! whether that holder is the account's system service, as a run under `sudo` reads them before
-//! it installs the system service.
+//! whether the account's system service holds it before and after installation.
 
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -10,6 +9,8 @@ use anyhow::Context as _;
 use sidekicks_contracts::daemon::data::{DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME};
 use sidekicks_contracts::daemon::lifecycle::SYSTEM_SERVICE_MODE;
 use sidekicks_platforms::read_process_start;
+
+use crate::daemon_program::is_same_program;
 
 /// Whether a service holds the data folder at `data_folder`: its lock file locked, read through a
 /// shared lock tried once on the file opened read only, which neither creates nor changes it. A
@@ -37,10 +38,13 @@ pub(super) fn is_data_folder_held(data_folder: &Path) -> anyhow::Result<bool> {
 }
 
 /// Whether the holder of the data folder at `data_folder` is this account's system service: the
-/// process whose id its holder wrote beside the lock runs the daemon's system service mode. A
-/// missing or unreadable id is no system service's. Fails, naming the file or the process, when
-/// the id's file or the process cannot be read.
-pub(super) fn is_system_service_holding(data_folder: &Path) -> anyhow::Result<bool> {
+/// recorded process runs only the system service mode, with the installed program
+/// where given. A missing or invalid id names no holder. Fails when the id, the
+/// process or the program's path cannot be read.
+pub(super) fn is_system_service_holding(
+    data_folder: &Path,
+    installed: Option<&Path>,
+) -> anyhow::Result<bool> {
     let path = data_folder.join(DAEMON_PROCESS_ID_FILE_NAME);
     let process_id = match fs::read_to_string(&path) {
         Ok(text) => text.trim().parse::<u32>().ok(),
@@ -58,12 +62,19 @@ pub(super) fn is_system_service_holding(data_folder: &Path) -> anyhow::Result<bo
     let start = read_process_start(process_id).with_context(|| {
         format!("could not read the process {process_id} that holds the data folder")
     })?;
-    Ok(start.is_some_and(|start| {
-        start
-            .arguments
-            .iter()
-            .any(|argument| argument == SYSTEM_SERVICE_MODE)
-    }))
+    let Some(start) = start else {
+        return Ok(false);
+    };
+    let [program, mode] = start.arguments.as_slice() else {
+        return Ok(false);
+    };
+    if mode != SYSTEM_SERVICE_MODE {
+        return Ok(false);
+    }
+    match installed {
+        Some(expected) => is_same_program(Path::new(program), expected),
+        None => Ok(true),
+    }
 }
 
 #[cfg(test)]
@@ -83,8 +94,8 @@ mod tests {
         )
         .expect("the process id is written");
 
-        let is_holding =
-            is_system_service_holding(data_folder.path()).expect("the holder's process reads");
+        let is_holding = is_system_service_holding(data_folder.path(), None)
+            .expect("the holder's process reads");
 
         assert!(
             !is_holding,

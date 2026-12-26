@@ -78,6 +78,9 @@ pub(crate) enum DaemonStartError {
     /// The secret items could not be built.
     #[error("the secret items could not be built")]
     SecretItems(#[source] getrandom::Error),
+    /// An interrupted move must finish before any feature reads its credentials.
+    #[error("the interrupted move of sign-ins and secrets could not finish")]
+    SecretsMove(#[source] sidekicks_store::credential_store::KeychainRefusal),
     /// A method was registered twice.
     #[error(transparent)]
     Registration(#[from] RegistrationError),

@@ -3,9 +3,9 @@
 //! the screen or another account rules it out, the command refuses before it prints or changes
 //! anything. Otherwise it says the secrets will be kept in files, stops the running service, moves
 //! the secrets into their files, unloads the login agent and installs the system service behind
-//! one administrator password; a step that fails puts each earlier one back before the command
-//! refuses. The login agent's list is kept until the system service is in place, so putting the
-//! agent back loads it again without writing it.
+//! one administrator password. A failed takeover restarts the login agent only after confirming
+//! that the secrets and provider sign-ins are back in place. Its list is kept until the system
+//! service is in place, so putting the agent back loads it again without writing it.
 //!
 //! Run under `sudo`, as over SSH with no one at the screen, it acts for the account that ran
 //! `sudo` and writes nothing in that account's data folder: it refuses while the record there
@@ -17,21 +17,22 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use sidekicks_client::daemon_ending::{DaemonEnd, DaemonEndingVerb};
-use sidekicks_client::error::ClientError;
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::secrets_place::{
-    PlaceRecord, SECRETS_MOVE_MODE, SecretsMoveDestination,
+    PlaceRecord, RegistrationDecision, SECRETS_MOVE_MODE, SecretsMoveDestination,
 };
 use sidekicks_platforms::{
-    CtrlCListener, ServiceOwner, ServiceRegistration, ServiceRegistrationError, Spawner,
-    SystemServiceOwner,
+    CtrlCListener, LoginAgentSelection, ServiceOwner, ServiceRegistration,
+    ServiceRegistrationError, Spawner, SystemServiceOwner,
 };
 use tokio::runtime::Handle;
 
+use self::registration_move::RegistrationMove;
 use crate::command_context::CommandContext;
 use crate::commands::daemon::ending::end_running_daemon;
 use crate::commands::daemon::install::system_service::data_folder_holder::{
@@ -43,12 +44,12 @@ use crate::commands::daemon::registration::{
     registration_failure,
 };
 use crate::commands::daemon::secrets_place::read_secrets_place;
-use crate::commands::data::offline_mode::run_offline_mode;
 use crate::connected_command::run_listening_for_ctrl_c;
-use crate::daemon_program::daemon_program;
+use crate::daemon_program::{daemon_program, is_same_program};
 use crate::exit_codes::{CommandFailure, ExitCode};
 
 mod data_folder_holder;
+mod registration_move;
 
 /// The line printed before anything changes, saying where the secrets will be kept.
 const FILES_LINE: &str = "With this on, sign-ins and secrets are kept in files readable by this \
@@ -93,12 +94,23 @@ pub(crate) enum LoggedOutServiceRefusal {
 /// failure.
 enum InstallFailure {
     Refused(LoggedOutServiceRefusal),
+    Unknown(anyhow::Error),
     Other(anyhow::Error),
+}
+
+impl InstallFailure {
+    fn with_recovery(self, recovery: anyhow::Result<()>) -> anyhow::Error {
+        match self {
+            Self::Refused(cause) => refused(cause, recovery),
+            Self::Unknown(failure) | Self::Other(failure) => join_put_back(failure, recovery),
+        }
+    }
 }
 
 /// The steps that put the system service in the login agent's place, and what puts them back.
 struct Takeover {
     registration: ServiceRegistration,
+    agent: Option<Arc<LoginAgentSelection>>,
     owner: ServiceOwner,
     was_agent_loaded: bool,
     program: PathBuf,
@@ -107,7 +119,7 @@ struct Takeover {
 /// What the logged-out install found before it changes anything.
 enum Goal {
     /// This account's system service already starts this program, with no login agent beside it.
-    Holds,
+    Holds(ServiceOwner),
     /// The system service is to take the place of what runs the service now.
     Takeover {
         /// Which account's system service is installed, and at which program.
@@ -189,6 +201,9 @@ pub(crate) trait LoggedOutServiceRegistration: LoginRegistration {
     /// Whether this run has root's rights, as under `sudo`.
     fn runs_as_root(&self) -> bool;
 
+    /// Hold the command line's login registration. Fail if the list cannot be verified.
+    fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError>;
+
     /// Installs the system service starting `daemon_program`, attributed to the app when
     /// `is_attributed_to_app`, its root step started on `spawner`'s thread; fails with the step's
     /// cause.
@@ -197,10 +212,14 @@ pub(crate) trait LoggedOutServiceRegistration: LoginRegistration {
         spawner: &Spawner,
         daemon_program: &Path,
         is_attributed_to_app: bool,
-    ) -> Result<(), ServiceRegistrationError>;
+    ) -> Result<(), sidekicks_platforms::SystemServiceInstallError>;
 }
 
 impl LoggedOutServiceRegistration for ServiceRegistration {
+    fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError> {
+        ServiceRegistration::select_login_agent(self)
+    }
+
     fn system_service_owner(
         &self,
         daemon_program: Option<&Path>,
@@ -237,7 +256,7 @@ impl LoggedOutServiceRegistration for ServiceRegistration {
         spawner: &Spawner,
         daemon_program: &Path,
         is_attributed_to_app: bool,
-    ) -> Result<(), ServiceRegistrationError> {
+    ) -> Result<(), sidekicks_platforms::SystemServiceInstallError> {
         ServiceRegistration::install_system_service(
             self,
             spawner,
@@ -252,7 +271,7 @@ impl LoggedOutServiceRegistration for ServiceRegistration {
 /// in place of the login agent, through `registration`, the service's program `daemon_path` or
 /// the one beside this program, and answers 0 with the outcome's line on stdout; under `sudo` as
 /// [`install_as_root`] does. Fails with [`CommandFailure::LoggedOutServiceRefused`] for each cause
-/// it refuses, with what it changed put back first; with the moves mode's refusal when the secrets
+/// it refuses, including any failure to undo changes, with the move's refusal when the secrets
 /// cannot move; `ClientError::Canceled` after a Ctrl-C while the service stops; and as a read of
 /// the registration, the service's stop, the login agent's removal or the wait for the installed
 /// service, within `deadline`, fails.
@@ -275,34 +294,65 @@ pub(crate) fn install_while_signed_out<Output: Write, ErrorOutput: Write>(
         return Err(refused(LoggedOutServiceRefusal::NoScreenSession, Ok(())));
     }
     let program = daemon_program(daemon_path)?;
-    let Goal::Takeover {
-        owner,
-        was_agent_loaded,
-        ..
-    } = read_goal(&registration, &program)?
-    else {
-        return write_line(context, ALREADY_INSTALLED_LINE);
+    let (owner, was_agent_loaded) = match read_goal(&registration, &program)? {
+        Goal::Holds(owner) => {
+            // A root install or an interrupted wait may have kept the old list.
+            if let Some(agent) = select_agent(&registration, owner)? {
+                if !is_same_program(agent.program(), &program)? {
+                    anyhow::bail!(
+                        "The login agent names a different program. Its registration was kept"
+                    );
+                }
+                finish_install(
+                    &registration,
+                    &program,
+                    Some(agent),
+                    &mut context.stderr,
+                    deadline,
+                )?;
+            }
+            return write_line(context, ALREADY_INSTALLED_LINE);
+        }
+        Goal::Takeover {
+            owner,
+            was_agent_loaded,
+            ..
+        } => (owner, was_agent_loaded),
     };
+    let agent = select_agent(&registration, owner)?.map(Arc::new);
     context.stdout.write_all(FILES_LINE.as_bytes())?;
     context.stdout.flush()?;
     let takeover = Takeover {
         registration,
+        agent,
         owner,
         was_agent_loaded,
         program,
     };
-    let mut is_service_left_stopped = false;
+    let mut should_suggest_start = false;
     let taken = run_listening_for_ctrl_c(async |ctrl_c| {
-        takeover.run(ctrl_c, &mut is_service_left_stopped).await
+        takeover.run(ctrl_c, &mut should_suggest_start).await
     });
-    if taken.is_err() && is_service_left_stopped {
+    if taken.is_err() && should_suggest_start {
         context
             .stderr
             .write_all(SERVICE_LEFT_STOPPED_LINE.as_bytes())?;
     }
     taken?;
-    remove_replaced_agent(&registration, owner)?;
-    wait_for_installed_daemon(&mut context.stderr, deadline, None)?;
+    finish_install(
+        &registration,
+        &takeover.program,
+        takeover
+            .agent
+            .map(|agent| {
+                Arc::try_unwrap(agent).map_err(|_| {
+                    anyhow::anyhow!("The login registration is still in use. Its file was kept")
+                })
+            })
+            .transpose()?,
+        &mut context.stderr,
+        deadline,
+    )?;
     write_line(context, INSTALLED_LINE)
 }
 
@@ -313,10 +363,9 @@ pub(crate) fn install_while_signed_out<Output: Write, ErrorOutput: Write>(
 /// names the login keychain, with [`CommandFailure::HomeUnreadable`] where root cannot
 /// read the account's home, and with [`CommandFailure::DataFolderHeld`] while a service neither
 /// the login agent nor this account's system service runs holds the folder. Otherwise it unloads
-/// the login agent, which ends its service, installs the system service and removes the command
-/// line's agent list; root cannot pass the service's own-account check, so it does not wait for
-/// the service to answer. Fails as the reads, the record, the lock's probe, the unload or the
-/// install fails, with the login agent put back first after the unload.
+/// the login agent and installs the system service. Root cannot pass the service's account
+/// check, so it leaves the old list for a verified login-session install. A failed read,
+/// unload or registration is reported with any failure to restore the agent.
 fn install_as_root<Output: Write, ErrorOutput: Write>(
     registration: &impl LoggedOutServiceRegistration,
     daemon_path: Option<&Path>,
@@ -348,16 +397,18 @@ fn install_as_root<Output: Write, ErrorOutput: Write>(
     if !was_agent_loaded
         && is_data_folder_held(&data_folder).map_err(read_home_refusal)?
         && (system_service_owner == SystemServiceOwner::NotInstalled
-            || !is_system_service_holding(&data_folder).map_err(read_home_refusal)?)
+            || !is_system_service_holding(&data_folder, None).map_err(read_home_refusal)?)
     {
         return Err(CommandFailure::DataFolderHeld.into());
     }
+    let agent = select_agent(registration, owner)?;
     context.stdout.write_all(FILES_LINE.as_bytes())?;
     context.stdout.flush()?;
+    verify_agent(agent.as_ref())?;
     if let Err(failure) = registration.boot_out_agent() {
         let put_back = warn_left_stopped(
             &mut context.stderr,
-            restore_agent_steps(registration, owner, was_agent_loaded),
+            restore_agent_steps(registration, agent.as_ref(), owner, was_agent_loaded),
         )?;
         return Err(join_put_back(
             registration_failure(failure, "could not unload the login agent"),
@@ -365,19 +416,20 @@ fn install_as_root<Output: Write, ErrorOutput: Write>(
         ));
     }
     let installed = run_listening_for_ctrl_c(async |_ctrl_c| {
-        Ok(install_system_service(registration, &program, owner).await)
-    })?;
+        let spawner = start_spawner()?;
+        Ok(install_system_service(registration, &program, owner, &spawner).await)
+    })
+    .unwrap_or_else(|failure| Err(InstallFailure::Other(failure)));
     if let Err(failure) = installed {
+        if let InstallFailure::Unknown(error) = failure {
+            return Err(error);
+        }
         let put_back = warn_left_stopped(
             &mut context.stderr,
-            restore_agent_steps(registration, owner, was_agent_loaded),
+            restore_agent_steps(registration, agent.as_ref(), owner, was_agent_loaded),
         )?;
-        return Err(match failure {
-            InstallFailure::Refused(cause) => refused(cause, put_back),
-            InstallFailure::Other(failure) => join_put_back(failure, put_back),
-        });
+        return Err(failure.with_recovery(put_back));
     }
-    remove_replaced_agent(registration, owner)?;
     write_line(context, INSTALLED_LINE)
 }
 
@@ -399,7 +451,7 @@ fn read_goal(
             registration_failure(failure, "could not read whether the login agent is loaded")
         })?;
     if system_service_owner == SystemServiceOwner::ThisAccount && !was_agent_loaded {
-        return Ok(Goal::Holds);
+        return Ok(Goal::Holds(owner));
     }
     Ok(Goal::Takeover {
         system_service_owner,
@@ -425,16 +477,56 @@ pub(crate) fn read_system_service_owner(
         })
 }
 
-/// Removes the command line's login agent list the system service replaced, already unloaded, for
-/// a `CommandLine` `owner`. Fails as the removal fails.
-fn remove_replaced_agent(
-    registration: &impl LoginRegistration,
+// Only the command line's list belongs to this takeover. Keep its original
+// handles across the credential move, the prompt and the startup wait.
+fn select_agent(
+    registration: &impl LoggedOutServiceRegistration,
     owner: ServiceOwner,
-) -> anyhow::Result<()> {
-    if owner != ServiceOwner::CommandLine {
-        return Ok(());
+) -> anyhow::Result<Option<LoginAgentSelection>> {
+    (owner == ServiceOwner::CommandLine)
+        .then(|| registration.select_login_agent())
+        .transpose()
+        .map_err(|failure| registration_failure(failure, "could not verify the login registration"))
+}
+
+fn verify_agent(agent: Option<&LoginAgentSelection>) -> anyhow::Result<()> {
+    if let Some(agent) = agent {
+        agent.verify().map_err(|failure| {
+            registration_failure(failure, "could not confirm the original login registration")
+        })?;
     }
-    registration.uninstall().map_err(|failure| {
+    Ok(())
+}
+
+/// Wait for the first answer. A login or manual service can also answer the socket,
+/// so require this program's system service to hold the folder before deleting the list.
+/// Keep the old list on any uncertainty about the service or the prior registration.
+fn finish_install(
+    registration: &impl LoggedOutServiceRegistration,
+    program: &Path,
+    agent: Option<LoginAgentSelection>,
+    stderr: &mut impl Write,
+    deadline: Duration,
+) -> anyhow::Result<()> {
+    wait_for_installed_daemon(stderr, deadline, None)?;
+    let home = registration
+        .account_home()
+        .map_err(|failure| registration_failure(failure, "could not read this account's home"))?;
+    let data = home.join(DAEMON_DATA_FOLDER_NAME);
+    let goal = read_goal(registration, program)?;
+    if !matches!(goal, Goal::Holds(_))
+        || !is_data_folder_held(&data)?
+        || !is_system_service_holding(&data, Some(program))?
+    {
+        anyhow::bail!("Could not confirm that the installed system service is running");
+    }
+    let Some(agent) = agent else {
+        return Ok(());
+    };
+    if !matches!(goal, Goal::Holds(ServiceOwner::CommandLine)) {
+        anyhow::bail!("The login agent changed during installation. Its registration was kept");
+    }
+    agent.retire().map_err(|failure| {
         registration_failure(
             failure,
             "could not remove the login agent the service replaced",
@@ -454,15 +546,14 @@ pub(crate) fn write_line<Output: Write, ErrorOutput: Write>(
 
 impl Takeover {
     /// Stops the running service, moves the secrets into their files, unloads the login agent and
-    /// installs the system service; a later step's failure puts the earlier ones back first. Sets
-    /// `is_service_left_stopped` where it stopped a service no put-back starts again: one no login
-    /// agent ran, or the app's agent's once unloaded.
+    /// installs the system service. On failure, suggest a manual start only if the service
+    /// stays stopped and its secrets and sign-ins are back in place.
     async fn run(
         &self,
         ctrl_c: &mut CtrlCListener,
-        is_service_left_stopped: &mut bool,
+        should_suggest_start: &mut bool,
     ) -> anyhow::Result<()> {
-        // A service that is not running is already stopped.
+        let spawner = start_spawner()?;
         let ended = end_running_daemon(
             &sidekicks_platforms::DaemonInstance::Account,
             DaemonEndingVerb::Stop,
@@ -470,85 +561,82 @@ impl Takeover {
             ctrl_c,
         )
         .await?;
-        *is_service_left_stopped = !self.was_agent_loaded && ended != DaemonEnd::NotRunning;
-        let moved = run_offline_mode::<()>(
-            &sidekicks_platforms::DaemonInstance::Account,
-            &self.program,
-            secrets_move_arguments(SecretsMoveDestination::LoggedOutServiceFile),
-        )
-        .await;
-        if let Err(failure) = moved {
-            // A refused move puts back every sign-in and item it moved, and the place record,
-            // before it answers, so only the stopped agent is started again. A move that ended
-            // with no answer may have left them in the files with the record naming the move, so
-            // the move back into the login keychain finishes that move and then puts each back.
-            let is_refused_by_mode = matches!(
-                failure.downcast_ref::<ClientError>(),
-                Some(ClientError::Remote(_))
-            );
-            let put_back = if is_refused_by_mode {
-                self.restore_agent(is_service_left_stopped).await
-            } else {
-                self.put_back(is_service_left_stopped).await
-            };
-            return Err(join_put_back(failure, put_back));
+        let moving = match RegistrationMove::start(&self.program, &spawner).await {
+            Ok(moving) => moving,
+            Err(InstallFailure::Unknown(failure)) => {
+                return Err(failure.context(
+                    "Keep the background service stopped until the sign-ins and secrets are \
+                     back in place",
+                ));
+            }
+            Err(failure) => {
+                return Err(
+                    failure.with_recovery(self.restore_agent(ended, should_suggest_start).await)
+                );
+            }
+        };
+        match self.register(&spawner).await {
+            Ok(()) => moving.finish(RegistrationDecision::Commit).await.context(
+                "The system service was installed, but the credential move could not be confirmed",
+            ),
+            Err(InstallFailure::Unknown(error)) => {
+                // A failed wait may hide a successful bootstrap. Closing the pipe leaves
+                // the direction intact for the next start without authorizing rollback.
+                Err(join_put_back(error, moving.abandon().await))
+            }
+            Err(failure) => {
+                let recovery = match moving.finish(RegistrationDecision::RollBack).await {
+                    Ok(()) => self.restore_agent(ended, should_suggest_start).await,
+                    Err(error) => Err(error.context(
+                        "Keep the background service stopped. The sign-ins and secrets could \
+                         not be put back",
+                    )),
+                };
+                Err(failure.with_recovery(recovery))
+            }
         }
+    }
+
+    async fn register(&self, spawner: &Spawner) -> Result<(), InstallFailure> {
         if self.owner != ServiceOwner::None {
             let registration = self.registration;
-            let booted_out = run_blocking(move || {
+            let agent = self.agent.clone();
+            run_blocking(move || {
+                verify_agent(agent.as_deref())?;
                 registration.boot_out_agent().map_err(|failure| {
                     registration_failure(failure, "could not unload the login agent")
                 })
             })
-            .await;
-            if let Err(failure) = booted_out {
-                return Err(join_put_back(
-                    failure,
-                    self.put_back(is_service_left_stopped).await,
-                ));
-            }
+            .await
+            .map_err(InstallFailure::Other)?;
         }
-        let Err(failure) =
-            install_system_service(&self.registration, &self.program, self.owner).await
-        else {
-            return Ok(());
-        };
-        let put_back = self.put_back(is_service_left_stopped).await;
-        Err(match failure {
-            InstallFailure::Refused(cause) => refused(cause, put_back),
-            InstallFailure::Other(failure) => join_put_back(failure, put_back),
-        })
-    }
-
-    /// Moves the secrets back into the login keychain, then puts the login agent back, setting
-    /// `is_service_left_stopped` as [`Self::restore_agent`] does. Fails as the moves mode or
-    /// [`Self::restore_agent`] does.
-    async fn put_back(&self, is_service_left_stopped: &mut bool) -> anyhow::Result<()> {
-        run_offline_mode::<()>(
-            &sidekicks_platforms::DaemonInstance::Account,
-            &self.program,
-            secrets_move_arguments(SecretsMoveDestination::OperatingSystem),
-        )
-        .await
-        .context("could not move the secrets back into the login keychain")?;
-        self.restore_agent(is_service_left_stopped).await
+        install_system_service(&self.registration, &self.program, self.owner, spawner).await
     }
 
     /// Starts the login agent again where it was loaded, as [`restore_agent_steps`] does, and
-    /// sets `is_service_left_stopped` where its service stays stopped. Fails as the service
+    /// suggests a manual start where its service stays stopped. Fails as the service
     /// manager does.
-    async fn restore_agent(&self, is_service_left_stopped: &mut bool) -> anyhow::Result<()> {
+    async fn restore_agent(
+        &self,
+        ended: DaemonEnd,
+        should_suggest_start: &mut bool,
+    ) -> anyhow::Result<()> {
         let registration = self.registration;
         let owner = self.owner;
         let was_agent_loaded = self.was_agent_loaded;
-        let is_left_stopped =
-            run_blocking(move || restore_agent_steps(&registration, owner, was_agent_loaded))
-                .await?;
-        if is_left_stopped {
-            *is_service_left_stopped = true;
-        }
+        let agent = self.agent.clone();
+        let is_left_stopped = run_blocking(move || {
+            restore_agent_steps(&registration, agent.as_deref(), owner, was_agent_loaded)
+        })
+        .await?;
+        *should_suggest_start =
+            is_left_stopped || (!was_agent_loaded && ended != DaemonEnd::NotRunning);
         Ok(())
     }
+}
+
+fn start_spawner() -> anyhow::Result<Spawner> {
+    Spawner::new(Handle::current()).context("could not start the thread for service installation")
 }
 
 /// Installs the system service starting `program` through `registration`, behind the
@@ -559,15 +647,22 @@ async fn install_system_service(
     registration: &impl LoggedOutServiceRegistration,
     program: &Path,
     owner: ServiceOwner,
+    spawner: &Spawner,
 ) -> Result<(), InstallFailure> {
-    let spawner = Spawner::new(Handle::current())
-        .context("could not start the thread the administrator step runs from")
-        .map_err(InstallFailure::Other)?;
     let installed = registration
-        .install_system_service(&spawner, program, owner == ServiceOwner::App)
+        .install_system_service(spawner, program, owner == ServiceOwner::App)
         .await;
-    let Err(failure) = installed else {
-        return Ok(());
+    let failure = match installed {
+        Ok(()) => return Ok(()),
+        Err(sidekicks_platforms::SystemServiceInstallError::Unchanged(failure)) => failure,
+        Err(sidekicks_platforms::SystemServiceInstallError::Unresolved(failure)) => {
+            return Err(InstallFailure::Unknown(
+                anyhow::Error::new(failure).context(
+                    "Could not confirm whether the system service was installed. Check its \
+                     status before starting another service",
+                ),
+            ));
+        }
     };
     Err(
         match read_root_step_failure(failure, registration.runs_as_root()) {
@@ -592,6 +687,7 @@ async fn install_system_service(
 /// app at its next start or the next login. Fails as the service manager does.
 fn restore_agent_steps(
     registration: &impl LoggedOutServiceRegistration,
+    agent: Option<&LoginAgentSelection>,
     owner: ServiceOwner,
     was_agent_loaded: bool,
 ) -> anyhow::Result<bool> {
@@ -601,6 +697,7 @@ fn restore_agent_steps(
     let is_loaded = registration.is_agent_loaded().map_err(|failure| {
         registration_failure(failure, "could not read whether the login agent is loaded")
     })?;
+    verify_agent(agent)?;
     if is_loaded {
         registration.kickstart().map_err(|failure| {
             registration_failure(failure, "could not start the login agent again")
@@ -669,178 +766,4 @@ async fn run_blocking<T: Send + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-    use std::path::{Path, PathBuf};
-
-    use rstest::rstest;
-    use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
-    use sidekicks_contracts::daemon::secrets_place::SECRETS_PLACE_RECORD_FILE_NAME;
-    use sidekicks_platforms::{
-        ServiceInstall, ServiceOwner, ServiceRegistrationError, Spawner, SystemServiceOwner,
-    };
-
-    use super::{
-        LoggedOutServiceRefusal, LoggedOutServiceRegistration, install_as_root, restore_agent_steps,
-    };
-    use crate::command_context::CommandContext;
-    use crate::commands::daemon::registration::LoginRegistration;
-    use crate::exit_codes::CommandFailure;
-
-    /// A run under `sudo` for an account whose login agent reads as `is_agent_loaded` and whose
-    /// home is `home`, which records the agent's unload and its load from the kept list and refuses
-    /// to install anything.
-    struct SudoRegistration {
-        home: PathBuf,
-        is_agent_loaded: bool,
-        is_booted_out: Cell<bool>,
-        is_bootstrapped: Cell<bool>,
-    }
-
-    impl LoginRegistration for SudoRegistration {
-        fn owner(&self) -> Result<ServiceOwner, ServiceRegistrationError> {
-            Ok(ServiceOwner::CommandLine)
-        }
-
-        fn install(&self, _program: &Path) -> Result<ServiceInstall, ServiceRegistrationError> {
-            unreachable!("nothing was unloaded, so nothing is loaded again")
-        }
-
-        fn uninstall(&self) -> Result<(), ServiceRegistrationError> {
-            unreachable!("a refused run removes no agent")
-        }
-    }
-
-    impl LoggedOutServiceRegistration for SudoRegistration {
-        fn system_service_owner(
-            &self,
-            _daemon_program: Option<&Path>,
-        ) -> Result<SystemServiceOwner, ServiceRegistrationError> {
-            Ok(SystemServiceOwner::NotInstalled)
-        }
-
-        fn is_agent_loaded(&self) -> Result<bool, ServiceRegistrationError> {
-            Ok(self.is_agent_loaded)
-        }
-
-        fn boot_out_agent(&self) -> Result<(), ServiceRegistrationError> {
-            self.is_booted_out.set(true);
-            Ok(())
-        }
-
-        fn kickstart(&self) -> Result<(), ServiceRegistrationError> {
-            unreachable!("nothing was unloaded, so nothing is started again")
-        }
-
-        fn bootstrap_agent(&self) -> Result<(), ServiceRegistrationError> {
-            self.is_bootstrapped.set(true);
-            Ok(())
-        }
-
-        fn account_home(&self) -> Result<PathBuf, ServiceRegistrationError> {
-            Ok(self.home.clone())
-        }
-
-        fn runs_as_root(&self) -> bool {
-            true
-        }
-
-        #[expect(
-            clippy::unused_async_trait_impl,
-            reason = "the trait's install waits on its root step; this one refuses at once"
-        )]
-        async fn install_system_service(
-            &self,
-            _spawner: &Spawner,
-            _daemon_program: &Path,
-            _is_attributed_to_app: bool,
-        ) -> Result<(), ServiceRegistrationError> {
-            unreachable!(
-                "a run under sudo installed the service while the keychain held the secrets"
-            )
-        }
-    }
-
-    // Fails when the record's check is dropped or comes after the agent's unload (an unload is
-    // recorded), and when it reads only the record's place (the move into the keychain passes on
-    // to the install, which panics).
-    #[rstest]
-    #[case::kept_in_the_keychain(r#"{"place":{"kind":"operatingSystem"}}"#)]
-    #[case::moving_into_the_keychain(
-        r#"{"place":{"kind":"loggedOutServiceFile"},"movingTo":{"kind":"operatingSystem"}}"#
-    )]
-    fn a_sudo_run_refuses_while_the_keychain_holds_the_secrets(#[case] record: &str) {
-        let home = tempfile::tempdir().expect("a temporary home");
-        let data_folder = home.path().join(DAEMON_DATA_FOLDER_NAME);
-        std::fs::create_dir(&data_folder).expect("the data folder is made");
-        std::fs::write(data_folder.join(SECRETS_PLACE_RECORD_FILE_NAME), record)
-            .expect("the record is written");
-        let registration = SudoRegistration {
-            home: home.path().to_path_buf(),
-            is_agent_loaded: true,
-            is_booted_out: Cell::new(false),
-            is_bootstrapped: Cell::new(false),
-        };
-        let mut context = CommandContext {
-            instance: sidekicks_platforms::DaemonInstance::Account,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            is_stdout_styled: false,
-            is_stderr_styled: false,
-        };
-
-        let failure = install_as_root(
-            &registration,
-            Some(Path::new("/usr/local/bin/sidekicks-daemon")),
-            &mut context,
-        )
-        .expect_err("the run refuses");
-
-        assert!(matches!(
-            failure.downcast_ref::<CommandFailure>(),
-            Some(CommandFailure::LoggedOutServiceRefused {
-                cause: LoggedOutServiceRefusal::KeychainHoldsSecrets,
-                put_back_failure: None,
-            })
-        ));
-        assert_eq!(
-            failure.to_string(),
-            "This Mac cannot keep the background service running while you are logged out: the \
-             sign-ins and secrets are in the login keychain. Log in at this Mac once, run the \
-             command there, then it runs while you are logged out."
-        );
-        assert!(
-            !registration.is_booted_out.get(),
-            "the login agent was unloaded"
-        );
-        assert!(
-            context.stdout.is_empty(),
-            "the run printed before it refused"
-        );
-    }
-
-    // Fails when the put-back leaves the command line's own unloaded agent out (no load from its
-    // kept list is recorded), and when it does not answer that the app's unloaded agent's service
-    // stays stopped, so no warning is written.
-    #[rstest]
-    #[case::command_line(ServiceOwner::CommandLine, true, false)]
-    #[case::app(ServiceOwner::App, false, true)]
-    fn an_unloaded_agent_is_loaded_again_or_named_as_left_stopped(
-        #[case] owner: ServiceOwner,
-        #[case] is_bootstrap_expected: bool,
-        #[case] is_left_stopped_expected: bool,
-    ) {
-        let registration = SudoRegistration {
-            home: PathBuf::new(),
-            is_agent_loaded: false,
-            is_booted_out: Cell::new(false),
-            is_bootstrapped: Cell::new(false),
-        };
-
-        let is_left_stopped =
-            restore_agent_steps(&registration, owner, true).expect("the put-back succeeds");
-
-        assert_eq!(is_left_stopped, is_left_stopped_expected);
-        assert_eq!(registration.is_bootstrapped.get(), is_bootstrap_expected);
-    }
-}
+mod tests;

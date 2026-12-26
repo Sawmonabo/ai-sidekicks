@@ -6,6 +6,7 @@ use std::io;
 use std::os::fd::AsRawFd as _;
 use std::process::{Child, Command};
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 
@@ -31,9 +32,12 @@ impl SecretPipe {
     }
 }
 
-/// Starts a synchronous system tool outside the daemon's spawner thread.
-/// The tool's wait and any interaction happen after the guard drops.
-pub(super) fn spawn_tool(mut command: Command) -> io::Result<Child> {
+/// Start a synchronous system tool. Recheck its deadline after waiting for
+/// inheritance to close. Fail without starting if its turn has expired.
+pub(super) fn spawn_tool(mut command: Command, deadline: Option<Instant>) -> io::Result<Child> {
     let _guard = INHERITANCE.lock().unwrap_or_else(PoisonError::into_inner);
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     command.spawn()
 }

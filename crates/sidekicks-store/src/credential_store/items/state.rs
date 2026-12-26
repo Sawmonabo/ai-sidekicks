@@ -4,12 +4,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use sidekicks_contracts::daemon::secrets_place::{PlaceRecord, SecretsPlace};
+use sidekicks_contracts::daemon::secrets_place::SecretsPlace;
 use sidekicks_contracts::daemon::status::DaemonSecretsFileUnopened;
+use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_std::mutex_lock::lock;
 
 use super::{cannot_open, mismatch, unreadable_record};
 use crate::credential_store::KeychainRefusal;
+use crate::credential_store::place::SelectedRecord;
 
 // What this run knows of the place, behind the run's lock.
 pub(super) struct PlaceState {
@@ -35,9 +37,21 @@ pub(super) struct PlaceView {
 pub(super) enum RecordState {
     Unread,
     // Why it cannot be read.
-    Unreadable(String),
+    Unreadable(String, Arc<FileSnapshot>),
     Absent,
-    Present(PlaceRecord),
+    Present(SelectedRecord),
+}
+
+impl RecordState {
+    // Retain even a malformed file for an erase, which empties the OS store first.
+    pub(super) fn snapshot(&self) -> Option<&Arc<FileSnapshot>> {
+        match self {
+            Self::Unread => unreachable!("the record was selected first"),
+            Self::Unreadable(_, file) => Some(file),
+            Self::Absent => None,
+            Self::Present(record) => Some(&record.snapshot),
+        }
+    }
 }
 
 // The picked place's check.
@@ -87,7 +101,7 @@ impl PlaceState {
     pub(super) fn readiness(&self) -> Readiness {
         match &self.record {
             RecordState::Unread => return Readiness::Unsettled,
-            RecordState::Unreadable(reason) => {
+            RecordState::Unreadable(reason, _) => {
                 return Readiness::Refused(unreadable_record(reason));
             }
             RecordState::Absent | RecordState::Present(_) => {}

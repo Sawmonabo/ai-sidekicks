@@ -20,10 +20,12 @@ use anyhow::{Context as _, bail};
 use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
 use sidekicks_client::daemon_ending::DaemonEndingVerb;
 use sidekicks_client::error::ClientError;
+use sidekicks_contracts::daemon::data::DaemonDataStoreUnavailableDetails;
+use sidekicks_contracts::daemon::mode_outcome::{SecretsMoveRefusalDetails, SecretsMoveRollback};
 use sidekicks_contracts::daemon::secrets_place::{
     PlaceRecord, SECRETS_KEYCHAIN_CHECK_MODE, SecretsMoveDestination,
 };
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_platforms::{
     CtrlCListener, ServiceInstall, ServiceOwner, ServiceRegistration, ServiceRegistrationError,
     Spawner, read_child_exit,
@@ -41,7 +43,7 @@ use crate::commands::daemon::registration::{
     this_program_as_account,
 };
 use crate::commands::daemon::secrets_place::read_secrets_place;
-use crate::commands::data::offline_mode::run_offline_mode;
+use crate::commands::data::offline_mode::{run_offline_mode, store_details};
 use crate::connected_command::run_listening_for_ctrl_c;
 use crate::exit_codes::{CommandFailure, ExitCode, describe_child_ending};
 
@@ -302,7 +304,15 @@ async fn check_keychain(
     registration
         .run_daemon_mode(program, arguments)
         .await
-        .map_err(read_keychain_refusal)
+        .map_err(|failure| {
+            if store_details::<DaemonDataStoreUnavailableDetails>(&failure)
+                .is_some_and(|details| details.cause == KeychainRefusalCause::Locked)
+            {
+                locked_keychain(failure)
+            } else {
+                failure
+            }
+        })
 }
 
 /// Moves the secrets from the system service's files back into the login keychain through the
@@ -318,25 +328,28 @@ async fn move_secrets_back(
             secrets_move_arguments(SecretsMoveDestination::OperatingSystem),
         )
         .await
-        .map_err(read_keychain_refusal)
+        .map_err(
+            |failure| match store_details::<SecretsMoveRefusalDetails>(&failure) {
+                Some(details) if details.rollback == SecretsMoveRollback::Confirmed => {
+                    if details.cause == KeychainRefusalCause::Locked {
+                        locked_keychain(failure)
+                    } else {
+                        failure
+                    }
+                }
+                _ => failure.context(
+                    "Keep the background service stopped until the sign-ins and secrets are \
+                 back in the login keychain",
+                ),
+            },
+        )
 }
 
-/// `failure` of a secrets mode, a refusal of the login keychain read as
-/// [`CommandFailure::SecretsKeychainLocked`], whose line says what to do in its place and whose
-/// source is the refusal.
-fn read_keychain_refusal(failure: anyhow::Error) -> anyhow::Error {
-    let is_keychain_refusal = matches!(
-        failure.downcast_ref::<ClientError>(),
-        Some(ClientError::Remote(remote)) if remote.data.as_ref().is_some_and(|data| {
-            data.refusal == RefusalCode::DaemonDataStoreUnavailable.as_str()
-        })
-    );
-    if !is_keychain_refusal {
-        return failure;
-    }
+// Keep the original typed refusal under the instructions for a locked keychain.
+fn locked_keychain(failure: anyhow::Error) -> anyhow::Error {
     let refusal = failure
         .downcast::<ClientError>()
-        .expect("the failure was read as the client's error");
+        .expect("a remote keychain refusal");
     CommandFailure::SecretsKeychainLocked(Some(refusal)).into()
 }
 
@@ -420,7 +433,9 @@ mod tests {
     use std::process::Command;
 
     use sidekicks_client::error::{ClientError, RemoteError};
-    use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
+    use sidekicks_contracts::daemon::data::{
+        DAEMON_DATA_FOLDER_NAME, DaemonDataStoreUnavailableDetails,
+    };
     use sidekicks_contracts::daemon::secrets_place::{
         SECRETS_KEYCHAIN_CHECK_MODE, SECRETS_PLACE_RECORD_FILE_NAME,
     };
@@ -428,6 +443,7 @@ mod tests {
     use sidekicks_contracts::jsonrpc::message::JsonRpcErrorData;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::jsonrpc::refusal::category::{KnownRefusalCategory, RefusalCategory};
+    use sidekicks_contracts::keychain::KeychainRefusalCause;
     use sidekicks_platforms::{
         CtrlCListener, ServiceInstall, ServiceOwner, ServiceRegistrationError, Spawner,
         SystemServiceOwner,
@@ -464,6 +480,12 @@ mod tests {
     }
 
     impl LoggedOutServiceRegistration for LockedKeychainRegistration {
+        fn select_login_agent(
+            &self,
+        ) -> Result<sidekicks_platforms::LoginAgentSelection, ServiceRegistrationError> {
+            unreachable!("uninstall selects no login agent")
+        }
+
         fn system_service_owner(
             &self,
             _daemon_program: Option<&Path>,
@@ -504,7 +526,7 @@ mod tests {
             _spawner: &Spawner,
             _daemon_program: &Path,
             _is_attributed_to_app: bool,
-        ) -> Result<(), ServiceRegistrationError> {
+        ) -> Result<(), sidekicks_platforms::SystemServiceInstallError> {
             unreachable!("the uninstall installs no system service")
         }
     }
@@ -546,7 +568,15 @@ mod tests {
                 data: Some(JsonRpcErrorData {
                     refusal: RefusalCode::DaemonDataStoreUnavailable.as_str().to_owned(),
                     category: RefusalCategory::Known(KnownRefusalCategory::Unavailable),
-                    fields: None,
+                    fields: Some(
+                        serde_json::from_value(
+                            serde_json::to_value(DaemonDataStoreUnavailableDetails {
+                                cause: KeychainRefusalCause::Locked,
+                            })
+                            .expect("the locked cause serializes"),
+                        )
+                        .expect("the fields form a record"),
+                    ),
                 }),
             })
             .into())

@@ -24,8 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fs::File;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,19 +35,47 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::keychain::KeychainRefusalCause;
-use sidekicks_platforms::{
-    FileFacts, RegularFileChange, SealFailure, SealHeader, SealKey, file_facts_of,
-};
+use sidekicks_platforms::{RegularFileChange, SealFailure, SealHeader, SealKey};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush_swept};
 use sidekicks_std::keyed_lock::KeyedLock;
-use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, oneshot};
 use zeroize::Zeroizing;
 
+use self::selection::SelectedFile;
+use crate::credential_store::place::item_changed;
 use crate::credential_store::seal::SecretSeal;
-use crate::credential_store::{KeychainRefusal, SecretKeychain, StoredItems, tracked_removal};
+use crate::credential_store::{
+    CopyResult, ItemWrite, KeychainRefusal, RecordCheck, SecretKeychain, StoredItems, holds_value,
+    tracked_removal,
+};
 use crate::data_folder::lock::DataFolderAccess;
 use crate::data_folder::removal::RemovalRoot;
+
+mod selection;
+
+/// Which contents authorize removing the entire items file.
+pub(super) enum FileRemoval {
+    /// Erase or relink deletes even an unreadable file.
+    All,
+    /// A move may retire only checks left behind by previous starts.
+    Probes,
+}
+
+// The publication that the file worker confirms, even when a folder flush fails.
+enum Publication {
+    Removed(oneshot::Sender<()>),
+    Created(oneshot::Sender<CopyResult>),
+}
+
+impl Publication {
+    fn confirm(self) {
+        match self {
+            Self::Removed(absent) => absent.send(()).unwrap_or(()),
+            Self::Created(receipt) => receipt.send(CopyResult::Created).unwrap_or_else(drop),
+        }
+    }
+}
 
 /// The file holding this installation's credential-store items in file mode.
 pub const ITEMS_FILE_NAME: &str = "secrets.json";
@@ -131,52 +158,6 @@ struct ItemsText {
     items: Items,
 }
 
-// Keep the file read for an update open until the final change check.
-struct SelectedFile {
-    file: File,
-    facts: FileFacts,
-}
-
-impl SelectedFile {
-    fn open(root: &RemovalRoot) -> io::Result<Option<Self>> {
-        Ok(root
-            .held()?
-            .open_isolated_file(root.path(), Path::new(ITEMS_FILE_NAME))?
-            .map(|(file, facts)| Self { file, facts }))
-    }
-
-    fn verify(&self, root: &RemovalRoot) -> io::Result<()> {
-        if Self::open(root)?.is_none_or(|current| current.facts != self.facts)
-            || file_facts_of(&self.file)? != self.facts
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(())
-    }
-
-    fn remove(self, root: &RemovalRoot, absent: Option<oneshot::Sender<()>>) -> io::Result<()> {
-        let parent = root.held()?;
-        if !parent.remove_regular_file_while(
-            root.path(),
-            Path::new(ITEMS_FILE_NAME),
-            &self.file,
-            || {
-                root.verify()?;
-                Ok(file_facts_of(&self.file)? == self.facts)
-            },
-        )? {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        drop(self);
-        if let Some(absent) = absent {
-            // The unlink landed even if its folder flush now fails.
-            absent.send(()).unwrap_or(());
-            parent.flush(root.path())?;
-        }
-        Ok(())
-    }
-}
-
 // The file's text as written, each stored value exposed for the write alone.
 #[derive(Serialize)]
 struct ItemsTextWritten<'items> {
@@ -188,7 +169,10 @@ struct ItemsTextWritten<'items> {
 /// its path, file lock and per-item locks, whichever form it keeps the file in.
 pub(crate) struct SecretItemsFile {
     /// The directory selected when the process took the data folder lock.
-    data_folder: DataFolderAccess,
+    pub(super) data_folder: Arc<DataFolderAccess>,
+    /// A change enters before it can detach or start sealing. A full removal waits
+    /// for every admitted change without serializing independent seals.
+    changes: Arc<RwLock<()>>,
     /// The file's full path.
     file_path: PathBuf,
     /// Held by each call for its whole read and write; `true` once the leftovers of a write cut
@@ -215,7 +199,8 @@ impl SecretItemsFile {
     pub(crate) fn new(data_folder: DataFolderAccess) -> Arc<Self> {
         Arc::new(Self {
             file_path: data_folder.root().path().join(ITEMS_FILE_NAME),
-            data_folder,
+            data_folder: Arc::new(data_folder),
+            changes: Arc::new(RwLock::new(())),
             calls: Arc::new(Mutex::new(false)),
             items: Arc::new(KeyedLock::new()),
         })
@@ -267,17 +252,41 @@ impl SecretItemsFile {
         }))
     }
 
-    /// Deletes the file, every item in it with it, and the leftovers of any write cut short; one
-    /// already gone is no failure. Fails with [`KeychainRefusal`] when the file system refuses.
-    pub(crate) async fn remove_all(&self) -> Result<(), KeychainRefusal> {
+    /// Remove the selected contents and abandoned writes under one hold.
+    /// A missing file is fine. Refuse a changed place or an unexpected item.
+    pub(super) async fn remove_selected(
+        &self,
+        scope: FileRemoval,
+        check: RecordCheck,
+    ) -> Result<(), KeychainRefusal> {
+        let exclusive = Arc::clone(&self.changes).write_owned().await;
         let mut clean = Arc::clone(&self.calls).lock_owned().await;
         self.data_folder
             .mutate(move |root| {
+                let _exclusive = exclusive;
+                if !*clean {
+                    check()?;
+                }
                 sweep(root, &mut clean)?;
                 if let Some(selected) = SelectedFile::open(root).map_err(file_failure)? {
+                    if matches!(scope, FileRemoval::Probes) {
+                        selected.require_probes(root)?;
+                    }
                     *clean = false;
-                    selected.remove(root, None).map_err(file_failure)?;
+                    selected
+                        .remove(root, None, || check().map_err(io::Error::other))
+                        .map_err(file_failure)?;
+                    if matches!(scope, FileRemoval::Probes) {
+                        root.held()
+                            .and_then(|parent| parent.flush(root.path()))
+                            .map_err(file_failure)?;
+                        if SelectedFile::open(root).map_err(file_failure)?.is_some() {
+                            return Err(item_changed());
+                        }
+                    }
                     *clean = true;
+                } else {
+                    check()?;
                 }
                 Ok(())
             })
@@ -352,7 +361,9 @@ impl SecretItemsFile {
         // The caller holds the receiver while it waits and drops it when it stops waiting.
         let (still_waiting, _caller_waits) = oneshot::channel::<()>();
         let items_file = Arc::clone(self);
+        let admitted = Arc::clone(&self.changes).read_owned().await;
         tokio::spawn(async move {
+            let _admitted = admitted;
             let pass = items_file.seal_held(seal.as_ref(), probe, time).await;
             if still_waiting.is_closed() {
                 match &pass {
@@ -426,7 +437,7 @@ impl SecretItemsFile {
         if !is_changed && text.form == ItemsForm::Sealed {
             return Ok(SealPass::Unchanged);
         }
-        self.write_items(&sealed, ItemsForm::Sealed, held, Some(selected), None)
+        self.write_items(&sealed, ItemsForm::Sealed, held, Some(selected), None, None)
             .await?;
         Ok(SealPass::Sealed)
     }
@@ -435,36 +446,15 @@ impl SecretItemsFile {
     // cannot be read refuses the call and is left as it is.
     async fn read_text(&self) -> Result<Option<(ItemsText, SelectedFile)>, KeychainRefusal> {
         let root = self.data_folder.root().clone();
-        let Some((text, selected)) = tokio::task::spawn_blocking(move || {
-            let Some(selected) = SelectedFile::open(&root)? else {
+        tokio::task::spawn_blocking(move || {
+            let Some(selected) = SelectedFile::open(&root).map_err(file_failure)? else {
                 return Ok(None);
             };
-            let length = usize::try_from(selected.facts.size).map_err(io::Error::other)?;
-            let mut bytes = Zeroizing::new(Vec::new());
-            bytes.try_reserve_exact(length).map_err(io::Error::other)?;
-            bytes.resize(length, 0);
-            (&selected.file).read_exact(&mut bytes)?;
-            selected.verify(&root)?;
-            Ok::<_, io::Error>(Some((bytes, selected)))
+            let text = selected.read(&root)?;
+            Ok(Some((text, selected)))
         })
         .await
         .map_err(file_failure)?
-        .map_err(file_failure)?
-        else {
-            return Ok(None);
-        };
-        match serde_json::from_slice::<ItemsText>(&text) {
-            Ok(read) => Ok(Some((read, selected))),
-            // The parser's message can quote the file's text, which holds secret values, so it is
-            // never kept.
-            Err(_quotes_the_text) => Err(KeychainRefusal::new(
-                KeychainRefusalCause::Unavailable,
-                format!(
-                    "{} is not an items file, so it is left as it is",
-                    self.file_path.display()
-                ),
-            )),
-        }
     }
 
     // Every service's stored values in the file, nothing when it does not exist yet. A file that
@@ -500,7 +490,8 @@ impl SecretItemsFile {
         form: ItemsForm,
         mut clean: OwnedMutexGuard<bool>,
         selected: Option<SelectedFile>,
-        absent: Option<oneshot::Sender<()>>,
+        published: Option<Publication>,
+        record: Option<RecordCheck>,
     ) -> Result<(), KeychainRefusal> {
         let exposed: BTreeMap<&str, BTreeMap<&str, &str>> = items
             .iter()
@@ -531,32 +522,41 @@ impl SecretItemsFile {
         *clean = false;
         self.data_folder
             .mutate(move |root| {
+                let check = || {
+                    record
+                        .as_ref()
+                        .map_or(Ok(()), |check| check().map_err(io::Error::other))
+                };
                 let Some(text) = text else {
                     let selected = selected
                         .ok_or_else(|| file_failure(io::Error::from(io::ErrorKind::NotFound)))?;
-                    selected.remove(root, absent).map_err(file_failure)?;
+                    selected
+                        .remove(root, published, check)
+                        .map_err(file_failure)?;
                     *clean = true;
                     return Ok(());
                 };
                 let parent = root.held().map_err(file_failure)?;
                 let written = write_and_flush_swept(parent, &path, &text, ITEMS_FILE_MODE, || {
-                    if let Some(selected) = &selected {
+                    let change = if let Some(selected) = &selected {
                         selected.verify(root)?;
-                        Ok(RegularFileChange::Replace)
+                        RegularFileChange::Replace
                     } else {
-                        Ok(RegularFileChange::Create)
-                    }
+                        RegularFileChange::Create
+                    };
+                    check()?;
+                    Ok(change)
                 });
                 if matches!(
                     written,
-                    Ok(true) | Err(AtomicWriteError::FlushFolder { .. })
+                    Ok(Some(_)) | Err(AtomicWriteError::FlushFolder { .. })
                 ) {
                     *clean = true;
-                    if let Some(absent) = absent {
-                        absent.send(()).unwrap_or(());
+                    if let Some(published) = published {
+                        published.confirm();
                     }
                 }
-                if !written.map_err(file_failure)? {
+                if written.map_err(file_failure)?.is_none() {
                     return Err(file_failure(io::Error::from(io::ErrorKind::InvalidData)));
                 }
                 Ok(())
@@ -573,6 +573,7 @@ impl SecretItemsFile {
         account: &str,
         value: &SecretString,
         seal: Option<&dyn SecretSeal>,
+        change: ItemWrite,
     ) -> Result<(), KeychainRefusal> {
         let stored = match seal {
             Some(seal) => SecretString::from(
@@ -585,11 +586,30 @@ impl SecretItemsFile {
         let form = form_of(seal);
         let held = self.hold().await?;
         let (mut items, selected) = self.read_items(form).await?;
+        let (published, record) = match change {
+            ItemWrite::Replace(record) => (None, record),
+            ItemWrite::Copy(record, receipt) => {
+                if form != ItemsForm::Plain {
+                    return Err(item_changed());
+                }
+                if let Some(current) = items.get(service).and_then(|entries| entries.get(account)) {
+                    if let Some(receipt) = receipt {
+                        receipt.send(CopyResult::Occupied).unwrap_or_else(drop);
+                    }
+                    if !holds_value(Some(current), value) {
+                        return Err(item_changed());
+                    }
+                    return Ok(());
+                }
+                (receipt.map(Publication::Created), Some(record))
+            }
+        };
         items
             .entry(service.to_owned())
             .or_default()
             .insert(account.to_owned(), stored);
-        self.write_items(&items, form, held, selected, None).await
+        self.write_items(&items, form, held, selected, published, record)
+            .await
     }
 
     // Removes the item under `service` and `account` from the file in `form`; `false` when none
@@ -599,16 +619,30 @@ impl SecretItemsFile {
         service: &str,
         account: &str,
         form: ItemsForm,
+        expected: Option<(SecretString, RecordCheck)>,
         absent: oneshot::Sender<()>,
     ) -> Result<bool, KeychainRefusal> {
         let held = self.hold().await?;
         let (mut items, selected) = self.read_items(form).await?;
+        if let Some((value, _)) = &expected {
+            let current = items.get(service).and_then(|entries| entries.get(account));
+            if form != ItemsForm::Plain || !holds_value(current, value) {
+                return Ok(false);
+            }
+        }
         let was_held = items
             .get_mut(service)
             .is_some_and(|entries| entries.remove(account).is_some());
         if was_held {
-            self.write_items(&items, form, held, selected, Some(absent))
-                .await?;
+            self.write_items(
+                &items,
+                form,
+                held,
+                selected,
+                Some(Publication::Removed(absent)),
+                expected.map(|(_, record)| record),
+            )
+            .await?;
         } else {
             absent.send(()).unwrap_or(());
         }
@@ -624,10 +658,14 @@ impl SecretItemsFile {
         change: impl Future<Output = Result<Answer, KeychainRefusal>> + Send + 'static,
     ) -> Result<Answer, KeychainRefusal> {
         let logged_service = service.to_owned();
+        let admitted = Arc::clone(&self.changes).read_owned().await;
         self.items
             .run_held(
                 (service.to_owned(), account.to_owned()),
-                change,
+                async move {
+                    let _admitted = admitted;
+                    change.await
+                },
                 move |answer| match answer {
                     Ok(_) => tracing::warn!(
                         service = logged_service,
@@ -672,30 +710,11 @@ impl SealedItem {
 }
 
 impl StoredItems for FileSecretKeychain {
-    fn remove_confirming<'call>(
-        &'call self,
-        account: &'call str,
-        absent: oneshot::Sender<()>,
-    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        let items_file = Arc::clone(&self.items_file);
-        let (service, account_owned, form) =
-            (self.service.clone(), account.to_owned(), self.form());
-        Box::pin(
-            self.items_file
-                .change_item(&self.service, account, async move {
-                    items_file
-                        .remove_item(&service, &account_owned, form, absent)
-                        .await
-                }),
-        )
-    }
-}
-
-impl SecretKeychain for FileSecretKeychain {
-    fn write<'call>(
+    fn write_held<'call>(
         &'call self,
         account: &'call str,
         value: &'call SecretString,
+        change: ItemWrite,
     ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
         let items_file = Arc::clone(&self.items_file);
         let (service, account_owned, value, seal) = (
@@ -708,10 +727,40 @@ impl SecretKeychain for FileSecretKeychain {
             self.items_file
                 .change_item(&self.service, account, async move {
                     items_file
-                        .write_item(&service, &account_owned, &value, seal.as_deref())
+                        .write_item(&service, &account_owned, &value, seal.as_deref(), change)
                         .await
                 }),
         )
+    }
+
+    fn remove_confirming<'call>(
+        &'call self,
+        account: &'call str,
+        expected: Option<(&'call SecretString, RecordCheck)>,
+        absent: oneshot::Sender<()>,
+    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
+        let items_file = Arc::clone(&self.items_file);
+        let expected = expected.map(|(value, check)| (value.clone(), check));
+        let (service, account_owned, form) =
+            (self.service.clone(), account.to_owned(), self.form());
+        Box::pin(
+            self.items_file
+                .change_item(&self.service, account, async move {
+                    items_file
+                        .remove_item(&service, &account_owned, form, expected, absent)
+                        .await
+                }),
+        )
+    }
+}
+
+impl SecretKeychain for FileSecretKeychain {
+    fn write<'call>(
+        &'call self,
+        account: &'call str,
+        value: &'call SecretString,
+    ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
+        self.write_held(account, value, ItemWrite::Replace(None))
     }
 
     fn read<'call>(
@@ -749,7 +798,7 @@ impl SecretKeychain for FileSecretKeychain {
         &'call self,
         account: &'call str,
     ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        tracked_removal(move |absent| self.remove_confirming(account, absent))
+        tracked_removal(move |absent| self.remove_confirming(account, None, absent))
     }
 
     fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
@@ -815,19 +864,23 @@ fn sweep(root: &RemovalRoot, clean: &mut bool) -> Result<(), KeychainRefusal> {
     if *clean {
         return Ok(());
     }
+    sweep_target(root, ITEMS_FILE_NAME).map_err(sweep_failure)?;
+    *clean = true;
+    Ok(())
+}
+
+/// Remove only this writer's temporaries and proven retirements under the selected root.
+/// Fail if any of them could not be removed. Blocks while listing and checking entries.
+pub(super) fn sweep_target(root: &RemovalRoot, target: &str) -> io::Result<()> {
     let mut failures = root
-        .held()
-        .map_err(sweep_failure)?
-        .remove_atomic_write_leftovers(root.path(), |target| target == ITEMS_FILE_NAME)
+        .held()?
+        .remove_atomic_write_leftovers(root.path(), |name| name == target)
         .into_iter();
     if let Some(first) = failures.next() {
-        return Err(sweep_failure(CleanupFailures::new(
-            first,
-            failures.collect(),
-            LEFTOVER_REMOVAL,
-        )));
+        return Err(
+            CleanupFailures::new(first, failures.collect(), LEFTOVER_REMOVAL).into_io_error(),
+        );
     }
-    *clean = true;
     Ok(())
 }
 

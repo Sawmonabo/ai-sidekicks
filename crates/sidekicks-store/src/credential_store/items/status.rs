@@ -12,7 +12,6 @@ use super::SecretItems;
 use super::state::PlaceView;
 use crate::credential_store::KeychainRefusal;
 use crate::credential_store::file::{ItemsForm, ItemsSnapshot};
-use crate::credential_store::place;
 use crate::credential_store::service::KeychainService;
 
 impl SecretItems {
@@ -33,7 +32,7 @@ impl SecretItems {
         } = PlaceView::read(&self.view);
         let place = match picked {
             Some(place) => Some(place),
-            None => match place::read_record(&self.record_path).await {
+            None => match self.record_snapshot().await {
                 Ok(Some(record)) => Some(record.place()),
                 Ok(None) => None,
                 Err(_unreadable) => None,

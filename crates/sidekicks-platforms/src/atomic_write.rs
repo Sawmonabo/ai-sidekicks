@@ -456,11 +456,8 @@ pub fn create_file_atomically(
     create_file_atomically_through(target, contents, mode, sweep, <File as Write>::write_all)
 }
 
-/// Removes every temporary file a write left in `folder` to a target whose file name `is_target`
-/// takes, as a process ended mid-write leaves one, running on past a removal that fails. A live
-/// write to a [`LeftoverSweep::Swept`] folder holds its temporary file locked, and the sweep keeps
-/// every file held so. Blocks; answers the folder's listing failure or each removal's, none once
-/// every leftover is gone.
+/// Remove abandoned writes for selected targets. Live writers hold their
+/// temporaries locked and are skipped. Blocks and reports each failure.
 pub fn remove_atomic_write_leftovers(
     folder: &Path,
     is_target: impl Fn(&str) -> bool,
@@ -470,7 +467,7 @@ pub fn remove_atomic_write_leftovers(
         Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Vec::new(),
         Err(failure) => return vec![failure],
     };
-    sweep_leftovers(&parent, folder, is_target, |_| Ok(()))
+    sweep_leftovers(&parent, folder, is_target, None, |_| Ok(()))
 }
 
 impl HeldFolder {
@@ -481,20 +478,22 @@ impl HeldFolder {
         folder: &Path,
         is_target: impl Fn(&str) -> bool,
     ) -> Vec<io::Error> {
-        sweep_leftovers(self, folder, is_target, |name| match crate::entry_identity(
-            &folder.join(name),
-        ) {
+        let confirm = |name: &Path| match crate::entry_identity(&folder.join(name)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
             Ok(_) => Err(io::ErrorKind::ResourceBusy.into()),
-        })
+        };
+        sweep_leftovers(self, folder, is_target, None, confirm)
     }
 }
 
-fn sweep_leftovers(
+/// List only a held folder's selected targets. Recheck an exclusive owner's
+/// authority at removal and report listing, removal and confirmation failures.
+pub(crate) fn sweep_leftovers(
     parent: &HeldFolder,
     folder: &Path,
     is_target: impl Fn(&str) -> bool,
+    exclusive: Option<&dyn Fn() -> io::Result<bool>>,
     after: impl Fn(&Path) -> io::Result<()>,
 ) -> Vec<io::Error> {
     // Retrying a strict sweep must start at the beginning. A duplicated
@@ -521,7 +520,7 @@ fn sweep_leftovers(
             .and_then(|name| AtomicLeftover::select(name, &is_target))
         {
             let name = Path::new(&name);
-            let removed = parent.remove_atomic_leftover(folder, name, selected, None);
+            let removed = parent.remove_atomic_leftover(folder, name, selected, exclusive);
             match removed {
                 #[cfg(unix)]
                 Ok(crate::held_file::LeftoverRemoval::UnclaimedEmpty) => {}
@@ -614,29 +613,40 @@ fn write_temporary(
 }
 
 impl HeldFolder {
-    /// Write and flush a locked sibling with the ordinary atomic write mode,
-    /// then check the destination under the original parent. A skip cleans up
-    /// and returns false, while a creation collision or failed cleanup returns an error.
+    /// Publish with the requested mode. Return the new handle or none
+    /// on a skip. Fail on a collision, write or cleanup error.
     pub fn write_swept_file_while(
         &self,
         target: &Path,
         contents: &[u8],
         mode: u32,
         check: impl FnOnce() -> io::Result<RegularFileChange>,
-    ) -> Result<bool, AtomicWriteError> {
-        self.stage_temporary(
-            target,
-            TemporaryAccess::Mode(mode),
-            LeftoverSweep::Swept,
-            true,
-        )?
-        .fill(contents, true, <File as Write>::write_all)?
-        .finish(target, check)
+    ) -> Result<Option<File>, AtomicWriteError> {
+        self.publish_swept_while(target, contents, TemporaryAccess::Mode(mode), check)
     }
 
-    /// Stage a private record for publication alongside another held file.
-    /// Keep its lock across both renames. Fail on an unsafe or displaced
-    /// parent, a failed write or a flush error.
+    /// Lock and fill a sibling with the selected access before publication.
+    /// Keep cleanup failures alongside the original write failure.
+    pub(crate) fn publish_swept_while(
+        &self,
+        target: &Path,
+        contents: &[u8],
+        access: TemporaryAccess,
+        check: impl FnOnce() -> io::Result<RegularFileChange>,
+    ) -> Result<Option<File>, AtomicWriteError> {
+        let temporary = self
+            .stage_temporary(target, access, LeftoverSweep::Swept, true)?
+            .fill(contents, true, <File as Write>::write_all)?;
+        // Keep the original file alive after finish unlocks it, through confirmation.
+        let published = match temporary.file.try_clone() {
+            Ok(file) => file,
+            Err(error) => return Err(temporary.failed(error)),
+        };
+        Ok(temporary.finish(target, check)?.then_some(published))
+    }
+
+    /// Stage a locked record in a dedicated private directory. Fail on
+    /// an unsafe selection, write or flush error.
     pub fn stage_private_record(
         &self,
         target: &Path,
@@ -666,9 +676,7 @@ impl HeldFolder {
     }
 }
 
-/// Keep the same target association and component length if removal itself
-/// needs a private directory. Return only a successfully created entry, or
-/// the create failure after any collision retries.
+/// Retain the target in a temporary name. Retry collisions and propagate creation errors.
 pub(crate) fn temporary_for<T>(
     folder: &Path,
     name: &std::ffi::OsStr,
@@ -677,8 +685,7 @@ pub(crate) fn temporary_for<T>(
 ) -> io::Result<(T, PathBuf)> {
     let mut prefix = name.to_owned();
     prefix.push(".");
-    // The builder supplies names and collision retries only. A TempPath
-    // must never remove a replacement when a lock or a write fails.
+    // TempPath must never remove a replacement after a lock or write failure.
     let temporary = tempfile::Builder::new()
         .prefix(&prefix)
         .suffix(suffix)

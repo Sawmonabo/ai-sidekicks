@@ -8,8 +8,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::jsonrpc::message::JsonRpcError;
 use crate::jsonrpc::refusal::RefusalCode;
+use crate::keychain::KeychainRefusalCause;
 use crate::wire::AnyValue;
 use crate::wire::record::JsonRecord;
+
+/// The fields of a store refusal from the offline secrets move. The login agent can
+/// start again only once the original places of both sign-ins and secrets are confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SecretsMoveRefusalDetails {
+    /// Why the move stopped.
+    pub cause: KeychainRefusalCause,
+    /// What the move could confirm before answering.
+    pub rollback: SecretsMoveRollback,
+}
+
+/// How far a refused move got in putting changes back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretsMoveRollback {
+    /// Nothing moved or all changes were undone.
+    Confirmed,
+    /// At least one item or sign-in may still be out of place. Preserve both locations.
+    Unconfirmed,
+}
 
 /// A mode's answer, `{"result": …}` or `{"error": …}` as a JSON-RPC response carries them; the
 /// mode exits 0 with a result and 1 with an error.

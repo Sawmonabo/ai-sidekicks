@@ -41,10 +41,12 @@ async fn the_sign_in_move_puts_each_sign_in_in_a_private_file_and_back() {
     }
     let mover = keychain.sign_in_move().expect("macOS supplies the move");
 
-    mover
-        .move_into_files(&spawner(), &sign_ins, STEP_BOUND)
-        .await
-        .expect("the sign-ins move into files");
+    for sign_in in &sign_ins {
+        mover
+            .move_into_file(&spawner(), sign_in, STEP_BOUND, |_| Ok(()))
+            .await
+            .expect("the sign-ins move into files");
+    }
 
     assert_each_held_once(&keychain, &sign_ins, true);
     for sign_in in &sign_ins {
@@ -55,10 +57,12 @@ async fn the_sign_in_move_puts_each_sign_in_in_a_private_file_and_back() {
         assert_eq!(mode & 0o777, 0o600, "{}", sign_in.account);
     }
 
-    mover
-        .move_into_keychain(&spawner(), &sign_ins, STEP_BOUND)
-        .await
-        .expect("the sign-ins move back");
+    for sign_in in &sign_ins {
+        mover
+            .move_into_keychain(&spawner(), sign_in, STEP_BOUND, |_| Ok(()))
+            .await
+            .expect("the sign-ins move back");
+    }
 
     assert_each_held_once(&keychain, &sign_ins, false);
 }
@@ -81,8 +85,12 @@ async fn a_stopped_sign_in_move_finishes_on_the_next_call() {
     }
     let mover = keychain.sign_in_move().expect("macOS supplies the move");
 
+    mover
+        .move_into_file(&spawner(), &sign_ins[0], STEP_BOUND, |_| Ok(()))
+        .await
+        .expect("the first account moves");
     let stopped = mover
-        .move_into_files(&spawner(), &sign_ins, STEP_BOUND)
+        .move_into_file(&spawner(), &sign_ins[1], STEP_BOUND, |_| Ok(()))
         .await;
 
     let stopped_at = match &stopped {
@@ -94,10 +102,12 @@ async fn a_stopped_sign_in_move_finishes_on_the_next_call() {
         _ => None,
     };
     assert_eq!(stopped_at, Some("second"), "{stopped:?}");
-    mover
-        .move_into_files(&spawner(), &sign_ins, STEP_BOUND)
-        .await
-        .expect("the next call finishes the move");
+    for sign_in in &sign_ins {
+        mover
+            .move_into_file(&spawner(), sign_in, STEP_BOUND, |_| Ok(()))
+            .await
+            .expect("the next call finishes the move");
+    }
     assert_each_held_once(&keychain, &sign_ins, true);
 
     // Stopped after the first copy reached the keychain and before its file was deleted.
@@ -107,31 +117,41 @@ async fn a_stopped_sign_in_move_finishes_on_the_next_call() {
         &first.account,
         sign_in_text(first).as_bytes(),
     );
-    mover
-        .move_into_keychain(&spawner(), &sign_ins, STEP_BOUND)
-        .await
-        .expect("the next call finishes the move back");
+    for sign_in in &sign_ins {
+        mover
+            .move_into_keychain(&spawner(), sign_in, STEP_BOUND, |_| Ok(()))
+            .await
+            .expect("the next call finishes the move back");
+    }
     assert_each_held_once(&keychain, &sign_ins, false);
 }
 
 /// A copy that reads back differently keeps its source, so no sign-in is lost to a keychain that
-/// accepts a write but keeps something else, and the bad copy is deleted. Mutations: delete the
-/// source before the copy is read back; leave the copy.
+/// accepts a write but keeps something else. A differing item may belong to another writer,
+/// so the refusal leaves both alone.
 #[tokio::test]
 async fn a_sign_in_move_keeps_the_source_when_its_copy_reads_back_differently() {
     let keychain = stand_in_keychain(&["keep-changed"]);
     let folder = tempfile::tempdir().expect("a scratch folder is made");
     let [sign_in, _] = two_sign_ins(folder.path());
     fs::write(&sign_in.file, sign_in_text(&sign_in)).expect("the sign-in file is written");
+    fs::set_permissions(&sign_in.file, fs::Permissions::from_mode(0o600))
+        .expect("the sign-in file is private");
 
     let refused = keychain
         .sign_in_move()
         .expect("macOS supplies the move")
-        .move_into_keychain(&spawner(), std::slice::from_ref(&sign_in), STEP_BOUND)
+        .move_into_keychain(&spawner(), &sign_in, STEP_BOUND, |_| Ok(()))
         .await;
 
     assert!(
-        matches!(refused, Err(SignInMoveError::CopyDiffers { .. })),
+        matches!(
+            refused,
+            Err(SignInMoveError::CopyLeft {
+                cause: CopyLeftCause::CopyNotSame,
+                ..
+            })
+        ),
         "{refused:?}"
     );
     assert_eq!(
@@ -139,10 +159,12 @@ async fn a_sign_in_move_keeps_the_source_when_its_copy_reads_back_differently() 
         Some(sign_in_text(&sign_in)),
         "the source file stays"
     );
+    let mut changed = sign_in_text(&sign_in).into_bytes();
+    changed.truncate(changed.len() - 1);
     assert_eq!(
         keychain.item(&sign_in.service, &sign_in.account),
-        None,
-        "the bad copy is deleted"
+        Some(changed),
+        "the differing item stays"
     );
     let refusal = refused.expect_err("the move is refused");
     let shown = format!("{refusal} {refusal:?}");
@@ -171,7 +193,7 @@ async fn a_sign_in_move_refused_after_its_copy_takes_the_copy_back(#[case] is_to
             sign_in_text(&sign_in).as_bytes(),
         );
         let refused = mover
-            .move_into_files(&spawner(), sign_ins, STEP_BOUND)
+            .move_into_file(&spawner(), &sign_in, STEP_BOUND, |_| Ok(()))
             .await;
 
         assert!(
@@ -188,12 +210,14 @@ async fn a_sign_in_move_refused_after_its_copy_takes_the_copy_back(#[case] is_to
         return;
     }
     fs::write(&sign_in.file, sign_in_text(&sign_in)).expect("the sign-in file is written");
+    fs::set_permissions(&sign_in.file, fs::Permissions::from_mode(0o600))
+        .expect("the sign-in file is private");
     let file_folder = sign_in.file.parent().expect("a file has a folder");
     // A folder its owner cannot write keeps the file from being deleted.
     fs::set_permissions(file_folder, fs::Permissions::from_mode(0o500))
         .expect("the folder is made read-only");
     let refused = mover
-        .move_into_keychain(&spawner(), sign_ins, STEP_BOUND)
+        .move_into_keychain(&spawner(), &sign_in, STEP_BOUND, |_| Ok(()))
         .await;
     fs::set_permissions(file_folder, fs::Permissions::from_mode(0o700))
         .expect("the folder is made writable again");
@@ -242,11 +266,7 @@ async fn a_step_past_its_bound_stops_the_move_and_ends_its_child() {
     let stopped = keychain
         .sign_in_move()
         .expect("macOS supplies the move")
-        .move_into_files(
-            &spawner(),
-            std::slice::from_ref(&sign_in),
-            Duration::from_secs(5),
-        )
+        .move_into_file(&spawner(), &sign_in, Duration::from_secs(5), |_| Ok(()))
         .await;
 
     assert!(
@@ -266,7 +286,7 @@ async fn a_step_past_its_bound_stops_the_move_and_ends_its_child() {
 }
 
 /// A sign-in too long for the tool's input line is refused by a move into the keychain and stays
-/// in its file, with nothing sent to the tool. Mutation: the add sent as arguments past the line.
+/// in its file. Only the destination lookup reaches the tool.
 #[tokio::test]
 async fn a_sign_in_past_the_tools_line_stays_in_its_file() {
     let keychain = stand_in_keychain(&[]);
@@ -274,11 +294,13 @@ async fn a_sign_in_past_the_tools_line_stays_in_its_file() {
     let [sign_in, _] = two_sign_ins(folder.path());
     let long = "x".repeat(INTERACTIVE_LINE_LIMIT);
     fs::write(&sign_in.file, &long).expect("the sign-in file is written");
+    fs::set_permissions(&sign_in.file, fs::Permissions::from_mode(0o600))
+        .expect("the sign-in file is private");
 
     let refused = keychain
         .sign_in_move()
         .expect("macOS supplies the move")
-        .move_into_keychain(&spawner(), std::slice::from_ref(&sign_in), STEP_BOUND)
+        .move_into_keychain(&spawner(), &sign_in, STEP_BOUND, |_| Ok(()))
         .await;
 
     assert!(
@@ -290,7 +312,12 @@ async fn a_sign_in_past_the_tools_line_stays_in_its_file() {
     );
     assert_eq!(fs::read_to_string(&sign_in.file).ok(), Some(long));
     assert_eq!(keychain.item(&sign_in.service, &sign_in.account), None);
-    assert!(keychain.calls().is_empty(), "{:?}", keychain.calls());
+    assert!(
+        keychain
+            .calls()
+            .iter()
+            .all(|call| call[0] == "find-generic-password")
+    );
 }
 
 /// The leftover a move stopped mid-write left beside a sign-in file is swept, while the sign-in
@@ -310,7 +337,7 @@ fn a_stopped_moves_leftover_is_swept() {
 
     let failures = sign_in_move()
         .expect("macOS supplies the move")
-        .remove_leftovers(std::slice::from_ref(&sign_in.file));
+        .remove_leftovers(&sign_in.file, || Ok(()));
 
     assert!(failures.is_empty(), "{failures:?}");
     assert!(!leftover.exists(), "the stopped move's leftover is gone");

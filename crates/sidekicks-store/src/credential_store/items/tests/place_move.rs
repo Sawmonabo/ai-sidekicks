@@ -8,7 +8,7 @@ use std::time::Duration;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use sidekicks_contracts::daemon::secrets_place::SecretsMoveDestination;
-use sidekicks_platforms::CredentialStore;
+use sidekicks_platforms::{BlockingCredentialStore, CredentialStore};
 
 use super::sealed::NO_SEAL_SERVICE;
 use super::{
@@ -33,7 +33,7 @@ enum Refusal {
 }
 
 /// A move back into the keychain that is refused leaves the record, the file and the keychain as
-/// they were. Mutations: record the direction before the copies (`item_refused` reads the record
+/// they were. Mutations: leave the direction after a refused copy (`item_refused` reads the record
 /// moving), delete the item before its copy reads back (`item_refused` loses the file's value), or
 /// drop the pair's guard (`plain_file_record` moves the item into the keychain).
 #[rstest]
@@ -54,17 +54,21 @@ async fn a_move_back_the_keychain_refuses_changes_nothing(#[case] refusal: Refus
         .write("secret", &SecretString::from("value"))
         .await
         .expect("the test fills the file");
-    let credentials = CredentialStore::in_memory();
+    let blocking = BlockingCredentialStore::new();
+    blocking.release();
+    let credentials = CredentialStore::from_store(blocking.clone());
     let workflow = os_service_name(folder.path(), KeychainService::WorkflowSecrets);
     let access = TestStoreAccess::new(credentials.clone());
     match refusal {
         Refusal::Locked => access.opens.store(false, Ordering::SeqCst),
-        Refusal::ItemRefused => credentials.refuse_next_call(&workflow, "secret"),
+        Refusal::ItemRefused => blocking.refuse_write(&workflow, 0),
         Refusal::PlainFileRecord => {}
     }
     let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
 
-    let moved = items.move_to(SecretsMoveDestination::OperatingSystem).await;
+    let moved = items
+        .move_to(SecretsMoveDestination::OperatingSystem, None)
+        .await;
 
     assert!(moved.is_err());
     assert_eq!(
@@ -113,7 +117,7 @@ async fn a_move_into_the_files_serves_a_logged_out_start(#[case] record: &str) {
     let items = secret_items(&data_lock, &access, false, Duration::from_secs(5));
 
     items
-        .move_to(SecretsMoveDestination::LoggedOutServiceFile)
+        .move_to(SecretsMoveDestination::LoggedOutServiceFile, None)
         .await
         .expect("the move lands");
 

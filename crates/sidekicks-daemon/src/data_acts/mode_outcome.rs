@@ -14,7 +14,6 @@ use serde::Serialize;
 use sidekicks_contracts::daemon::data::DaemonDataStoreUnavailableDetails;
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_ipc::domain_error::refusal_fields;
 use sidekicks_platforms::{
@@ -180,19 +179,18 @@ pub(crate) fn mode_secret_items(
 pub(crate) fn store_unavailable(refusal: KeychainRefusal) -> DaemonModeOutcome<()> {
     let message = describe_error(&refusal);
     let (cause, _failure) = refusal.into_cause_and_failure();
-    keychain_unavailable(cause, message)
+    keychain_unavailable(DaemonDataStoreUnavailableDetails { cause }, message)
 }
 
-/// `daemon.data.storeUnavailable` with `cause` as its field and `message` as its text.
+/// `daemon.data.storeUnavailable` with the mode's refusal fields and `message` as its text.
 pub(crate) fn keychain_unavailable(
-    cause: KeychainRefusalCause,
+    details: impl Serialize,
     message: String,
 ) -> DaemonModeOutcome<()> {
-    let fields: BTreeMap<String, AnyValue> =
-        refusal_fields(DaemonDataStoreUnavailableDetails { cause })
-            .into_iter()
-            .map(|(name, value)| (name, AnyValue(value)))
-            .collect();
+    let fields: BTreeMap<String, AnyValue> = refusal_fields(details)
+        .into_iter()
+        .map(|(name, value)| (name, AnyValue(value)))
+        .collect();
     DaemonModeOutcome::refused(RefusalCode::DaemonDataStoreUnavailable, message, fields)
 }
 
