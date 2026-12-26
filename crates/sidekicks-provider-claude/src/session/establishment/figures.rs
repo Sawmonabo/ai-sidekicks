@@ -23,6 +23,7 @@ use tokio::sync::Semaphore;
 use crate::session::answered_commands::{
     ClaudeCommandChoices, read_claude_command_choices, unreadable_claude_command_choices,
 };
+use crate::session::context_reading::ClaudeDraftContext;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::model_figures::{ClaudeFigureResult, ClaudeModelFigures};
 use crate::session::permission_level::ClaudeOfferedLevels;
@@ -138,17 +139,23 @@ impl ClaudeHeldFigures {
         }
     }
 
-    /// Reads the figures of a session spawned on `legs` on `provider_account_id`'s account beside
-    /// its spawn, so creating it waits on nothing more, and answers the command choices it holds;
-    /// a figure already held is not read again. Never fails: a failed read is recorded and held as
-    /// its reason.
+    /// Start both shared reads once the session's model is known. A failed read is
+    /// recorded and held as the reason the choices are unavailable.
     pub(crate) fn read_creation_figures(
         self: &Arc<Self>,
         legs: &ClaudeSpawnBoundLegs,
-        provider_account_id: &ProviderAccountId,
+        opening: Option<(&DriverCliVersionReport, &ClaudeDraftContext)>,
     ) -> ClaudeHeldCommandChoices {
         let figures = self.for_build(legs.guest.as_deref(), None);
-        let place = folder_read_of(legs, &legs.model, provider_account_id);
+        let place = folder_read_of(legs, &legs.model, &legs.payer.id);
+        if let Some((version, context)) = opening
+            && let Some(build) = version.parsed_version.as_ref()
+            && figures.build_version.get() == Some(build)
+            && context.model.as_deref() == Some(place.model.as_str())
+            && let Some(window) = context.window
+        {
+            figures.record_opening_window(&place.spawn_environment, &place.model, window.get());
+        }
         let session_id = legs.session_id;
         let creation = self.creation_read(&figures, &place);
         let choices_read = {
@@ -157,25 +164,20 @@ impl ClaudeHeldFigures {
         };
         let reserve_read =
             move || async move { creation.await.map(|figures| figures.reply_reserve) };
-        let held_choices = {
-            let (figures, place) = (Arc::clone(&figures), place.clone());
-            async move {
-                match figures.command_choices(&place, choices_read).await {
-                    Ok(choices) => choices,
-                    Err(error) => {
-                        record_read_failure(session_id, "the creation-time figures read", &error);
-                        unreadable_claude_command_choices(&error.to_string())
-                    }
+        let choices = figures.command_choices(&place, choices_read);
+        let reserve = figures.reply_reserve(&place, reserve_read);
+        let held_choices = async move {
+            match choices.await {
+                Ok(choices) => choices,
+                Err(error) => {
+                    record_read_failure(session_id, "the creation-time figures read", &error);
+                    unreadable_claude_command_choices(&error.to_string())
                 }
             }
-            .boxed()
-            .shared()
-        };
-        let reserve = async move {
-            // A failed read is recorded by the choices' waiter, which shares it.
-            figures.reply_reserve(&place, reserve_read).await.is_ok()
-        };
-        // Both start now, beside the spawn, whoever reads their answer; the process waits its turn.
+        }
+        .boxed()
+        .shared();
+        // Keep the reads alive without waiting for the control process.
         drop(tokio::spawn(held_choices.clone()));
         drop(tokio::spawn(reserve));
         held_choices

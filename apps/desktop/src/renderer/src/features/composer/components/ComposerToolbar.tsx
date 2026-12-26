@@ -28,18 +28,21 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
     sessionContext.readNewest,
     sessionContext.readNewest,
   );
+  const windowTokens = contextReading?.compaction?.modelWindowTokens;
 
   return (
     <ComposerMeterStrip
       compaction={props.compaction}
       contextReading={contextReading}
       onBoundChange={
-        contextReading === undefined || isWriting
+        contextReading === undefined || windowTokens === undefined || isWriting
           ? undefined
           : (percent) =>
               changes.write("change compaction", () =>
                 callDaemon(props.bridge, "session.autoCompact.update", {
                   sessionId: contextReading.sessionId,
+                  provider: contextReading.provider,
+                  modelWindowTokens: windowTokens,
                   percent,
                 }),
               )

@@ -196,7 +196,6 @@ impl CodexSessionEstablishment {
                 .as_ref()
                 .map(|level| level.as_str().to_owned()),
             declared_output_speed: None,
-            reasoning_effort: None,
             // Read from the resume's reply once it answers.
             thread_paths: CodexThreadPaths::default(),
             // The resume's own sink, bound to the binding it runs under.
@@ -259,7 +258,8 @@ impl CodexSessionEstablishment {
             );
         }
         let adopted = async {
-            let resumed = read_resumed_thread(&record, &connection, accepted, false).await?;
+            let mut resumed = read_resumed_thread(&record, &connection, accepted, false).await?;
+            record.thread_settings.applied_effort = resumed.reasoning_effort.take();
             read_helper_newest_turns(
                 &connection,
                 &record,
@@ -350,7 +350,6 @@ impl CodexSessionEstablishment {
             .collect();
         record.daybreak_enabled = resumed.daybreak_enabled;
         record.declared_output_speed = resumed.declared_output_speed.take();
-        record.reasoning_effort = resumed.reasoning_effort.take();
         record.thread_paths = std::mem::take(&mut resumed.thread_paths);
         record.note_resumed_profile(resumed.profile_fallback.take(), record.is_config_fork_owed);
         if let Some(fork) = fork {

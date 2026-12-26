@@ -11,6 +11,7 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::directory::SessionForkPreviewRequest;
 use sidekicks_contracts::session::event_cursor::{
     EventCursor, decode_event_cursor, encode_event_cursor,
@@ -36,7 +37,7 @@ use crate::checkpoints::store::kept::{
 };
 use crate::run::agent::{SessionLead, read_session_lead};
 use crate::run::ids::read_agent_run_ids;
-use crate::service::{SessionReadRecord, read_session_record};
+use crate::service::{SessionReadRecord, read_session_record_and_permission};
 
 /// The parent's folder and the commit the new branch starts on.
 pub(super) struct ProjectSource {
@@ -49,6 +50,7 @@ pub(super) struct ProjectSource {
 /// The history included by the anchor and the files from beyond it that must be put back.
 pub(super) struct Source {
     pub(super) session: SessionReadRecord,
+    pub(super) requested_level: PermissionLevel,
     pub(super) title: String,
     pub(super) lead: SessionLead,
     pub(super) binding: RuntimeBinding,
@@ -112,7 +114,8 @@ fn read_source(
     request: &SessionForkPreviewRequest,
 ) -> Result<Source, ForkError> {
     let id = request.session_id;
-    let session = read_session_record(reader, &id)?.ok_or_else(|| session_not_found(&id))?;
+    let (session, permission) =
+        read_session_record_and_permission(reader, &id)?.ok_or_else(|| session_not_found(&id))?;
     let events = SessionEventReads::new(reader, damaged);
     let read_bound = events.read_bound(&id, None);
     let lead = read_session_lead(reader, &id, read_bound)?.ok_or_else(|| session_not_found(&id))?;
@@ -210,6 +213,7 @@ fn read_source(
         )?
         .query_row([id.text().as_str()], |row| row.get(0))?;
     Ok(Source {
+        requested_level: permission.requested,
         title,
         turn_id: read_provider_turn_id(reader, damaged, id, &last)?,
         turn_count: SafeInt::from_usize(turns.len()),

@@ -54,7 +54,7 @@ use sidekicks_store::events::session::read::{
 };
 
 use crate::console_state::{read_session_max_steps_per_turn, read_session_mode};
-use crate::permission_level::read_session_permission_level;
+use crate::permission_level::{SessionPermission, read_session_permission};
 use crate::projector::{SessionRebuildError, rebuild_session};
 use crate::records::DaemonSessionRecord;
 use crate::run::read::{SessionLiveRunRow, read_session_live_runs};
@@ -558,6 +558,14 @@ pub fn read_session_record(
     reader: &Connection,
     session_id: &SessionId,
 ) -> rusqlite::Result<Option<SessionReadRecord>> {
+    Ok(read_session_record_and_permission(reader, session_id)?.map(|(record, _)| record))
+}
+
+/// A personal copy also needs the choice behind a temporary access restriction.
+pub(crate) fn read_session_record_and_permission(
+    reader: &Connection,
+    session_id: &SessionId,
+) -> rusqlite::Result<Option<(SessionReadRecord, SessionPermission)>> {
     let Some(row) = reader
         .prepare_cached(SELECT_ROW_SQL)?
         .query_row([session_id.text().as_str()], SessionRow::from_row)
@@ -571,7 +579,8 @@ pub fn read_session_record(
             text_column(tag_row, 0, |text| Tag::new(text).ok_or(NotATag))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Some(SessionReadRecord {
+    let permission = read_session_permission(reader, session_id)?;
+    let record = SessionReadRecord {
         workflow_definition_id: row.workflow_definition_id,
         id: *session_id,
         state: row.state,
@@ -585,12 +594,13 @@ pub fn read_session_record(
         created_at: row.created_at,
         updated_at: row.updated_at,
         max_steps_per_turn: read_session_max_steps_per_turn(reader, session_id)?,
-        permission_level: read_session_permission_level(reader, session_id)?,
+        permission_level: permission.effective,
         session_mode: read_session_mode(reader, session_id)?,
         waiting_changes: row.waiting_changes,
         added_folders: row.added_folders,
         tags: TagList(UniqueList::new(tags).expect("a tag list has no count bound")),
-    }))
+    };
+    Ok(Some((record, permission)))
 }
 
 fn read_session(

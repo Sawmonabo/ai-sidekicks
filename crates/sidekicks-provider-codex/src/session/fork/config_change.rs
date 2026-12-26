@@ -196,12 +196,14 @@ pub(crate) async fn fork_codex_model(
 ) -> Result<CodexRoutedFrames, CodexError> {
     let settings = &mut task.record.thread_settings;
     let previous = settings.selected_model();
+    let applied_effort = settings.applied_effort.clone();
     let reported_window = settings.compaction.reported_window;
     settings.select_model(selected);
     let forked = establish_codex_fork(task, dependencies, before_turn_id, binding_id).await;
     if forked.is_err() {
         let settings = &mut task.record.thread_settings;
         settings.select_model(&previous);
+        settings.applied_effort = applied_effort;
         settings.compaction.reported_window = reported_window;
     }
     forked

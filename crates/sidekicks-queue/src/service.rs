@@ -37,6 +37,7 @@ use sidekicks_provider::driver::ports::{
     ContinueGivenBackListener, LeadFreeRunner, ProcessGoneListener,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_control::PermissionCheck;
 use sidekicks_provider::process_identity::ProviderProcessIds;
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::checkpoints::resends::{
@@ -79,7 +80,7 @@ use crate::recorder::{QueueRecorder, QueueRecorderDeps};
 use crate::run_lifecycle::hand_back::refused_runs::{read_refused_runs, read_refused_session_ids};
 use crate::run_lifecycle::{QueueRunLifecycle, QueueRunLifecycleDeps, RunLifecycleListener};
 use crate::run_token_limit::RunTokenLimitReader;
-use crate::send::{QueueSendItem, QueueSendMessage, QueueSends, QueueSendsDeps};
+use crate::send::{QueueSendItem, QueueSendMessage, QueueSends, QueueSendsDeps, SendTarget};
 use crate::session_lock::{QueueSessionLock, UnreleasedInterrupts};
 
 pub use crate::recorder::PlanVerdictWrite;
@@ -466,6 +467,9 @@ impl RunQueue {
             if let Some(saved) = self.read_saved(session_id, &key).await? {
                 return Ok(created_response_of(saved));
             }
+            if request.first_send.is_some() && request.replaces_queue_item_id.is_some() {
+                return Err(PermissionCheck::expired().into());
+            }
             let message = QueueSendMessage {
                 mentions: request.mentions,
                 item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
@@ -487,7 +491,8 @@ impl RunQueue {
             let written = match request.replaces_queue_item_id {
                 None => {
                     let item = QueueSendItem::Message { message, device_id };
-                    self.sends.send(&hold, item, None).await?
+                    let target = request.first_send.map(SendTarget::First);
+                    self.sends.send(&hold, item, target).await?
                 }
                 Some(replaces) => {
                     self.sends

@@ -17,6 +17,7 @@ use crate::schema::push_all_of;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::wire::True;
 use crate::wire::id::mint_uuid_v7;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
@@ -62,7 +63,7 @@ pub enum AgentBindingChangeSource {
     Selection,
     /// The session followed a change of the provider's current account.
     CurrentAccount,
-    /// The provider ran the turn on another model.
+    /// The provider chose the initial model and window or rerouted a turn to another model.
     ModelReroute,
 }
 
@@ -461,6 +462,14 @@ pub struct AgentProviderBindingChangedPayload {
     pub switch_id: SwitchId,
     /// What caused the change.
     pub source: AgentBindingChangeSource,
+    /// A lead switch preserved in a fork's transcript. The fork starts on its own binding.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub inherited_from_parent: Option<True>,
     /// What was lost.
     pub declared_losses: Vec<DeclaredLossKind>,
     /// How the conversation crossed.

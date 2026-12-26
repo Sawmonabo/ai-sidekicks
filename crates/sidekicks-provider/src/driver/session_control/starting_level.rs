@@ -11,6 +11,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use strum::VariantArray;
 
+use crate::driver::contract::params_and_results::LeadReading;
+
 /// What a new session's starting level is read for: the folder it starts in, and the model and
 /// account it runs on, which may not run every level.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +48,25 @@ pub struct StartingLevel {
 }
 
 impl StartingLevel {
+    /// Use the provider's starting controls from this one lead reading. Only
+    /// an explicit level can replace the personal choice, subject to policy.
+    pub fn from_lead(reading: LeadReading, requested: Option<PermissionLevel>) -> Self {
+        let lead = reading.response;
+        let level = requested.map_or(lead.permission_level, |requested| {
+            StartingLevel::nearest_available(
+                requested,
+                &lead.modes,
+                lead.sandbox_unavailable_reason.is_none(),
+            )
+        });
+        Self {
+            requested_level: requested.unwrap_or(reading.requested_level),
+            level,
+            session_mode: lead.session_mode,
+            provider_warning: lead.provider_warning,
+        }
+    }
+
     /// Whether the provider allows this level on the selected account and model.
     pub fn is_available(
         requested: PermissionLevel,

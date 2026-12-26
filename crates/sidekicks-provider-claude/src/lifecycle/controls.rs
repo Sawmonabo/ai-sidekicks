@@ -85,22 +85,7 @@ impl ClaudeDriver {
                 auto_compact_percent: None,
             })
             .await?;
-        let lead = reading.response;
-        let level = params
-            .requested_level
-            .map_or(lead.permission_level, |requested| {
-                StartingLevel::nearest_available(
-                    requested,
-                    &lead.modes,
-                    lead.sandbox_unavailable_reason.is_none(),
-                )
-            });
-        Ok(StartingLevel {
-            requested_level: params.requested_level.unwrap_or(reading.requested_level),
-            level,
-            session_mode: lead.session_mode,
-            provider_warning: lead.provider_warning,
-        })
+        Ok(StartingLevel::from_lead(reading, params.requested_level))
     }
 
     /// Moves the session to another level from its next request, with its rules in force: a live
@@ -334,11 +319,7 @@ impl ClaudeDriver {
             .mark_in_use(&[CLAUDE_CLASSIFIER_MODEL])
             .await;
         let figures = self.figures.for_build(guest.as_deref(), None);
-        figures.record_levels(
-            provider_account_id,
-            ClaudeOfferedLevels::from_catalog(&reading),
-        );
-        resolve_claude_model_catalog(reading, &figures, &environment)
+        resolve_claude_model_catalog(reading, &figures, &environment, provider_account_id)
     }
 
     /// The levels Claude Code runs for a session's level control, as modes: with a model named, the

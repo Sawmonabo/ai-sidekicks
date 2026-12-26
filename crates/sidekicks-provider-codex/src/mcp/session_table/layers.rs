@@ -3,11 +3,14 @@
 
 use std::collections::HashMap;
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_provider::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
 
 use super::{CodexLoadedServers, read_server_tables};
+use crate::compaction::bound::{CodexWindowConfig, project_may_override};
 use crate::config_read::CodexConfigRead;
 use crate::mcp::config::attribution::LayerRole;
 use crate::mcp::config::server_entry::{
@@ -22,6 +25,14 @@ impl CodexLoadedServers {
     pub(crate) fn of_read(read: CodexConfigRead<Value>) -> Self {
         let is_legacy_memories_key_set = is_codex_legacy_memories_key_set(&read);
         let mut loaded = Self {
+            model: ProviderToken::deserialize(&read.config["model"]).ok(),
+            model_pending: project_may_override(
+                read.layers.as_deref(),
+                &["model", "model_provider", "model_providers"],
+            ),
+            window: CodexWindowConfig::deserialize(&read.config)
+                .unwrap_or_default()
+                .for_thread(read.layers.as_deref(), false),
             daybreak_enabled: read.config.get("daybreak").and_then(Value::as_bool),
             is_legacy_memories_key_set,
             ..Self::of_config(read.config)

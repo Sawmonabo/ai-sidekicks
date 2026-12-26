@@ -9,6 +9,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::FirstSendDestination;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::controls::methods::{
     AutoCompactPercent, PermissionLevel, SessionAutoCompactUpdateRequest,
@@ -29,13 +30,14 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_provider::run::posture::{compose_execution_posture, resolve_posture};
 use sidekicks_session::console_state::{read_session_mode, session_mode_change_statement};
 use sidekicks_session::directory::lookups::session_exists_statement;
+use sidekicks_session::driver_resolution::read_session_provider;
 use sidekicks_session::permission_level::{
     SessionPermission, permission_level_change_statement, read_session_permission,
 };
 use sidekicks_session::readings::context::ContextReadings;
-use sidekicks_session::run::agent::SessionLead;
+use sidekicks_session::run::agent::{FirstSendAction, SessionLead, first_send_guard};
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::statement::{WriteStatement, run_statement};
 use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
@@ -111,13 +113,16 @@ impl ProviderSessions {
         session_id: SessionId,
         opening: Option<(&SessionLead, &ProviderAccountId)>,
     ) -> Result<(), ProviderSessionError> {
-        self.reviewed_target(session_id, opening).await.map(drop)
+        self.reviewed_target(session_id, opening, None)
+            .await
+            .map(drop)
     }
 
     async fn reviewed_target(
         &self,
         session_id: SessionId,
         opening: Option<(&SessionLead, &ProviderAccountId)>,
+        first_send: Option<&FirstSendDestination>,
     ) -> Result<Option<PermissionTarget>, ProviderSessionError> {
         let (stored, mode) = self.read_controls(session_id).await?;
         if stored.requested != PermissionLevel::Reviewed {
@@ -129,7 +134,7 @@ impl ProviderSessions {
         let next = SessionPermission::at(Some(stored.requested), effective);
         if next != stored {
             match self
-                .apply_level(session_id, stored, next, mode, target.as_ref())
+                .apply_level(session_id, stored, next, mode, target.as_ref(), first_send)
                 .await
             {
                 Err(ProviderSessionError::Driver(DriverError::Refused(refusal)))
@@ -162,9 +167,11 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         level: PermissionLevel,
+        first_send: Option<&FirstSendDestination>,
     ) -> Result<(), ProviderSessionError> {
         let _hold = self.deps.transition_lock.acquire(session_id).await;
         self.refuse_ended(session_id).await?;
+        self.check_draft_edit(session_id, first_send).await?;
         let (stored, session_mode) = self.read_controls(session_id).await?;
         let target = if level == PermissionLevel::Reviewed
             || (level == PermissionLevel::Ask && stored.effective == PermissionLevel::Readonly)
@@ -187,8 +194,15 @@ impl ProviderSessions {
         if stored == chosen {
             return Ok(());
         }
-        self.apply_level(session_id, stored, chosen, session_mode, target.as_ref())
-            .await
+        self.apply_level(
+            session_id,
+            stored,
+            chosen,
+            session_mode,
+            target.as_ref(),
+            first_send,
+        )
+        .await
     }
 
     async fn apply_level(
@@ -198,6 +212,7 @@ impl ProviderSessions {
         next: SessionPermission,
         session_mode: SessionMode,
         target: Option<&PermissionTarget>,
+        first_send: Option<&FirstSendDestination>,
     ) -> Result<(), ProviderSessionError> {
         let level = next.effective;
         self.verify_scope(session_id, target).await?;
@@ -205,7 +220,14 @@ impl ProviderSessions {
             // A deliberate choice of Ask while Reviewed is suspended clears the preference
             // without touching the process, its runs or any open cards.
             return self
-                .record_move(session_id, next, session_mode, MovedControls::Level, target)
+                .record_move(
+                    session_id,
+                    next,
+                    session_mode,
+                    MovedControls::Level,
+                    target,
+                    first_send,
+                )
                 .await
                 .map(drop)
                 .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause });
@@ -226,10 +248,17 @@ impl ProviderSessions {
                 ..
             })
             | None) => {
-                self.record_move(session_id, next, session_mode, MovedControls::Level, target)
-                    .await
-                    .map(drop)
-                    .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause })?;
+                self.record_move(
+                    session_id,
+                    next,
+                    session_mode,
+                    MovedControls::Level,
+                    target,
+                    first_send,
+                )
+                .await
+                .map(drop)
+                .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause })?;
                 // A process gone but kept opened brings its runs back at the stored level.
                 if down.is_some() {
                     self.set_posture(session_id, posture);
@@ -253,8 +282,15 @@ impl ProviderSessions {
         // Do not publish success for the account or model we just left.
         let changed = self.verify_scope(session_id, target).await.err();
         let stored_result = if changed.is_none() {
-            self.record_move(session_id, next, session_mode, MovedControls::Level, target)
-                .await
+            self.record_move(
+                session_id,
+                next,
+                session_mode,
+                MovedControls::Level,
+                target,
+                first_send,
+            )
+            .await
         } else {
             Err(NoticeWriteError::from(PermissionCheck::expired()))
         };
@@ -317,19 +353,47 @@ impl ProviderSessions {
                 RefusalCode::SessionChangeRefused,
             )
         };
+        let (provider, _) = read_session_provider::<ProviderSessionError>(
+            &self.deps.pool,
+            self.deps.read_damaged_from_sequence.as_ref(),
+            session_id,
+        )
+        .await?
+        .ok_or_else(|| session_not_found(&session_id))?;
         let (reading, previous) = readings.read_for_change(session_id).await?;
+        let process = self.process_state(session_id)?;
+        if provider != request.provider
+            || process
+                .as_ref()
+                .is_some_and(|process| process.opened.provider != provider)
+            || reading
+                .as_ref()
+                .is_some_and(|reading| reading.provider != provider)
+        {
+            return Err(DomainError::new(
+                "The session’s provider changed. Check the compaction range again.",
+                RefusalCode::SessionChangeRefused,
+            )
+            .into());
+        }
         let reading = reading
             .filter(|reading| reading.usage.is_some())
             .ok_or_else(unavailable)?;
-        let mut bound = reading.compaction.clone();
+        let mut bound = reading.compaction.clone().ok_or_else(|| {
+            DomainError::new(
+                "The provider hasn’t reported a compaction limit.".to_owned(),
+                RefusalCode::SessionChangeRefused,
+            )
+        })?;
         let bottom = bound.bottom_stop_percent.ok_or_else(unavailable)?;
         let range = bottom.get()..=bound.top_stop_percent.get();
-        if request
-            .percent
-            .is_some_and(|percent| !range.contains(&percent.get()))
+        if bound.model_window_tokens != request.model_window_tokens
+            || request
+                .percent
+                .is_some_and(|percent| !range.contains(&percent.get()))
         {
             return Err(DomainError::new(
-                "Choose a bound within the current compaction range.".to_owned(),
+                "Check the current model window and choose a value within its compaction range.",
                 RefusalCode::SessionChangeRefused,
             )
             .into());
@@ -343,7 +407,7 @@ impl ProviderSessions {
             state: SessionProcessState::Live | SessionProcessState::Restarting,
             driver,
             ..
-        }) = self.process_state(session_id)?
+        }) = process
         {
             driver.update_auto_compact(session_id, setting).await?;
             Some(driver)
@@ -381,19 +445,22 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         mode: SessionMode,
+        first_send: Option<&FirstSendDestination>,
     ) -> Result<(), ProviderSessionError> {
         let _hold = self.deps.transition_lock.acquire(session_id).await;
-        self.change_mode_held(session_id, mode).await
+        self.change_mode_held(session_id, mode, first_send).await
     }
 
     async fn change_mode_held(
         &self,
         session_id: SessionId,
         mode: SessionMode,
+        first_send: Option<&FirstSendDestination>,
     ) -> Result<(), ProviderSessionError> {
+        self.check_draft_edit(session_id, first_send).await?;
         let target = if mode == SessionMode::Build {
             self.refuse_ended(session_id).await?;
-            self.reviewed_target(session_id, None).await?
+            self.reviewed_target(session_id, None, first_send).await?
         } else {
             None
         };
@@ -413,7 +480,7 @@ impl ProviderSessions {
             })
             | None => {
                 return self
-                    .store_mode(session_id, level, mode, target.as_ref())
+                    .store_mode(session_id, level, mode, target.as_ref(), first_send)
                     .await
                     .map(drop);
             }
@@ -441,6 +508,7 @@ impl ProviderSessions {
                 mode,
                 MovedControls::Mode,
                 target.as_ref(),
+                first_send,
             )
             .await
         else {
@@ -519,6 +587,7 @@ impl ProviderSessions {
                             SessionPermission::at(Some(stored.requested), permitted),
                             stored_mode,
                             None,
+                            None,
                         )
                         .await;
                 }
@@ -585,6 +654,7 @@ impl ProviderSessions {
                     reported.session_mode,
                     moved,
                     target.as_ref(),
+                    None,
                 )
                 .await
                 .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause })?;
@@ -593,8 +663,14 @@ impl ProviderSessions {
                     .execution_postures
                     .move_session(&session_id, resolved);
             } else {
-                self.store_mode(session_id, stored, reported.session_mode, target.as_ref())
-                    .await?;
+                self.store_mode(
+                    session_id,
+                    stored,
+                    reported.session_mode,
+                    target.as_ref(),
+                    None,
+                )
+                .await?;
             }
             Ok::<_, ProviderSessionError>(())
         }
@@ -634,12 +710,38 @@ impl ProviderSessions {
                     stored_mode,
                     MovedControls::Level,
                     None,
+                    None,
                 )
                 .await
                 .map_err(|cause| ProviderSessionError::LevelNotStored { session_id, cause })?;
             }
         }
         applied
+    }
+
+    // Under the transition lock, a draft cannot touch a process another window already
+    // opened. Check even a no-op edit, then guard every resulting write again.
+    async fn check_draft_edit(
+        &self,
+        session_id: SessionId,
+        first_send: Option<&FirstSendDestination>,
+    ) -> Result<(), ProviderSessionError> {
+        let Some(expected) = first_send else {
+            return Ok(());
+        };
+        if self.lock_opened().contains_key(&session_id) {
+            return Err(PermissionCheck::expired().into());
+        }
+        let guard = first_send_guard(&session_id, expected, FirstSendAction::Controls);
+        self.deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                if run_statement(reader, &guard)?.row_count != 1 {
+                    return Err(ProviderSessionError::from(PermissionCheck::expired()));
+                }
+                Ok(())
+            })
+            .await
     }
 
     // The level and the mode the session stands at, as stored.
@@ -677,10 +779,18 @@ impl ProviderSessions {
         level: SessionPermission,
         mode: SessionMode,
         target: Option<&PermissionTarget>,
+        first_send: Option<&FirstSendDestination>,
     ) -> Result<i64, ProviderSessionError> {
-        self.record_move(session_id, level, mode, MovedControls::Mode, target)
-            .await
-            .map_err(|cause| ProviderSessionError::ModeNotStored { session_id, cause })
+        self.record_move(
+            session_id,
+            level,
+            mode,
+            MovedControls::Mode,
+            target,
+            first_send,
+        )
+        .await
+        .map_err(|cause| ProviderSessionError::ModeNotStored { session_id, cause })
     }
 
     // Writes the controls `moved` names, the session standing at `level` and `session_mode`, with
@@ -692,8 +802,16 @@ impl ProviderSessions {
         session_mode: SessionMode,
         moved: MovedControls,
         target: Option<&PermissionTarget>,
+        first_send: Option<&FirstSendDestination>,
     ) -> Result<i64, NoticeWriteError> {
         let mut changes = Vec::new();
+        if let Some(expected) = first_send {
+            changes.push(first_send_guard(
+                &session_id,
+                expected,
+                FirstSendAction::Controls,
+            ));
+        }
         if let Some(target) = target {
             target.guard(self, session_id, &mut changes);
         }
@@ -715,8 +833,18 @@ impl ProviderSessions {
             level: level.effective,
             session_mode,
         };
-        self.append_notice(session_id, notice, changes, occurred_at)
+        match self
+            .append_notice(session_id, notice, changes, occurred_at)
             .await
+        {
+            // The session existence guard precedes the draft guard.
+            Err(NoticeWriteError::Emit(error))
+                if first_send.is_some() && error.refused_statement_index() == Some(1) =>
+            {
+                Err(PermissionCheck::expired().into())
+            }
+            result => result,
+        }
     }
 
     /// Posts `notice` on the session with `changes`, the writes it tells of, in one write kept

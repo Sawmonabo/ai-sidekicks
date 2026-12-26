@@ -24,7 +24,7 @@ pub(crate) struct ClaudeSpawnRequest {
     pub(crate) session_id: SessionId,
     /// The session's lead.
     pub(crate) agent_id: AgentId,
-    /// The model, as Claude Code takes `--model`.
+    /// The model to launch, or the draft preview while Claude Code chooses the session's model.
     pub(crate) model: String,
     /// The level the session runs at.
     pub(crate) execution_posture: Option<ExecutionPosture>,

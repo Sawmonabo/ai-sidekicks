@@ -245,6 +245,7 @@ impl ClaudeLiveSettings {
         next: PendingSettings,
     ) -> Arc<PendingSettings> {
         self.running_model = model;
+        self.compaction.figures = None;
         self.settings_changed(next)
     }
 

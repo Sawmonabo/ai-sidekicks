@@ -242,28 +242,29 @@ impl CodexSessionContextReadings {
             settings.requested_window,
             settings.calibrated_limit_tokens,
         );
-        if let Some(bound) = bound {
-            if bound.token_limit != settings.compaction.token_limit {
-                parts.config_forks.owe(record);
-            }
-            if let Some(publisher) = parts.ports.context_readings.port().map(Arc::clone)
-                && let Some(composed) =
-                    compose_report_reading(self.session_id, reading, bound.reading)
-            {
-                let position = reading.turn_id.as_ref().map_or_else(
-                    || Some(record.turn_boundaries.len()),
-                    |turn| {
-                        record
-                            .turn_boundaries
-                            .iter()
-                            .rposition(|id| id == turn)
-                            .map(|index| index + 1)
-                    },
-                );
-                publish_counted(&self.published, None, || {
-                    publisher.publish_context_reading(DESCRIPTOR.provider_id(), composed, position);
-                });
-            }
+        if bound
+            .as_ref()
+            .is_some_and(|bound| bound.token_limit != settings.compaction.token_limit)
+        {
+            parts.config_forks.owe(record);
+        }
+        if let Some(publisher) = parts.ports.context_readings.port().map(Arc::clone)
+            && let Some(composed) =
+                compose_report_reading(self.session_id, reading, bound.map(|bound| bound.reading))
+        {
+            let position = reading.turn_id.as_ref().map_or_else(
+                || Some(record.turn_boundaries.len()),
+                |turn| {
+                    record
+                        .turn_boundaries
+                        .iter()
+                        .rposition(|id| id == turn)
+                        .map(|index| index + 1)
+                },
+            );
+            publish_counted(&self.published, None, || {
+                publisher.publish_context_reading(composed, position);
+            });
         }
         self.published_for = Some(settings);
         self.keep_context(parts, record);
@@ -328,12 +329,15 @@ impl CodexSessionContextReadings {
             };
             // A calibration can settle between turns. Move an explicit setting to the new
             // stop without waiting for another usage report.
-            if measured && limit != record.thread_settings.compaction.token_limit {
+            if measured
+                && composed.compaction.is_some()
+                && limit != record.thread_settings.compaction.token_limit
+            {
                 parts.config_forks.owe(record);
             }
             if let Some(publisher) = publisher {
                 publish_counted(&self.published, None, || {
-                    publisher.publish_settings_reading(DESCRIPTOR.provider_id(), composed);
+                    publisher.publish_settings_reading(composed);
                 });
                 self.keep_context(parts, record);
             }
@@ -377,7 +381,7 @@ impl CodexSessionContextReadings {
             if let Some((composed, _)) =
                 compose_settings_reading(session_id, &settings, fixed_start_tokens)
                 && publish_counted(&published, Some(late), || {
-                    publisher.publish_settings_reading(DESCRIPTOR.provider_id(), composed);
+                    publisher.publish_settings_reading(composed);
                 })
                 && let Some((marked, home)) = mark_kept_context(&published, &kept_on)
             {
@@ -587,7 +591,7 @@ fn publish_counted(
 fn compose_report_reading(
     session_id: SessionId,
     reading: &CodexContextWindowReading,
-    compaction: SessionCompactionBound,
+    compaction: Option<SessionCompactionBound>,
 ) -> Option<SessionContextReading> {
     let WindowTelemetry::Counted {
         window_used_tokens,
@@ -612,6 +616,7 @@ fn compose_report_reading(
     };
     Some(SessionContextReading {
         session_id,
+        provider: DESCRIPTOR.provider_id(),
         window_tokens: SafeInt::new(window_max_tokens)?,
         compaction,
         usage: Some(usage),
@@ -627,10 +632,12 @@ fn compose_settings_reading(
     fixed_start_tokens: Option<u64>,
 ) -> Option<(SessionContextReading, Option<u64>)> {
     let model = settings.window.as_ref();
-    let usable_window = settings
-        .compaction
-        .reported_window
-        .or_else(|| model?.usable_window(settings.requested_window))?;
+    let usable_window = settings.compaction.reported_window.or_else(|| {
+        if settings.compaction.config.await_usage {
+            return None;
+        }
+        model?.usable_window(settings.requested_window)
+    })?;
     let compaction = CodexCompactionSettings {
         fixed_start_tokens,
         ..settings.compaction
@@ -639,15 +646,17 @@ fn compose_settings_reading(
         model,
         settings.requested_window,
         settings.calibrated_limit_tokens,
-    )?;
+    );
+    let limit = compaction.as_ref().and_then(|bound| bound.token_limit);
     Some((
         SessionContextReading {
             session_id,
+            provider: DESCRIPTOR.provider_id(),
             window_tokens: SafeInt::new(usable_window)?,
-            compaction: compaction.reading,
+            compaction: compaction.map(|bound| bound.reading),
             usage: None,
             is_compacting: false,
         },
-        compaction.token_limit,
+        limit,
     ))
 }

@@ -19,7 +19,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverResumeResult, ProviderSessionHandle,
+    CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResolvedModel,
 };
 use sidekicks_provider::run::posture::CredentialPolicyResolveError;
 use tokio::sync::watch;
@@ -95,10 +95,11 @@ pub(crate) struct ClaudeSessionEstablishment {
     pub(crate) inspector_reads: Arc<ClaudeInspectorReads>,
 }
 
-// A fork keeps the model its predecessor is already running.
+// Only the provider's choice is unknown at launch. A fork keeps its predecessor's choices.
 enum ClaudeModelCheck {
-    Checked,
-    Unchecked,
+    Requested(ClaudeHeldCommandChoices),
+    Inherited(ClaudeHeldCommandChoices),
+    Provider,
 }
 
 // One process brought up for a session and the settings it starts with.
@@ -114,7 +115,6 @@ struct ClaudeSessionStart {
     session_mode: SessionMode,
     output_speed: Option<String>,
     establishment: ClaudeUsageEstablishment,
-    command_choices: ClaudeHeldCommandChoices,
     spawn_binding: ClaudeSpawnBinding,
     model_check: ClaudeModelCheck,
     ultracode: Option<bool>,
@@ -143,8 +143,8 @@ pub(crate) struct ClaudeResumeAnswer {
 }
 
 impl ClaudeSessionEstablishment {
-    /// Opens a conversation with the requested model id, including any window mark. Fails
-    /// if the session's slot is held or the bring-up or its checks fail.
+    /// Opens a conversation and returns Claude Code's selection when no model was chosen.
+    /// Fails if the slot is held or the process cannot start or confirm its settings.
     pub(crate) async fn create(
         &self,
         params: CreateSessionParams,
@@ -174,7 +174,7 @@ impl ClaudeSessionEstablishment {
             began_at: Timestamp::now(),
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);
-        let (runtime_metadata, spawned_version) = self
+        let (runtime_metadata, (spawned_version, resolved_model)) = self
             .spawn_on_command_channel(request, async |request, context, command_channel| {
                 let start = self
                     .compose_start(
@@ -184,17 +184,19 @@ impl ClaudeSessionEstablishment {
                         provider_session_id.clone(),
                         ClaudeConversationStart::New {
                             provider_session_id: provider_session_id.clone(),
+                            use_provider_model: params.use_provider_model,
                         },
                         (params.mode, output_speed),
                         ClaudeUsageEstablishment::Fresh,
                     )
                     .await?;
                 let home = start.legs.conversation_home_record();
-                Ok((home, self.bring_up(start).await?))
+                Ok((home, self.bring_up_and(start, async |_live| Ok(())).await?))
             })
             .await?;
         // Claude Code resumes by the conversation's id, so the handle is that id.
         Ok(ProviderSessionHandle {
+            resolved_model,
             resume_handle: provider_session_id.clone(),
             provider_session_id,
             spawned_version,
@@ -343,9 +345,11 @@ impl ClaudeSessionEstablishment {
                 return Err(refusal.into());
             }
         };
-        let command_choices = self
-            .figures
-            .read_creation_figures(&legs, &provider_account_id);
+        let model_check = if conversation.uses_provider_model() {
+            ClaudeModelCheck::Provider
+        } else {
+            ClaudeModelCheck::Requested(self.figures.read_creation_figures(&legs, None))
+        };
         Ok(ClaudeSessionStart {
             claim,
             agent_id: request.agent_id,
@@ -358,9 +362,8 @@ impl ClaudeSessionEstablishment {
             session_mode,
             output_speed,
             establishment,
-            command_choices,
             spawn_binding,
-            model_check: ClaudeModelCheck::Checked,
+            model_check,
             ultracode: request.ultracode,
             step_bound,
             resumed_binding_id: None,
@@ -400,14 +403,6 @@ impl ClaudeSessionEstablishment {
         Ok(())
     }
 
-    // Brings the process up and adopts it, answering the build that runs it.
-    async fn bring_up(
-        &self,
-        start: ClaudeSessionStart,
-    ) -> Result<SpawnedVersionBindingCarriers, ClaudeEstablishmentError> {
-        self.bring_up_and(start, async |_live| Ok(())).await
-    }
-
     // Brings the process up, checks it, runs `before_install` on it, then installs it as the
     // session's live process and starts its task; any failure ends the process and undoes its
     // registry, the claim restores what the slot held, and a session no process runs on any more
@@ -416,7 +411,7 @@ impl ClaudeSessionEstablishment {
         &self,
         start: ClaudeSessionStart,
         before_install: BeforeInstall,
-    ) -> Result<SpawnedVersionBindingCarriers, ClaudeEstablishmentError>
+    ) -> Result<(SpawnedVersionBindingCarriers, Option<ResolvedModel>), ClaudeEstablishmentError>
     where
         BeforeInstall: AsyncFnOnce(&Arc<LiveClaudeSession>) -> Result<(), ClaudeEstablishmentError>,
     {

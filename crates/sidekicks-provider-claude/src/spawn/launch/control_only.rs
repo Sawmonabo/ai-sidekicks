@@ -27,6 +27,7 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::handshake_register::commands::ClaudeCommands;
+use crate::session::context_reading::request_claude_context_usage;
 use crate::session::distribution::Request;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::permission_mode::ClaudePermissionModeRecord;
@@ -38,8 +39,7 @@ use crate::session::process::{
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
-    ClaudeContextUsageDetail, ClaudeControlRequest, ClaudeControlSubtype, ClaudePermissionMode,
-    ClaudeSettingsReply,
+    ClaudeControlRequest, ClaudeControlSubtype, ClaudePermissionMode, ClaudeSettingsReply,
 };
 use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestEvent};
 use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeModelCatalogReading};
@@ -584,24 +584,16 @@ pub(super) async fn read_agent_memory_switch(
 pub(crate) async fn read_claude_context_usage(
     channel: &dyn ClaudeProcessChannel,
 ) -> Result<Option<Box<RawValue>>, ClaudeSessionError> {
-    match channel
-        .send_control_request(ClaudeControlRequest::GetContextUsage {
-            detail: ClaudeContextUsageDetail::Summary,
-        })
-        .await
-    {
-        Ok(answer) => Ok(answer.response),
+    match request_claude_context_usage(channel).await {
         Err(ClaudeSessionError::ControlRequestRefused { .. }) => Ok(None),
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
 /// The command line of a process that keeps nothing, on `model` where given.
 pub(crate) fn compose_claude_control_only_arguments(model: Option<&str>) -> Vec<String> {
     let mut arguments: Vec<String> = CLAUDE_CONTROL_ONLY_ARGUMENTS.map(str::to_owned).into();
-    if let Some(model) = model {
-        arguments.extend(["--model".to_owned(), model.to_owned()]);
-    }
+    crate::spawn::arguments::add_model_arguments(&mut arguments, model, None);
     arguments
 }
 
@@ -740,10 +732,15 @@ pub(crate) async fn read_claude_model_catalog(
             } else {
                 None
             },
-            context_usage: if matches!(request, ClaudeCatalogRead::Initialize) {
-                None
-            } else {
-                read_claude_context_usage(&*short.process).await?
+            context_usage: match &request {
+                ClaudeCatalogRead::Initialize => None,
+                // Only an unpicked draft needs this reply to identify the model.
+                ClaudeCatalogRead::Draft { model: None, .. } => {
+                    request_claude_context_usage(&*short.process).await?
+                }
+                ClaudeCatalogRead::Draft { model: Some(_), .. }
+                | ClaudeCatalogRead::Window(_)
+                | ClaudeCatalogRead::Models => read_claude_context_usage(&*short.process).await?,
             },
             settings: if matches!(request, ClaudeCatalogRead::Draft { .. }) {
                 let answer = short

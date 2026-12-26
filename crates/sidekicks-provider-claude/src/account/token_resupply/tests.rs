@@ -25,6 +25,7 @@ async fn a_resupplied_token_relaunches_each_live_session_on_the_account() {
     let on_account = fixture.create(&Arc::new(ScriptedChannel::default())).await;
     let ClaudeConversationStart::New {
         provider_session_id: conversation,
+        ..
     } = fixture.next_start().await.conversation
     else {
         panic!("the create starts a new conversation");

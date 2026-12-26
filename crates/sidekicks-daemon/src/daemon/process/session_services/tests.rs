@@ -86,6 +86,7 @@ use super::{
     start_session_attachments,
 };
 use crate::daemon::configuration::ConfigurationStore;
+use crate::daemon::machine_settings::file::{MachineSettingsFile, machine_settings_file_path};
 use crate::daemon::process::repo_services::{RepoServiceStart, RepoServices, build_repo_services};
 use crate::daemon::schema::schema_parts;
 use sidekicks_workspace::managed::watermark::{
@@ -396,6 +397,9 @@ async fn fixture() -> Fixture {
         machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
             .expect("the test names a device"),
         live_settings: tokio::sync::watch::channel(Default::default()).1,
+        settings_file: Arc::new(MachineSettingsFile::new(machine_settings_file_path(
+            home.path(),
+        ))),
         shell_lines: Arc::new(ShellLineReadingBound::new(1 << 20)),
         background_work: Arc::new(BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS)),
         authorizer: Arc::new(Authorizer::load_built_in().expect("the built-in rules load")),

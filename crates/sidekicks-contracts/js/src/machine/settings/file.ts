@@ -2,9 +2,11 @@
 // defaults, then checked whole by the generated check.
 import {
   MACHINE_SETTINGS_DEFAULTS,
+  PENDING_LEAD_SESSION_KEY,
   validateMachineSettings,
   type MachineSettings,
 } from "../../generated/machine/settings.js";
+import { validateSessionId } from "../../generated/session/id.js";
 
 /**
  * The file's parsed JSON as settings: a key the file lacks takes its default, and an unknown key or
@@ -12,7 +14,15 @@ import {
  * the file's last good copy, or with the defaults.
  */
 export function parseMachineSettingsFile(fileJson: unknown): MachineSettings | null {
-  const settings = laidOverDefaults(MACHINE_SETTINGS_DEFAULTS, fileJson);
+  let stored = fileJson;
+  if (isJsonObject(fileJson) && Object.hasOwn(fileJson, PENDING_LEAD_SESSION_KEY)) {
+    const { [PENDING_LEAD_SESSION_KEY]: pending, ...members } = fileJson;
+    if (!validateSessionId(pending)) {
+      return null;
+    }
+    stored = members;
+  }
+  const settings = laidOverDefaults(MACHINE_SETTINGS_DEFAULTS, stored);
   return validateMachineSettings(settings) ? settings : null;
 }
 

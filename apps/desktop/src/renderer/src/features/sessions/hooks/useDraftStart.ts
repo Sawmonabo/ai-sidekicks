@@ -30,6 +30,7 @@ export function useDraftStart(
     project,
     defaultCheckout: choice.defaultCheckout,
     lead: choice.lead,
+    useProviderModel: choice.useProviderModel,
     permissionLevel: choice.explicitControls.permissionLevel,
     sessionMode: choice.explicitControls.sessionMode,
   });

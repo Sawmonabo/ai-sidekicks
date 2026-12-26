@@ -57,6 +57,7 @@ export function useComposerCommandLineHandlers(
     composerLineHandlers(
       { operations: workflowStartOperations, sessionId: input.sessionId, target: input },
       sessionId === undefined ? undefined : { bridge, sessionId, sessionContext },
+      input.controls,
     ),
   );
   if (sessionId !== undefined) {

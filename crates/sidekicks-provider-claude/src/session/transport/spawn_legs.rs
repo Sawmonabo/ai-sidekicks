@@ -38,7 +38,8 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) agent_settings: Option<sidekicks_provider::driver::agent_run::AgentSettings>,
     /// The session.
     pub(crate) session_id: SessionId,
-    /// The session's model, passed as `--model`.
+    /// The session's model. An unpicked first launch omits the preview and replaces it with
+    /// the process's own model before adopting these legs.
     pub(crate) model: String,
     /// The effort the session asked for: a level is passed as `--effort`; the model's default and
     /// `None` pass none.

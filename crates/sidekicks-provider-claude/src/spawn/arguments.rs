@@ -43,6 +43,8 @@ pub(crate) enum ClaudeConversationStart {
     New {
         /// The conversation's id.
         provider_session_id: String,
+        /// Let Claude Code choose a model in the session's own folder and account.
+        use_provider_model: bool,
     },
     /// A conversation Claude Code keeps no file of: a one-turn copy of `resume_handle`'s, or a new
     /// one where there is none.
@@ -74,6 +76,19 @@ pub(crate) enum ClaudeConversationStart {
     },
 }
 
+impl ClaudeConversationStart {
+    /// Only an unpicked first opening leaves the model to the provider.
+    pub(crate) fn uses_provider_model(&self) -> bool {
+        matches!(
+            self,
+            Self::New {
+                use_provider_model: true,
+                ..
+            }
+        )
+    }
+}
+
 /// Which MCP servers a process's command line has Claude Code load beside the daemon's own.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ClaudeToolServerSources<'a> {
@@ -95,7 +110,7 @@ pub(crate) enum ClaudeToolServerSources<'a> {
 pub(crate) struct ClaudeArgumentsRequest<'a> {
     /// Instructions and tool choices frozen when the agent started.
     pub(crate) agent: Option<&'a AgentSettings>,
-    /// The session's model.
+    /// The model to pass unless the conversation leaves the choice to Claude Code.
     pub(crate) model: &'a str,
     /// The effort the session asked for; a level is passed as `--effort`, the model's default and
     /// `None` as nothing.
@@ -142,7 +157,8 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     .map(str::to_owned)
     .into();
     arguments.push(<&str>::from(request.permission_mode).to_owned());
-    add_model_arguments(&mut arguments, request.model, request.effort);
+    let model = (!request.conversation.uses_provider_model()).then_some(request.model);
+    add_model_arguments(&mut arguments, model, request.effort);
     if let Some(instructions) = request.agent.map(AgentSettings::instructions)
         && !instructions.is_empty()
     {
@@ -218,14 +234,15 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     arguments
 }
 
-/// Select the session's model and optional effort on a session or its question copy.
+/// Apply the model and effort independently on a session or its question copy.
 pub(super) fn add_model_arguments(
     arguments: &mut Vec<String>,
-    model: &str,
+    model: Option<&str>,
     effort: Option<&RequestedEffort>,
 ) {
-    arguments.push("--model".to_owned());
-    arguments.push(model.to_owned());
+    if let Some(model) = model {
+        arguments.extend(["--model".to_owned(), model.to_owned()]);
+    }
     // Claude Code checks the level itself and clamps one the model does not take.
     if let Some(RequestedEffort::Level(level)) = effort {
         arguments.extend(["--effort".to_owned(), level.as_str().to_owned()]);
@@ -237,6 +254,7 @@ pub(crate) fn conversation_arguments(conversation: &ClaudeConversationStart) -> 
     match conversation {
         ClaudeConversationStart::New {
             provider_session_id,
+            ..
         } => vec!["--session-id", provider_session_id.as_str()],
         ClaudeConversationStart::Resume {
             resume_handle,
@@ -319,6 +337,7 @@ mod tests {
             tool_servers: ClaudeToolServerSources::Managed,
             conversation: ClaudeConversationStart::New {
                 provider_session_id: "conversation".to_owned(),
+                use_provider_model: false,
             },
             messaging_socket: None,
             offers_tools: true,

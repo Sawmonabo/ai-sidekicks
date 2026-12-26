@@ -7,6 +7,7 @@ use crate::agent::definition::binding::{
     AgentBindingOverrides, AgentProviderBinding, provider_binding,
 };
 use crate::agent::definition::{AgentDefinitionId, AgentId, AgentResolvedConfiguration};
+use crate::agent::provider_binding::SwitchId;
 use crate::method::KeyedRequest;
 use crate::place::Place;
 use crate::project::ProjectId;
@@ -16,6 +17,7 @@ use crate::session::groups::SessionGroupId;
 use crate::session::id::SessionId;
 use crate::session::methods::{SessionShape, SessionState};
 use crate::wire::id::ClientUuid;
+use crate::wire::integer::SafeInt;
 use crate::wire::{Never, True, literal};
 
 literal! {
@@ -75,6 +77,15 @@ pub struct SessionCreateProjectRequest {
     pub binding: SessionProjectBinding,
     /// The lead, as the app chose it; a session is born with its lead.
     pub lead: SessionLead,
+    /// Let the provider choose the model on first opening. The lead's model id is a
+    /// preview and cannot be paired with a selected window. Effort is independent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub use_provider_model: Option<True>,
     /// The draft's chosen access, or the provider's starting level when absent.
     #[serde(
         default,
@@ -112,6 +123,15 @@ pub struct SessionCreateChatRequest {
     pub binding: SessionChatBinding,
     /// The lead, as the app chose it; a session is born with its lead.
     pub lead: SessionLead,
+    /// Let the provider choose the model on first opening. The lead's model id is a
+    /// preview and cannot be paired with a selected window. Effort is independent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub use_provider_model: Option<True>,
     /// The draft's chosen access, or the provider's starting level when absent.
     #[serde(
         default,
@@ -206,6 +226,22 @@ pub struct SessionCreateDefinitionRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 #[garde(allow_unvalidated)]
+#[garde(custom(|request: &Self, (): &()| {
+    let (omitted, lead) = match request {
+        Self::Project(project) => (project.use_provider_model, &project.lead),
+        Self::Chat(chat) => (chat.use_provider_model, &chat.lead),
+        Self::Definition(_) => return Ok(()),
+    };
+    if omitted.is_some() && lead.larger_window.is_some() {
+        return Err(garde::Error::new("Choose a model before choosing its larger window."));
+    }
+    Ok(())
+}))]
+#[schemars(extend("not" = {
+    "type": "object",
+    "required": ["useProviderModel", "lead"],
+    "properties": { "lead": { "type": "object", "required": ["largerWindow"] } }
+}))]
 pub enum SessionCreateRequest {
     /// A project session.
     Project(SessionCreateProjectRequest),
@@ -264,6 +300,24 @@ pub struct SessionCreateResponse {
     pub agent_id: AgentId,
     /// The lead's resolved binding.
     pub lead: AgentProviderBinding,
+    /// The event that supplied the lead binding, for a first send still copying files.
+    pub lead_sequence: SafeInt<0>,
+    /// A move already waiting to replace this binding on the next opening.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SwitchId")]
+    pub pending_switch_id: Option<SwitchId>,
+    /// The current model is a preview or a provider selection, with no manual replacement.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub use_provider_model: Option<True>,
     /// The saved settings the lead started with, present when the lead came from a definition.
     #[serde(
         default,

@@ -545,6 +545,22 @@ impl SessionCreation {
             provider_warning,
         )?;
         appends[0].1.transactional_prelude.extend(guards);
+        // A reply may be lost after activation. Keep the original defaults next to the
+        // explicit choices so a later send cannot mistake another window's edits for them.
+        appends[0].1.transactional_prelude.push(WriteStatement {
+            sql: Cow::Borrowed(
+                "UPDATE session_create_requests
+                    SET permission_level = COALESCE(permission_level, @level),
+                        session_mode = COALESCE(session_mode, @mode)
+                  WHERE session_id = @sessionId",
+            ),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", session_id.text().as_str()),
+                text_binding("@level", <&'static str>::from(level.requested)),
+                text_binding("@mode", <&'static str>::from(mode)),
+            ]),
+            expected_row_count: Some(1),
+        });
         #[cfg(test)]
         self.activated_append_pause.pass().await;
         let appended = self.appender.append_together(appends).await;

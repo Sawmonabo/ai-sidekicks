@@ -49,6 +49,7 @@ use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, is_unavailable_for,
     record_unheard_claude_failure,
 };
+use crate::session::establishment::figures::ClaudeHeldFigures;
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::restart::ClaudeSessionRestarts;
@@ -172,10 +173,11 @@ pub(crate) struct ClaudeRunStart {
     pub(crate) streams: Arc<ClaudeSessionStreams>,
     /// Each process's handshake, which settles a run's output speed.
     pub(crate) handshakes: Arc<ClaudeHandshakeRegister>,
+    /// The installed build's reply reserve for each model a session moves to.
+    pub(crate) figures: Arc<ClaudeHeldFigures>,
     /// The messages written and not yet reported taken.
     pub(crate) prompts: Arc<Mutex<ClaudeSentPrompts>>,
-    /// The run engine, which starts a turn the daemon starts itself and ends the runs a closed
-    /// session held.
+    /// Starts daemon turns and ends the runs a closed session held.
     pub(crate) engine: Arc<dyn RunHost>,
     /// The run engine's dispatch, which takes what the session's controls deliver.
     pub(crate) dispatch: Arc<dyn InboundDispatch>,
@@ -189,8 +191,7 @@ pub(crate) struct ClaudeRunStart {
     pub(crate) session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
     /// The run queue's run of a write outside every hold on the session's lead, once registered.
     pub(crate) lead_free_runs: Arc<PortRegistration<Arc<dyn LeadFreeRunner>>>,
-    /// The session's restarts, which start a move parked for the turn once a run lets the turn go
-    /// with no turn's settlement after it.
+    /// Starts a parked move when a run releases the turn without a settlement.
     pub(crate) restarts: Arc<ClaudeSessionRestarts>,
 }
 

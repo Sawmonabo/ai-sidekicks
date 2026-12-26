@@ -153,7 +153,7 @@ impl SessionCreation {
                 }
             };
             let (lead, _) = self
-                .read_initial_lead(&payer, place.clone(), folder, None)
+                .read_initial_lead(&payer, place.clone(), folder, None, None)
                 .await?;
             let (mut session, account) = self
                 .prepare_repair(fix, key, session_id, &lead, None)

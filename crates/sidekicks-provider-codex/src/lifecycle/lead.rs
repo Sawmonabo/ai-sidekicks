@@ -112,26 +112,27 @@ impl CodexDriver {
                     .model_windows
                     .read(&service, selection.as_ref(), None)
                     .await;
-                let offered_window = windows
-                    .get(model_id.as_str())
-                    .and_then(CodexModelWindow::larger_window)
-                    .and_then(SafeInt::<1>::new);
                 let larger_window = if selected {
                     params.larger_window
                 } else {
-                    window
-                        .model_context_window
-                        .filter(|requested| Some(*requested) == offered_window)
+                    window.model_context_window.and_then(|configured| {
+                        windows
+                            .get(model_id.as_str())?
+                            .configured_larger_window(configured)
+                    })
                 };
                 // The session runs under this account. Its window and threshold apply unless
                 // the person picked a larger window or a provider compaction setting.
                 let account_window = match read_codex_config::<CodexWindowConfig>(
                     &connection,
                     folder,
-                    false,
+                    folder.is_some(),
                 )
                 .await
                 {
+                    Ok(read) if folder.is_some() => read
+                        .config
+                        .for_thread(read.layers.as_deref(), selected && larger_window.is_some()),
                     Ok(read) => read.config,
                     Err(error) => {
                         refused.get_or_insert(settle_refusal(error)?);
@@ -192,7 +193,10 @@ impl CodexDriver {
                 let model_offered = listed.map(|found| {
                     found
                         && (larger_window.is_none()
-                            || (model_window.is_some() && offered_window.is_some()))
+                            || model_window
+                                .and_then(CodexModelWindow::larger_window)
+                                .and_then(SafeInt::<1>::new)
+                                .is_some())
                 });
                 Ok::<_, DriverError>((
                     login,

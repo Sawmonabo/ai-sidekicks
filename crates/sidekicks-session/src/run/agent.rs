@@ -6,7 +6,6 @@
 
 use std::sync::LazyLock;
 
-use crate::run::stored_leg::read_agent_runtime_binding;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
@@ -14,14 +13,17 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::FirstSendDestination;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
-use sidekicks_contracts::wire::id::IdError;
+use sidekicks_contracts::wire::id::{IdError, UuidText};
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
@@ -29,6 +31,7 @@ use sidekicks_store::events::session::read::{
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 use crate::agents::projection::{AgentRow, read_agent_row};
+use crate::run::stored_leg::read_agent_runtime_binding;
 
 /// The agent of the run whose `agent.run.queued` row is aliased `queued`, as SQL: the agent the row
 /// names, the one minted from a saved definition with it, else the session's lead.
@@ -100,7 +103,7 @@ static SELECT_LEAD_AGENT_SQL: LazyLock<String> = LazyLock::new(|| {
         "
   SELECT json_extract(payload, '$.mainAgent.agentId') AS agent_id
    FROM session_events
-  WHERE session_id = ? AND type = '{session_created}'"
+  WHERE session_id = ?1 AND type = '{session_created}'"
     )
 });
 
@@ -119,6 +122,7 @@ fn agent_bindings_cte(born: &str) -> String {
       FROM session_events AS changed JOIN {born}
      WHERE changed.session_id = @session_id AND changed.type = '{binding_changed}'
        AND json_extract(changed.payload, '$.agentId') = {born}.agent_id
+       AND json_extract(changed.payload, '$.inheritedFromParent') IS NULL
        AND {readable_changed})"
     )
 }
@@ -224,6 +228,97 @@ pub(crate) fn read_lead_revision(
         .optional()
 }
 
+/// Whether this lead's provider has yet to select its initial model. A helper or
+/// a session without a draft request always uses its concrete binding.
+/// Fails if the create record cannot be read.
+pub fn uses_provider_model(
+    reader: &Connection,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> rusqlite::Result<bool> {
+    Ok(lead_model_origin(reader, session_id, agent_id)? == Some(LeadModelOrigin::Preview))
+}
+
+/// How the session acquired its current lead model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadModelOrigin {
+    /// The model shown before the provider opens the conversation.
+    Preview,
+    /// The provider chose the model at first opening.
+    Provider,
+    /// A concrete selection, including a remembered or inherited model.
+    Selected,
+}
+
+/// Read the origin alongside the session's initial lead identity. Returns none
+/// for other agents. Fails if the create record cannot be read.
+pub fn lead_model_origin(
+    reader: &Connection,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> rusqlite::Result<Option<LeadModelOrigin>> {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT (SELECT provider_model_pending FROM session_create_requests
+                      WHERE session_id = ?1)
+              WHERE ?2 = ({})",
+            *SELECT_LEAD_AGENT_SQL
+        )
+    });
+    reader
+        .prepare_cached(&SQL)?
+        .query_row(
+            [session_id.text().as_str(), agent_id.text().as_str()],
+            |row| {
+                Ok(match row.get::<_, Option<bool>>(0)? {
+                    Some(true) => LeadModelOrigin::Preview,
+                    Some(false) => LeadModelOrigin::Provider,
+                    None => LeadModelOrigin::Selected,
+                })
+            },
+        )
+        .optional()
+}
+
+/// Accept the provider's answer only once, in the first conversation's guarded write.
+pub fn resolve_provider_model(session_id: &SessionId, agent_id: &AgentId) -> WriteStatement {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "UPDATE session_create_requests SET provider_model_pending = 0
+              WHERE session_id = ?1 AND provider_model_pending = 1 AND ?2 = ({})",
+            *SELECT_LEAD_AGENT_SQL
+        )
+    });
+    WriteStatement {
+        sql: std::borrow::Cow::Borrowed(&SQL),
+        bindings: StatementBindings::Positional(vec![
+            session_id.to_string().into(),
+            agent_id.to_string().into(),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// A successful model choice supersedes either a preview or a provider-selected model.
+/// The caller commits this with the binding change, never on a failed switch.
+pub fn replace_provider_model(session_id: &SessionId, agent_id: &AgentId) -> WriteStatement {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "UPDATE session_create_requests SET provider_model_pending = NULL
+              WHERE session_id = ?1 AND provider_model_pending IS NOT NULL AND ?2 = ({})",
+            *SELECT_LEAD_AGENT_SQL
+        )
+    });
+    WriteStatement {
+        sql: std::borrow::Cow::Borrowed(&SQL),
+        bindings: StatementBindings::Positional(vec![
+            session_id.to_string().into(),
+            agent_id.to_string().into(),
+        ]),
+        expected_row_count: None,
+    }
+}
+
 /// Requires the same binding event on the writer, including earlier appends still in flight.
 pub fn lead_binding_guard(
     session_id: &SessionId,
@@ -242,6 +337,75 @@ pub fn lead_binding_guard(
             text_binding("@session_id", session_id.text().as_str()),
             ("@sequence".into(), sequence.into()),
             ("@read_bound".into(), read_bound.into()),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// What relies on a draft's destination. Only edits need the session to be unused,
+/// since enqueue can already have inserted its own run in the same transaction.
+#[derive(Clone, Copy)]
+pub enum FirstSendAction<'a> {
+    /// Change the lead's binding.
+    Switch(&'a AgentId),
+    /// Change the session's access or mode.
+    Controls,
+    /// Accept the message.
+    Enqueue,
+}
+
+/// A draft may spend time verifying its session and copying files. Require its lead, pending
+/// move, access choice (including temporarily constrained Reviewed) and mode for each edit
+/// and at enqueue. A conversion reserves this chat before changing its working folder.
+pub fn first_send_guard(
+    session_id: &SessionId,
+    expected: &FirstSendDestination,
+    action: FirstSendAction<'_>,
+) -> WriteStatement {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT 1 FROM ({}) AS lead
+               JOIN agents AS agent ON agent.id = lead.agent_id AND agent.session_id = @session_id
+               JOIN sessions AS session ON session.id = agent.session_id
+               JOIN session_create_requests AS draft ON draft.session_id = session.id
+               JOIN session_console_state AS controls ON controls.session_id = session.id
+              WHERE lead.sequence = @sequence AND session.state = @active
+                AND (@agent IS NULL OR lead.agent_id = @agent)
+                AND (@enqueue OR NOT EXISTS (SELECT 1 FROM runs WHERE session_id = @session_id))
+                AND NOT EXISTS (SELECT 1 FROM session_convert_requests WHERE session_id = @session_id)
+                AND json_extract(agent.pending_switch, '$.switchId') IS @switch
+                AND COALESCE(session.requested_permission_level, session.permission_level)
+                    = COALESCE(@level, draft.permission_level)
+                AND controls.session_mode = COALESCE(@mode, draft.session_mode)",
+            *SELECT_SESSION_LEAD_SQL
+        )
+    });
+    let bound = session_read_bound(|_| None, session_id, None);
+    let agent = match action {
+        FirstSendAction::Switch(id) => Some(id.text()),
+        FirstSendAction::Controls | FirstSendAction::Enqueue => None,
+    };
+    WriteStatement {
+        sql: std::borrow::Cow::Borrowed(&SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@session_id", session_id.text().as_str()),
+            ("@sequence".into(), i64::from(expected.lead_sequence).into()),
+            ("@read_bound".into(), bound.into()),
+            text_binding("@active", <&'static str>::from(SessionState::Active)),
+            nullable_text_binding("@agent", agent.as_ref().map(UuidText::as_str)),
+            (
+                "@enqueue".into(),
+                matches!(action, FirstSendAction::Enqueue).into(),
+            ),
+            nullable_text_binding(
+                "@switch",
+                expected.pending_switch_id.as_ref().map(|id| id.as_str()),
+            ),
+            nullable_text_binding(
+                "@level",
+                expected.permission_level.map(<&'static str>::from),
+            ),
+            nullable_text_binding("@mode", expected.session_mode.map(<&'static str>::from)),
         ]),
         expected_row_count: Some(1),
     }
@@ -345,9 +509,9 @@ pub(crate) fn is_agent_named(
     )
 }
 
-/// The statements [`RunAgentReader`] runs: the run's agent, its row, its admitted account and the
-/// session's lead and whether its first turn should set the saved goal.
-pub const RUN_AGENT_STATEMENT_CAPACITY: usize = 5;
+/// Statements for the run's agent, its row and admitted account, the session's
+/// lead, model origin, draft destination and whether its first turn should set the saved goal.
+pub const RUN_AGENT_STATEMENT_CAPACITY: usize = 7;
 
 /// Why the agent of a run, or a session's lead, could not be read.
 #[derive(Debug, thiserror::Error)]

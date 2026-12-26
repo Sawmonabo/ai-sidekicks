@@ -20,8 +20,8 @@ import { SESSION_CREATED_EVENT_KIND } from "#renderer/store/session/standing-eve
 
 /**
  * Each agent's current provider, from the rows among `events` that bring agents into the session
- * and switch their bindings: its newest switch's target, else the binding it came in with. A
- * payload naming another session is ignored.
+ * and switch their bindings. Only a switch made in this session can replace the binding an
+ * agent came in with. A payload naming another session is ignored.
  */
 export function readAgentDriverNames(
   events: readonly ProjectedSessionEvent[],
@@ -34,7 +34,7 @@ export function readAgentDriverNames(
       broughtInProviderByAgentId.set(agent.agentId, agent.binding.providerName);
     }
     const switched = bindingSwitchIn(entry);
-    if (switched !== undefined) {
+    if (switched !== undefined && !switched.inheritedFromParent) {
       switchedProviderByAgentId.set(switched.agentId, switched.to.providerName);
     }
   }
@@ -65,8 +65,8 @@ export function readLeadProviderId(
     : readAgentDriverNames(standingEvents).get(leadAgentId);
 }
 
-/** An older refusal predates the standing switch. Only a contiguous switch or creation can
- * identify its provider then. A missing stretch of history could contain another switch. */
+/** A gap can hide a switch. In a fork, activation separates the copied history from the
+ * lead selected at birth. A copied switch only identifies the provider in that history. */
 export function leadProviderAt(
   standing: readonly ProjectedSessionEvent[],
   events: readonly ProjectedSessionEvent[],
@@ -76,7 +76,14 @@ export function leadProviderAt(
   const event = events[index];
   if (!event || lead === undefined) return undefined;
   const latest = standing.findLast((entry) => bindingSwitchIn(entry)?.agentId === lead);
-  if (!latest || latest.sequence <= event.sequence) return readLeadProviderId(standing);
+  if (!latest) return readLeadProviderId(standing);
+  if (latest.sequence <= event.sequence) {
+    const change = bindingSwitchIn(latest);
+    const current = readLeadProviderId(standing);
+    if (!change?.inheritedFromParent || change.to.providerName === current) return current;
+  }
+  const created = standing.find((entry) => entry.kind === SESSION_CREATED_EVENT_KIND);
+  const birth = created && payloadOf(created, SESSION_CREATED_EVENT_KIND);
   for (const direction of [-1, 1]) {
     for (let step = direction; ; step += direction) {
       const entry = events[index + step];
@@ -91,8 +98,13 @@ export function leadProviderAt(
       if (switched?.agentId === lead) {
         return direction < 0 ? switched.to.providerName : switched.from.providerName;
       }
-      const joined = agentBroughtInBy(entry);
-      if (direction < 0 && joined?.agentId === lead) return joined.binding.providerName;
+      if (birth?.parent && payloadOf(entry, "session.activated")?.sessionId === event.sessionId) {
+        if (direction < 0) return birth.mainAgent?.binding.providerName;
+        break;
+      }
+      if (!birth?.parent && direction < 0 && entry.kind === SESSION_CREATED_EVENT_KIND) {
+        return agentBroughtInBy(entry)?.binding.providerName;
+      }
     }
   }
   return undefined;

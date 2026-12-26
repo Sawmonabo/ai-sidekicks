@@ -158,15 +158,23 @@ CREATE TABLE session_review_notes (
 CREATE TABLE session_context_readings (
   session_id           TEXT NOT NULL,
   turn_position        INTEGER NOT NULL CHECK (turn_position >= 0),
+  provider_name        TEXT NOT NULL,
   window_tokens        INTEGER NOT NULL CHECK (window_tokens >= 1),
-  model_window_tokens  INTEGER NOT NULL CHECK (model_window_tokens >= 1),
-  bound_percent        REAL NOT NULL CHECK (bound_percent BETWEEN 0 AND 100),
-  top_stop_percent     REAL NOT NULL CHECK (top_stop_percent BETWEEN 0 AND 100),
+  -- A provider can report usage and window size without disclosing its compaction limit.
+  model_window_tokens  INTEGER CHECK (model_window_tokens >= 1),
+  bound_percent        REAL CHECK (bound_percent BETWEEN 0 AND 100),
+  top_stop_percent     REAL CHECK (top_stop_percent BETWEEN 0 AND 100),
   -- NULL until the provider reports what the session loads.
   bottom_stop_percent  REAL
                        CHECK (bottom_stop_percent IS NULL OR bottom_stop_percent BETWEEN 0 AND 100),
-  session_override     INTEGER NOT NULL CHECK (session_override IN (0, 1)),
+  session_override     INTEGER CHECK (session_override IN (0, 1)),
   usage                TEXT,                    -- JSON: used tokens, share, breakdown
+  CHECK (
+    (model_window_tokens IS NULL AND bound_percent IS NULL AND top_stop_percent IS NULL
+      AND bottom_stop_percent IS NULL AND session_override IS NULL)
+    OR (model_window_tokens IS NOT NULL AND bound_percent IS NOT NULL
+      AND top_stop_percent IS NOT NULL AND session_override IS NOT NULL)
+  ),
   PRIMARY KEY (session_id, turn_position)
 ) STRICT, WITHOUT ROWID;
 
@@ -282,6 +290,9 @@ CREATE TABLE session_create_requests (
   directory               TEXT,
   -- A repair must never silently bind a different checkout when this directory disappears.
   directory_required      INTEGER NOT NULL DEFAULT 0 CHECK(directory_required IN (0, 1)),
+  -- NULL for a chosen model. A provider choice is pending until the first opening
+  -- records its answer. Zero keeps a resolved choice recognizable on a create retry.
+  provider_model_pending  INTEGER CHECK(provider_model_pending IN (0, 1)),
   permission_level        TEXT CHECK(permission_level IN ({permission_levels})),
   session_mode            TEXT CHECK(session_mode IN ({session_modes}))
 ) STRICT;

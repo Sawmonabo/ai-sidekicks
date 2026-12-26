@@ -390,6 +390,7 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
             account: ClaudeProcessAccount::new(Some(account("own"))),
             conversation: ClaudeConversationStart::New {
                 provider_session_id: "conversation".to_owned(),
+                use_provider_model: false,
             },
             listener: Arc::new(NoSession),
             turn_holds: None,

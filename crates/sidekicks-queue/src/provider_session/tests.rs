@@ -24,6 +24,7 @@ use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::recovery::SessionRebuildingDetails;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
@@ -54,7 +55,7 @@ use sidekicks_session::interventions::service::test_fixture::test_intervention_s
 use sidekicks_session::questions::schema::schema_parts;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::engine::test_fixture::{
-    insert_run, queue_on_test_account, test_engine,
+    TEST_MACHINE_DEVICE, insert_run, queue_on_test_account, test_engine,
 };
 use sidekicks_session::run::epochs::ExecutionEpochs;
 use sidekicks_std::mutex_lock::lock;
@@ -74,7 +75,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::test_opening::{
     OrphanedAnswersStandIn, RecordedProcessFollowing, RecordedResumedRuns,
-    record_first_provider_capabilities, test_execution_postures, test_opening_composer,
+    record_first_provider_capabilities, register_opening_account, test_execution_postures,
+    test_opening_composer,
 };
 use super::{
     GitFolderReadError, ProviderSessionGitFolderReader, ProviderSessionOpeningComposer,
@@ -184,6 +186,7 @@ impl Opening {
         insert_run(&database, session_id, earlier_run_id, "running");
         insert_run(&database, session_id, run_id, "running");
         let lead_id = insert_lead(&database, session_id, first_provider().as_str());
+        register_opening_account(&database.reader());
         insert_test_agent_row(
             &database.reader(),
             &session_id,
@@ -193,7 +196,8 @@ impl Opening {
         database
             .reader()
             .execute_batch(
-                "UPDATE session_events SET payload = json_set(payload, '$.mainAgent.binding.effort', 'high')
+                "UPDATE session_events
+                    SET payload = json_set(payload, '$.mainAgent.binding.effort', 'high')
                   WHERE type = 'session.created';
                  UPDATE agents SET effort = 'high';",
             )
@@ -402,6 +406,10 @@ impl Opening {
         })));
         let orphaned_approvals = Arc::new(OrphanedAnswersStandIn::default());
         let sessions = Arc::new(ProviderSessions::new(ProviderSessionsDeps {
+            keep_resolved_effort: Arc::new(|_, _| async {}.boxed()),
+            machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
+                .expect("the test names a device"),
+            writer,
             data_folder: std::path::PathBuf::new(),
             pool: Arc::clone(&pool),
             appender: Arc::new(SessionEventAppender::new(

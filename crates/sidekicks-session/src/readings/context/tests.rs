@@ -26,14 +26,15 @@ fn reading(session_id: SessionId) -> SessionContextReading {
     let percent = |share: f64| Percent::new(share).expect("a test share is a percent");
     SessionContextReading {
         session_id,
+        provider: sidekicks_provider::driver::registry::test_provider(),
         window_tokens: SafeInt::new(200_000).expect("a test window is a safe integer"),
-        compaction: SessionCompactionBound {
+        compaction: Some(SessionCompactionBound {
             model_window_tokens: SafeInt::new(200_000).expect("valid window"),
             bound_percent: percent(80.0),
             top_stop_percent: percent(92.5),
             bottom_stop_percent: Some(percent(14.0)),
             session_override: true,
-        },
+        }),
         usage: Some(SessionContextUsage {
             used_tokens: tokens(120_000),
             used_percent: percent(60.0),
@@ -76,12 +77,11 @@ async fn a_follow_after_a_restart_answers_the_kept_reading_without_compacting() 
         .expect("the open sessions read");
     let readings = ContextReadings::new(Arc::clone(&pool), Arc::clone(&log.writer), &open_sessions);
     readings.publish_compacting(session_id, true);
-    let provider = sidekicks_provider::driver::registry::test_provider();
     let stops = readings.watch_provider_stops();
-    readings.publish_context_reading(provider.clone(), published.clone(), Some(1));
+    readings.publish_context_reading(published.clone(), Some(1));
     let bound = stops
         .borrow()
-        .bound_for(&provider, None)
+        .bound_for(&published.provider, None)
         .expect("both stops reported");
     assert_eq!(bound.lowest.get(), 14);
     assert_eq!(bound.highest.get(), 92);
@@ -118,7 +118,7 @@ async fn a_follow_after_a_restart_answers_the_kept_reading_without_compacting() 
     let usage = later.usage.as_mut().expect("reported usage");
     usage.used_tokens = SafeInt::new(180_000).expect("valid usage");
     usage.used_percent = Percent::new(90.0).expect("valid percentage");
-    restarted.publish_context_reading(provider, later, Some(2));
+    restarted.publish_context_reading(later, Some(2));
     restarted.restore_after_cut(session_id, 1).await;
     assert_eq!(restarted.readings.latest(&session_id), Some(published));
     restarted.restore_after_cut(session_id, 0).await;

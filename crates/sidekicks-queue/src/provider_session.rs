@@ -9,12 +9,12 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use self::agent::LeadOpening;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::machine::settings::LastLeadModel;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -24,6 +24,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -54,6 +55,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
+use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio_util::sync::CancellationToken;
@@ -71,6 +73,7 @@ pub mod auto_memory;
 mod continue_refusal;
 pub mod controls;
 mod crash_loop_restart;
+mod create;
 pub mod errors;
 pub mod held_run_continue;
 pub mod held_tool_calls;
@@ -87,6 +90,15 @@ pub mod test_opening;
 /// of the helpers a relaunch re-attaches. Auto memory also reads the switch, every binding of
 /// the session’s runs and the conversations it left.
 pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 11 + HELPER_REATTACH_STATEMENT_CAPACITY;
+
+/// A brief can open on a destination before the lead's binding changes.
+#[derive(Clone, Copy)]
+pub(crate) enum OpeningTarget<'a> {
+    /// The lead and payer admitted for the run.
+    Admitted(&'a RunTarget),
+    /// A switch or recovery that must deliver its brief on this destination.
+    HandOver(&'a RunTarget),
+}
 
 /// Composes a session's opening from its lead, on the account given, which its create carries,
 /// with the tool servers the [`OpeningSource`] names. Fails when the session has no lead or no
@@ -126,6 +138,13 @@ pub enum GitFolderReadError {
 
 /// What the provider sessions read, write and call.
 pub struct ProviderSessionsDeps {
+    /// The local device records a provider-selected model on the lead.
+    pub machine_device_id: DeviceId,
+    /// Commits an opening whose model needs no change event.
+    pub writer: Arc<DatabaseWriter>,
+    /// Keep an explicit effort once its provider has chosen the model it applies to.
+    pub keep_resolved_effort:
+        Arc<dyn Fn(SessionId, LastLeadModel) -> BoxFuture<'static, ()> + Send + Sync>,
     /// Home of the shared agent memory.
     pub data_folder: PathBuf,
     /// The read pool every read of a session's bindings, mode and level goes through.
@@ -271,8 +290,13 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         run_id: RunId,
-        target: Option<&RunTarget>,
+        opening: Option<OpeningTarget<'_>>,
     ) -> Result<(), ProviderSessionError> {
+        let (target, hand_over) = match opening {
+            Some(OpeningTarget::Admitted(target)) => (Some(target), false),
+            Some(OpeningTarget::HandOver(target)) => (Some(target), true),
+            None => (None, false),
+        };
         let mut account_hold: Option<StartAccountHold<'_>> = None;
         loop {
             let hold = self.hold_start(session_id).await?;
@@ -336,14 +360,15 @@ impl ProviderSessions {
                     .await?;
                 self.bind_run(&hold, run_id, target).await?;
             } else {
-                let opened = self.create(session_id, run_id, lead, account).await?;
-                self.record_opened(session_id, opened);
+                self.create(session_id, run_id, lead, account, hand_over)
+                    .await?;
             }
             return Ok(());
         }
     }
 
-    /// Binds the run to the open provider's conversation, reusing its binding on that run.
+    /// Binds the run to the open conversation and returns its id and the committed lead
+    /// together, including any model the provider chose during launch.
     /// Fails if this daemon has no open process or the process has no conversation.
     /// A provider task cannot wait on a transition that might be calling it.
     pub(crate) async fn open_run_binding(
@@ -351,7 +376,7 @@ impl ProviderSessions {
         run_id: RunId,
         session_id: SessionId,
         process: DaemonTurnProcess,
-    ) -> Result<RuntimeBindingId, ProviderSessionError> {
+    ) -> Result<(RuntimeBindingId, SessionLead), ProviderSessionError> {
         let hold = if process == DaemonTurnProcess::ProviderStarted {
             self.deps
                 .transition_lock
@@ -503,18 +528,18 @@ impl ProviderSessions {
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
         target: Option<&RunTarget>,
-    ) -> Result<RuntimeBindingId, ProviderSessionError> {
+    ) -> Result<(RuntimeBindingId, SessionLead), ProviderSessionError> {
         let session_id = *hold.key();
         let provider = self
             .opened_provider(session_id)
             .ok_or(ProviderSessionError::NotOpen { session_id })?;
         // A fork or a relaunch may have moved the open provider onto a new conversation.
-        let (_, mut current) = self
+        let (lead, mut current) = self
             .read_resume_source(session_id, Some(provider))
             .await?
             .ok_or(ProviderSessionError::NoConversation { session_id })?;
         if current.run_id == run_id {
-            return Ok(current.id);
+            return Ok((current.id, lead));
         }
         if let Some(target) = target {
             current
@@ -546,112 +571,7 @@ impl ProviderSessions {
                 },
             )
             .await?;
-        Ok(binding.id)
-    }
-
-    // A new session's first process. Its binding's cursor opens before the provider runs, since
-    // the provider delivers under the binding at once, and its row is written once the create
-    // answers, with the build that process reported and the conversation it opened; a failed
-    // create leaves neither. It runs on `provider`, on the account `run_id` was admitted against.
-    async fn create(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        lead: SessionLead,
-        provider_account_id: ProviderAccountId,
-    ) -> Result<OpenedSession, ProviderSessionError> {
-        self.check_reviewed(session_id, Some((&lead, &provider_account_id)))
-            .await?;
-        let agent_id = lead.agent_id;
-        let mut opening = self
-            .compose(
-                session_id,
-                Some(lead),
-                provider_account_id,
-                OpeningSource::Composed,
-            )
-            .await?;
-        self.deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                LeadOpening::read(reader, session_id, agent_id)
-            })
-            .await?
-            .apply(self, &mut opening)
-            .await?;
-        let execution_posture = posture_of(session_id, &opening)?;
-        let SessionProviderOpening {
-            workspace: _,
-            provider,
-            git_folder,
-            mut create_params,
-            function_legs_for,
-        } = opening;
-        let driver = match self.deps.providers.lookup(&provider) {
-            Ok(driver) => driver,
-            Err(refusal) => {
-                return Err(self
-                    .answer_failed_start(session_id, &provider, refusal.into())
-                    .await);
-            }
-        };
-        let contract_version = self
-            .deps
-            .providers
-            .contract_version(&provider)?
-            .ok_or_else(|| ProviderSessionError::NoContractVersion {
-                provider: provider.clone(),
-            })?;
-        let spawn_config = spawn_config_of(&create_params);
-        let binding_id = mint_runtime_binding_id();
-        self.deps
-            .binding_cursors
-            .open_binding(
-                session_id,
-                binding_id.clone(),
-                run_id,
-                provider.clone(),
-                create_params.provider_account_id.clone(),
-            )
-            .await?;
-        if let Err(stopped) = self.refuse_stopping(session_id) {
-            self.deps.binding_cursors.forget_binding(&binding_id);
-            return Err(stopped);
-        }
-        let legs = function_legs_for(&binding_id);
-        create_params.on_mcp_server_status = legs.on_mcp_server_status;
-        let handle = match driver.create_session(create_params).await {
-            Ok(handle) => handle,
-            // A run whose session never opened keeps no binding.
-            Err(create) => {
-                self.deps.binding_cursors.forget_binding(&binding_id);
-                return Err(self
-                    .answer_failed_start(session_id, &provider, create.into())
-                    .await);
-            }
-        };
-        let recorded = self
-            .deps
-            .binding_cursors
-            .record_opened_binding(CreateRuntimeBindingInput {
-                id: binding_id,
-                run_id,
-                provider_name: provider.clone(),
-                contract_version,
-                spawned_version: handle.spawned_version,
-                resume_handle: Some(handle.resume_handle),
-                spawn_config,
-                runtime_metadata: handle.runtime_metadata,
-            })
-            .await;
-        if let Err(unrecorded) = recorded {
-            return Err(close_unrecorded(driver.as_ref(), session_id, unrecorded.into()).await);
-        }
-        Ok(OpenedSession {
-            provider,
-            execution_posture,
-            git_folder,
-        })
+        Ok((binding.id, lead))
     }
 
     // The account `run_id` was admitted against.

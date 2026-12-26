@@ -196,6 +196,7 @@ impl ProviderSwitches {
         let (_, landed_provider_account_id) = self.landing(row, &target.lead.binding).await?;
         let changed =
             SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
+                inherited_from_parent: None,
                 switch_id: switch_id.clone(),
                 source: AgentBindingChangeSource::Selection,
                 declared_losses: brief.declared_losses.clone(),
@@ -213,7 +214,7 @@ impl ProviderSwitches {
             .commit_settlement(
                 row.session_id,
                 row.agent_id,
-                &switch_id,
+                pending,
                 &changed,
                 store_hand_over_brief(&row.session_id, &switch_id, &brief.text),
             )
@@ -282,7 +283,10 @@ impl AgentSwitchBoundary for ProviderSwitches {
         async move {
             let interrupt = self.interrupts.acquire(agent_id).await;
             loop {
-                let target = match self.settle(agent_id, switch_id.clone()).await? {
+                let target = match self
+                    .settle(agent_id, switch_id.clone(), Some(&admitted))
+                    .await?
+                {
                     SwitchSettlement::Brief(hand_over) => {
                         drop(interrupt);
                         let hand_over = Arc::<PendingHandOver>::from(hand_over);

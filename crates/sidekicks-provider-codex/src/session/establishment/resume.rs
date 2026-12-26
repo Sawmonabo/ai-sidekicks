@@ -208,9 +208,10 @@ impl CodexSessionEstablishment {
             loaded,
             rejoining,
             mut resumed,
-            settings,
+            mut settings,
             mut tool_servers,
         } = prepared?;
+        settings.applied_effort = resumed.reasoning_effort.take();
         let verified = rejoining
             && task
                 .record
@@ -316,7 +317,6 @@ impl CodexSessionEstablishment {
             .collect();
         record.daybreak_enabled = resumed.daybreak_enabled;
         record.declared_output_speed = resumed.declared_output_speed;
-        record.reasoning_effort = resumed.reasoning_effort;
         record.note_resumed_profile(resumed.profile_fallback.take(), resumed.was_held);
         record.thread_paths = resumed.thread_paths;
         self.record_service_process(record.session_id, &record.service);

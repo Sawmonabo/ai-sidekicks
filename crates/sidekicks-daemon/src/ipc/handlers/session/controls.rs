@@ -78,11 +78,15 @@ pub(crate) fn register_session_controls(
         move |request: SessionPermissionLevelUpdateRequest, _context: HandlerContext| {
             let methods = Arc::clone(&leveling);
             async move {
-                let SessionPermissionLevelUpdateRequest { session_id, level } = request;
+                let SessionPermissionLevelUpdateRequest {
+                    session_id,
+                    level,
+                    first_send,
+                } = request;
                 methods.sources.resolve_driver(session_id).await?;
                 methods
                     .provider_sessions
-                    .change_level(session_id, level)
+                    .change_level(session_id, level, first_send.as_ref())
                     .await?;
                 Ok(SessionPermissionLevelUpdateResponse { session_id, level })
             }
@@ -94,11 +98,15 @@ pub(crate) fn register_session_controls(
         move |request: SessionModeUpdateRequest, _context: HandlerContext| {
             let methods = Arc::clone(&moding);
             async move {
-                let SessionModeUpdateRequest { session_id, mode } = request;
+                let SessionModeUpdateRequest {
+                    session_id,
+                    mode,
+                    first_send,
+                } = request;
                 methods.sources.resolve_driver(session_id).await?;
                 methods
                     .provider_sessions
-                    .change_mode(session_id, mode)
+                    .change_mode(session_id, mode, first_send.as_ref())
                     .await?;
                 Ok(SessionModeUpdateResponse { session_id, mode })
             }
@@ -119,11 +127,11 @@ pub(crate) fn register_session_controls(
             let file = Arc::clone(&file);
             let readings = Arc::clone(&readings);
             async move {
-                let (provider, _) = methods.sources.resolve_driver(request.session_id).await?;
+                methods.sources.providers.lookup(&request.provider)?;
                 let settings = file.read().await?.settings;
                 let default = settings
                     .provider_knobs
-                    .knobs_of(&provider)
+                    .knobs_of(&request.provider)
                     .auto_compact_percent;
                 methods
                     .provider_sessions

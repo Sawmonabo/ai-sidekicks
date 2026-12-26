@@ -2,7 +2,6 @@
 //! A hand-off checks the same destination again before its first message.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -29,9 +28,9 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 
 use super::{SessionCreateError, SessionCreation};
-use crate::directory::provider_port::{read_run_folder_on, run_folder_guard};
+use crate::directory::provider_port::{RunFolder, read_run_folder_on, run_folder_guard};
 use crate::permission_level::{SessionPermission, read_session_permission_level};
-use crate::run::agent::{SessionLead, lead_binding_guard, read_lead_revision};
+use crate::run::agent::{SessionLead, lead_binding_guard, read_lead_revision, uses_provider_model};
 use crate::run::stored_leg::{read_lead_binding_on, runtime_payer_guard};
 
 /// Which choice governs the next step in the session.
@@ -51,7 +50,8 @@ pub(super) struct StartTarget {
     /// The lead recorded on the destination.
     pub(super) lead: SessionLead,
     payer: RegisteredAccount,
-    folder: PathBuf,
+    folder: RunFolder,
+    use_provider_model: bool,
     exact: bool,
     requested: Option<PermissionLevel>,
     /// The snapshot conditions to include in the activation or send.
@@ -59,16 +59,16 @@ pub(super) struct StartTarget {
 }
 
 impl StartTarget {
-    /// A delayed seed can follow a provider move and an existing conversation.
-    /// A session still provisioning has no conversation. Fails on a read error.
+    /// A seed or a copy can have an existing conversation. The copy already owns
+    /// its provider leg during provisioning. Fails on a read error.
     pub(super) fn read(
         snapshot: &rusqlite::Connection,
         id: SessionId,
         bound: i64,
         choice: StartChoice,
     ) -> Result<Self, SessionCreateError> {
-        let active = matches!(choice, StartChoice::Seed);
-        let (lead, sequence, leg) = if active {
+        let can_resume = matches!(choice, StartChoice::Seed | StartChoice::Draft(_));
+        let (lead, sequence, leg) = if can_resume {
             let stored = read_lead_binding_on(snapshot, &id, bound, None, true)?
                 .ok_or_else(|| session_not_found(&id))?;
             (stored.lead, stored.sequence, stored.binding)
@@ -79,7 +79,7 @@ impl StartTarget {
         };
         let provider = &lead.binding.provider_name;
         let mut guards = vec![lead_binding_guard(&id, sequence, bound)];
-        if active {
+        if can_resume {
             guards.push(runtime_payer_guard(
                 &id,
                 &lead,
@@ -121,13 +121,15 @@ impl StartTarget {
                 (Some(stored), true)
             }
         };
+        let use_provider_model = !exact && uses_provider_model(snapshot, &id, &lead.agent_id)?;
         guards.push(run_folder_guard(id, folder.place.as_ref(), &folder.path));
         Ok(Self {
             id,
             lead,
             payer,
             guards,
-            folder: folder.path,
+            folder,
+            use_provider_model,
             requested,
             exact,
         })
@@ -142,30 +144,45 @@ impl StartTarget {
         let requested = self.requested;
         let binding = &self.lead.binding;
         let provider = &binding.provider_name;
-        let driver = creation.lead_driver(self.lead.agent_id, provider)?;
-        if self.exact {
-            creation
-                .check_destination_model(
-                    driver.as_ref(),
-                    self.id,
-                    self.lead.agent_id,
-                    &super::session_lead(binding),
+        let starting = if self.use_provider_model {
+            // The draft preview can be for a different folder or login. Check the
+            // actual starting controls here without turning the reading into a pick.
+            let (_, reading) = creation
+                .read_initial_lead(
                     &self.payer,
+                    self.folder.place.clone(),
+                    self.folder.path.clone(),
                     None,
+                    requested,
                 )
                 .await?;
-            creation.enabled_settings(provider).await?;
-        }
-        let starting = driver
-            .read_starting_level(StartingLevelParams {
-                session_id: self.id,
-                working_folder: self.folder.clone(),
-                model: binding.model_id.clone(),
-                provider_account_id: self.payer.account_id.clone(),
-                requested_level: requested,
-                require_exact: self.exact,
-            })
-            .await?;
+            StartingLevel::from_lead(reading, requested)
+        } else {
+            let driver = creation.lead_driver(self.lead.agent_id, provider)?;
+            if self.exact {
+                creation
+                    .check_destination_model(
+                        driver.as_ref(),
+                        self.id,
+                        self.lead.agent_id,
+                        &super::session_lead(binding),
+                        &self.payer,
+                        None,
+                    )
+                    .await?;
+                creation.enabled_settings(provider).await?;
+            }
+            driver
+                .read_starting_level(StartingLevelParams {
+                    session_id: self.id,
+                    working_folder: self.folder.path.clone(),
+                    model: binding.model_id.clone(),
+                    provider_account_id: self.payer.account_id.clone(),
+                    requested_level: requested,
+                    require_exact: self.exact,
+                })
+                .await?
+        };
         let authenticated = self
             .payer
             .health

@@ -46,7 +46,6 @@ use crate::run::start::{ClaudeRunStart, ClaudeTurnAuthority, claude_session_unav
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::context::ClaudeSpawnContextError;
-use crate::session::establishment::figures::ClaudeHeldFigures;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::permissions::{ClaudePermissionSendTurn, hold_claude_permission_sends};
 use crate::session::state::LiveClaudeSession;
@@ -69,7 +68,6 @@ pub(crate) struct ClaudeStagedOpening {
     live: Arc<LiveClaudeSession>,
     admission: std::sync::Weak<()>,
     run_start: ClaudeRunStart,
-    figures: Arc<ClaudeHeldFigures>,
     run_id: RunId,
     delivery: Option<RunDelivery>,
     written: Mutex<Option<oneshot::Sender<()>>>,
@@ -120,7 +118,8 @@ impl ClaudeStagedOpening {
                 if legs.continues_interrupted_turn {
                     return Err(refused());
                 }
-                self.figures
+                self.run_start
+                    .figures
                     .read_offered_levels(
                         &legs.spawn_environment,
                         legs.guest.clone(),
@@ -443,7 +442,6 @@ impl ClaudeSessionControls {
                     commands: Arc::default(),
                     permission: Arc::new(ClaudePermissionModeRecord::new(mode)),
                     run_start: self.run_start.clone(),
-                    figures: Arc::clone(&self.figures),
                     live: Arc::clone(live),
                     admission: owner.admission.clone(),
                     run_id: run.run_id,

@@ -3,7 +3,9 @@
 // the command list, which sends a picked row as its line where the composer runs it from there.
 
 import { COMPACT_COMMAND_NAME } from "#renderer/lib/compaction.js";
+import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
 import { compactFromLine, type CompactionInput } from "./compaction.js";
+import { autoCompactCommand } from "./console/session.js";
 import { startWorkflowFromLine, type WorkflowStartInput } from "./workflow/start-from-line.js";
 import type { CommandOutcome, ComposerCommandLine } from "../types.js";
 import { WORKFLOW_COMMAND_ROOT } from "./workflow/grammar.js";
@@ -28,9 +30,11 @@ export const LINE_READING_COMMAND_IDS: readonly string[] = [WORKFLOW_COMMAND_ROO
 export function composerLineHandlers(
   workflow: WorkflowStartInput,
   compaction?: CompactionInput,
+  controls?: ComposerControls,
 ): ComposerCommandLineHandlers {
   const handlers = new Map<string, (line: ComposerCommandLine) => Promise<CommandOutcome>>();
   handlers.set(WORKFLOW_COMMAND_ROOT, (line) => startWorkflowFromLine(line, workflow));
+  handlers.set("autocompact", autoCompactCommand(compaction, controls));
   if (compaction !== undefined) {
     handlers.set(COMPACT_COMMAND_NAME, (line) => compactFromLine(line, compaction));
   }

@@ -6,6 +6,7 @@ import {
 import { Menu } from "@base-ui/react/menu";
 import type { ReactNode } from "react";
 
+import type { LastLeadModel } from "@ai-sidekicks/contracts/machine/settings";
 import type { ProviderModel } from "@ai-sidekicks/contracts/provider/driver/capabilities";
 import type {
   ProviderLeadReadResponse,
@@ -70,10 +71,9 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
               modelGroups(props)?.flatMap<ControlChoice>(({ report, section, accountAction }) =>
                 accountAction === undefined
                   ? (report.models?.map((row) => ({
-                      name: modelLabel(row),
+                      ...modelChoice(props, report.providerName, row),
                       aliases: [row.id],
                       description: section.name,
-                      choose: () => props.onModel(report.providerName, row),
                     })) ?? [])
                   : [accountAction],
               ) ?? [],
@@ -254,7 +254,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
 }
 
 interface LeadControlsProps {
-  readonly onModel: (provider: ProviderId, model: ProviderModel) => void;
+  readonly onModel: (model: Omit<LastLeadModel, "effort">, isCurrent: boolean) => void;
   readonly onEffort: ((level: string) => void) | undefined;
   readonly onSpeed: (speed: string) => void;
   readonly onMode: (mode: SessionMode) => void;
@@ -353,6 +353,27 @@ function modelGroups(props: LeadControlsProps) {
     );
 }
 
+// A lead read can supply the selected variant's window before the catalog does.
+function modelChoice(props: LeadControlsProps, providerName: ProviderId, row: ProviderModel) {
+  const isCurrent = row === props.model;
+  const contextWindow =
+    row.contextWindow ?? (isCurrent && row.largerWindow ? props.largerWindow : undefined);
+  return {
+    name: contextWindow === undefined ? row.name : modelLabel({ name: row.name, contextWindow }),
+    choose: () =>
+      props.onModel(
+        {
+          providerName,
+          modelId: row.id,
+          ...(row.largerWindow && contextWindow !== undefined
+            ? { largerWindow: contextWindow }
+            : {}),
+        },
+        isCurrent,
+      ),
+  };
+}
+
 function ModelControl(props: LeadControlsProps): React.JSX.Element {
   const { model, modelId, provider } = props;
   const groups = modelGroups(props);
@@ -362,22 +383,33 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
       ({ report, accountAction }) => accountAction === undefined && !report.models?.length,
     );
   const current = groups?.find(({ report }) => report.providerName === provider)?.report;
+  const listedName = useModelLabel(
+    provider === undefined || modelId === undefined
+      ? undefined
+      : modelKeyOf(provider, modelId, props.largerWindow !== undefined),
+    model?.name,
+  );
+  const name = listedName ?? modelId;
   const label =
-    useModelLabel(
-      provider === undefined || modelId === undefined
-        ? undefined
-        : modelKeyOf(provider, modelId, props.largerWindow !== undefined),
-      model?.largerWindow ? modelLabel(model) : model?.name,
-    ) ?? modelId;
+    name !== undefined && props.largerWindow !== undefined
+      ? modelLabel({ name, contextWindow: props.largerWindow })
+      : name;
   const needsLogin =
     props.isDraft &&
     groups !== undefined &&
     groups.length > 0 &&
     groups.every(({ accountAction }) => accountAction !== undefined);
+  // A partial list can omit the provider's active model. Only flag a formerly listed choice.
+  const missing =
+    model === undefined &&
+    listedName !== undefined &&
+    props.resolved !== undefined &&
+    props.resolved.modelId !== modelId &&
+    current?.models !== undefined;
   const word = needsLogin
     ? "Sign in to send"
-    : model === undefined && label !== undefined && current?.models !== undefined
-      ? `${label} · no longer offered`
+    : missing
+      ? `${label} · Missing from the current list`
       : (label ?? "Choose model");
   return (
     <ChoiceMenu
@@ -405,14 +437,17 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
           ) : report.models.length === 0 ? (
             <div className="meridian-lead-controls__note">No models</div>
           ) : (
-            report.models.map((row) => (
-              <Choice
-                key={modelKeyOf(report.providerName, row.id, row.largerWindow)}
-                value={row}
-                word={modelLabel(row)}
-                choose={() => props.onModel(report.providerName, row)}
-              />
-            ))
+            report.models.map((row) => {
+              const choice = modelChoice(props, report.providerName, row);
+              return (
+                <Choice
+                  key={modelKeyOf(report.providerName, row.id, row.largerWindow)}
+                  value={row}
+                  word={choice.name}
+                  choose={choice.choose}
+                />
+              );
+            })
           )}
         </Menu.Group>
       ))}

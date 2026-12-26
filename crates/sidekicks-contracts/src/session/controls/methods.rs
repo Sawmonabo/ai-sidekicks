@@ -21,7 +21,7 @@ use crate::method_descriptor::EmptyPayload;
 use crate::provider::declaration::ProviderDeclarationText;
 use crate::provider::driver::compaction::SessionContextCompactResponse;
 use crate::provider::id::ProviderId;
-use crate::run::queue::AgentQueueItemCreateResponse;
+use crate::run::queue::{AgentQueueItemCreateResponse, FirstSendDestination};
 use crate::session::cost::{SessionBudgetState, TokensPerRun, UsdMicros};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -95,6 +95,14 @@ pub enum PermissionLevel {
 pub struct SessionPermissionLevelUpdateRequest {
     /// The session.
     pub session_id: SessionId,
+    /// For an edited retry, require the draft's previous destination before applying the change.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FirstSendDestination")]
+    pub first_send: Option<FirstSendDestination>,
     /// The level to move to.
     pub level: PermissionLevel,
 }
@@ -140,6 +148,14 @@ pub enum SessionMode {
 pub struct SessionModeUpdateRequest {
     /// The session.
     pub session_id: SessionId,
+    /// For an edited retry, require the draft's previous destination before applying the change.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FirstSendDestination")]
+    pub first_send: Option<FirstSendDestination>,
     /// The mode to run in.
     pub mode: SessionMode,
 }
@@ -171,6 +187,10 @@ number! {
 pub struct SessionAutoCompactUpdateRequest {
     /// The session.
     pub session_id: SessionId,
+    /// The provider whose range the user saw.
+    pub provider: ProviderId,
+    /// The full model window the slider or command used to select the bound.
+    pub model_window_tokens: SafeInt<1>,
     /// The bound, or `null` for the Settings default.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<AutoCompactPercent>")]

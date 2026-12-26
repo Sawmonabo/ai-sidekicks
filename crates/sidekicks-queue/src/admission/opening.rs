@@ -1,11 +1,7 @@
-//! The item each run the queue starts or continues opens with: the table of openings whose
-//! outcome is not yet written, with the openings an undo's release reserved and the compactions
-//! running beside it; the lock a read of a run's opening takes once no hold on the session's lead
-//! stands; what the driver is handed for an opening, which a compaction never is; the driver's
-//! start of the run's turn with it, given up once a newer lead run, a turn its provider started,
-//! took the session's turn, for the engine to give way to that run; and the admission and binding
-//! of a turn the daemon starts on a session itself, which opens a session this daemon has not
-//! opened as an admitted run does, after a place at the memory gate.
+//! The opening message of a new or continued run, its reservation and delivery.
+//! Compactions run beside the queue and never open a turn. A newer provider turn
+//! can take the session's turn before delivery. Daemon turns also pass the memory
+//! gate before opening the session and binding to its conversation.
 
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
@@ -57,6 +53,7 @@ use crate::agent_switch::{RunTarget, SettledRunBinding, deliver_brief, prepare_d
 use crate::changes::{QueueChangeSignals, QueueKey};
 use crate::delivery::OpeningMessages;
 use crate::error::QueueError;
+use crate::provider_session::OpeningTarget;
 use crate::provider_session::errors::ProviderSessionError;
 
 /// The message each run being started or continued opens with, until the start writes its
@@ -549,11 +546,8 @@ impl QueueAdmission {
             .await
     }
 
-    // Opens the session's provider session once the setup gates have made its working folder,
-    // waits for its process to settle, then hands the driver the run's opening on the run's own
-    // binding, opened on the leg the process settled on. A newer lead run that took the session's
-    // turn, or a continue's opening, before the driver call gives the start up, opening nothing,
-    // refused as the driver refuses a start for a turn in flight.
+    // After setup, wait for the process to settle and start on the resulting binding.
+    // Yield if a newer run took the turn or a continued run's opening.
     async fn start_driver(
         &self,
         session_id: SessionId,
@@ -584,23 +578,29 @@ impl QueueAdmission {
         if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
             return Err(turn_in_flight());
         }
-        let target = binding.map(|(target, _)| target);
+        let target = binding.map(|(target, brief)| match brief {
+            Some(_) => OpeningTarget::HandOver(target),
+            None => OpeningTarget::Admitted(target),
+        });
         self.deps
             .provider_sessions
             .open(session_id, run_id, target)
             .await?;
         self.settle_session(session_id, driver.as_ref()).await?;
-        let binding_id = self
+        let (binding_id, committed) = self
             .deps
             .provider_sessions
             .open_run_binding(run_id, session_id, DaemonTurnProcess::LiveOnly)
             .await?;
-        let agent_id = match target {
-            Some(target) => target.lead.agent_id,
-            None => self.read_run_agent(session_id, run_id).await?,
+        // Only a brief opens on a destination that has not committed yet.
+        let (agent_id, selection) = match target {
+            Some(OpeningTarget::HandOver(target)) => {
+                (target.lead.agent_id, Some(&target.lead.binding))
+            }
+            Some(OpeningTarget::Admitted(_)) => (committed.agent_id, Some(&committed.binding)),
+            None => (self.read_run_agent(session_id, run_id).await?, None),
         };
         let step_bound = read_step_bound(&self.deps.pool, session_id).await?;
-        let selection = target.map(|target| &target.lead.binding);
         let mut params = StartRunParams {
             run_id,
             opening: RunOpening {
@@ -762,7 +762,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
                     .await
                     .map_err(not_recorded)?;
             }
-            let binding_id = self
+            let (binding_id, _) = self
                 .deps
                 .provider_sessions
                 .open_run_binding(run_id, session_id, process)

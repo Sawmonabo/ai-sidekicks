@@ -28,22 +28,36 @@ export interface ContextRingProps {
 /** Open the session's compaction range above its meter. A draft shows its provider's stops. */
 export function ContextRing(props: ContextRingProps): React.JSX.Element {
   const { reading } = props;
-  const bound = reading?.compaction ?? props.compaction;
-  return bound === undefined ? (
-    <span className="meridian-context-ring">
-      <Meter usedPercent={0} />
-    </span>
+  const bound = reading === undefined ? props.compaction : reading.compaction;
+  const usedPercent = Math.round(reading?.usage?.usedPercent ?? 0);
+  return bound === undefined || bound === null ? (
+    <HoverLabel text={`Context ${formatPercent(usedPercent / 100)}`} textRole="name">
+      <span className="meridian-context-ring" role="img">
+        <Meter usedPercent={usedPercent} />
+      </span>
+    </HoverLabel>
   ) : (
-    <CompactionControl key={reading?.sessionId} {...props} bound={bound} />
+    <CompactionControl
+      key={
+        reading === undefined
+          ? undefined
+          : `${reading.sessionId}:${reading.provider}:${String(bound.modelWindowTokens)}`
+      }
+      {...props}
+      bound={bound}
+      usedPercent={usedPercent}
+    />
   );
 }
 
 function CompactionControl({
   reading,
   bound,
+  usedPercent,
   onBoundChange,
 }: ContextRingProps & {
   readonly bound: SessionCompactionBound;
+  readonly usedPercent: number;
 }): React.JSX.Element {
   const [preview, setPreview] = useState<number>();
   const [open, setOpen] = useState(false);
@@ -56,7 +70,6 @@ function CompactionControl({
       },
     },
   });
-  const usedPercent = Math.round(reading?.usage?.usedPercent ?? 0);
   const bottom = reading === undefined || reading.usage === null ? null : bound.bottomStopPercent;
   const minimum = bottom ?? 0;
   const maximum = bound.topStopPercent;

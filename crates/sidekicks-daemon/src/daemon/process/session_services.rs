@@ -102,6 +102,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::configuration::ConfigurationStore;
+use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::daemon::process::approvals::{
     ApprovalAttachments, ApprovalStart, Approvals, build_approvals, start_approval_attachments,
 };
@@ -155,6 +156,8 @@ pub(crate) struct SessionServiceStart {
     /// The current machine settings. Each new decision takes one snapshot.
     pub(crate) live_settings:
         tokio::sync::watch::Receiver<sidekicks_contracts::machine::settings::MachineSettings>,
+    /// Records a lead's explicit effort once the provider chooses its model.
+    pub(crate) settings_file: Arc<MachineSettingsFile>,
     /// Every provider's background work, which the permission check refuses.
     pub(crate) background_work: Arc<BackgroundWorkForms>,
     /// The workflow actions' rules.
@@ -365,6 +368,7 @@ pub(crate) fn build_session_services(
         machine_device_id,
         shell_lines,
         live_settings,
+        settings_file,
         background_work,
         authorizer,
         data_folder,
@@ -486,7 +490,7 @@ pub(crate) fn build_session_services(
                 providers: Arc::clone(&providers),
                 plan_holds,
                 held_choice_answers: Arc::clone(&held_choice_answers),
-                machine_device_id,
+                machine_device_id: machine_device_id.clone(),
             },
             engine.clone(),
         );
@@ -562,6 +566,19 @@ pub(crate) fn build_session_services(
     // The sweep stops through the interventions, which the queue over these sessions builds.
     let helper_sweep = Arc::new(PortRegistration::new("helper sweep"));
     let provider_sessions = Arc::new(ProviderSessions::new(ProviderSessionsDeps {
+        machine_device_id,
+        writer: Arc::clone(&writer),
+        keep_resolved_effort: Arc::new(move |session_id, pick| {
+            let file = Arc::clone(&settings_file);
+            Box::pin(async move {
+                if let Err(error) = file.keep_resolved_effort(session_id, pick).await {
+                    tracing::warn!(
+                        %session_id, %error,
+                        "the resolved lead effort could not be kept as the last pick"
+                    );
+                }
+            })
+        }),
         data_folder,
         pool: Arc::clone(&reads),
         appender: Arc::clone(&appender),

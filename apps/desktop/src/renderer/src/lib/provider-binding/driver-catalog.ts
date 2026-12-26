@@ -64,7 +64,7 @@ export function modelsFor(
   );
 }
 
-/** The selected row, including a larger window named by its own id without a token figure. */
+/** A larger window with its own id stays selected when its token figure arrives after the pick. */
 export function modelForBinding(
   catalog: DriverCatalogReading | undefined,
   driverName: ProviderId | undefined,
@@ -75,10 +75,11 @@ export function modelForBinding(
     return undefined;
   }
   const rows = modelsFor(catalog, driverName);
-  return (
-    findProviderModelRow(rows, modelId, largerWindow !== undefined) ??
-    rows.find((row) => row.id === modelId && row.largerWindow && row.contextWindow === undefined)
-  );
+  if (largerWindow === undefined) {
+    const standard = findProviderModelRow(rows, modelId, false);
+    if (standard !== undefined) return standard;
+  }
+  return findProviderModelRow(rows, modelId, true);
 }
 
 /** A key stable across reordered reports and distinct for both windows of the same model. */
@@ -86,8 +87,8 @@ export function modelKeyOf(provider: ProviderId, modelId: string, largerWindow: 
   return JSON.stringify([provider, modelId, largerWindow]);
 }
 
-/** Name a catalog row with its reported context window, if known. */
-export function modelLabel(model: ProviderModel): string {
+/** Name a model with its reported context window, if known. */
+export function modelLabel(model: Pick<ProviderModel, "name" | "contextWindow">): string {
   return model.contextWindow === undefined
     ? model.name
     : `${model.name} · ${formatCompactCount(model.contextWindow)}`;

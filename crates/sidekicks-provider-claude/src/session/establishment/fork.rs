@@ -120,6 +120,7 @@ impl ClaudeSessionEstablishment {
             .await
             .map_err(fork_failure)?;
         Ok(ProviderSessionHandle {
+            resolved_model: None,
             provider_session_id: id.clone(),
             resume_handle: id,
             spawned_version: params.source_version,
@@ -210,9 +211,8 @@ impl ClaudeSessionEstablishment {
             establishment: ClaudeUsageEstablishment::Resume {
                 prior_emitted_thread_id: predecessor.provider_session_id.clone(),
             },
-            command_choices: predecessor.command_choices.clone(),
             spawn_binding: predecessor.spawn_binding.clone(),
-            model_check: ClaudeModelCheck::Unchecked,
+            model_check: ClaudeModelCheck::Inherited(predecessor.command_choices.clone()),
             ultracode: settings.ultracode_requested,
             step_bound: context.step_bound,
             resumed_binding_id: None,

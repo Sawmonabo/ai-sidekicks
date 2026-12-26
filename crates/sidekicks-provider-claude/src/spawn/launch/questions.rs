@@ -169,7 +169,7 @@ async fn start_question(
             .map(str::to_owned),
     );
     if let Some(legs) = session {
-        add_model_arguments(&mut arguments, &legs.model, legs.effort.as_ref());
+        add_model_arguments(&mut arguments, Some(&legs.model), legs.effort.as_ref());
     }
     // A permission rule can preapprove a shell even under dontAsk. Claude Code
     // fixes --tools at startup. Replace the idle process at most once, only when

@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -16,8 +17,10 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::SessionSpawnContext;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::default_model::read_default_model;
 use sidekicks_provider::driver::session_control::{
-    RequestedEffort, ResumeSessionParams, SessionToolServer, SubagentPolicy,
+    CreateSessionParams, RequestedEffort, ResolvedModel, ResumeSessionParams, SessionToolServer,
+    SubagentPolicy,
 };
 use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
 use sidekicks_provider::spawn_environment::{
@@ -26,20 +29,33 @@ use sidekicks_provider::spawn_environment::{
 use sidekicks_provider::wsl::GuestHome;
 
 use crate::DESCRIPTOR;
+use crate::capabilities::read_codex_service_model_catalog;
 use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
 use crate::config_read::permission_profiles::resolve_active_denies;
 use crate::config_read::{read_codex_config, read_codex_requirements};
 use crate::exec_relay::compose_codex_command_channel_folder;
+use crate::mcp::session_table::CodexLoadedServers;
+use crate::output_speed::{
+    choose_speed, compose_codex_service_tier, needs_speed_catalog, resolve_codex_output_speed_level,
+};
 use crate::permission_level::{CodexPersonalDeny, CodexProfileFolders, CodexProfileId};
+use crate::service::command::catalog::CatalogSelection;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::session::context_reading::read_codex_kept_context;
+use crate::session::controls::update_codex_turn_defaults;
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
+use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::helper_roles::write_codex_helper_roles;
 use crate::session::starting_level::CodexSessionConfig;
-use crate::thread::settings::CodexThreadSettings;
+use crate::session::state::CodexSessionRecord;
+use crate::thread::settings::{
+    CodexServiceTierChange, CodexThreadSettings, compose_codex_collaboration_mode,
+};
+use crate::thread::view::read_thread_reasoning_effort;
+use crate::transport::connection::CodexAppServerConnection;
 
 /// What a start or a resume composes the conversation's settings from.
 pub(super) struct CodexSettingsRequest<'params> {
@@ -211,6 +227,7 @@ impl CodexSessionEstablishment {
             model_context_window: request.larger_window.map(SafeInt::get),
             compaction: permissions.compaction,
             effort: request.effort.cloned(),
+            applied_effort: None,
             personal_effort: permissions.personal_effort,
             level: posture.permission_level(),
             profile_folders: CodexProfileFolders {
@@ -253,7 +270,165 @@ impl CodexSessionEstablishment {
     }
 }
 
+impl CodexSessionRecord {
+    /// Apply deferred choices before a native review can inherit the thread's
+    /// settings. A rejected update leaves the opening subject to rollback.
+    pub(super) async fn settle_opening_settings(
+        &self,
+        call: CodexCall<'_>,
+        reply: &RawValue,
+        deferred_speed: Option<&ProviderToken>,
+    ) -> Result<Option<RequestedEffort>, CodexError> {
+        let settings = &self.thread_settings;
+        let reported = read_thread_reasoning_effort(reply, &settings.model);
+        let requested = settings.thread_effort();
+        let restore = requested.is_some() && requested != reported.as_ref();
+        if !restore && deferred_speed.is_none() {
+            return Ok(reported);
+        }
+        let _payer = call.hold()?;
+        let speed = resolve_codex_output_speed_level(
+            || read_codex_service_model_catalog(call.connection),
+            &settings.model,
+            deferred_speed.map(|level| level.as_str().to_owned()),
+        )
+        .await
+        .map_err(CodexError::Driver)?;
+        let mode = restore.then(|| {
+            compose_codex_collaboration_mode(
+                self.session_mode,
+                settings.model.clone(),
+                settings.mode_effort(None),
+            )
+        });
+        call.check()?;
+        update_codex_turn_defaults(
+            call.connection,
+            &self.thread_id,
+            mode,
+            None,
+            speed.as_deref(),
+        )
+        .await?;
+        call.check()?;
+        Ok(requested.cloned().or(reported))
+    }
+}
+
 impl CodexThreadSettings {
+    /// Map a requested speed and compaction point on the service taking this attempt.
+    /// A missing catalog cannot prevent a native start just to estimate a token limit.
+    pub(super) async fn start_options(
+        &self,
+        params: &CreateSessionParams,
+        service: &Arc<CodexService>,
+        connection: &CodexAppServerConnection,
+        loaded: &CodexLoadedServers,
+    ) -> Result<(CodexCompactionSettings, Option<CodexServiceTierChange>), CodexError> {
+        let speed = params.output_speed.as_ref().map(ProviderToken::as_str);
+        let needs_tiers = needs_speed_catalog(speed);
+        // A disabled project layer may select a different model at start. The
+        // opening update resolves its tiers against the model in the actual reply.
+        let pending = params.use_provider_model && loaded.model_pending;
+        let model = if !params.use_provider_model {
+            Some(&params.model)
+        } else if pending {
+            None
+        } else {
+            loaded.model.as_ref()
+        };
+        let estimate = !loaded.window.await_usage
+            && !loaded.window.limit_unknown
+            && params.auto_compact_percent.is_some();
+        let catalog = if !pending && (needs_tiers || (model.is_none() && estimate)) {
+            match read_codex_service_model_catalog(connection).await {
+                Ok(rows) => rows,
+                Err(error) if needs_tiers => return Err(CodexError::Driver(error)),
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "Codex could not estimate the initial compaction point"
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let model = model.or_else(|| {
+            if catalog.is_empty() {
+                return None;
+            }
+            read_default_model(&DESCRIPTOR.provider_id(), &catalog)
+                .ok()
+                .map(|row| &row.id)
+        });
+        let speed = match model {
+            Some(model) => choose_speed(&catalog, model.as_str(), speed.map(str::to_owned)),
+            None if needs_tiers => None,
+            None => speed.map(str::to_owned),
+        };
+        let compaction = if !params.use_provider_model
+            && !loaded.window.limit_unknown
+            && (!loaded.window.await_usage || params.larger_window.is_some())
+        {
+            self.compaction
+        } else if let Some(model) = model {
+            CodexCompactionRequest {
+                model: model.as_str(),
+                larger_window: None,
+                percent: params.auto_compact_percent,
+                fixed_start_tokens: None,
+                reported_window: None,
+            }
+            .resolve(service, loaded.window)
+            .await
+        } else {
+            // Wait for native usage before a limit can require a configuration fork.
+            let mut config = loaded.window;
+            config.await_usage |= params.auto_compact_percent.is_some();
+            CodexCompactionSettings {
+                config,
+                percent: params.auto_compact_percent,
+                ..CodexCompactionSettings::default()
+            }
+        };
+        Ok((
+            compaction,
+            compose_codex_service_tier(speed.as_deref()).map(CodexServiceTierChange),
+        ))
+    }
+
+    /// The start reply names the model but no window. Keep a configured larger
+    /// window only when the actual model offers it on this login.
+    pub(super) async fn settle_started_model(
+        &mut self,
+        service: &Arc<CodexService>,
+        model_id: ProviderToken,
+    ) -> ResolvedModel {
+        let larger_window = if let Some(configured) = self.compaction.config.model_context_window
+            && let Some(selection) = CatalogSelection::current(service)
+        {
+            let windows = service
+                .dependencies()
+                .model_windows
+                .read(service, Some(&selection), None)
+                .await;
+            windows
+                .get(model_id.as_str())
+                .filter(|_| selection.is_current(service))
+                .and_then(|row| row.configured_larger_window(configured))
+        } else {
+            None
+        };
+        self.model = model_id.as_str().to_owned();
+        self.model_context_window = larger_window.map(SafeInt::get);
+        ResolvedModel {
+            model_id,
+            larger_window,
+        }
+    }
+
     /// Stages prompts and writable folders together. Rewrites helper files when a changed
     /// memory switch affects their notes, or when the caller replaces their definitions.
     pub(crate) async fn apply_agent_memory(
@@ -400,7 +575,11 @@ async fn read_selected_permissions_on(
     };
     match home {
         PermissionsHome::Account(Some(request)) => {
-            settings.compaction = request.resolve(&service, folder.config.window).await;
+            let window = folder
+                .config
+                .window
+                .for_thread(folder.layers.as_deref(), request.larger_window.is_some());
+            settings.compaction = request.resolve(&service, window).await;
         }
         PermissionsHome::Account(None) | PermissionsHome::TerminalCopy => {}
         PermissionsHome::Personal => {

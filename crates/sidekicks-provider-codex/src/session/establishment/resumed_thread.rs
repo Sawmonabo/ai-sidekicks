@@ -3,12 +3,13 @@
 
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumedRunAnswer};
+use sidekicks_provider::driver::session_control::{
+    DriverResumeResult, RequestedEffort, ResumedRunAnswer,
+};
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 
 use super::adoption::registration::Reservation;
@@ -45,10 +46,7 @@ use crate::thread::settings::{
     compose_codex_bare_thread_resume_params, compose_codex_level_config,
     compose_codex_thread_resume_params, set_codex_project_config,
 };
-use crate::thread::view::{
-    CodexThreadPaths, CodexThreadStatus, read_thread, read_thread_paths,
-    read_thread_reasoning_effort,
-};
+use crate::thread::view::{CodexThreadPaths, CodexThreadStatus, read_thread, read_thread_paths};
 use crate::transport::connection::CodexAppServerConnection;
 
 impl CodexSessionEstablishment {
@@ -102,6 +100,12 @@ impl CodexSessionEstablishment {
                         loaded.is_legacy_memories_key_set(),
                         thread_id.to_owned(),
                     );
+                    // On a cold resume a model override also disables restoration
+                    // of persisted effort. The mode update below reasserts our
+                    // model, using the reply's effort only on that same model.
+                    if matches!(kind, ResumeKind::Cold) && settings.thread_effort().is_none() {
+                        resume.model = None;
+                    }
                     // The history is paged afterwards instead of arriving on one reply.
                     resume.exclude_turns = Some(true);
                     resume.initial_turns_page = Some(compose_codex_newest_turn_page(match kind {
@@ -174,8 +178,8 @@ pub(super) struct CodexResumedThread {
     pub(super) status: Option<CodexThreadStatus>,
     /// The tier the reply declares.
     pub(super) declared_output_speed: Option<ProviderOutputSpeedState>,
-    /// The effort the reply names.
-    pub(super) reasoning_effort: Option<ProviderToken>,
+    /// The applied level to carry into the mode update or continuation fork.
+    pub(super) reasoning_effort: Option<RequestedEffort>,
     /// The instruction files and folder the reply names.
     pub(super) thread_paths: CodexThreadPaths,
     /// The profile Codex fell back to, `None` where it runs the one the level asked for.
@@ -358,7 +362,7 @@ pub(super) async fn read_resumed_thread(
         has_daemon_hook_rows: accepted.hooks.has_daemon,
         status: thread.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),
-        reasoning_effort: read_thread_reasoning_effort(reply, &record.thread_settings.model),
+        reasoning_effort: record.thread_settings.restored_effort(reply),
         thread_paths: read_thread_paths(reply),
         profile_fallback: accepted.fallback,
     })
@@ -425,7 +429,7 @@ pub(super) async fn prepare_adoption(
             &record.thread_id,
             record.session_mode,
             &settings.model,
-            settings.mode_effort(None, resumed.reasoning_effort.as_ref()),
+            settings.mode_effort(None),
             resumed
                 .profile_fallback
                 .as_ref()

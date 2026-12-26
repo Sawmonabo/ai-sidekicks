@@ -56,7 +56,7 @@ async fn a_hand_off_births_its_fresh_session_once_where_the_planning_session_wor
     };
     let planning_session = fixture
         .creation
-        .create(request)
+        .create(request, None)
         .await
         .expect("the planning session is made")
         .session_id;
@@ -293,7 +293,7 @@ impl HandOffSeeding for RecordingSeeding {
 async fn plan_in_subfolder(fixture: &Fixture, is_folder_made: bool) -> SessionId {
     let planning = fixture
         .creation
-        .create(project_request(new_key(), None))
+        .create(project_request(new_key(), None), None)
         .await
         .expect("the planning session is made")
         .session_id;

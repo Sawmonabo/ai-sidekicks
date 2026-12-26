@@ -7,9 +7,9 @@ use std::error::Error;
 
 use sidekicks_contracts::agent::provider_binding::AgentProviderBindingChangedPayload;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::machine::settings::{LastLeadModel, MachineSettingsChange};
-use sidekicks_session::run::agent::{RunAgentReadError, read_lead_agent_through};
-use sidekicks_store::database::connection::read_pool::DatabaseReadError;
+use sidekicks_contracts::machine::settings::LastLeadModel;
+use sidekicks_session::run::agent::{LeadModelOrigin, lead_model_origin};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 
 use super::ProviderSwitches;
 use crate::daemon::machine_settings::file::MachineSettingsFileError;
@@ -20,7 +20,7 @@ enum LastLeadPickError {
     #[error("no connection could read the session's lead")]
     Read(#[from] DatabaseReadError),
     #[error("the session's lead could not be read")]
-    Lead(#[from] RunAgentReadError),
+    Lead(#[from] rusqlite::Error),
     #[error(transparent)]
     Write(#[from] MachineSettingsFileError),
 }
@@ -30,11 +30,15 @@ impl ProviderSwitches {
     /// where `event` is a committed `agent.providerBinding.changed` that moved the lead's
     /// provider, model, window or effort. The pick is a remembered preference and the switch has
     /// already settled, so a pick that cannot be kept is logged and the settlement stands.
-    pub(super) async fn keep_lead_move_as_last_pick(&self, event: &SessionEvent) {
+    pub(super) async fn keep_lead_move_as_last_pick(
+        &self,
+        event: &SessionEvent,
+        selected_model: bool,
+    ) {
         let SessionEvent::AgentProviderBindingChanged(changed) = event else {
             return;
         };
-        if let Err(error) = self.write_last_lead_pick(changed).await {
+        if let Err(error) = self.write_last_lead_pick(changed, selected_model).await {
             tracing::warn!(
                 session_id = %changed.session_id,
                 error = &error as &(dyn Error + 'static),
@@ -46,23 +50,28 @@ impl ProviderSwitches {
     async fn write_last_lead_pick(
         &self,
         changed: &AgentProviderBindingChangedPayload,
+        selected_model: bool,
     ) -> Result<(), LastLeadPickError> {
-        let (from, to) = (&changed.from, &changed.to);
-        let is_pick_moved = from.provider_name != to.provider_name
-            || from.model_id != to.model_id
-            || from.larger_window != to.larger_window
-            || from.effort != to.effort;
-        if !is_pick_moved {
+        let to = &changed.to;
+        if !selected_model && changed.from.effort == to.effort {
             return Ok(());
         }
-        let lead =
-            read_lead_agent_through::<LastLeadPickError>(&self.pool, changed.session_id).await?;
-        if lead != changed.agent_id {
+        let (session_id, agent_id) = (changed.session_id, changed.agent_id);
+        let origin = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                lead_model_origin(reader, &session_id, &agent_id).map_err(LastLeadPickError::from)
+            })
+            .await?;
+        let Some(origin) = origin else {
             return Ok(());
-        }
-        let pick = LastLeadModel::from(to);
+        };
         self.settings_file
-            .update(MachineSettingsChange::LastLeadModel(Some(pick)))
+            .keep_lead_pick(
+                session_id,
+                LastLeadModel::from(to),
+                origin == LeadModelOrigin::Preview,
+            )
             .await?;
         Ok(())
     }
@@ -180,7 +189,7 @@ mod tests {
 
         let settled = fixture
             .switches
-            .settle(fixture.agent_id, switch_id)
+            .settle(fixture.agent_id, switch_id, None)
             .await
             .expect("the settlement answers");
 

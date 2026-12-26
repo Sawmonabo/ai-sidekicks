@@ -200,6 +200,6 @@ impl ProviderSwitches {
                     .await;
             }
         }
-        self.settle(agent_id, switch_id.clone()).await
+        self.settle(agent_id, switch_id.clone(), None).await
     }
 }

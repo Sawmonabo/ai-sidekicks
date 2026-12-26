@@ -6,7 +6,10 @@ import type {
   ProviderLeadReadRequest,
   ProviderLeadReadResponse,
 } from "@ai-sidekicks/contracts/provider/driver/methods";
-import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import {
+  PROVIDER_COMMAND_PATH_NOT_RUNNABLE_CODE,
+  type ProviderSection,
+} from "@ai-sidekicks/contracts/provider/settings";
 import type { ExecutionMode } from "@ai-sidekicks/contracts/repo/mount";
 import type {
   PermissionLevel,
@@ -21,7 +24,7 @@ import {
 } from "#renderer/components/Refusal/InlineRefusal.js";
 import { ACCOUNT_LIST_READ_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import {
-  modelsFor,
+  modelAccountRequirement,
   type DriverCatalogReading,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { providerAccountsRoute } from "#renderer/routing/readers.js";
@@ -59,15 +62,13 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
   const remembered = settings?.newSessionCarriesLastModel ? settings.lastLeadModel : null;
   const saved = chosen.model ?? remembered;
   const available = sections.filter((section) => section.availableForNewSessions);
-  const requested = available.some((section) => section.provider === saved?.providerName)
+  const active = available.some((section) => section.provider === saved?.providerName)
     ? saved
     : null;
+  const requested = active?.modelId === undefined ? null : active;
   const provider =
-    requested?.providerName ??
-    (chosen.model === undefined &&
-    settings !== undefined &&
-    registry !== undefined &&
-    catalog !== undefined
+    active?.providerName ??
+    (chosen.model === undefined && settings !== undefined && registry !== undefined
       ? firstProvider(available, registry, catalog)
       : undefined);
   const account = identities?.find((entry) => entry.provider === provider);
@@ -91,21 +92,20 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
     JSON.stringify([request, account]),
     () => (request === undefined ? undefined : createLeadRead(bridge, clock, request)),
   );
-  const resolved = defaults.state.kind === "loaded" ? defaults.state.value : undefined;
-  const modelId = requested?.modelId ?? resolved?.modelId;
-  const largerWindow = requested?.largerWindow ?? resolved?.largerWindow;
   const controls = readLeadControls({
     listing,
     settings: defaults,
     sections,
     provider,
-    modelId,
-    largerWindow,
+    draft: requested,
   });
+  const { resolved, modelId, largerWindow } = controls;
   const permissionLevel = permittedLevel(chosen.permissionLevel, resolved);
   const sessionMode = chosen.sessionMode ?? resolved?.sessionMode;
   // A displayed default is not a saved choice, even after changing model or speed.
-  const effort = requested?.effort ?? null;
+  const effort = active?.effort ?? null;
+  const choice =
+    requested ?? (provider === undefined ? undefined : { providerName: provider, effort });
   const lead: SessionLead | undefined =
     permissionLevel === undefined || provider === undefined || modelId === undefined
       ? undefined
@@ -113,7 +113,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
           providerName: provider,
           modelId,
           effort,
-          ...(largerWindow === undefined ? {} : { largerWindow }),
+          ...(requested === null || largerWindow === undefined ? {} : { largerWindow }),
           ...(chosen.outputSpeed === undefined ? {} : { outputSpeed: chosen.outputSpeed }),
         };
 
@@ -130,6 +130,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
   }
   return {
     lead,
+    useProviderModel: requested === null,
     chooseModel:
       !disabled && catalog !== undefined && settings !== undefined && request === undefined
         ? () => setModelMenuOpen(true)
@@ -148,9 +149,8 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
     notice:
       failure !== undefined
         ? createElement(InlineRefusal, { ...failure, isQuiet: true })
-        : catalog === undefined ||
-            settings === undefined ||
-            (request !== undefined && resolved === undefined)
+        : settings === undefined ||
+            (request === undefined ? catalog === undefined : resolved === undefined)
           ? createElement(LoadingNotice, { clock, title: "Loading models…" })
           : resolved?.providerWarning === undefined
             ? null
@@ -173,18 +173,16 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
       retryCatalog: controls.retryCatalog,
       isDraft: true,
       outputSpeed: lead?.outputSpeed,
-      onModel: (name, row) => {
-        if (row !== controls.model) {
-          selection.chooseModel(name, row, effort);
-        }
-      },
+      // A click on the remembered row pins it here even if the preference later changes.
+      onModel: (model, isCurrent) =>
+        selection.chooseModel({ ...model, effort }, isCurrent ? chosen.outputSpeed : undefined),
       onEffort:
-        lead === undefined
+        lead === undefined || choice === undefined
           ? undefined
-          : (level) => selection.choose({ model: { ...lead, effort: level } }),
+          : (level) => selection.choose({ model: { ...choice, effort: level } }),
       onSpeed: (outputSpeed) => {
-        if (lead !== undefined) {
-          selection.choose({ model: lead, outputSpeed });
+        if (lead !== undefined && choice !== undefined) {
+          selection.choose({ model: choice, outputSpeed });
         }
       },
       onMode: (mode) => selection.choose({ sessionMode: mode }),
@@ -206,6 +204,7 @@ interface DraftLeadInput {
 interface DraftLead {
   readonly chooseModel: (() => void) | undefined;
   readonly lead: SessionLead | undefined;
+  readonly useProviderModel: boolean;
   readonly explicitControls: {
     readonly permissionLevel?: PermissionLevel;
     readonly sessionMode?: SessionMode;
@@ -216,17 +215,25 @@ interface DraftLead {
   readonly notice: ReactNode;
 }
 
-// Readiness chooses the initial provider. A stored observation never vetoes a manual pick.
+// An unusable installation or login rules a provider out. An unread catalog can still
+// have a usable lead, which the driver resolves independently.
 function firstProvider(
   sections: readonly ProviderSection[],
   registry: ProviderAccountListResponse,
-  catalog: DriverCatalogReading,
+  catalog: DriverCatalogReading | undefined,
 ) {
-  const usable = registry.readiness.filter(
-    (entry) =>
-      sections.some((section) => section.provider === entry.provider) &&
-      modelsFor(catalog, entry.provider).length > 0,
-  );
+  const usable = registry.readiness.filter(({ provider }) => {
+    if (!sections.some((section) => section.provider === provider)) return false;
+    if (catalog === undefined) return true;
+    const report = catalog.models.providers.find((entry) => entry.providerName === provider);
+    if (report === undefined) return false;
+    const { failure } = report;
+    return (
+      failure === undefined ||
+      (failure.code !== PROVIDER_COMMAND_PATH_NOT_RUNNABLE_CODE &&
+        modelAccountRequirement(failure) === undefined)
+    );
+  });
   return (
     usable.find((entry) => entry.state === "authenticated") ??
     usable.find((entry) => entry.state === "indeterminate")

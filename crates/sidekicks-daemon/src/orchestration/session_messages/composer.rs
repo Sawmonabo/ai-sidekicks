@@ -54,6 +54,11 @@ impl SessionMessageService {
             }
             message.state == SessionMessageState::Queued
         } else {
+            if request.first_send.is_some() {
+                return Err(refused(
+                    "A draft's first send must address its own session.".to_owned(),
+                ));
+            }
             let (sender_name, target_name) = self
                 .directory
                 .pool

@@ -541,6 +541,9 @@ type DeclaredLossKind =
 // over.
 interface AgentProviderBindingChangedPayload extends AgentBindingSwitchOutcome {
   sessionId: SessionId;
+  // A copied lead switch keeps its original history and brief. The fork uses its own
+  // starting binding until its lead makes a new switch.
+  inheritedFromParent?: true;
   agentId: AgentId;
   actor: string; // the admitting device recorded on the pending switch
   from: AgentProviderBinding; // the binding the agent left, its account included

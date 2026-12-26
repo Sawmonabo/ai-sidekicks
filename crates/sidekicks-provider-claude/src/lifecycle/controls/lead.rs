@@ -12,12 +12,12 @@ use strum::VariantArray as _;
 
 use super::{ClaudeDriver, ClaudeOfferedLevels, internal};
 use crate::DESCRIPTOR;
-use crate::capabilities::has_larger_window_mark;
 use crate::session::added_folders::{ClaudeAddedFolderPlaces, read_claude_added_folders};
-use crate::session::context_reading::read_claude_draft_context;
-use crate::session::controls::claude_full_model_id;
+use crate::session::context_reading::{
+    claude_window_model_id, read_claude_draft_context, resolve_claude_model,
+};
 use crate::session::permission_level::read_claude_starting_level;
-use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeModelContextRead};
+use crate::session::transport::readings::ClaudeCatalogRead;
 use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 
 impl ClaudeDriver {
@@ -89,50 +89,30 @@ impl ClaudeDriver {
             catalog.context_usage.as_deref(),
             params.auto_compact_percent,
         );
-        let model = context
-            .as_ref()
-            .and_then(|value| value.model.as_deref())
-            .or_else(|| {
-                params
-                    .model_id
-                    .as_ref()
-                    .map(sidekicks_contracts::wire::text::FreeFormText::as_str)
-            })
-            .ok_or_else(|| unreadable("get_context_usage", "no running model"))?;
-        let model_id = ProviderToken::new(claude_full_model_id(&declaration, model))
-            .map_err(|_invalid| unreadable("get_context_usage", "unreadable model id"))?;
-        // Claude Code can report the base id even when the requested id carried a window mark.
-        let marked = has_larger_window_mark(model_id.as_str())
-            || params
-                .model_id
-                .as_ref()
-                .is_some_and(|id| has_larger_window_mark(id.as_str()));
-        let larger_window = if marked {
-            context
-                .as_ref()
-                .and_then(|value| value.window)
-                .or(params.larger_window)
-        } else {
-            None
-        };
+        let model = resolve_claude_model(
+            &declaration,
+            context.as_ref(),
+            params.model_id.as_ref(),
+            params.larger_window,
+        )?;
         let effort = settings
             .applied_effort()
             .map(ProviderToken::new)
             .transpose()
             .map_err(|_invalid| unreadable("get_settings", "unreadable applied effort"))?;
         let figures = self.figures.for_build(guest.as_deref(), None);
-        figures.record_context_reads(
-            &environment,
-            vec![ClaudeModelContextRead {
-                requested_model: None,
-                usage: catalog.context_usage,
-            }],
-        );
+        if let Some(context) = context.as_ref()
+            && context.model.is_some()
+            && let Some(window) = context.window
+        {
+            let full_id = claude_window_model_id(&declaration, model.model_id.as_str());
+            figures.record_opening_window(&environment, &full_id, window.get());
+        }
         let current_mode = declaration.current_permission_mode;
         let offered =
             ClaudeOfferedLevels::from_declaration(declaration, catalog.sandbox_unavailable_reason);
         figures.record_levels(params.provider_account_id, offered.clone());
-        let offers = |level| offered.offers(level, Some(model_id.as_str()));
+        let offers = |level| offered.offers(level, Some(model.model_id.as_str()));
         let starting = read_claude_starting_level(&settings, current_mode, offers);
         let modes = PermissionLevel::VARIANTS
             .iter()
@@ -163,8 +143,8 @@ impl ClaudeDriver {
             model_offered: None,
             requested_level: starting.requested_level,
             response: ProviderLeadReadResponse {
-                model_id,
-                larger_window,
+                model_id: model.model_id,
+                larger_window: model.larger_window,
                 effort,
                 permission_level: starting.level,
                 session_mode: starting.session_mode,

@@ -39,6 +39,7 @@ const CREATED: SessionCreateResponse = {
   agentId: "019b793b-7b60-75e5-8510-ada11a5ac0df" as AgentId,
   executionMode: "boundRoot",
   isReplay: false,
+  leadSequence: 1,
   sessionId: "019b793b-7b60-75e5-8510-ada11a5ac0de" as SessionId,
   shape: "chat",
   state: "active",
@@ -150,7 +151,7 @@ describe("a draft's first send", () => {
         };
       }
       if (call.method === "agent.config.update") {
-        return {};
+        return { switch: { status: "pending", switchId: "speed" } };
       }
       if (call.method === "session.permissionLevel.update") {
         return { level: "readonly" };
@@ -161,7 +162,11 @@ describe("a draft's first send", () => {
       if ((call.params as SessionCreateRequest).permissionLevel === "ask") {
         throw new Error("The service did not answer.");
       }
-      return { ...CREATED, permissionLevel: "yolo" };
+      return {
+        ...CREATED,
+        lead: { ...CREATED.lead, outputSpeed: "fast" },
+        permissionLevel: "yolo",
+      };
     });
     const start = openDraft(bridge);
     const ask = { ...start.request, permissionLevel: "ask" as const };

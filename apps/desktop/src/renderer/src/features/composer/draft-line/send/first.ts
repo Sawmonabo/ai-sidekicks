@@ -4,7 +4,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import type { DraftComposerProps, DraftView } from "#renderer/registries/composer/registry.js";
-import { CALL_REJECTED_FALLBACK, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { SentMessages } from "#renderer/store/session/sent-messages.js";
@@ -117,7 +117,7 @@ export async function sendFirstMessage(
   const row = { key, content, sentAt: instantOf(clock), files: sentFiles(taken.files, copies) };
   messages.press(row);
   let delivery: Promise<void> | undefined;
-  const ready: Promise<DaemonReply<void>> = start((sessionStore, agentId) => {
+  const ready: ReturnType<typeof start> = start((sessionStore, agentId) => {
     const sessionId = heldIdAsWireId<SessionId>(sessionStore.sessionId);
     const session = sessionComposition(bridge, sessionStore, draftStore, clock);
     sessionStore.sentMessages.press(row);

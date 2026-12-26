@@ -22,6 +22,7 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::provider::declaration::ProviderOptionSettings;
 use crate::provider::id::ProviderId;
+use crate::run::queue::FirstSendDestination;
 use crate::schema::required_member;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -127,6 +128,14 @@ pub struct AgentSubscribeResponse {
 pub struct AgentConfigUpdateRequest {
     /// The agent.
     pub agent_id: AgentId,
+    /// For an edited retry, require the draft's previous destination before applying the change.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FirstSendDestination")]
+    pub first_send: Option<FirstSendDestination>,
     /// The provider.
     #[serde(
         default,
@@ -258,6 +267,7 @@ methods! {
             result: AgentConfigUpdateResponse,
             refusals: [
                 AgentNotFound,
+                SessionChangeRefused,
                 AgentProviderAxisInvalid,
                 ProviderNotFound,
                 ProviderCapabilityUnsupported,

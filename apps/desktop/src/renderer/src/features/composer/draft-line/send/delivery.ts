@@ -1,5 +1,8 @@
 import { CONNECTION_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/jsonrpc/message";
-import type { AgentQueueItemCreateRequest } from "@ai-sidekicks/contracts/run/queue";
+import type {
+  AgentQueueItemCreateRequest,
+  FirstSendDestination,
+} from "@ai-sidekicks/contracts/run/queue";
 import type { SessionAttachmentSummary } from "@ai-sidekicks/contracts/session/draft";
 
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
@@ -41,7 +44,7 @@ export interface MessageDelivery {
   readonly accepted?: () => void;
   readonly refused?: () => void;
   readonly undoEdit?: (() => void) | undefined;
-  readonly ready?: () => Promise<DaemonReply<void>>;
+  readonly ready?: () => Promise<DaemonReply<FirstSendDestination | undefined>>;
   /** A first slash line can only run once its new session is ready. */
   readonly command?: (() => Promise<CommandOutcome>) | undefined;
   readonly providerName: (provider: string) => string | undefined;
@@ -69,9 +72,8 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
     let sending: AgentQueueItemCreateRequest | undefined;
     try {
       const result = await order.after(async () => {
-        if (message.ready !== undefined) {
-          unwrapDaemonReply(await message.ready());
-        }
+        const firstSend =
+          message.ready === undefined ? undefined : unwrapDaemonReply(await message.ready());
         const pending = files.filter((file): file is PendingCopy => "source" in file);
         if (firstCommand !== undefined) {
           const command = await firstCommand();
@@ -181,7 +183,12 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         if (staged.length > 0) {
           sentMessages.showFiles(key, sentFiles(restored.files, []));
         }
-        sending = { ...request, content, ...(attachments.length === 0 ? {} : { attachments }) };
+        sending = {
+          ...request,
+          content,
+          ...(firstSend === undefined || request.to !== undefined ? {} : { firstSend }),
+          ...(attachments.length === 0 ? {} : { attachments }),
+        };
         if (request.to === undefined) {
           sentMessages.rememberPress(sending.clientIdempotencyKey, {
             caret,

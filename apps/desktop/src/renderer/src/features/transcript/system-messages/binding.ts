@@ -124,7 +124,17 @@ export function bindingChanged(
   if (from.outputSpeed !== to.outputSpeed) {
     return { label: `${OUTPUT_SPEED_CHANGED_LABEL} · ${to.outputSpeed ?? "default"}` };
   }
-  return { label: MODEL_OPTIONS_CHANGED_LABEL };
+  // Pinning the preview can settle a selection without changing any visible setting.
+  if (
+    from.options?.length !== to.options?.length ||
+    from.options?.some(({ id, value }, index) => {
+      const option = to.options?.[index];
+      return option?.id !== id || option.value !== value;
+    })
+  ) {
+    return { label: MODEL_OPTIONS_CHANGED_LABEL };
+  }
+  return undefined;
 }
 
 /** Only the switch's declared reason is shown. An expired login can reopen its own account. */

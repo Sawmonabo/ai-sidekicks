@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
+use sidekicks_provider::driver::session_control::ResolvedModel;
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
 use sidekicks_provider::tool_call_arguments::ToolCallArgumentStore;
 use tokio::sync::{SetOnce, watch};
 
 use super::callback_binding::ClaudeCallbackBinding;
+use super::checks::ClaudeStartSettings;
 use super::context::record_claude_resolved_advisor;
 use super::errors::ClaudeEstablishmentError;
 use super::{ClaudeSessionEstablishment, ClaudeSessionStart};
@@ -49,7 +51,7 @@ impl ClaudeSessionEstablishment {
         &self,
         start: ClaudeSessionStart,
         before_install: BeforeInstall,
-    ) -> Result<SpawnedVersionBindingCarriers, ClaudeEstablishmentError>
+    ) -> Result<(SpawnedVersionBindingCarriers, Option<ResolvedModel>), ClaudeEstablishmentError>
     where
         BeforeInstall: AsyncFnOnce(&Arc<LiveClaudeSession>) -> Result<(), ClaudeEstablishmentError>,
     {
@@ -65,7 +67,6 @@ impl ClaudeSessionEstablishment {
             session_mode,
             output_speed,
             establishment,
-            command_choices,
             spawn_binding,
             model_check,
             ultracode,
@@ -320,7 +321,13 @@ impl ClaudeSessionEstablishment {
                 (model_check, ultracode),
             )
             .await;
-        let (applied_output_speed, ultracode_reading, compaction) = match checked {
+        let ClaudeStartSettings {
+            resolved_model,
+            command_choices,
+            applied_output_speed,
+            ultracode_reading,
+            compaction,
+        } = match checked {
             Ok(applied) => applied,
             Err(error) => {
                 self.end_unadopted(
@@ -462,7 +469,7 @@ impl ClaudeSessionEstablishment {
         // Only this process can say which external servers passed its policy. Install the
         // signed-in routes before its first turn, with its inbound reader already running.
         live.read_mcp_status().await;
-        Ok(started.spawned_version)
+        Ok((started.spawned_version, resolved_model))
     }
 
     // Register the routing band before the process's task starts handling frames.

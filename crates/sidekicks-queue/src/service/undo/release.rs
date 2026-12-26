@@ -94,6 +94,7 @@ impl RunQueue {
         if let Some((resend, device_id)) = resend {
             let request = AgentQueueItemCreateRequest {
                 session_id,
+                first_send: None,
                 to: None,
                 mentions: Vec::new(),
                 workspace_id: None,

@@ -153,6 +153,7 @@ impl ClaudeResumedConversation {
             },
             Self::New(_) => ClaudeConversationStart::New {
                 provider_session_id: resume_handle.to_owned(),
+                use_provider_model: false,
             },
         }
     }
@@ -386,7 +387,7 @@ impl ClaudeSessionEstablishment {
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);
         let mut live_turn_to_continue = None;
-        let started = self
+        let (started, _) = self
             .spawn_on_command_channel(request, async |request, context, command_channel| {
                 let mut start = ClaudeSessionStart {
                     resumed_binding_id: Some(binding_id.clone()),

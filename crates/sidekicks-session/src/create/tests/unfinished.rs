@@ -37,7 +37,7 @@ async fn a_session_whose_finish_cannot_succeed_is_archived_unarchived_and_closed
         .expect_err("the start cannot finish the session");
     let activated = fixture
         .creation
-        .create(project_request(new_key(), None))
+        .create(project_request(new_key(), None), None)
         .await
         .expect("the create lands")
         .session_id;
@@ -106,7 +106,7 @@ async fn create_while_cloning(fixture: &Fixture) -> SessionId {
     fixture.start_cloning();
     let created = fixture
         .creation
-        .create(project_request(new_key(), None))
+        .create(project_request(new_key(), None), None)
         .await
         .expect("the create lands");
     assert_eq!(created.state, SessionState::Provisioning);

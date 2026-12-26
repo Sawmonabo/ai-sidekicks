@@ -9,6 +9,7 @@ use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_std::mutex_lock::lock;
 
 use super::ClaudeRunStart;
+use crate::compaction::bound::reapply_claude_compaction_bound;
 use crate::session::controls::claude_full_model_id;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::state::{LiveClaudeSession, PendingSettings};
@@ -44,10 +45,14 @@ impl ClaudeRunStart {
         let channel = &*live.channel;
         if let Some(model) = model {
             let full_id = claude_full_model_id(&live.initialize, model.as_str());
+            let turn = live.compaction_changes.lock().await;
+            self.refuse_unless_live(live, params.run_id)?;
             set_claude_model(channel, live.agent_id, &full_id).await?;
             self.refuse_unless_live(live, params.run_id)?;
             lock(&live.settings).accept_model(full_id, PendingSettings::ThinkingDisplay);
             self.handshakes.binding_changed(live.session_id);
+            reapply_claude_compaction_bound(&self.figures, live, turn).await;
+            self.refuse_unless_live(live, params.run_id)?;
         }
         let pending = lock(&live.settings).pending_settings.clone();
         if matches!(pending.as_deref(), Some(PendingSettings::ThinkingDisplay)) {
@@ -108,17 +113,16 @@ impl ClaudeRunStart {
         &self,
         live: &LiveClaudeSession,
         model: String,
-    ) -> (bool, Arc<PendingSettings>) {
+    ) -> Arc<PendingSettings> {
         let mut settings = lock(&live.settings);
         let next = match settings.pending_settings.as_deref() {
             Some(PendingSettings::ThinkingDisplay) => PendingSettings::ThinkingDisplay,
             _ => PendingSettings::Read,
         };
         let reading = settings.accept_model(model, next);
-        let has_bound = settings.compaction.setting.is_some();
         drop(settings);
         self.handshakes.binding_changed(live.session_id);
-        (has_bound, reading)
+        reading
     }
 
     /// A failed observation leaves the next turn a read to finish.

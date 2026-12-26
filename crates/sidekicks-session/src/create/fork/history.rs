@@ -21,6 +21,7 @@ use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SnapshotId;
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -219,15 +220,23 @@ impl Prefix {
         remove_content_description(&mut envelope.payload);
         let parent = envelope.session_id;
         envelope.session_id = self.session_id;
-        let event = SessionEvent::from_payload(kind, &envelope.payload)?;
-        if let SessionEvent::AgentProviderBindingChanged(changed) = &event
-            && changed.hand_over_brief_bytes.is_some()
-        {
-            self.statements.push(copy_hand_over_brief(
-                &parent,
-                &self.session_id,
-                &changed.switch_id,
-            ));
+        let mut event = SessionEvent::from_payload(kind, &envelope.payload)?;
+        if let SessionEvent::AgentProviderBindingChanged(changed) = &mut event {
+            // The copy has its own lead selection. Helpers still replay their own switches.
+            if self
+                .agent
+                .as_ref()
+                .is_some_and(|lead| lead.agent_id == changed.agent_id)
+            {
+                changed.inherited_from_parent = Some(True::default());
+            }
+            if changed.hand_over_brief_bytes.is_some() {
+                self.statements.push(copy_hand_over_brief(
+                    &parent,
+                    &self.session_id,
+                    &changed.switch_id,
+                ));
+            }
         }
         let current = SafeInt::from_usize(self.next_sequence);
         self.next_sequence += append_width;

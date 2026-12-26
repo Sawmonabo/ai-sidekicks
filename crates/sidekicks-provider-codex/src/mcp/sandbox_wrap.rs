@@ -426,6 +426,7 @@ mod tests {
             model_context_window: None,
             compaction: crate::compaction::bound::CodexCompactionSettings::default(),
             personal_effort: None,
+            applied_effort: None,
             effort: None,
             level,
             profile_folders: folders,

@@ -4,7 +4,7 @@
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
-use sidekicks_provider::driver::session_control::permission_level_not_offered;
+use sidekicks_provider::driver::session_control::{ResolvedModel, permission_level_not_offered};
 use sidekicks_provider::run::posture::compose_execution_posture;
 
 use super::errors::ClaudeEstablishmentError;
@@ -13,18 +13,30 @@ use crate::compaction::bound::{
     ClaudeCompaction, ClaudeCompactionProcess, apply_claude_compaction_bound,
 };
 use crate::output_speed::apply_claude_output_speed;
+use crate::session::context_reading::{
+    read_claude_draft_context, request_claude_context_usage, resolve_claude_model,
+};
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::permission_mode::ClaudePermissionModeRecord;
+use crate::session::state::ClaudeHeldCommandChoices;
 use crate::session::transport::channel::set_claude_model;
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::ultracode::{ClaudeUltracodeReading, apply_claude_ultracode};
 use crate::spawn::launch::installed_build::ClaudeStartedSession;
 
+/// The model and settings confirmed for the process being adopted.
+pub(super) struct ClaudeStartSettings {
+    pub(super) resolved_model: Option<ResolvedModel>,
+    pub(super) command_choices: ClaudeHeldCommandChoices,
+    pub(super) applied_output_speed: Option<String>,
+    pub(super) ultracode_reading: Option<ClaudeUltracodeReading>,
+    pub(super) compaction: ClaudeCompaction,
+}
+
 impl ClaudeSessionEstablishment {
     /// Verifies the model and applies Reviewed only when this process accepts it.
-    /// Returns the speed, Ultracode and compaction settings. Fails on an actual
-    /// protection or control failure, including an unavailable sandbox.
+    /// Fails on an unreadable provider selection or a protection or control failure.
     pub(super) async fn check_started(
         &self,
         started: &ClaudeStartedSession,
@@ -33,21 +45,33 @@ impl ClaudeSessionEstablishment {
         agent_id: AgentId,
         output_speed: Option<&str>,
         (model_check, ultracode): (ClaudeModelCheck, Option<bool>),
-    ) -> Result<
-        (
-            Option<String>,
-            Option<ClaudeUltracodeReading>,
-            ClaudeCompaction,
-        ),
-        ClaudeEstablishmentError,
-    > {
+    ) -> Result<ClaudeStartSettings, ClaudeEstablishmentError> {
         let session_id = legs.session_id;
         let channel = &*started.channel;
-        if matches!(model_check, ClaudeModelCheck::Checked)
-            && started.initialize.offered_model(&legs.model).is_none()
-        {
-            set_claude_model(channel, agent_id, &legs.model).await?;
-        }
+        let mut opening_usage = None;
+        let (resolved_model, command_choices) = match model_check {
+            ClaudeModelCheck::Provider => {
+                // system/init follows the first input. The same process can report its model
+                // before Reviewed, compaction and the first turn need it.
+                opening_usage = request_claude_context_usage(channel).await?;
+                let context = read_claude_draft_context(opening_usage.as_deref(), None);
+                let model =
+                    resolve_claude_model(&started.initialize, context.as_ref(), None, None)?;
+                legs.model = model.model_id.as_str().to_owned();
+                let opening = context
+                    .as_ref()
+                    .map(|value| (&started.spawned_version.cli_version, value));
+                let choices = self.figures.read_creation_figures(legs, opening);
+                (Some(model), choices)
+            }
+            ClaudeModelCheck::Requested(choices) => {
+                if started.initialize.offered_model(&legs.model).is_none() {
+                    set_claude_model(channel, agent_id, &legs.model).await?;
+                }
+                (None, choices)
+            }
+            ClaudeModelCheck::Inherited(choices) => (None, choices),
+        };
         if let Some(posture) = &legs.execution_posture {
             let level = posture.permission_level();
             let expected = permission_mode.running();
@@ -137,6 +161,7 @@ impl ClaudeSessionEstablishment {
             channel,
             document_environment: &started.document_environment,
             legs,
+            opening_usage: opening_usage.as_deref(),
         };
         let mut compaction = ClaudeCompaction::default();
         if let Some(setting) = legs.auto_compact_percent {
@@ -159,6 +184,12 @@ impl ClaudeSessionEstablishment {
                 ),
             }
         }
-        Ok((applied, ultracode, compaction))
+        Ok(ClaudeStartSettings {
+            resolved_model,
+            command_choices,
+            applied_output_speed: applied,
+            ultracode_reading: ultracode,
+            compaction,
+        })
     }
 }

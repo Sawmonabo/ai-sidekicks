@@ -203,6 +203,7 @@ impl SessionCreation {
             output_speed: None,
         };
         let target = CreateTarget {
+            use_provider_model: false,
             key: &key,
             lead: &lead,
             permission_level: None,

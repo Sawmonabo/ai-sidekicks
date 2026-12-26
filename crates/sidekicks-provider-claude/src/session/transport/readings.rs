@@ -1,7 +1,6 @@
 //! What a short control-only Claude Code process reports: the model catalog and context window a
 //! catalog read takes, and the command replies, reply-reserve reads and context reads a session's
-//! creation-time read takes. Each reply is relayed as Claude Code sent it, and the module that
-//! derives a figure from it reads only the members it needs.
+//! creation-time read takes. Context reads keep the resolved window used to skip further reads.
 
 use std::path::PathBuf;
 
@@ -9,6 +8,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 
@@ -62,14 +62,13 @@ pub(crate) struct ClaudeModelCatalogReading {
     pub(crate) settings: Option<ClaudeSettingsReply>,
 }
 
-/// One `get_context_usage` reply a control-only process gave with no window key set; `usage` is
-/// `None` where Claude Code refused the move to the model or the read.
+/// One uncapped context read. The same model ids govern both skipping and storing windows.
 #[derive(Debug)]
 pub(crate) struct ClaudeModelContextRead {
-    /// The model the process was started on or moved to; `None` for the account's default.
+    /// The full model id requested, even on refusal. Absent for the account's default.
     pub(crate) requested_model: Option<String>,
-    /// The reply.
-    pub(crate) usage: Option<Box<RawValue>>,
+    /// The model whose window was measured and its raw token count, absent on refusal.
+    pub(crate) measured: Option<(String, SafeInt<1>)>,
 }
 
 /// What one command typed with no argument printed in a control-only process.

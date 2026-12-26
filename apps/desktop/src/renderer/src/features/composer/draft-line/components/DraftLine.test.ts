@@ -11,7 +11,8 @@ import type { SessionContextCompactResponse } from "@ai-sidekicks/contracts/prov
 import type { QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionContextReading } from "@ai-sidekicks/contracts/session/inspector";
-import { SESSION_CONTEXT_STREAM } from "#shared/daemon/streams.js";
+import { AGENT_LIST_STREAM, SESSION_CONTEXT_STREAM } from "#shared/daemon/streams.js";
+import { agentEntry, agentListAcknowledgment } from "#renderer/store/agents/list.test-support.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
@@ -378,9 +379,12 @@ const NO_MESSAGE_SENT = sendCallsAnswering(async () => {
   throw new Error("a compaction must send no message");
 });
 
+const LEAD = agentEntry("019b7b30-0280-7c3d-8110-cca0117a0151", "Lead");
+
 /** The session's reading at rest, before any compaction. */
 const IDLE_READING: SessionContextReading = {
   sessionId: SESSION_ID as SessionId,
+  provider: LEAD.binding.providerName,
   windowTokens: 200_000,
   compaction: {
     modelWindowTokens: 200_000,
@@ -418,6 +422,10 @@ function compactionBridge(
   const bridge = withDaemonSubscribe(
     answering.bridge,
     (passThrough, handler, _request, _onEnded, event) => {
+      if (event === AGENT_LIST_STREAM) {
+        handler(agentListAcknowledgment([LEAD]));
+        return () => undefined;
+      }
       if (event !== SESSION_CONTEXT_STREAM) {
         return passThrough();
       }

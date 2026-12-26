@@ -359,6 +359,9 @@ fn event_statements(
     {
         (queued.session_id, &queued.resolved_agent)
     } else if let SessionEvent::AgentProviderBindingChanged(changed) = event {
+        if changed.inherited_from_parent.is_some() {
+            return Vec::new();
+        }
         return vec![land_binding_statement(changed, occurred_at)];
     } else if let SessionEvent::AgentProviderBindingChangeFailed(failed) = event {
         return vec![clear_statement(

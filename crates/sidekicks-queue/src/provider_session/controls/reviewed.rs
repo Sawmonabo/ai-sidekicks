@@ -44,6 +44,7 @@ pub struct PermissionTarget {
     leg: Option<RuntimeBindingId>,
     opening: bool,
     generation: Option<CredentialGeneration>,
+    authenticated: bool,
 }
 
 impl PermissionTarget {
@@ -86,15 +87,12 @@ impl PermissionTarget {
                 };
                 (stored.lead, account, None)
             };
-            let generation = query_registered_account(&snapshot, &account)?
-                .filter(|row| {
-                    row.provider == lead.binding.provider_name
-                        && row
-                            .health
-                            .as_ref()
-                            .is_some_and(|h| h.state == ProviderAccountHealthState::Authenticated)
-                })
-                .map(|row| row.credential_generation);
+            let registered = query_registered_account(&snapshot, &account)?
+                .filter(|row| row.provider == lead.binding.provider_name);
+            let authenticated = registered
+                .as_ref()
+                .and_then(|row| row.health.as_ref())
+                .is_some_and(|health| health.state == ProviderAccountHealthState::Authenticated);
             let folder = read_working_folder(&snapshot, &id).map_err(|cause| {
                 ProviderSessionError::Compose {
                     session_id: id,
@@ -108,7 +106,8 @@ impl PermissionTarget {
                 sequence: stored.sequence,
                 leg,
                 opening,
-                generation,
+                generation: registered.map(|row| row.credential_generation),
+                authenticated,
             }))
         })
         .await
@@ -116,7 +115,19 @@ impl PermissionTarget {
 
     /// A catalog can still be readable after sign-out. Its modes cannot grant access.
     pub fn authenticated(&self) -> bool {
-        self.generation.is_some()
+        self.authenticated
+    }
+
+    /// A first launch needs a registered credential even if its health is still unknown.
+    pub(in crate::provider_session) fn is_first_opening(
+        &self,
+        lead: &SessionLead,
+        account: &ProviderAccountId,
+    ) -> bool {
+        self.leg.is_none()
+            && self.generation.is_some()
+            && self.lead == *lead
+            && self.account == *account
     }
 
     pub(super) fn check(
@@ -157,7 +168,8 @@ impl PermissionTarget {
         )
     }
 
-    pub(super) fn guard(
+    /// Require this binding, payer and credential generation at the time of the write.
+    pub(in crate::provider_session) fn guard(
         &self,
         sessions: &ProviderSessions,
         id: SessionId,
@@ -184,7 +196,11 @@ impl PermissionTarget {
                 ));
             }
         }
-        changes.push(credential_guard(&self.account, generation, true));
+        changes.push(credential_guard(
+            &self.account,
+            generation,
+            self.authenticated(),
+        ));
     }
 }
 
@@ -209,7 +225,8 @@ impl ProviderSessions {
         }))
     }
 
-    pub(super) async fn verify_scope(
+    /// Refuse the result of a provider call if its scope changed while it ran.
+    pub(in crate::provider_session) async fn verify_scope(
         &self,
         id: SessionId,
         target: Option<&PermissionTarget>,

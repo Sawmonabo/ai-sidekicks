@@ -114,8 +114,7 @@ export function SessionLeadProvider(
     listing,
     settings,
     provider,
-    modelId: binding?.modelId,
-    largerWindow: binding?.largerWindow,
+    binding,
   });
   const changes = leadChangeFor(props.sessionStore);
   const change = useSyncExternalStore(changes.subscribe, changes.snapshot);
@@ -167,8 +166,8 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
       isLevelWaiting={waiting?.some((change) => change.kind === "levelMoved")}
       provider={provider}
       model={controls.model}
-      modelId={binding?.modelId}
-      largerWindow={binding?.largerWindow}
+      modelId={controls.modelId}
+      largerWindow={controls.largerWindow}
       effort={lead?.observedEffort ?? binding?.effort ?? controls.resolved?.effort ?? null}
       speedLevels={controls.speedLevels}
       outputSpeed={
@@ -188,14 +187,12 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
         const pin = target === provider ? binding?.providerAccountId : undefined;
         props.frameStore.navigate(providerAccountsRoute(target, pin));
       }}
-      onModel={(name, model) => {
-        if (model !== controls.model || lead?.pendingSwitch !== undefined) {
-          configure("change model", {
-            providerName: name,
-            modelId: model.id,
-            largerWindow: model.largerWindow ? (model.contextWindow ?? null) : null,
-          });
-        }
+      onModel={(model) => {
+        // Only the service knows whether this model is still a draft preview.
+        configure("change model", {
+          ...model,
+          largerWindow: model.largerWindow ?? null,
+        });
       }}
       onEffort={(effort) => configure("change effort", { effort })}
       onSpeed={(level) => heldDraft.setOutputSpeedForTurn(level)}

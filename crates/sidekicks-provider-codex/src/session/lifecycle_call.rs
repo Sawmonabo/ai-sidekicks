@@ -92,8 +92,8 @@ pub(crate) enum CodexLifecycleCall {
     MoveCompaction {
         /// The chosen bound, or none to use the model's default.
         setting: Option<CompactionSetting>,
-        /// Answered once the record holds the setting.
-        reply: oneshot::Sender<()>,
+        /// A stored reading cannot authorize an edit when the current limit is unknown.
+        reply: oneshot::Sender<Result<(), CodexError>>,
     },
     /// Moves the conversation between Build and Plan from its next turn.
     MoveMode {

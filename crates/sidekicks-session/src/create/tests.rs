@@ -367,6 +367,7 @@ pub(super) fn project_request(
             execution_mode: ExecutionMode::BoundRoot,
         },
         lead: lead(),
+        use_provider_model: None,
         permission_level: None,
         session_mode: None,
         group_id,
@@ -381,6 +382,7 @@ pub(super) fn chat_request(key: ClientUuid) -> SessionCreateRequest {
             kind: ChatBindingKind::Value,
         },
         lead: lead(),
+        use_provider_model: None,
         permission_level: None,
         session_mode: None,
         group_id: None,
@@ -398,13 +400,13 @@ async fn two_creates_with_one_key_make_one_session() {
     let first_held = fixture.creation.created_append_pause.arm();
     let second_held = fixture.creation.created_append_pause.arm();
 
-    let first = fixture.creation.create(request.clone());
+    let first = fixture.creation.create(request.clone(), None);
     let second = async {
         first_held
             .reached
             .await
             .expect("the first create reaches its append");
-        let second = fixture.creation.create(request);
+        let second = fixture.creation.create(request, None);
         let release = async {
             // Only a create the key's lock does not hold reaches its own append meanwhile.
             if tokio::time::timeout(UNHELD_REACH_BOUND, second_held.reached)
@@ -474,7 +476,7 @@ async fn a_group_of_another_project_is_refused_and_nothing_lands() {
 
     let refused = fixture
         .creation
-        .create(project_request(new_key(), Some(group_id)))
+        .create(project_request(new_key(), Some(group_id)), None)
         .await
         .expect_err("a group of another project is refused");
 
@@ -500,7 +502,7 @@ async fn a_session_made_while_its_project_clones_is_finished_when_the_clone_atta
     draft.session_mode = Some(SessionMode::Build);
     let created = fixture
         .creation
-        .create(SessionCreateRequest::Project(draft))
+        .create(SessionCreateRequest::Project(draft), None)
         .await
         .expect("the create lands");
     assert_eq!(created.state, SessionState::Provisioning);
@@ -514,7 +516,7 @@ async fn a_session_made_while_its_project_clones_is_finished_when_the_clone_atta
 
     let replay = fixture
         .creation
-        .create(project_request(key, None))
+        .create(project_request(key, None), None)
         .await
         .expect("a retry reads the controls kept at the first send");
     assert_eq!(replay.session_id, created.session_id);
@@ -592,7 +594,7 @@ async fn a_lead_binding_its_driver_refuses_is_refused_and_nothing_lands() {
     let refusal = refusal_of(
         fixture
             .creation
-            .create(SessionCreateRequest::Project(request))
+            .create(SessionCreateRequest::Project(request), None)
             .await
             .expect_err("a binding the driver refuses is refused"),
     );
@@ -612,7 +614,9 @@ async fn a_lead_binding_its_driver_refuses_is_refused_and_nothing_lands() {
 async fn a_session_archived_while_its_finish_runs_stays_archived() {
     let fixture = Fixture::new().await;
     let held = fixture.creation.activated_append_pause.arm();
-    let create = fixture.creation.create(project_request(new_key(), None));
+    let create = fixture
+        .creation
+        .create(project_request(new_key(), None), None);
     let archive = async {
         held.reached.await.expect("the finish reaches its append");
         fixture.execute("UPDATE sessions SET state = 'archived'");
@@ -642,7 +646,11 @@ async fn a_create_whose_caller_stops_waiting_still_activates_its_session() {
     let fixture = Fixture::new().await;
     let held = fixture.creation.activated_append_pause.arm();
     let key = new_key();
-    let mut create = Box::pin(fixture.creation.create(project_request(key.clone(), None)));
+    let mut create = Box::pin(
+        fixture
+            .creation
+            .create(project_request(key.clone(), None), None),
+    );
     tokio::select! {
         created = &mut create => panic!("the create waits at its append: {created:?}"),
         reached = held.reached => reached.expect("the finish reaches its append"),
@@ -669,7 +677,7 @@ async fn a_lead_on_a_provider_turned_off_for_new_sessions_is_refused_and_nothing
 
     let refused = fixture
         .creation
-        .create(chat_request(new_key()))
+        .create(chat_request(new_key()), None)
         .await
         .expect_err("a provider turned off for new sessions is refused");
 
@@ -693,7 +701,7 @@ async fn a_lead_on_a_provider_with_no_knob_set_is_created() {
 
     let created = fixture
         .creation
-        .create(project_request(new_key(), None))
+        .create(project_request(new_key(), None), None)
         .await
         .expect("a provider with no knob set takes new sessions");
 

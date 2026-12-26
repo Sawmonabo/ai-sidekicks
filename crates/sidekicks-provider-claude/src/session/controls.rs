@@ -56,7 +56,6 @@ use crate::session::answered_commands::{
 use crate::session::arrivals::deliver_in_session_order;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::establishment::context::ClaudeSpawnContextError;
-use crate::session::establishment::figures::ClaudeHeldFigures;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeSideQuestionHold;
 use crate::session::permissions::{
@@ -105,7 +104,6 @@ struct ClaudeControlTables {
 /// Build or Plan, style, advisor, side questions, reviews and the follow of the command list.
 pub(crate) struct ClaudeSessionControls {
     run_start: ClaudeRunStart,
-    figures: Arc<ClaudeHeldFigures>,
     starts: Arc<dyn ClaudeProcessStarts>,
     // Where a staged review's process reads the person's tool servers from.
     sources: Arc<ClaudeSpawnSources>,
@@ -187,7 +185,6 @@ impl ClaudeSessionControls {
     )]
     pub(crate) fn new(
         run_start: ClaudeRunStart,
-        figures: Arc<ClaudeHeldFigures>,
         starts: Arc<dyn ClaudeProcessStarts>,
         sources: Arc<ClaudeSpawnSources>,
         staged_changes: StagedChangesWorktrees,
@@ -201,7 +198,6 @@ impl ClaudeSessionControls {
     ) -> Self {
         Self {
             run_start,
-            figures,
             starts,
             sources,
             staged_changes,

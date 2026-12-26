@@ -90,6 +90,9 @@ pub struct CreateSessionParams {
     /// The session's model. A provider that takes it at process start applies a usage-credits
     /// prompt's `switchDefault` to this session alone, never to the account's saved default.
     pub model: ProviderToken,
+    /// On the first opening of an unpicked draft, `model` is only a preview. Let the
+    /// provider choose the model and return its selection with the handle.
+    pub use_provider_model: bool,
     /// The lead's requested effort. The provider decides which level to apply, even for a
     /// model that lists no levels.
     pub effort: Option<RequestedEffort>,
@@ -601,9 +604,20 @@ pub struct SubscribeProviderCommandsParams {
 /// Receives each new command list a session's provider and its tool servers offer.
 pub type ProviderCommandsListener = Arc<dyn Fn(ProviderCommandListResponse) + Send + Sync>;
 
+/// The model a fresh conversation opened on when the caller made no selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedModel {
+    /// The provider's own identifier for this model.
+    pub model_id: ProviderToken,
+    /// The larger context window, only when the selection uses one.
+    pub larger_window: Option<SafeInt<1>>,
+}
+
 /// The provider's ids for an opened session or a durable fork. The store bounds the handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderSessionHandle {
+    /// Present when the provider chose the initial model for an unpicked draft.
+    pub resolved_model: Option<ResolvedModel>,
     /// The provider's session id.
     pub provider_session_id: String,
     /// The handle a later resume names.

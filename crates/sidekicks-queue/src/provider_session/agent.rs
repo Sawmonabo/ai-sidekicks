@@ -205,6 +205,7 @@ impl ProviderSessions {
         .and_then(|leg| {
             let resume_handle = leg.resume_handle?;
             Some(ProviderSessionHandle {
+                resolved_model: None,
                 provider_session_id: resume_handle.clone(),
                 resume_handle,
                 spawned_version: SpawnedVersionBindingCarriers {

@@ -129,6 +129,14 @@ impl CodexModelWindow {
         };
         (max_context_window > context_window).then_some(max_context_window)
     }
+
+    /// A configured window selects the larger option only if Codex's clamp lands on it.
+    pub(crate) fn configured_larger_window(&self, configured: SafeInt<1>) -> Option<SafeInt<1>> {
+        let whole = self.whole_window(Some(configured.get()))?;
+        (self.larger_window() == Some(whole))
+            .then_some(whole)
+            .and_then(SafeInt::new)
+    }
 }
 
 impl CodexModelWindowCache {

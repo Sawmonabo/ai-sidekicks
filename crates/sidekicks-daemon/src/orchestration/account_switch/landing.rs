@@ -268,6 +268,7 @@ fn binding_changed(
 ) -> SessionEvent {
     let from = landing.lead.binding.clone();
     SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
+        inherited_from_parent: None,
         switch_id: mint_switch_id(),
         source: AgentBindingChangeSource::CurrentAccount,
         declared_losses: Vec::new(),

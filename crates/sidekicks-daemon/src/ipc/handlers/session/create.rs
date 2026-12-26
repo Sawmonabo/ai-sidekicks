@@ -5,13 +5,12 @@ use std::error::Error;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use sidekicks_contracts::machine::settings::{LastLeadModel, MachineSettingsChange};
 use sidekicks_contracts::session::directory::{
     SessionCreate, SessionCreateRead, SessionCreateReadRequest, SessionCreateReadResponse,
-    SessionCreateRequest, SessionCreateResponse,
+    SessionCreateRequest,
 };
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
-use sidekicks_session::create::SessionCreation;
+use sidekicks_session::create::{KeepLeadPick, SessionCreation};
 
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 
@@ -33,34 +32,30 @@ pub(crate) fn register_session_create(
             .boxed()
         },
     )?;
+    let keep_pick: Arc<KeepLeadPick> = Arc::new(move |session_id, pick, preview| {
+        let file = Arc::clone(&settings_file);
+        async move {
+            if let Err(error) = file.keep_lead_pick(session_id, pick, preview).await {
+                tracing::warn!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the session's lead choice could not be remembered"
+                );
+            }
+        }
+        .boxed()
+    });
     registry.register::<SessionCreate, _>(
         move |request: SessionCreateRequest, _context: HandlerContext| {
             let creation = Arc::clone(&creation);
-            let settings_file = Arc::clone(&settings_file);
+            let keep_pick = Arc::clone(&keep_pick);
             async move {
-                let created = creation.create(request).await?;
-                if !created.is_replay {
-                    keep_last_lead_pick(&settings_file, &created).await;
-                }
-                Ok(created)
+                creation
+                    .create(request, Some(keep_pick))
+                    .await
+                    .map_err(Into::into)
             }
             .boxed()
         },
     )
-}
-
-// The last pick is a remembered preference and the session already exists, so a pick that
-// cannot be kept is logged rather than failing the create.
-async fn keep_last_lead_pick(settings_file: &MachineSettingsFile, created: &SessionCreateResponse) {
-    let pick = LastLeadModel::from(&created.lead);
-    if let Err(error) = settings_file
-        .update(MachineSettingsChange::LastLeadModel(Some(pick)))
-        .await
-    {
-        tracing::warn!(
-            session_id = %created.session_id,
-            error = &error as &(dyn Error + 'static),
-            "the lead model the session was created on could not be kept as the last pick"
-        );
-    }
 }

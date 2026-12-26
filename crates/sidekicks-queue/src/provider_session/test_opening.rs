@@ -19,6 +19,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 #[cfg(test)]
 use sidekicks_contracts::wire::text::FreeFormText;
 #[cfg(test)]
@@ -132,6 +133,7 @@ pub fn test_opening_composer(pool: Arc<DatabaseReadPool>) -> ProviderSessionOpen
                     agent_id: lead.agent_id,
                     config: Map::new(),
                     model: binding.model_id,
+                    use_provider_model: false,
                     effort: binding.effort.map(RequestedEffort::from_token),
                     larger_window: binding.larger_window,
                     execution_posture: Some(compose_execution_posture(
@@ -294,6 +296,26 @@ impl ResumedRunsIngress for RecordedResumedRuns {
     }
 }
 
+/// The current account used by the queue's admitted runs and the driver's stand-in.
+#[cfg(test)]
+pub(crate) fn register_opening_account(reader: &rusqlite::Connection) {
+    use sidekicks_contracts::wire::instant::WireInstant;
+    use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
+
+    reader
+        .execute(
+            "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
+               billing_mode, is_default, created_at, updated_at)
+             VALUES (?1, ?2, '/home', 'unknown', 1, ?3, ?3)",
+            rusqlite::params![
+                test_provider_account_id().as_str(),
+                first_provider().as_str(),
+                WireInstant::now().as_str(),
+            ],
+        )
+        .expect("the queue registers its test account");
+}
+
 /// Records the first provider's capabilities in `providers`, so its contract version reads and it
 /// offers each of `offered`, and no other.
 #[cfg(test)]
@@ -328,12 +350,19 @@ pub fn test_provider_sessions(
     let binding_cursors = Arc::new(RunBindingCursors::new(
         Arc::clone(&pool),
         Arc::new(|_: &SessionId| None),
-        Arc::new(RuntimeBindingStore::new(Arc::clone(&pool), writer)),
+        Arc::new(RuntimeBindingStore::new(
+            Arc::clone(&pool),
+            Arc::clone(&writer),
+        )),
         Arc::new(Mutex::new(ExecutionEpochs::new(
             NonZeroUsize::new(8).expect("the cap is not zero"),
         ))),
     ));
     Arc::new(ProviderSessions::new(ProviderSessionsDeps {
+        keep_resolved_effort: Arc::new(|_, _| async {}.boxed()),
+        machine_device_id: DeviceId::new("machine-device".to_owned())
+            .expect("the test names a device"),
+        writer,
         data_folder: std::path::PathBuf::new(),
         pool: Arc::clone(&pool),
         appender: Arc::new(SessionEventAppender::new(

@@ -15,9 +15,15 @@ import { providerSectionOf } from "./name.js";
 
 /** Resolve the displayed model, its speeds and its bound from one catalog and one lead reading. */
 export function readLeadControls(input: LeadReading): LeadControlsReading {
-  const { listing, settings, provider, modelId, largerWindow, sections } = input;
+  const { listing, settings, provider, sections } = input;
   const catalog = listing.state.kind === "loaded" ? listing.state.value : undefined;
   const resolved = settings.state.kind === "loaded" ? settings.state.value : undefined;
+  // A draft pick is explicit. After promotion only the service knows whether the
+  // saved binding is still a preview or the provider has settled on a model.
+  const selected = "draft" in input ? (input.draft ?? resolved) : (resolved ?? input.binding);
+  const modelId = selected?.modelId;
+  const largerWindow =
+    selected?.largerWindow ?? (modelId === resolved?.modelId ? resolved?.largerWindow : undefined);
   const model = modelForBinding(catalog, provider, modelId, largerWindow);
   const speedLevels =
     catalog === undefined || model === undefined
@@ -29,6 +35,8 @@ export function readLeadControls(input: LeadReading): LeadControlsReading {
   return {
     catalog,
     resolved,
+    modelId,
+    largerWindow: largerWindow ?? (model?.largerWindow ? model.contextWindow : undefined),
     model,
     speedLevels,
     sectionOf: (name) => providerSectionOf(sections, name),
@@ -49,18 +57,20 @@ export function failedRead<TValue>(
     : undefined;
 }
 
-interface LeadReading {
+type LeadModel = Pick<ProviderLeadReadResponse, "modelId" | "largerWindow">;
+
+type LeadReading = {
   readonly provider: ProviderId | undefined;
-  readonly modelId: string | undefined;
-  readonly largerWindow: number | undefined;
   readonly sections: readonly ProviderSection[];
   readonly listing: WindowTriggeredReadHold<DriverCatalogReading>;
   readonly settings: WindowTriggeredReadHold<ProviderLeadReadResponse>;
-}
+} & ({ readonly draft: LeadModel | null } | { readonly binding: LeadModel | undefined });
 
 interface LeadControlsReading {
   readonly catalog: DriverCatalogReading | undefined;
   readonly resolved: ProviderLeadReadResponse | undefined;
+  readonly modelId: string | undefined;
+  readonly largerWindow: number | undefined;
   readonly sectionOf: (provider: ProviderId) => ProviderSection;
   readonly model: ProviderModel | undefined;
   readonly speedLevels: readonly string[] | undefined;

@@ -546,6 +546,7 @@ impl ClaudeDriver {
                 routes: Arc::clone(&routes),
                 streams: Arc::clone(&streams),
                 handshakes: Arc::clone(&handshakes),
+                figures: Arc::clone(&self.figures),
                 prompts: Arc::clone(&prompts),
                 engine: Arc::clone(engine),
                 dispatch: Arc::clone(dispatch),
@@ -567,7 +568,6 @@ impl ClaudeDriver {
             let one_turn_tasks = TaskTracker::new();
             let session_controls = Arc::new(ClaudeSessionControls::new(
                 run_start.clone(),
-                Arc::clone(&self.figures),
                 Arc::clone(&self.starts),
                 Arc::clone(&sources),
                 self.staged_changes.clone(),
@@ -624,7 +624,6 @@ impl ClaudeDriver {
                 agent_tree_lookup: Arc::clone(&ports.agent_tree_lookup),
                 session_directory_lookup: Arc::clone(&ports.session_directory_lookup),
                 sources: Arc::clone(&sources),
-                figures: Arc::clone(&self.figures),
                 edit_checkpoint: Arc::clone(&ports.edit_checkpoint),
                 command_windows,
                 processes: Arc::clone(&sources.processes),

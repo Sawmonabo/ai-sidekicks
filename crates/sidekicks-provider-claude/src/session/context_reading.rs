@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::context_window::ContextWindowSource;
 use sidekicks_contracts::event::usage::UsageContextWindowUpdatedPayload;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -33,6 +34,8 @@ use sidekicks_provider::driver::context_window::{
     BOTTOM_STOP_HEADROOM_PERCENT, CompactionSetting, share_percent,
 };
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::driver::error_causes::ModelCatalogUnreadable;
+use sidekicks_provider::driver::session_control::ResolvedModel;
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::context_reading_publisher::ContextReadingPublisher;
@@ -45,17 +48,24 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 
 use crate::DESCRIPTOR;
+use crate::capabilities::{
+    CLAUDE_LARGER_WINDOW_MARK, has_larger_window_mark, without_larger_window_mark,
+};
 use crate::compaction::bound::{ClaudeCompaction, ClaudeCompactionFigures};
 use crate::delivery::stream::ClaudeSessionStreams;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::arrivals::deliver_in_session_order;
-use crate::session::errors::record_unheard_claude_failure;
+use crate::session::controls::claude_full_model_id;
+use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::inspector_reads::ClaudeInspectorReads;
 use crate::session::person_files::ClaudePersonFiles;
 use crate::session::state::LiveClaudeSession;
+use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeContextUsageDetail, ClaudeControlRequest};
-use crate::session::transport::declarations::ClaudeMessageUsageObservation;
+use crate::session::transport::declarations::{
+    ClaudeInitializeDeclaration, ClaudeMessageUsageObservation,
+};
 
 /// The rows of Claude Code's report that make the session's fixed start: what every turn loads
 /// before its first message.
@@ -329,7 +339,7 @@ impl ClaudeContextReadings {
             ..last.reading
         };
         if let Some(publisher) = self.publisher.port() {
-            publisher.publish_context_reading(DESCRIPTOR.provider_id(), reading.clone(), None);
+            publisher.publish_context_reading(reading.clone(), None);
         }
         Some(window_row(
             &ClaudeContextRead {
@@ -386,7 +396,7 @@ impl ClaudeContextReadings {
             if reads.is_waiting_for_reply {
                 reading.usage = None;
             }
-            publisher.publish_context_reading(DESCRIPTOR.provider_id(), reading, None);
+            publisher.publish_context_reading(reading, None);
         }
         reads.last = Some(read);
         true
@@ -394,11 +404,8 @@ impl ClaudeContextReadings {
 
     async fn read_once(&self, live: &LiveClaudeSession, task: u64, runs: &[ClaudeBoundRun]) {
         let turn = live.compaction_changes.lock().await;
-        let request = ClaudeControlRequest::GetContextUsage {
-            detail: ClaudeContextUsageDetail::Summary,
-        };
-        let reply = match live.channel.send_control_request(request).await {
-            Ok(answer) => answer.response,
+        let reply = match request_claude_context_usage(&*live.channel).await {
+            Ok(reply) => reply,
             Err(error) => {
                 record_unheard_claude_failure(
                     DriverDiagnosticKind::ProcessReportFailed,
@@ -436,7 +443,8 @@ impl ClaudeContextReadings {
             figures.bottom_stop_percent = read
                 .reading
                 .compaction
-                .bottom_stop_percent
+                .as_ref()
+                .and_then(|bound| bound.bottom_stop_percent)
                 .map(Percent::get);
         }
         drop(turn);
@@ -518,7 +526,19 @@ pub(crate) fn claude_exceeded_window_row(
     })
 }
 
-/// What a draft learns about its model, before there is a session to publish a reading for.
+/// Ask this process for its context summary, preserving any refusal for the caller.
+pub(crate) async fn request_claude_context_usage(
+    channel: &dyn ClaudeProcessChannel,
+) -> Result<Option<Box<RawValue>>, ClaudeSessionError> {
+    Ok(channel
+        .send_control_request(ClaudeControlRequest::GetContextUsage {
+            detail: ClaudeContextUsageDetail::Summary,
+        })
+        .await?
+        .response)
+}
+
+/// What a draft or opening learns before there is a live session to publish a reading for.
 pub(crate) struct ClaudeDraftContext {
     /// The running model, with the window suffix where Claude Code names it.
     pub(crate) model: Option<String>,
@@ -526,6 +546,70 @@ pub(crate) struct ClaudeDraftContext {
     pub(crate) window: Option<SafeInt<1>>,
     /// The stops and the threshold in effect for this model.
     pub(crate) compaction: Option<SessionCompactionBound>,
+}
+
+/// Resolve a draft or new session against this process's declaration. Only an explicit
+/// selection can stand in for a missing model in the context reply.
+pub(crate) fn resolve_claude_model(
+    declaration: &ClaudeInitializeDeclaration,
+    context: Option<&ClaudeDraftContext>,
+    requested: Option<&ProviderToken>,
+    requested_window: Option<SafeInt<1>>,
+) -> Result<ResolvedModel, ModelCatalogUnreadable> {
+    let unreadable = |detail| ModelCatalogUnreadable {
+        provider: DESCRIPTOR.provider_id(),
+        reply_name: "get_context_usage",
+        detail,
+    };
+    let model = context
+        .and_then(|value| value.model.as_deref())
+        .or_else(|| requested.map(ProviderToken::as_str))
+        .ok_or_else(|| unreadable("no running model".to_owned()))?;
+    let model_id = ProviderToken::new(claude_window_model_id(declaration, model))
+        .map_err(|error| unreadable(format!("unreadable model id: {error}")))?;
+    let window = context.and_then(|value| value.window);
+    if let Some(selected) = requested
+        && has_larger_window_mark(selected.as_str())
+        && matches_marked_request(
+            &claude_window_model_id(declaration, selected.as_str()),
+            model_id.as_str(),
+        )
+    {
+        return Ok(ResolvedModel {
+            model_id: selected.clone(),
+            larger_window: window.or(requested_window),
+        });
+    }
+    let larger_window = window.filter(|_| has_larger_window_mark(model_id.as_str()));
+    Ok(ResolvedModel {
+        model_id,
+        larger_window,
+    })
+}
+
+/// Resolve a window's full id. Some builds list only the unmarked alias even when
+/// the process accepts the marked one. An explicit variant row takes precedence.
+pub(crate) fn claude_window_model_id(
+    declaration: &ClaudeInitializeDeclaration,
+    model: &str,
+) -> String {
+    let marked = has_larger_window_mark(model);
+    let alias = if marked && declaration.offered_model(model).is_none() {
+        without_larger_window_mark(model)
+    } else {
+        model
+    };
+    let mut full = claude_full_model_id(declaration, alias);
+    if marked && !has_larger_window_mark(&full) {
+        full.push_str(CLAUDE_LARGER_WINDOW_MARK);
+    }
+    full
+}
+
+/// Claude Code can report the base id for a marked request. Compare full ids only.
+pub(super) fn matches_marked_request(requested: &str, running: &str) -> bool {
+    has_larger_window_mark(requested)
+        && without_larger_window_mark(requested) == without_larger_window_mark(running)
 }
 
 /// Reads the selected model and the same compaction stops the live session will use.
@@ -635,8 +719,9 @@ fn compose_claude_context_read(
     Some(ClaudeContextRead {
         reading: SessionContextReading {
             session_id,
+            provider: DESCRIPTOR.provider_id(),
             window_tokens,
-            compaction,
+            compaction: Some(compaction),
             usage,
             // The readings' intake stamps the session's compacting state over it.
             is_compacting: false,

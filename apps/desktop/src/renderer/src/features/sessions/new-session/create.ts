@@ -22,6 +22,7 @@ export interface SessionStartChoice {
   readonly project: NewSessionProject | undefined;
   readonly defaultCheckout: ExecutionMode | undefined;
   readonly lead: SessionLead | undefined;
+  readonly useProviderModel?: boolean;
   readonly permissionLevel: PermissionLevel | undefined;
   readonly sessionMode: SessionMode | undefined;
 }
@@ -84,6 +85,7 @@ export function pendingCreate(choice: SessionStartChoice): PendingCreate | undef
   }
   const controls = {
     lead,
+    ...(choice.useProviderModel ? { useProviderModel: true as const } : {}),
     ...(permissionLevel === undefined ? {} : { permissionLevel }),
     ...(sessionMode === undefined ? {} : { sessionMode }),
   };

@@ -75,8 +75,10 @@ impl SwitchText<'_> {
                 .as_ref()
                 .map_or("default", ProviderToken::as_str);
             format!("{} · {speed}", words::OUTPUT_SPEED_CHANGED_LABEL)
-        } else {
+        } else if from.options != to.options {
             words::MODEL_OPTIONS_CHANGED_LABEL.to_owned()
+        } else {
+            return Ok(None);
         };
         Ok(Some(text))
     }

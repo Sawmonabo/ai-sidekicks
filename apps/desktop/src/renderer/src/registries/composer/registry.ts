@@ -1,6 +1,9 @@
 import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
 import type { QuestionAskedPayload } from "@ai-sidekicks/contracts/question";
-import type { AgentQueueItemCreateResponse } from "@ai-sidekicks/contracts/run/queue";
+import type {
+  AgentQueueItemCreateResponse,
+  FirstSendDestination,
+} from "@ai-sidekicks/contracts/run/queue";
 // The session screen mounts the composer and the composer feature fills it; neither imports
 // the other. An empty registry renders nothing. The props are a typed contract because the send
 // router needs the addressed target and run state from the session store and the route. Until the
@@ -25,7 +28,7 @@ export const CLOUD_SEND_COMMAND_ID = "session.sendToCloud";
 
 /** What the session screen hands the composer on every render. */
 export interface ComposerProps {
-  readonly waitForProject?: () => Promise<DaemonReply<void>>;
+  readonly waitForProject?: () => Promise<DaemonReply<undefined>>;
   /** The session the composer is addressed within. */
   readonly sessionStore: SessionStore;
   readonly bridge: PlatformBridge;
@@ -59,7 +62,9 @@ export interface DraftComposerProps
   readonly compaction: SessionCompactionBound | undefined;
   /** Promote the message into the store before navigating. Only a served start permits delivery. */
   readonly start:
-    | ((promote: (store: SessionStore, agentId: AgentId) => void) => Promise<DaemonReply<void>>)
+    | ((
+        promote: (store: SessionStore, agentId: AgentId) => void,
+      ) => Promise<DaemonReply<FirstSendDestination | undefined>>)
     | undefined;
 }
 

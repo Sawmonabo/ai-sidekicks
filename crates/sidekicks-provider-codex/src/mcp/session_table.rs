@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
@@ -19,6 +20,7 @@ use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
 use sidekicks_provider::tool_server_name::{DAEMON_TOOL_SERVER_NAMES, McpServerNameRefusal};
 
+use crate::compaction::bound::CodexWindowConfig;
 use crate::mcp::config::attribution::LayerRole;
 use crate::mcp::config::server_entry::{
     APP_LINKS_MEMBER, APPROVALS_REVIEWER_MEMBER, ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER,
@@ -43,6 +45,12 @@ pub(super) const APPS_KEY: &str = "apps";
 /// nowhere.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CodexLoadedServers {
+    /// Model configured on the service that will take this request.
+    pub(crate) model: Option<ProviderToken>,
+    /// A currently disabled project layer can select another model at start.
+    pub(crate) model_pending: bool,
+    /// Window overrides for the same folder and login.
+    pub(crate) window: CodexWindowConfig,
     /// The default for a new conversation from the same config read.
     pub(crate) daybreak_enabled: Option<bool>,
     servers: BTreeMap<String, McpServerEntry>,
@@ -519,6 +527,7 @@ mod tests {
             model_context_window: None,
             compaction: crate::compaction::bound::CodexCompactionSettings::default(),
             personal_effort: None,
+            applied_effort: None,
             effort: None,
             level: PermissionLevel::Sandboxed,
             profile_folders: folders,

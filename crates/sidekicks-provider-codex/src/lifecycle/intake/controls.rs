@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
 use sidekicks_provider::port::running_command_publisher::RunningCommandStart;
@@ -13,6 +15,7 @@ use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::mcp::live_switch::switch_codex_session_servers;
 use crate::session::calls::CodexSessionTask;
 use crate::session::controls::move_codex_permission_level;
+use crate::session::errors::CodexError;
 use crate::session::establishment::continuation::settle_owed_codex_continuation;
 use crate::session::lifecycle_call::{
     CodexConversationReading, CodexLifecycleCall, CodexRunningCommandReading,
@@ -143,11 +146,19 @@ impl CodexSessionIntake {
                 let _unheard = reply.send(());
             }
             CodexLifecycleCall::MoveCompaction { setting, reply } => {
+                if record.thread_settings.compaction.config.limit_unknown {
+                    let refusal = DomainError::new(
+                        "Codex hasn’t reported this project’s compaction limit.",
+                        RefusalCode::SessionChangeRefused,
+                    );
+                    let _unheard = reply.send(Err(CodexError::Driver(refusal.into())));
+                    return;
+                }
                 if record.thread_settings.compaction.percent != setting {
                     record.thread_settings.compaction.percent = setting;
                     parts.config_forks.owe(record);
                 }
-                let _unheard = reply.send(());
+                let _unheard = reply.send(Ok(()));
             }
             CodexLifecycleCall::MoveMode { params, reply } => {
                 let _unheard = reply.send(record.move_session_mode(&params).await);

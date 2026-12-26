@@ -182,7 +182,8 @@ impl CodexDriver {
         Ok(())
     }
 
-    /// Requires the updated config before the next turn, even when the current turn is busy.
+    /// Require the updated config before the next turn. Refuse a stale range if
+    /// the live project can set a limit the service hasn't confirmed.
     pub(crate) async fn update_auto_compact(
         &self,
         session_id: SessionId,
@@ -194,7 +195,7 @@ impl CodexDriver {
             setting,
             reply,
         })
-        .await?;
+        .await??;
         Ok(())
     }
 

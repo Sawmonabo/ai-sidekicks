@@ -10,7 +10,8 @@ use rusqlite::{Connection, OptionalExtension as _};
 use sidekicks_contracts::daemon::backup::{BACKUP_HOME_FILE_NAME, BackupKeptDistributionPart};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::settings::{
-    MachineSettings, ProviderCommandPathValues, ProviderCommandPaths,
+    ProviderCommandPathValues, ProviderCommandPaths, StoredMachineSettings,
+    parse_machine_settings_file,
 };
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_platforms::PathRules;
@@ -138,8 +139,9 @@ pub(super) fn restore(
         .ok_or("the destination home folder is not text")?;
     let mut settings = settings_copy
         .map(
-            |copy| -> Result<MachineSettings, Box<dyn Error + Send + Sync>> {
-                Ok(serde_json::from_slice(&fs::read(copy)?)?)
+            |copy| -> Result<StoredMachineSettings, Box<dyn Error + Send + Sync>> {
+                let file = serde_json::from_slice(&fs::read(copy)?)?;
+                Ok(parse_machine_settings_file(file)?)
             },
         )
         .transpose()?;
@@ -225,7 +227,7 @@ fn rewrite(
     old: &str,
     new: &str,
     distro: Option<&str>,
-    settings: Option<&mut MachineSettings>,
+    settings: Option<&mut StoredMachineSettings>,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let rules = if distro.is_some() {
         PathRules::Posix
@@ -330,7 +332,7 @@ fn rewrite(
             parameters.clone(),
         )?;
     }
-    let Some(settings) = settings else {
+    let Some(settings) = settings.map(|stored| &mut stored.settings) else {
         return Ok(false);
     };
     let mut changed = false;

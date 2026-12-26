@@ -4,6 +4,7 @@
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -19,8 +20,11 @@ use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 use super::DESCRIPTOR;
 use super::capability_probe::CAPABILITY_PROBE_RULES;
 use super::session::model_figures::ClaudeModelFigures;
+use super::session::permission_level::ClaudeOfferedLevels;
 use super::session::transport::readings::{ClaudeModelCatalogReading, ClaudeModelContextRead};
-use super::spawn::launch::initialize_reply::ClaudeModelEffort;
+use super::spawn::launch::initialize_reply::{
+    ClaudeModelEffort, read_claude_initialize_declaration,
+};
 use super::tools::claude_tool_metadata;
 
 /// The capability contract's version, which the writer compares to see a change; it moves
@@ -34,7 +38,7 @@ const CLAUDE_CATALOG_REPLY_NAME: &str = "Claude list_models";
 pub(crate) const CLAUDE_DEFAULT_MODEL_POINTER: &str = "default";
 
 /// The suffix Claude Code puts on a model id for that model's 1M-token window.
-const CLAUDE_LARGER_WINDOW_MARK: &str = "[1m]";
+pub(crate) const CLAUDE_LARGER_WINDOW_MARK: &str = "[1m]";
 
 /// One catalog model text: an id, a name or an effort.
 type CatalogText = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
@@ -83,20 +87,23 @@ pub(crate) async fn read_claude_capabilities(
 /// Answers the model list from one control-only process's reading, started in
 /// `spawn_environment`: the catalog, each row with the context window held for its model id at
 /// that environment's endpoint, the one this reading's `get_context_usage` reported among them.
+/// The same declaration resolves model aliases and refreshes this account's offered levels.
 /// Fails as [`normalize_claude_model_catalog`] does; no stored list stands in for the provider's.
 pub(crate) fn resolve_claude_model_catalog(
     reading: ClaudeModelCatalogReading,
     figures: &ClaudeModelFigures,
     spawn_environment: &[(String, String)],
+    provider_account_id: ProviderAccountId,
 ) -> Result<Vec<ProviderModel>, DriverError> {
-    let models = normalize_claude_model_catalog(reading.models.as_ref().map(|reply| reply.get()))?;
-    figures.record_context_reads(
-        spawn_environment,
-        vec![ClaudeModelContextRead {
-            requested_model: None,
-            usage: reading.context_usage,
-        }],
+    let declaration = read_claude_initialize_declaration(reading.initialize.as_deref());
+    let context =
+        ClaudeModelContextRead::from_reply(&declaration, None, reading.context_usage.as_deref());
+    figures.record_levels(
+        provider_account_id,
+        ClaudeOfferedLevels::from_declaration(declaration, reading.sandbox_unavailable_reason),
     );
+    let models = normalize_claude_model_catalog(reading.models.as_ref().map(|reply| reply.get()))?;
+    figures.record_context_reads(spawn_environment, vec![context]);
     Ok(models
         .into_iter()
         .map(|model| ProviderModel {

@@ -60,9 +60,7 @@ use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_fork_params,
     set_codex_project_config,
 };
-use crate::thread::view::{
-    assert_active_permission_profile, read_thread, read_thread_paths, read_thread_reasoning_effort,
-};
+use crate::thread::view::{assert_active_permission_profile, read_thread, read_thread_paths};
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
@@ -140,8 +138,6 @@ impl CodexForkReply {
         let previous = record.install_thread_settings(self.settings);
         record.note_running_profile(fallback);
         record.declared_output_speed = read_codex_declared_tier(record.session_id, &self.reply);
-        record.reasoning_effort =
-            read_thread_reasoning_effort(&self.reply, &record.thread_settings.model);
         record.thread_paths = read_thread_paths(&self.reply);
         record.turn_id_by_client_message_id.clear();
         record.cut_client_message_ids.clear();
@@ -484,6 +480,7 @@ async fn request_codex_fork(
     )
     .await?;
     let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
+    next.applied_effort = next.restored_effort(&reply);
     Ok(CodexForkReply {
         reply,
         thread_id,
@@ -520,10 +517,7 @@ async fn read_codex_fork(
         &forked.thread_id,
         record.session_mode,
         &settings.model,
-        settings.mode_effort(
-            None,
-            read_thread_reasoning_effort(&forked.reply, &settings.model).as_ref(),
-        ),
+        settings.mode_effort(None),
         profile_fallback
             .as_ref()
             .and_then(|fallback| fallback.level)

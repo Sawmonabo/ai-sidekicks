@@ -8,7 +8,7 @@ use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::error_causes::provider_failure_refusal;
+use sidekicks_provider::driver::error_causes::{ModelCatalogUnreadable, provider_failure_refusal};
 use sidekicks_provider::port::in_process_tool_servers::ToolServerSecretError;
 use sidekicks_std::port_registration::PortRegistrationError;
 
@@ -24,6 +24,9 @@ pub(crate) enum ClaudeEstablishmentError {
     /// The session refused the operation, or its process failed a request.
     #[error(transparent)]
     Session(#[from] ClaudeSessionError),
+    /// The new process did not identify the model it chose.
+    #[error(transparent)]
+    Model(#[from] ModelCatalogUnreadable),
     /// The process could not be started or brought up.
     #[error(transparent)]
     Launch(#[from] ClaudeLaunchError),
@@ -90,6 +93,7 @@ impl ClaudeEstablishmentError {
                 error.has_process_ended()
             }
             Self::Launch(_)
+            | Self::Model(_)
             | Self::Context(_)
             | Self::Legs(_)
             | Self::AgentMemory(_)
@@ -115,6 +119,7 @@ impl From<ClaudeEstablishmentError> for DriverError {
     fn from(error: ClaudeEstablishmentError) -> Self {
         match error {
             ClaudeEstablishmentError::Session(error) => error.into(),
+            ClaudeEstablishmentError::Model(error) => error.into(),
             ClaudeEstablishmentError::Launch(error) => error.into(),
             ClaudeEstablishmentError::LevelNotOffered(refusal)
             | ClaudeEstablishmentError::RepositoryUnreadable(refusal) => Self::from(refusal),

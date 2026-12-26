@@ -12,6 +12,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{MachineSettings, ProviderRowValues};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -158,6 +159,7 @@ impl SessionCreation {
         place: Option<Place>,
         folder: PathBuf,
         inherited: Option<SessionLead>,
+        requested_level: Option<PermissionLevel>,
     ) -> Result<(SessionLead, LeadReading), SessionCreateError> {
         let settings = self.enabled_settings(&payer.provider).await?;
         let knobs = settings.provider_knobs.knobs_of(&payer.provider);
@@ -165,7 +167,7 @@ impl SessionCreation {
             .providers
             .lookup(&payer.provider)?
             .read_lead(LeadReadParams {
-                requested_level: None,
+                requested_level,
                 place,
                 provider_account_id: payer.account_id.clone(),
                 working_folder: Some(folder),

@@ -667,7 +667,6 @@ pub(crate) async fn open_test_record(
         session_mode: SessionMode::Build,
         output_speed_request: None,
         declared_output_speed: None,
-        reasoning_effort: None,
         thread_paths: CodexThreadPaths::default(),
         on_mcp_server_status: None,
         daemon_tool_servers: None,
@@ -710,6 +709,7 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
         model_context_window: None,
         compaction: crate::compaction::bound::CodexCompactionSettings::default(),
         personal_effort: None,
+        applied_effort: None,
         effort: None,
         level: PermissionLevel::Ask,
         profile_folders: CodexProfileFolders {
@@ -739,6 +739,7 @@ pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParam
         agent_id: new_agent_id(),
         config: Map::new(),
         model: ProviderToken::new("gpt-5".to_owned()).expect("the model fits"),
+        use_provider_model: false,
         effort: None,
         larger_window: None,
         execution_posture: Some(compose_execution_posture(PermissionLevel::Ask, None)),

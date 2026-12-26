@@ -210,7 +210,8 @@ impl SessionForks {
                 |level| *level as u8,
             );
             let posture = compose_execution_posture(level, None);
-            source.session.permission_level = level;
+            // An agent copy cannot inherit a suspended choice above its effective ceiling.
+            source.requested_level = level;
             source.binding.spawn_config.execution_posture = Some(posture.clone());
             resume.execution_posture = Some(posture);
         }
@@ -421,9 +422,10 @@ impl SessionForks {
         let binding = &source.lead.binding;
         let lead = super::definition::session_lead(binding);
         let target = CreateTarget {
+            use_provider_model: false,
             key: &request.client_idempotency_key,
             lead: &lead,
-            permission_level: Some(source.session.permission_level),
+            permission_level: Some(source.requested_level),
             session_mode: Some(source.session.session_mode),
             shape: source.session.shape,
             project_id: source.project.as_ref().map(|project| project.project_id),

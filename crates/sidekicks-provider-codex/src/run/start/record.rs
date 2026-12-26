@@ -545,7 +545,7 @@ async fn apply_turn_settings(
         &record.thread_id,
         record.session_mode,
         &selected.model,
-        settings.mode_effort(Some(&selected), None),
+        settings.mode_effort(Some(&selected)),
         level,
     )
     .await?;
@@ -602,9 +602,7 @@ pub(crate) async fn compose_run_turn(
         collaboration_mode: Some(compose_codex_collaboration_mode(
             record.session_mode,
             model.clone(),
-            record
-                .thread_settings
-                .mode_effort(None, record.reasoning_effort.as_ref()),
+            record.thread_settings.mode_effort(None),
         )),
         model: turn.model,
         client_user_message_id: turn.client_message_ids.first().cloned(),

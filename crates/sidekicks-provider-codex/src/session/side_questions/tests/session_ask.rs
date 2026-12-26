@@ -264,6 +264,8 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
                 THREAD_START_METHOD,
                 &compose_codex_thread_start_params(
                     &settings,
+                    Some(&settings.model),
+                    settings.compaction.token_limit,
                     Map::new(),
                     CODEX_RELAY_ENVIRONMENT_ID,
                     false,

@@ -84,6 +84,7 @@ const ARCHITECT_TURN = "turn_architect_1" as ProviderTurnId;
 const WINDOW_TOKENS = 200_000;
 const CONTEXT: SessionContextReading = {
   sessionId: SESSION_ID,
+  provider: WORK_ACCOUNT.provider,
   windowTokens: WINDOW_TOKENS,
   compaction: {
     modelWindowTokens: WINDOW_TOKENS,

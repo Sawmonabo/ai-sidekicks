@@ -19,12 +19,16 @@ use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::binding_switch::check_binding_switch;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_control::PermissionCheck;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_session::agents::projection::{
     AgentRow, InterruptDispatch, StoredPendingSwitch, clear_pending_switch, read_agent_row,
     write_pending_switch,
+};
+use sidekicks_session::run::agent::{
+    FirstSendAction, LeadModelOrigin, first_send_guard, lead_model_origin,
 };
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{
@@ -170,7 +174,30 @@ impl ProviderSwitches {
             .applies_at;
         }
         let replaced_switch_id = row.pending_switch.map(|pending| pending.switch.switch_id);
-        let switch = if is_pick_back(&row.binding, &target) {
+        let session_id = row.session_id;
+        // A retry edits a new draft once. It cannot interrupt or replace another pick,
+        // even when picking back the visible binding would normally cancel that pick.
+        if let Some(expected) = &request.first_send
+            && (interrupt_requested
+                || expected.pending_switch_id.is_some()
+                || replaced_switch_id.is_some())
+        {
+            return Err(PermissionCheck::expired().into());
+        }
+        let pick_back = is_pick_back(&row.binding, &target);
+        // Picking the displayed model for the first time fixes the selection,
+        // even when its name and window happen to match the preview.
+        let first_pick = pick_back
+            && selects_model(&row.binding, &target)
+            && self
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    lead_model_origin(reader, &session_id, &agent_id)
+                        .map_err(ProviderSwitchError::from)
+                })
+                .await?
+                .is_some_and(|origin| origin != LeadModelOrigin::Selected);
+        let switch = if pick_back && !first_pick {
             let Some(canceled) = replaced_switch_id else {
                 return Ok(AgentConfigUpdateResponse {
                     agent_id,
@@ -199,9 +226,21 @@ impl ProviderSwitches {
                 actor,
                 interrupt_dispatch: interrupt_requested.then_some(InterruptDispatch::Requested),
             };
-            self.writer
-                .write(vec![write_pending_switch(&agent_id, &record)])
-                .await?;
+            let mut changes = Vec::new();
+            if let Some(expected) = &request.first_send {
+                changes.push(first_send_guard(
+                    &session_id,
+                    expected,
+                    FirstSendAction::Switch(&agent_id),
+                ));
+            }
+            changes.push(write_pending_switch(&agent_id, &record));
+            if let Err(error) = self.writer.write(changes).await {
+                if request.first_send.is_some() && error.refused_statement_index() == Some(0) {
+                    return Err(PermissionCheck::expired().into());
+                }
+                return Err(error.into());
+            }
             pending_answer(record.switch)
         };
         self.agent_changes.raise(row.session_id);
@@ -233,6 +272,15 @@ fn pending_answer(pending: AgentBindingSwitchPending) -> AgentBindingSwitchDispo
         pending_axes: pending.pending_axes,
         replaced_switch_id: pending.replaced_switch_id,
     }
+}
+
+fn selects_model(binding: &AgentProviderBinding, target: &AgentBindingSwitchTarget) -> bool {
+    target.model_id.is_some()
+        || target.larger_window.is_some()
+        || target
+            .provider_name
+            .as_ref()
+            .is_some_and(|name| name != &binding.provider_name)
 }
 
 // Whether every member `target` names already holds its value on `binding`: an option matches the

@@ -53,7 +53,6 @@ pub(crate) struct CodexAgentHooks {
     session_id: SessionId,
     lead_thread: Mutex<Option<String>>,
     account: ProviderAccountId,
-    model: String,
     working_folder: PathBuf,
     command_environment: Arc<[(String, String)]>,
     lead: Option<AgentHooks>,
@@ -145,7 +144,6 @@ pub(crate) async fn prepare(
         session_id,
         lead_thread: Mutex::new(None),
         account: account.clone(),
-        model: settings.model.clone(),
         working_folder: settings.working_directory.clone(),
         command_environment: Arc::clone(&settings.command_environment),
         lead,
@@ -186,6 +184,7 @@ impl CodexAgentHooks {
                 Value::from(gate.event.as_str()),
             ),
             ("hook_index".to_owned(), Value::from(index)),
+            ("model".to_owned(), Value::from("${model}")),
             ("target_server".to_owned(), gate.handler["server"].clone()),
             ("target_tool".to_owned(), gate.handler["tool"].clone()),
         ]);
@@ -643,7 +642,7 @@ impl CodexAgentHooks {
             model: input
                 .get("model")
                 .and_then(Value::as_str)
-                .unwrap_or(&self.model)
+                .ok_or_else(|| DriverError::Internal("The hook has no model.".into()))?
                 .to_owned(),
             working_folder: self.working_folder.clone(),
             command_environment: Arc::clone(&self.command_environment),

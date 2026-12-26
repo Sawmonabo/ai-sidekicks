@@ -37,7 +37,7 @@ impl ProviderSessions {
     ) -> Result<BuildPermission<'_>, ProviderSessionError> {
         let hold = self.deps.transition_lock.acquire(id).await;
         self.refuse_ended(id).await?;
-        let target = self.reviewed_target(id, None).await?;
+        let target = self.reviewed_target(id, None, None).await?;
         let (level, mode) = self.read_controls(id).await?;
         Ok(BuildPermission {
             sessions: self,
@@ -63,7 +63,7 @@ impl ProviderSessions {
                     && level.effective == PermissionLevel::Reviewed =>
             {
                 let next = SessionPermission::at(Some(level.requested), PermissionLevel::Ask);
-                self.apply_level(id, *level, next, SessionMode::Plan, target)
+                self.apply_level(id, *level, next, SessionMode::Plan, target, None)
                     .await?;
                 *level = next;
                 self.verify_scope(id, target).await?;
@@ -126,7 +126,7 @@ impl BuildPermission<'_> {
         let (current, mode) = self.sessions.read_controls(id).await?;
         if self.was_planning() && mode == SessionMode::Plan {
             self.sessions
-                .store_mode(id, current, SessionMode::Build, None)
+                .store_mode(id, current, SessionMode::Build, None, None)
                 .await?;
         }
         if current.effective == PermissionLevel::Reviewed
@@ -151,7 +151,7 @@ impl BuildPermission<'_> {
         let target = self.target.as_ref();
         let sequence = self
             .sessions
-            .store_mode(session_id, self.level, SessionMode::Build, target)
+            .store_mode(session_id, self.level, SessionMode::Build, target, None)
             .await?;
         Ok(Some(BuildTransition {
             session_id,
@@ -195,7 +195,9 @@ impl BuildTransition {
             })
             .await?;
         if latest == Some(self.sequence) {
-            sessions.change_mode_held(id, SessionMode::Plan).await?;
+            sessions
+                .change_mode_held(id, SessionMode::Plan, None)
+                .await?;
         }
         Ok(())
     }

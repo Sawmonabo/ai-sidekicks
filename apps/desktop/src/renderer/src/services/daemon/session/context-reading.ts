@@ -9,12 +9,14 @@ import type {
 import type { SessionAddress } from "@ai-sidekicks/contracts/session/methods";
 
 import { SESSION_CONTEXT_STREAM } from "#shared/daemon/streams.js";
+import { findSessionLead, sessionAgentLists } from "#renderer/store/agents/list.js";
 import { SharedFeed } from "#renderer/store/shared-feed.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { openReopeningSubscription } from "../../transport/reopening-subscription.js";
+import { agentListFeedFor } from "../agent-list.js";
 
 /** The current context reading, its absence, or a refusal to follow the session. */
 export type SessionContextFrame =
@@ -27,7 +29,7 @@ interface SessionContextState {
   readonly addresses?: readonly SessionAddress[];
 }
 
-type ContextDelivery = SessionContextUpdate | "disconnected" | "refused";
+type ContextDelivery = SessionContextUpdate | "disconnected" | "refused" | "other-provider";
 type ContextFeed = SharedFeed<ContextDelivery, SessionContextState | undefined>;
 const CONTEXT = new HeldValueKey<ContextFeed>();
 
@@ -47,6 +49,7 @@ export function sessionContextFeed(
           open: () => (state, update) => {
             if (update === "disconnected") return { frame: { kind: "empty" }, addresses: [] };
             if (update === "refused") return { frame: { kind: "lost" }, addresses: [] };
+            if (update === "other-provider") return { ...state, frame: { kind: "empty" } };
             if ("reading" in update) {
               return { ...state, frame: { kind: "read", reading: update.reading } };
             }
@@ -67,20 +70,50 @@ function followSessionContextReading(
   sessionId: SessionId,
   onFrame: (update: ContextDelivery) => void,
 ): Unsubscribe {
-  return openReopeningSubscription<SessionContextUpdate>({
+  // The destination may report before a handover commits. Recheck that same report when
+  // the lead changes, even if the provider stays silent after the switch.
+  const agents = agentListFeedFor(bridge);
+  const currentProvider = () =>
+    findSessionLead(sessionAgentLists.stateOf(agents, sessionId))?.binding.providerName;
+  let provider = currentProvider();
+  let latest: SessionContextReading | undefined;
+  const publish = (reading: SessionContextReading): void => {
+    onFrame(reading.provider === provider ? { reading } : "other-provider");
+  };
+  const releaseAgents = sessionAgentLists.watch(agents, sessionId, () => {
+    const next = currentProvider();
+    if (next === provider) return;
+    provider = next;
+    if (latest !== undefined) publish(latest);
+  });
+  const releaseContext = openReopeningSubscription<SessionContextUpdate>({
     signal: bridge.transportReconnect,
     subject: SESSION_CONTEXT_STREAM,
     firstOpenFailure: "refuseAndRetry",
     open: (deliver, onEnded) =>
       bridge.daemon.subscribe(SESSION_CONTEXT_STREAM, { sessionId }, deliver, (end) => {
+        latest = undefined;
         onFrame("disconnected");
         onEnded(end);
       }),
-    onFrame,
+    onFrame: (update) => {
+      if ("reading" in update) {
+        provider = currentProvider();
+        latest = update.reading;
+        publish(latest);
+      } else {
+        onFrame(update);
+      }
+    },
     onReopenRefusal: (refusal) => {
       if (refusal !== undefined) {
+        latest = undefined;
         onFrame("refused");
       }
     },
   });
+  return () => {
+    releaseAgents();
+    releaseContext();
+  };
 }

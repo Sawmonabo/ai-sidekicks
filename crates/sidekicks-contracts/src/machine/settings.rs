@@ -1,11 +1,9 @@
 //! The machine's settings file and the three service methods that read, write and stream it.
 //!
-//! The file is `<home>/.ai-sidekicks/machine-settings.json`. The background service is its only
-//! writer: every client hands a change to `machine.settings.update`, or to `provider.update` for
-//! the provider members, and reads it through `machine.settings.read` and
-//! `machine.settings.subscribe`. The desktop's main process alone may read the file directly, and
-//! only before the service first answers. One schema describes the file for every reader, so a
-//! missing key reads as its default wherever it is read.
+//! The service alone writes `<home>/.ai-sidekicks/machine-settings.json`. Clients write through
+//! `machine.settings.update` or `provider.update` and read through `machine.settings.read` and
+//! `machine.settings.subscribe`. The desktop's main process may also read the file directly before
+//! the service first answers. Missing keys take the same defaults for every reader.
 //!
 //! The environment-name rule lives here too: the service checks a row's name against it before
 //! saving, beside the names each provider's driver declares it sets.
@@ -42,7 +40,7 @@ mod file;
 mod provider;
 
 pub use approvals::{CommandApprovalSettings, GitApprovalSettings, SharedShellMode};
-pub use file::{MachineSettingsFileFault, parse_machine_settings_file};
+pub use file::{MachineSettingsFileFault, StoredMachineSettings, parse_machine_settings_file};
 pub use provider::{
     ProviderCommandPath, ProviderCommandPathValues, ProviderCommandPaths, ProviderKnobValues,
     ProviderKnobs, ProviderRowValue, ProviderRowValues, ProviderSettingValues,
@@ -52,6 +50,8 @@ ts_constants! {
     /// Where the file sits, relative to the person's home folder.
     pub const MACHINE_SETTINGS_FILE_PATH_SEGMENTS: [&str; 2] =
         [DAEMON_DATA_FOLDER_NAME, "machine-settings.json"];
+    /// Disk-only key for a lead effort awaiting the provider's first model selection.
+    pub const PENDING_LEAD_SESSION_KEY: &str = "pendingLeadSession";
     /// The most UTF-16 units one environment entry, `NAME=value` and its NUL, may fill: Windows'
     /// 32,767 characters a variable, the tightest limit of the three platforms, read as the whole
     /// entry. A name's or a value's own cap takes the same number but counts code points; only the

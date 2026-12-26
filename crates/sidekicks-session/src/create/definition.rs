@@ -17,7 +17,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::account::resolver::{current_account_guard, registered_account_guard};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 
-use super::{CreateTarget, ResolvedAccount, SessionCreateError, SessionCreation};
+use super::{CreateTarget, KeepLeadPick, ResolvedAccount, SessionCreateError, SessionCreation};
 
 static REUSE_SCRATCH: LazyLock<String> = LazyLock::new(|| {
     let closed = <&'static str>::from(SessionState::Closed);
@@ -38,6 +38,7 @@ impl SessionCreation {
     pub(super) async fn start_definition(
         &self,
         request: &SessionCreateDefinitionRequest,
+        keep_pick: Option<&KeepLeadPick>,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         let definition_id = request.lead_definition_id;
         let scratch_for = request.scratch.map(|_| definition_id);
@@ -77,7 +78,10 @@ impl SessionCreation {
                 target.execution_mode = project.execution_mode;
                 target.group_id = request.group_id;
             }
-            match self.start_session(target, Some(agent), scratch_for).await {
+            match self
+                .start_session(target, Some(agent), scratch_for, keep_pick)
+                .await
+            {
                 // The model list and inherited defaults belong to the account just replaced.
                 Err(SessionCreateError::LeadAccountChanged) => {}
                 result => return result,

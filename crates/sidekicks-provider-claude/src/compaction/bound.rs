@@ -9,12 +9,15 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
 
+use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::context_window::{CompactionSetting, share_percent};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_std::mutex_lock::lock;
 
-use crate::session::context_reading::read_claude_compaction_figures;
+use crate::session::context_reading::{
+    read_claude_compaction_figures, request_claude_context_usage,
+};
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::figures::ClaudeHeldFigures;
 use crate::session::reply_reserve::{
@@ -24,9 +27,7 @@ use crate::session::reply_reserve::{
 };
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::control::{
-    ClaudeContextUsageDetail, ClaudeControlRequest, ClaudeFlagSettings,
-};
+use crate::session::transport::control::{ClaudeControlRequest, ClaudeFlagSettings};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::figures::compose_environment_patch;
 
@@ -39,6 +40,8 @@ pub(crate) struct ClaudeCompactionProcess<'a> {
     pub(crate) document_environment: &'a BTreeMap<Cow<'static, str>, String>,
     /// The legs it was started on.
     pub(crate) legs: &'a ClaudeSpawnBoundLegs,
+    /// The uncapped summary already requested to learn a new process's model.
+    pub(crate) opening_usage: Option<&'a RawValue>,
 }
 
 /// The chosen setting and the figures Claude Code reported before taking our window cap.
@@ -222,18 +225,15 @@ async fn read_uncapped_figures(
         } => (reply_reserve_tokens, constant_tokens),
         ClaudeReplyReserve::Unread { reason } => return Err(reason.into()),
     };
-    let usage = process
-        .channel
-        .send_control_request(ClaudeControlRequest::GetContextUsage {
-            detail: ClaudeContextUsageDetail::Summary,
-        })
-        .await?;
-    read_claude_compaction_figures(
-        usage.response.as_deref(),
-        reply_reserve_tokens,
-        constant_tokens,
-    )?
-    .ok_or_else(|| "Claude Code reported no automatic compaction point.".into())
+    let fresh;
+    let usage = if let Some(usage) = process.opening_usage {
+        Some(usage)
+    } else {
+        fresh = request_claude_context_usage(process.channel).await?;
+        fresh.as_deref()
+    };
+    read_claude_compaction_figures(usage, reply_reserve_tokens, constant_tokens)?
+        .ok_or_else(|| "Claude Code reported no automatic compaction point.".into())
 }
 
 /// Applies a slider change to the running process. Only a successful send changes the setting
@@ -243,20 +243,42 @@ pub(crate) async fn change_claude_compaction_bound(
     live: &LiveClaudeSession,
     setting: Option<CompactionSetting>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let _turn = live.compaction_changes.lock().await;
-    let (current, model) = {
+    let turn = live.compaction_changes.lock().await;
+    apply_live_bound(figures, live, setting, turn).await
+}
+
+async fn apply_live_bound(
+    figures: &ClaudeHeldFigures,
+    live: &LiveClaudeSession,
+    setting: Option<CompactionSetting>,
+    _turn: tokio::sync::MutexGuard<'_, ()>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (mut current, model) = {
         let settings = lock(&live.settings);
         (settings.compaction, settings.running_model.clone())
     };
     let process = ClaudeCompactionProcess::from(live);
-    let applied = if let Some(setting) = setting {
+    let mut applied = if let Some(setting) = setting {
+        // A slider change can reach the lock before the reroute's background task.
+        // Neither may measure a new model through the old model's cap.
+        if current.figures.is_none() && current.keys != ClaudeCompactionKeys::default() {
+            clear_keys(&process).await?;
+            current.keys = ClaudeCompactionKeys::default();
+            lock(&live.settings).compaction.keys = current.keys;
+        }
         let account = live.admitted_provider_account_id();
         apply_claude_compaction_bound(figures, &process, &model, &account, setting, current).await?
     } else {
         clear_keys(&process).await?;
         ClaudeCompaction::default()
     };
-    lock(&live.settings).compaction = applied;
+    let mut settings = lock(&live.settings);
+    if settings.running_model != model {
+        // A reroute arrived during the send. Its task needs the actual keys to clear,
+        // while the figures belong to the previous model.
+        applied.figures = None;
+    }
+    settings.compaction = applied;
     Ok(())
 }
 
@@ -266,52 +288,29 @@ impl<'live> From<&'live LiveClaudeSession> for ClaudeCompactionProcess<'live> {
             channel: &*live.channel,
             document_environment: &live.document_environment,
             legs: &live.spawn_bound_legs,
+            opening_usage: None,
         }
     }
 }
 
-/// Takes the old cap off before reading the new model's own point. A failure leaves the
-/// uncapped reading visible and is reported through the driver's diagnostics.
+/// A chosen model holds the turn from before the switch. A reroute takes it on its
+/// background task, where a slider change may already have applied the new bound.
 pub(crate) async fn reapply_claude_compaction_bound(
     figures: &ClaudeHeldFigures,
     live: &LiveClaudeSession,
+    turn: tokio::sync::MutexGuard<'_, ()>,
 ) {
-    let _turn = live.compaction_changes.lock().await;
-    let (Some(setting), model) = ({
-        let settings = lock(&live.settings);
-        (settings.compaction.setting, settings.running_model.clone())
-    }) else {
+    let current = lock(&live.settings).compaction;
+    if current.setting.is_none() || current.figures.is_some() {
         return;
-    };
-    let process = ClaudeCompactionProcess::from(live);
-    let account = live.admitted_provider_account_id();
-    let reapplied = match clear_keys(&process).await {
-        Ok(()) => {
-            {
-                let mut settings = lock(&live.settings);
-                settings.compaction.figures = None;
-                settings.compaction.keys = ClaudeCompactionKeys::default();
-            }
-            apply_claude_compaction_bound(
-                figures,
-                &process,
-                &model,
-                &account,
-                setting,
-                ClaudeCompaction::default(),
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    };
-    match reapplied {
-        Ok(applied) => lock(&live.settings).compaction = applied,
-        Err(error) => record_unheard_claude_failure(
+    }
+    if let Err(error) = apply_live_bound(figures, live, current.setting, turn).await {
+        record_unheard_claude_failure(
             DriverDiagnosticKind::CompactionBoundApplyFailed,
             live.session_id,
             "setting the compaction bound again after a model move",
             &*error,
-        ),
+        );
     }
 }
 

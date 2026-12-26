@@ -2,9 +2,7 @@
 //! permission level and profile, base instructions, and a `config` carrying its model's window and
 //! effort level, the features it runs with, its tool servers, the daemon's hook rows beside its
 //! hooks entry, its connectors' defaults, its commands' environment, its helper limit, its helpers'
-//! role files and the session's memory switch. A resume and a fork send them all again, so a
-//! conversation never falls back to what Codex persisted if it unloaded before the call.
-//! A start and every turn select
+//! role files and the session's memory switch. A start and every turn select
 //! the session's own environment on the daemon's executor relay as the conversation's. Also the
 //! `turn/start` and `thread/settings/update` params, whose members carry absent, `null` and a value
 //! as three meanings, and the Build or Plan collaboration mode they carry.
@@ -107,6 +105,9 @@ pub(crate) struct CodexThreadSettings {
     /// The session's choice. An explicit Auto uses the model default even if the
     /// person configured an effort in their own home.
     pub(crate) effort: Option<RequestedEffort>,
+    /// The effort Codex applied to this selection. An explicit native null is
+    /// distinct from having received no reading.
+    pub(crate) applied_effort: Option<RequestedEffort>,
     /// The person's layered setting for this project, outside the isolated service home.
     pub(crate) personal_effort: Option<ProviderToken>,
     /// The session's permission level.
@@ -143,13 +144,21 @@ impl std::fmt::Debug for CodexThreadSettings {
 /// The members `thread/start`, `thread/resume` and `thread/fork` all carry.
 struct CodexThreadMembers {
     cwd: String,
-    model: String,
+    model: Option<String>,
     permissions: String,
     approval_policy: AskForApproval,
     approvals_reviewer: ApprovalsReviewer,
     base_instructions: Option<String>,
     developer_instructions: Option<String>,
     config: Map<String, Value>,
+}
+
+enum ThreadOpening<'a> {
+    Start {
+        model: Option<&'a str>,
+        token_limit: Option<u64>,
+    },
+    ResumeOrFork,
 }
 
 /// A thread request's service tier as the daemon sets it: `None` returns the thread to the standard
@@ -255,18 +264,22 @@ pub(crate) struct CodexThreadSettingsUpdateParams {
     pub(crate) service_tier: Option<Option<String>>,
 }
 
-/// The `thread/start` params for `settings` with `mcp_servers`, the call's tool-server table,
-/// without the output speed, which the caller sets per request, the conversation's commands
-/// running on the relay's environment `environment_id`. The daemon's tools reach the conversation
-/// only through that table, never as `dynamicTools`, which Codex would offer the model a second
-/// time.
+/// Start on the relay with the current attempt's compaction limit and only the user's
+/// explicit or remembered choices. The MCP table alone supplies the daemon's tools.
 pub(crate) fn compose_codex_thread_start_params(
     settings: &CodexThreadSettings,
+    model: Option<&str>,
+    token_limit: Option<u64>,
     mcp_servers: Map<String, Value>,
     environment_id: &str,
     is_legacy_memories_key_set: bool,
 ) -> ThreadStartParams {
-    let members = compose_thread_members(settings, mcp_servers, is_legacy_memories_key_set);
+    let members = compose_thread_members(
+        settings,
+        mcp_servers,
+        is_legacy_memories_key_set,
+        ThreadOpening::Start { model, token_limit },
+    );
     ThreadStartParams {
         // Paginated forks reference their source and prevent a parent session's purge.
         history_mode: Some(ThreadHistoryMode::Legacy),
@@ -275,7 +288,7 @@ pub(crate) fn compose_codex_thread_start_params(
             &settings.working_directory,
         )),
         cwd: Some(members.cwd),
-        model: Some(members.model),
+        model: members.model,
         permissions: Some(members.permissions),
         approval_policy: Some(members.approval_policy),
         approvals_reviewer: Some(members.approvals_reviewer),
@@ -294,11 +307,16 @@ pub(crate) fn compose_codex_thread_resume_params(
     is_legacy_memories_key_set: bool,
     thread_id: String,
 ) -> ThreadResumeParams {
-    let members = compose_thread_members(settings, mcp_servers, is_legacy_memories_key_set);
+    let members = compose_thread_members(
+        settings,
+        mcp_servers,
+        is_legacy_memories_key_set,
+        ThreadOpening::ResumeOrFork,
+    );
     ThreadResumeParams {
         thread_id,
         cwd: Some(members.cwd),
-        model: Some(members.model),
+        model: members.model,
         permissions: Some(members.permissions),
         approval_policy: Some(members.approval_policy),
         approvals_reviewer: Some(members.approvals_reviewer),
@@ -353,11 +371,16 @@ pub(crate) fn compose_codex_thread_fork_params(
     is_legacy_memories_key_set: bool,
     thread_id: String,
 ) -> ThreadForkParams {
-    let members = compose_thread_members(settings, mcp_servers, is_legacy_memories_key_set);
+    let members = compose_thread_members(
+        settings,
+        mcp_servers,
+        is_legacy_memories_key_set,
+        ThreadOpening::ResumeOrFork,
+    );
     ThreadForkParams {
         thread_id,
         cwd: Some(members.cwd),
-        model: Some(members.model),
+        model: members.model,
         permissions: Some(members.permissions),
         approval_policy: Some(members.approval_policy),
         approvals_reviewer: Some(members.approvals_reviewer),
@@ -441,11 +464,16 @@ impl CodexThreadSettings {
     /// A new window or a model-dependent compaction point needs a configuration fork.
     pub(crate) fn needs_model_fork(&self, model: &str, larger_window: Option<SafeInt<1>>) -> bool {
         self.model_context_window != larger_window.map(SafeInt::get)
-            || (model != self.model && self.compaction.percent.is_some())
+            || (model != self.model
+                && self.compaction.percent.is_some()
+                && !self.compaction.config.limit_unknown)
     }
 
     /// Keep the model, effort and window together through the next resume or fork.
     pub(crate) fn select_model(&mut self, selected: &SelectedModel) {
+        if selected.model != self.model || selected.effort != self.effort {
+            self.applied_effort = None;
+        }
         let window = selected.larger_window.map(|size| size.get());
         if selected.model != self.model || window != self.model_context_window {
             self.model.clone_from(&selected.model);
@@ -455,22 +483,35 @@ impl CodexThreadSettings {
         self.effort.clone_from(&selected.effort);
     }
 
+    /// An explicit choice overrides the applied effort until that choice changes.
+    pub(crate) fn thread_effort(&self) -> Option<&RequestedEffort> {
+        self.effort.as_ref().or(self.applied_effort.as_ref())
+    }
+
     /// A mode replaces model and effort together. Keep a native reading only
     /// while that same model and request are selected.
     pub(crate) fn mode_effort<'a>(
         &'a self,
         destination: Option<&'a SelectedModel>,
-        reported: Option<&'a ProviderToken>,
     ) -> Option<&'a str> {
         if let Some(selected) = destination
             && (selected.model != self.model || selected.effort != self.effort)
         {
             return resolve_effort(selected.effort.as_ref(), self.personal_effort.as_ref());
         }
-        resolve_effort(
-            self.effort.as_ref(),
-            reported.or(self.personal_effort.as_ref()),
-        )
+        resolve_effort(self.thread_effort(), self.personal_effort.as_ref())
+    }
+
+    /// An internal copy must restore the same implicit level in its mode update,
+    /// even when the new conversation picked a different default from its config.
+    pub(crate) fn restored_effort(
+        &self,
+        reply: &serde_json::value::RawValue,
+    ) -> Option<RequestedEffort> {
+        if self.effort.is_none() && self.applied_effort.is_some() {
+            return self.applied_effort.clone();
+        }
+        crate::thread::view::read_thread_reasoning_effort(reply, &self.model)
     }
 }
 
@@ -490,10 +531,9 @@ fn resolve_effort<'a>(
 pub(crate) fn apply_thread_effort(
     config: &mut Map<String, Value>,
     requested: Option<&RequestedEffort>,
-    personal: Option<&ProviderToken>,
 ) {
-    if let Some(level) = resolve_effort(requested, personal) {
-        config.insert(REASONING_EFFORT_KEY.to_owned(), json!(level));
+    if let Some(RequestedEffort::Level(level)) = requested {
+        config.insert(REASONING_EFFORT_KEY.to_owned(), json!(level.as_str()));
     }
 }
 
@@ -519,11 +559,30 @@ fn compose_thread_members(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
     is_legacy_memories_key_set: bool,
+    opening: ThreadOpening<'_>,
 ) -> CodexThreadMembers {
     let level_settings = compose_codex_level_settings(settings.level, &settings.profile_folders);
+    let (model, token_limit, effort) = match opening {
+        ThreadOpening::Start { model, token_limit } => {
+            (model, token_limit, settings.effort.as_ref())
+        }
+        ThreadOpening::ResumeOrFork => (
+            Some(settings.model.as_str()),
+            settings.compaction.token_limit,
+            settings.thread_effort(),
+        ),
+    };
+    let mut config = compose_thread_config(settings, mcp_servers, is_legacy_memories_key_set);
+    if let Some(limit) = token_limit {
+        config.insert("model_auto_compact_token_limit".to_owned(), json!(limit));
+    }
+    if let Some(window) = model.and(settings.model_context_window) {
+        config.insert("model_context_window".to_owned(), json!(window));
+    }
+    apply_thread_effort(&mut config, effort);
     CodexThreadMembers {
         cwd: settings.working_directory.to_string_lossy().into_owned(),
-        model: settings.model.clone(),
+        model: model.map(str::to_owned),
         permissions: level_settings.permissions,
         approval_policy: level_settings.approval_policy.into(),
         approvals_reviewer: level_settings.approvals_reviewer.into(),
@@ -532,7 +591,7 @@ fn compose_thread_members(
             .agent_settings
             .as_ref()
             .and_then(agent_instructions),
-        config: compose_thread_config(settings, mcp_servers, is_legacy_memories_key_set),
+        config,
     }
 }
 
@@ -556,17 +615,6 @@ fn compose_thread_config(
 ) -> Map<String, Value> {
     let mut config = Map::new();
     crate::session_pack::apply_skill_config(&mut config, &settings.skill_pack);
-    if let Some(limit) = settings.compaction.token_limit {
-        config.insert("model_auto_compact_token_limit".to_owned(), json!(limit));
-    }
-    if let Some(window) = settings.model_context_window {
-        config.insert("model_context_window".to_owned(), json!(window));
-    }
-    apply_thread_effort(
-        &mut config,
-        settings.effort.as_ref(),
-        settings.personal_effort.as_ref(),
-    );
     config.insert("model_reasoning_summary".to_owned(), json!("auto"));
     settings.apply_lead_access(&mut config);
     // The service attaches hook rows only after it can read the final server policy.
@@ -748,6 +796,8 @@ mod tests {
         let configs = [
             compose_codex_thread_start_params(
                 &settings,
+                Some(&settings.model),
+                settings.compaction.token_limit,
                 Map::new(),
                 CODEX_RELAY_ENVIRONMENT_ID,
                 false,
@@ -784,15 +834,14 @@ mod tests {
     ) {
         let settings = CodexThreadSettings {
             effort: asked.map(read_stored_effort),
+            applied_effort: reported.map(read_stored_effort),
             ..test_thread_settings()
         };
 
-        let reported =
-            reported.map(|level| ProviderToken::new(level.to_owned()).expect("a reported level"));
         let mode = compose_codex_collaboration_mode(
             SessionMode::Build,
             settings.model.clone(),
-            settings.mode_effort(None, reported.as_ref()),
+            settings.mode_effort(None),
         );
 
         let wire = serde_json::to_value(&mode).expect("a mode serializes");

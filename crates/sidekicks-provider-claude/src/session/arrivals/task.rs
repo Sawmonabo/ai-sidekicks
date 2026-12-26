@@ -59,7 +59,6 @@ use crate::run::settlement::ClaudeTurnSettlement;
 use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::context_reading::ClaudeContextReadings;
 use crate::session::controls::ClaudeSessionControls;
-use crate::session::establishment::figures::ClaudeHeldFigures;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::ignored_settings::ClaudeIgnoredSettings;
@@ -120,8 +119,6 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) session_directory_lookup: Arc<PortRegistration<Arc<dyn SessionDirectoryLookup>>>,
     /// The accounts, login environment and distribution channel for the send hook.
     pub(crate) sources: Arc<ClaudeSpawnSources>,
-    /// The figures held for the installed build, which a model move reads the new reserve from.
-    pub(crate) figures: Arc<ClaudeHeldFigures>,
     /// The copy kept before each edit a passed pre-tool hook lets run, once registered.
     pub(crate) edit_checkpoint: Arc<PortRegistration<Arc<dyn EditCheckpoint>>>,
     /// The windows of the commands that run with no wrapper, opened at their pre-tool hooks and
@@ -346,26 +343,28 @@ impl ClaudeSessionTask {
                 .cuts
                 .hand_back_too_long_turn(Arc::clone(live), run_id);
         }
-        let mut context_read = after.context_read;
         if let Some(running_model) = after.running_model {
             let start = &services.self_started.start;
-            let (has_bound, reading) = start.accept_reroute(live, running_model);
+            let reading = start.accept_reroute(live, running_model);
             let services = Arc::clone(services);
             let live = Arc::clone(live);
-            let run = has_bound.then(|| context_read.take().flatten());
+            let run = after.context_read.flatten();
             tokio::spawn(async move {
-                if let Some(run) = run {
-                    reapply_claude_compaction_bound(&services.figures, &live).await;
-                    services.context_readings.request_read(&live, run);
+                let start = &services.self_started.start;
+                // The first slider change may still be waiting for Claude's reply.
+                // Decide whether to reapply only after that change has settled.
+                let turn = live.compaction_changes.lock().await;
+                if !start.is_live(&live) {
+                    return;
                 }
-                services
-                    .self_started
-                    .start
-                    .read_rerouted_settings(&live, &reading)
-                    .await;
+                reapply_claude_compaction_bound(&start.figures, &live, turn).await;
+                // The process may have been replaced while reading the new model's window.
+                if start.is_live(&live) {
+                    services.context_readings.request_read(&live, run);
+                    start.read_rerouted_settings(&live, &reading).await;
+                }
             });
-        }
-        if let Some(run) = context_read {
+        } else if let Some(run) = after.context_read {
             services.context_readings.request_read(live, run);
         }
         // A server still starting or unread is asked after once per turn, off the session's task.

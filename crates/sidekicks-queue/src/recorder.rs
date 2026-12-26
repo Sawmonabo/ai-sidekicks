@@ -22,8 +22,8 @@ use sidekicks_contracts::run::queue::{
     AgentQueueItemAdmittedPayload, AgentQueueItemAdmittedState, AgentQueueItemCanceledPayload,
     AgentQueueItemCanceledState, AgentQueueItemCreatedPayload, AgentQueueItemNotDeliveredPayload,
     AgentQueueItemNotDeliveredState, AgentQueueItemSupersededPayload,
-    AgentQueueItemSupersededState, MessageContent, MessageText, PlanMessage, QueueItemId,
-    QueueItemQueuedState, SessionMention, UserMessageSentPayload,
+    AgentQueueItemSupersededState, FirstSendDestination, MessageContent, MessageText, PlanMessage,
+    QueueItemId, QueueItemQueuedState, SessionMention, UserMessageSentPayload,
 };
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance, RunQueuedSessionAgentPayload,
@@ -44,6 +44,7 @@ use sidekicks_session::queue_store::{
     leave_queued_statement, no_live_lead_run_statement, placement_statements, retarget_statement,
     run_live_statement, session_takes_messages_statement, supersede_undelivered_statement,
 };
+use sidekicks_session::run::agent::{FirstSendAction, first_send_guard};
 use sidekicks_session::run::projection::insert_queued_run_statement;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_store::database::statement::WriteStatement;
@@ -106,6 +107,8 @@ pub type PlanVerdictWrite = (SessionEventDraft, SessionEventLinkage);
 /// are. A message's row names the device that sent it, and a plan message's the device whose
 /// verdict it carries out, the message's actor.
 pub(crate) struct RecordedSend {
+    /// The controls confirmed for the message that started the session.
+    pub(crate) first_send: Option<FirstSendDestination>,
     /// A Continue spends its end's release in this same write.
     pub(crate) release: Option<LimitRelease>,
     /// The plan verdict to commit only if this send lands.
@@ -127,6 +130,9 @@ pub(crate) struct RecordedSend {
 /// Which guard refused a send; nothing of it was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SendRefusal {
+    /// The draft's lead, pending move, access or mode changed before enqueue.
+    #[error("the first message's destination changed")]
+    DestinationChanged,
     /// The send's key was already spent in the session.
     #[error("the send's key was already spent in the session")]
     KeySpent,
@@ -253,6 +259,7 @@ impl QueueRecorder {
         send: RecordedSend,
     ) -> Result<QueueItemRecord, RecordSendError> {
         let RecordedSend {
+            first_send,
             release,
             verdict,
             mentions,
@@ -322,6 +329,15 @@ impl QueueRecorder {
         if let Some(release) = release {
             statements.push(release.consume());
         }
+        let destination_guard = first_send.map(|expected| {
+            let index = statements.len();
+            statements.push(first_send_guard(
+                &item.session_id,
+                &expected,
+                FirstSendAction::Enqueue,
+            ));
+            index
+        });
         // Last, after every guard, so no guard's index moves.
         statements.extend(take_sent_attachments_statement(&item));
         let created = SessionEvent::AgentQueueItemCreated(AgentQueueItemCreatedPayload {
@@ -428,7 +444,7 @@ impl QueueRecorder {
             .map_err(|error| {
                 let refusal = error
                     .refused_statement_index()
-                    .and_then(|statement_index| send_refusal_at(statement_index, is_retry));
+                    .and_then(|index| send_refusal_at(index, is_retry, destination_guard));
                 match refusal {
                     Some(refusal) => RecordSendError::Refused(refusal),
                     None => QueueRecordError::Append(error).into(),
@@ -823,12 +839,17 @@ fn sent_message_draft(
 }
 
 // The guard a send's refused statement is, by its index; `None` past the guards.
-fn send_refusal_at(statement_index: usize, is_retry: bool) -> Option<SendRefusal> {
+fn send_refusal_at(
+    statement_index: usize,
+    is_retry: bool,
+    destination_guard: Option<usize>,
+) -> Option<SendRefusal> {
     match statement_index {
         INSERT_STATEMENT_INDEX => Some(SendRefusal::KeySpent),
         SEND_SESSION_GUARD_STATEMENT_INDEX => Some(SendRefusal::SessionClosed),
         SEND_GUARD_STATEMENT_INDEX => Some(SendRefusal::RouteChanged),
         RETRY_GUARD_STATEMENT_INDEX if is_retry => Some(SendRefusal::RetryChanged),
+        index if Some(index) == destination_guard => Some(SendRefusal::DestinationChanged),
         _ => None,
     }
 }

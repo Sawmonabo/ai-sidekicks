@@ -11,7 +11,6 @@
 //! never kept.
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::SessionContextReading;
 
@@ -20,21 +19,14 @@ use sidekicks_contracts::session::inspector::SessionContextReading;
 pub trait ContextReadingPublisher: Send + Sync {
     /// The session's newest context reading, replacing the one held; its `is_compacting` is
     /// replaced by the state the intake holds. A one-based position also saves this turn for undo.
-    fn publish_context_reading(
-        &self,
-        provider: ProviderId,
-        reading: SessionContextReading,
-        turn_position: Option<usize>,
-    );
+    fn publish_context_reading(&self, reading: SessionContextReading, turn_position: Option<usize>);
 
     /// Restore the report at the last turn kept after a cut, before accepting any new reports.
     fn restore_after_cut(&self, session_id: SessionId, kept_turns: usize) -> BoxFuture<'_, ()>;
 
     /// The session's window and stops with no usage, sent as its provider's process opens it and
-    /// as what they are composed from changes: the intake keeps the usage of the reading it holds,
-    /// else of the one kept, where that reading's window is the same, and holds it fresh where
-    /// there is none or the window changed.
-    fn publish_settings_reading(&self, provider: ProviderId, reading: SessionContextReading);
+    /// as they change. The intake carries usage forward only for the same provider and window.
+    fn publish_settings_reading(&self, reading: SessionContextReading);
 
     /// Sets whether a compaction of the session's conversation runs now.
     fn publish_compacting(&self, session_id: SessionId, is_compacting: bool);

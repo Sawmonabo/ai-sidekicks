@@ -604,6 +604,7 @@ pub(crate) fn create_params(session_id: SessionId) -> CreateSessionParams {
         agent_id: new_agent_id(),
         config: Map::new(),
         model: ProviderToken::new("opus".to_owned()).expect("the model fits"),
+        use_provider_model: false,
         effort: None,
         larger_window: None,
         // The run engine opens every session with a posture.

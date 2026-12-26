@@ -107,7 +107,6 @@ pub(crate) async fn register_method_inputs(
 ) -> Result<Option<MethodInputs>, MethodInputsError> {
     let browser = preview::register(builder, page_host, &start)?;
     let launch_workflows = prepare_workflows(&start, browser.clone());
-
     let cloud = cloud::CloudStart::new(&start)?;
     let attention::Notifications {
         presence,
@@ -266,6 +265,7 @@ pub(crate) async fn register_method_inputs(
         machine_device_id: machine_device_id.clone(),
         shell_lines,
         live_settings: live_settings.clone(),
+        settings_file: Arc::clone(&settings),
         background_work: Arc::clone(&providers.background_work),
         authorizer,
         data_folder: data_folder.to_path_buf(),

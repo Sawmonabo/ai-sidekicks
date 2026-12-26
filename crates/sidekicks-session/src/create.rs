@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
+use futures::future::BoxFuture;
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, named_params};
 use serde_json::json;
@@ -26,6 +27,7 @@ use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::machine::settings::LastLeadModel;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::{ProjectId, ProjectState};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -157,6 +159,10 @@ static FOLDER_GUARD_SQL: LazyLock<String> = LazyLock::new(|| {
 // Holds only while the group belongs to the project the session is made in.
 const GROUP_GUARD_SQL: &str =
     "SELECT 1 FROM session_groups WHERE id = @groupId AND project_id = @projectId";
+
+/// Remembers a person's choice at birth. The flag marks a preview awaiting the provider's model.
+pub type KeepLeadPick =
+    dyn Fn(SessionId, LastLeadModel, bool) -> BoxFuture<'static, ()> + Send + Sync;
 
 /// What creating a session reads, appends and binds through.
 pub struct SessionCreationDeps {
@@ -299,6 +305,7 @@ struct ResolvedAccount {
 struct CreateTarget<'request> {
     key: &'request ClientUuid,
     lead: &'request SessionLead,
+    use_provider_model: bool,
     permission_level: Option<PermissionLevel>,
     session_mode: Option<SessionMode>,
     shape: SessionShape,
@@ -349,21 +356,16 @@ impl SessionCreation {
         }
     }
 
-    /// `session.create`: makes the session and answers once it is bound and active, or
-    /// `provisioning` in a project still cloning, with the lead's binding on its provider's
-    /// current account. A request whose key already made a session answers that session as it
-    /// reads now, binding and activating it first when it was left `provisioning`; one sent while
-    /// its key's create runs waits for it. The create runs whole in a task of its own under its
-    /// key, so a caller that stops waiting never leaves it part made. Refuses, writing nothing,
-    /// `agent.providerAxisInvalid` for a provider no driver answers or a lead binding its driver's
-    /// check refuses, `provider.account.notRegistered` for a lead whose provider has no account,
-    /// `provider.unavailable` for a provider turned off for new sessions, `project.notFound`,
-    /// `repoMount.notFound` for a project with no attached folder that is not cloning, and
-    /// `session.group.refused` for a group of another project. A failure after `session.created`
-    /// leaves the session `provisioning` for a retry or the daemon's next start to finish.
+    /// Returns the active session, or a provisioning session while its project clones. Calls
+    /// sharing a key wait for the same durable creation. The held task calls `keep_pick` only
+    /// for a new choice, even if the caller disconnects. Retries finish any interrupted activation.
+    /// Refuses invalid leads, unavailable providers or accounts, missing projects and invalid
+    /// project folders or groups before writing. A failure after `session.created` leaves
+    /// provisioning for a retry or the daemon's next start.
     pub async fn create(
         self: &Arc<Self>,
         request: SessionCreateRequest,
+        keep_pick: Option<Arc<KeepLeadPick>>,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         let key = match &request {
             SessionCreateRequest::Project(project) => &project.client_idempotency_key,
@@ -376,7 +378,11 @@ impl SessionCreation {
         self.key_lock
             .run_held(
                 key.clone(),
-                async move { creation.create_held(&original_key, &request).await },
+                async move {
+                    creation
+                        .create_held(&original_key, &request, keep_pick.as_deref())
+                        .await
+                },
                 move |answer: &Result<SessionCreateResponse, SessionCreateError>| match answer {
                     Ok(created) => tracing::info!(
                         session_id = %created.session_id,
@@ -398,39 +404,33 @@ impl SessionCreation {
         &self,
         key: &ClientUuid,
         request: &SessionCreateRequest,
+        keep_pick: Option<&KeepLeadPick>,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         if let Some(recorded) = self.read_recorded(key.clone()).await? {
             return self.answer_recorded(recorded).await;
         }
-        match request {
-            SessionCreateRequest::Chat(chat) => {
-                self.start_session(
-                    CreateTarget::chat(key, &chat.lead, chat.permission_level, chat.session_mode),
-                    None,
-                    None,
-                )
-                .await
+        let target = match request {
+            SessionCreateRequest::Chat(chat) => CreateTarget {
+                use_provider_model: chat.use_provider_model.is_some(),
+                ..CreateTarget::chat(key, &chat.lead, chat.permission_level, chat.session_mode)
+            },
+            SessionCreateRequest::Project(project) => CreateTarget {
+                key,
+                lead: &project.lead,
+                use_provider_model: project.use_provider_model.is_some(),
+                permission_level: project.permission_level,
+                session_mode: project.session_mode,
+                shape: SessionShape::Project,
+                project_id: Some(project.binding.project_id),
+                execution_mode: project.binding.execution_mode,
+                group_id: project.group_id,
+                directory: None,
+            },
+            SessionCreateRequest::Definition(request) => {
+                return self.start_definition(request, keep_pick).await;
             }
-            SessionCreateRequest::Project(project) => {
-                self.start_session(
-                    CreateTarget {
-                        key,
-                        lead: &project.lead,
-                        permission_level: project.permission_level,
-                        session_mode: project.session_mode,
-                        shape: SessionShape::Project,
-                        project_id: Some(project.binding.project_id),
-                        execution_mode: project.binding.execution_mode,
-                        group_id: project.group_id,
-                        directory: None,
-                    },
-                    None,
-                    None,
-                )
-                .await
-            }
-            SessionCreateRequest::Definition(request) => self.start_definition(request).await,
-        }
+        };
+        self.start_session(target, None, None, keep_pick).await
     }
 
     async fn start_session(
@@ -438,6 +438,7 @@ impl SessionCreation {
         target: CreateTarget<'_>,
         resolved: Option<sidekicks_agent::definition::run_start_resolution::ResolvedAgent>,
         scratch_for: Option<AgentDefinitionId>,
+        keep_pick: Option<&KeepLeadPick>,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         let session_id =
             SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
@@ -472,6 +473,13 @@ impl SessionCreation {
                 self.append_created(&new_session, account).await?
             }
         };
+        // The key now belongs to this session, even if activation needs a retry.
+        let preview = new_session.target.use_provider_model;
+        if let Some(keep) = keep_pick
+            && (!preview || lead_binding.effort.is_some())
+        {
+            keep(session_id, LastLeadModel::from(&lead_binding), preview).await;
+        }
         let session = SessionToFinish {
             session_id,
             project_id: new_session.target.project_id,
@@ -714,6 +722,7 @@ impl<'a> CreateTarget<'a> {
         Self {
             key,
             lead,
+            use_provider_model: false,
             permission_level,
             session_mode,
             shape: SessionShape::Chat,
@@ -803,6 +812,14 @@ fn created_prelude(
                 text_binding("@executionMode", target.execution_mode.into()),
                 nullable_text_binding("@groupId", group_text.as_ref().map(UuidText::as_str)),
                 text_binding("@providerAccountId", account.provider_account_id.as_str()),
+                (
+                    Cow::Borrowed("@providerModelPending"),
+                    if target.use_provider_model {
+                        Value::Integer(1)
+                    } else {
+                        Value::Null
+                    },
+                ),
                 nullable_text_binding("@directory", target.directory.as_deref()),
                 (
                     Cow::Borrowed("@directoryRequired"),

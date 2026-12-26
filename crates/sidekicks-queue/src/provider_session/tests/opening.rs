@@ -37,6 +37,7 @@ use tokio::time::timeout;
 
 use super::{Opening, WAIT, queue_on_test_account, take_row, unresolvable_provider};
 use crate::agent_switch::RunTarget;
+use crate::provider_session::OpeningTarget;
 use crate::provider_session::account_starts::SessionAccountStarts;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::test_opening::read_provider_missing_notices;
@@ -186,6 +187,7 @@ async fn a_process_whose_binding_row_fails_is_closed(#[case] is_create: bool) {
             async move {
                 take_row(&store, binding_id, new_run_id()).await;
                 Ok(ProviderSessionHandle {
+                    resolved_model: None,
                     provider_session_id: "provider-session".to_owned(),
                     resume_handle: "conversation-2".to_owned(),
                     spawned_version: spawned_build("2.0.0", "/opt/provider/bin"),
@@ -327,7 +329,11 @@ async fn a_switch_back_resumes_that_providers_own_conversation(#[case] is_wake: 
             &opening,
             opening
                 .sessions
-                .open(opening.session_id, opening.run_id, Some(&target))
+                .open(
+                    opening.session_id,
+                    opening.run_id,
+                    Some(OpeningTarget::HandOver(&target)),
+                )
                 .boxed(),
         )
         .await
@@ -383,6 +389,7 @@ async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves(
             assert_eq!(params.larger_window.expect("window").get(), 200_000);
             async {
                 Ok(ProviderSessionHandle {
+                    resolved_model: None,
                     provider_session_id: "provider-session".to_owned(),
                     resume_handle: "conversation-2".to_owned(),
                     spawned_version: spawned_build("2.0.0", "/opt/provider/bin"),
@@ -405,17 +412,26 @@ async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves(
             [],
         )
         .expect("the old provider runs on a different account");
-    opening.database.reader().execute(
-        "UPDATE session_events SET payload = json_set(payload, '$.admittedProviderAccountId', 'account-3')
+    opening
+        .database
+        .reader()
+        .execute(
+            "UPDATE session_events
+            SET payload = json_set(payload, '$.admittedProviderAccountId', 'account-3')
           WHERE run_id = ?1",
-        [opening.run_id.text().as_str()],
-    ).expect("the old admission names a different account");
+            [opening.run_id.text().as_str()],
+        )
+        .expect("the old admission names a different account");
     let target = hand_over_target(&opening, &second_provider());
     after_sign_in(
         &opening,
         opening
             .sessions
-            .open(opening.session_id, opening.run_id, Some(&target))
+            .open(
+                opening.session_id,
+                opening.run_id,
+                Some(OpeningTarget::HandOver(&target)),
+            )
             .boxed(),
     )
     .await

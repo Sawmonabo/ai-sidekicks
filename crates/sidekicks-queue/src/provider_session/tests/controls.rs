@@ -74,7 +74,7 @@ async fn a_level_move_whose_root_is_gone_is_refused_before_the_driver_moves(
 
     let moved = opening
         .sessions
-        .change_level(opening.session_id, level)
+        .change_level(opening.session_id, level, None)
         .await;
 
     let stored = read_session_permission_level(&opening.database.reader(), &opening.session_id)
@@ -132,7 +132,7 @@ async fn a_level_move_re_postures_a_live_run() {
 
     opening
         .sessions
-        .change_level(opening.session_id, PermissionLevel::Yolo)
+        .change_level(opening.session_id, PermissionLevel::Yolo, None)
         .await
         .expect("the level moves");
 
@@ -245,7 +245,7 @@ async fn a_report_during_a_move_is_followed_after_it() {
     let session_id = opening.session_id;
     let moved = tokio::spawn(async move {
         sessions
-            .change_level(session_id, PermissionLevel::Sandboxed)
+            .change_level(session_id, PermissionLevel::Sandboxed, None)
             .await
     });
     entered.notified().await;
@@ -339,7 +339,7 @@ async fn a_run_gated_while_a_failed_move_settles_runs_at_the_stored_level() {
     let session_id = opening.session_id;
     let moved = tokio::spawn(async move {
         sessions
-            .change_level(session_id, PermissionLevel::Yolo)
+            .change_level(session_id, PermissionLevel::Yolo, None)
             .await
     });
     moving_back.notified().await;
@@ -396,7 +396,7 @@ async fn a_down_process_takes_the_level_stored_meanwhile() {
 
     opening
         .sessions
-        .change_level(opening.session_id, PermissionLevel::Yolo)
+        .change_level(opening.session_id, PermissionLevel::Yolo, None)
         .await
         .expect("the level is stored");
 

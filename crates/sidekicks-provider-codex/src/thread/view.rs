@@ -10,16 +10,17 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_provider::driver::session_control::RequestedEffort;
 
-use crate::app_server_protocol::{THREAD_READ_METHOD, ThreadReadParams};
+use crate::app_server_protocol::{THREAD_READ_METHOD, THREAD_START_METHOD, ThreadReadParams};
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::errors::CodexError;
 use crate::transport::connection::{
-    CodexAppServerConnection, read_codex_given_text, read_codex_object,
+    CodexAppServerConnection, read_codex_given_text, read_codex_object, unreadable_reply,
 };
 
 // The source of a thread a person started with the `codex` command in a terminal.
@@ -62,10 +63,24 @@ struct ThreadReply {
 }
 
 #[derive(Deserialize)]
+struct ModelReply {
+    model: ProviderToken,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReasoningEffortReply {
     model: String,
-    reasoning_effort: Option<ProviderToken>,
+    #[serde(deserialize_with = "read_applied_effort")]
+    reasoning_effort: RequestedEffort,
+}
+
+/// A native null explicitly selects the model default. A missing field supplies no evidence.
+pub(crate) fn read_applied_effort<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RequestedEffort, D::Error> {
+    Ok(Option::<ProviderToken>::deserialize(deserializer)?
+        .map_or(RequestedEffort::ModelDefault, RequestedEffort::Level))
 }
 
 #[derive(Deserialize)]
@@ -362,12 +377,23 @@ pub(crate) fn read_thread_paths(reply: &RawValue) -> CodexThreadPaths {
     }
 }
 
+/// A native start must name the model before its first turn can select a mode.
+/// An unreadable optional effort does not invalidate the model.
+pub(crate) fn read_started_model(reply: &RawValue) -> Result<ProviderToken, CodexError> {
+    read_codex_object::<ModelReply>(reply.get())
+        .map(|reply| reply.model)
+        .ok_or_else(|| unreadable_reply(THREAD_START_METHOD))
+}
+
 /// The effort a start, resume or fork declares for this model. A loaded thread
 /// can still report the previous model when Codex ignored the resume overrides.
-pub(crate) fn read_thread_reasoning_effort(reply: &RawValue, model: &str) -> Option<ProviderToken> {
+pub(crate) fn read_thread_reasoning_effort(
+    reply: &RawValue,
+    model: &str,
+) -> Option<RequestedEffort> {
     read_codex_object::<ReasoningEffortReply>(reply.get())
         .filter(|reply| reply.model == model)
-        .and_then(|reply| reply.reasoning_effort)
+        .map(|reply| reply.reasoning_effort)
 }
 
 /// Checks that a start, resume or fork reply names `requested_profile` as the permission profile

@@ -4,7 +4,7 @@
 
 import type { SubjectScopedSource } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import type { DaemonReply } from "#renderer/services/daemon/reply.js";
+import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
 import type { ComposerRequests } from "#renderer/store/session/composer-requests.js";
@@ -40,7 +40,7 @@ export interface SendControllerDependencies {
   /** What rides with the words, taken at the press and put back if the send comes back. */
   readonly heldDraft: ComposerHeldDraft;
   readonly staging?: ComposerStaging | undefined;
-  readonly waitForProject?: (() => Promise<DaemonReply<void>>) | undefined;
+  readonly waitForProject?: ComposerProps["waitForProject"];
   /** The session the composer sends into, whose transcript draws each message from the press. */
   readonly sessionStore: SessionStore;
   /** The clock a message's time and a failed send's are read from. */

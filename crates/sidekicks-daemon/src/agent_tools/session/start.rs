@@ -142,6 +142,7 @@ impl SessionToolExecutor {
                         execution_mode: ExecutionMode::BoundRoot,
                     },
                     lead,
+                    use_provider_model: None,
                     permission_level: Some(level),
                     session_mode: None,
                     group_id: None,
@@ -159,6 +160,7 @@ impl SessionToolExecutor {
                         kind: ChatBindingKind::Value,
                     },
                     lead,
+                    use_provider_model: None,
                     permission_level: Some(level),
                     session_mode: None,
                     group_id: None,
@@ -168,7 +170,7 @@ impl SessionToolExecutor {
                 .actions
                 .forks
                 .creation
-                .create(create)
+                .create(create, None)
                 .await
                 .map_err(tool_error)?
                 .session_id;

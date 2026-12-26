@@ -1,4 +1,5 @@
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
+import type { FirstSendDestination } from "@ai-sidekicks/contracts/run/queue";
 import type {
   SessionCreateResponse,
   SessionListEntry,
@@ -6,7 +7,7 @@ import type {
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionRecord } from "@ai-sidekicks/contracts/session/methods";
 
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { knownRefusalCause, refusedActWords } from "#renderer/lib/code-words.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { ReadScope } from "#renderer/lib/reads/scope.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
@@ -37,11 +38,13 @@ export interface SessionStart {
 /** Which project to follow, and the readiness check shared by messages sent while it clones. */
 export interface CloningSession {
   readonly projectId: ProjectId;
-  readonly waitForProject?: () => Promise<DaemonReply<void>>;
+  readonly waitForProject?: () => Promise<DaemonReply<undefined>>;
 }
 
 /** Create once, hand the draft to the real composer and release a send at the chosen controls. */
-export async function startSession(start: SessionStart): Promise<DaemonReply<void>> {
+export async function startSession(
+  start: SessionStart,
+): Promise<DaemonReply<FirstSendDestination | undefined>> {
   const { context, draft, flight, request, recheckDirectory } = start;
   if (!ownsDraft(start) || !flight.admit()) {
     return refusedStart("draft-unavailable", "Draft unavailable");
@@ -106,14 +109,21 @@ async function settleSessionStart(
   start: SessionStart,
   session: SessionCreateResponse,
   original: PendingCreate | undefined,
-): Promise<DaemonReply<void>> {
+): Promise<DaemonReply<FirstSendDestination | undefined>> {
   const { context, draft, request, promote, recheckDirectory } = start;
   const { frameStore, sessionStoreRegistry } = context;
   const { sessionId } = session;
   const store = sessionStoreRegistry.open(sessionId);
   const { bridge } = context;
-  const verify = (current: SessionControls) =>
-    reconcileStart(bridge, session, request, current, original);
+  // Only this first press should carry the destination. Later messages can share
+  // the clone wait without inheriting the draft's guard.
+  let firstSend: FirstSendDestination | undefined;
+  const verify = async (current: SessionControls): Promise<DaemonReply<undefined>> => {
+    const result = await reconcileStart(bridge, session, request, current, original);
+    if (result.status === "refused") return result;
+    firstSend = result.value;
+    return { status: "served", value: undefined };
+  };
   const clone =
     request.binding.kind === "project" && session.state === "provisioning"
       ? followClone(context, store, request.binding.projectId, sessionId, verify)
@@ -142,10 +152,12 @@ async function settleSessionStart(
         refusedActWords("apply session settings", attached.refusal),
         sessionId,
       );
+      return attached;
     }
-    return attached ?? { status: "served", value: undefined };
+    return { status: "served", value: undefined };
   }
-  return clone === undefined ? verify(session) : clone.waitForProject();
+  const ready = await (clone === undefined ? verify(session) : clone.waitForProject());
+  return ready.status === "refused" ? ready : { status: "served", value: firstSend };
 }
 
 function followClone(
@@ -153,18 +165,17 @@ function followClone(
   store: SessionStore,
   projectId: ProjectId,
   sessionId: SessionId,
-  verify?: (current: SessionControls) => Promise<DaemonReply<void>>,
+  verify?: (current: SessionControls) => Promise<DaemonReply<undefined>>,
 ): Required<CloningSession> {
-  // Once verified, later messages follow the live session's controls. A failed clone can be
-  // retried from the working line, so the next press needs a fresh reading after a failure.
-  let pending: Promise<DaemonReply<void>> | undefined;
+  // Retry a failed clone read. Once active, only the original send can apply draft edits.
+  let pending: Promise<DaemonReply<undefined>> | undefined;
   let verifyStart = verify;
   return {
     projectId,
     waitForProject: () => (pending ??= wait()),
   };
 
-  async function wait(): Promise<DaemonReply<void>> {
+  async function wait(): Promise<DaemonReply<undefined>> {
     if (sessionStoreRegistry.peek(sessionId) !== store) {
       return refusedStart("session-closed", "Session closed");
     }
@@ -179,17 +190,16 @@ function followClone(
       if (sessionStoreRegistry.peek(sessionId) !== store) {
         return refusedStart("session-closed", "Session closed");
       }
-      let outcome: DaemonReply<void>;
+      let outcome: DaemonReply<undefined>;
       if (read.status === "refused") {
         outcome = read;
       } else if (read.value.state !== "active") {
         outcome = refusedStart("session-inactive", "Session not active");
       } else {
+        const check = verifyStart;
+        verifyStart = undefined;
         outcome =
-          verifyStart === undefined
-            ? { status: "served", value: undefined }
-            : await verifyStart(read.value);
-        if (outcome.status === "served") verifyStart = undefined;
+          check === undefined ? { status: "served", value: undefined } : await check(read.value);
       }
       if (outcome.status === "refused") {
         pending = undefined;
@@ -208,30 +218,73 @@ async function reconcileStart(
   request: PendingCreate,
   current: SessionControls,
   original: PendingCreate | undefined,
-): Promise<DaemonReply<void>> {
+): Promise<DaemonReply<FirstSendDestination>> {
   if (current.state !== "active") {
     return refusedStart("session-inactive", "Session not active");
   }
-  const { sessionId, agentId, lead } = session;
+  const { sessionId, agentId } = session;
   const { binding, permissionLevel, sessionMode } = request;
   if (
     binding.kind !== session.shape ||
     (binding.kind === "project" && binding.executionMode !== session.executionMode)
   ) {
-    return refusedStart("checkout-changed", "The session started in a different checkout");
+    return refusedStart("checkout-changed");
   }
-  // Apply only edits made after the unanswered press. A change in another window must
-  // never silently move this message to a different model or a wider permission level.
-  if (session.isReplay && !sameLead(request.lead, lead)) {
-    if (original === undefined || sameLead(original.lead, request.lead)) {
-      return refusedStart("model-changed", "Model settings changed");
+  // Check the whole unanswered press before changing anything. The service compares
+  // omitted choices to activation and checks again inside each write.
+  const previous = original ?? request;
+  if (
+    session.pendingSwitchId !== undefined ||
+    session.lead.providerAccountId !== null ||
+    !sameLead(previous, session)
+  ) {
+    return refusedStart("model-changed");
+  }
+  const constrained =
+    previous.permissionLevel === "reviewed" &&
+    (current.permissionLevel === "ask" || current.permissionLevel === "readonly");
+  if (
+    previous.permissionLevel !== undefined &&
+    (permissionLevel === undefined ||
+      (!constrained && current.permissionLevel !== previous.permissionLevel))
+  ) {
+    return refusedStart("permission-changed");
+  }
+  if (
+    previous.sessionMode !== undefined &&
+    (sessionMode === undefined || current.sessionMode !== previous.sessionMode)
+  ) {
+    return refusedStart("mode-changed");
+  }
+  let firstSend: FirstSendDestination = {
+    leadSequence: session.leadSequence,
+    ...(previous.permissionLevel === undefined
+      ? {}
+      : { permissionLevel: previous.permissionLevel }),
+    ...(previous.sessionMode === undefined ? {} : { sessionMode: previous.sessionMode }),
+  };
+  if (!sameLead(request, previous)) {
+    if (request.useProviderModel && !sameModel(request, previous)) {
+      return refusedStart("model-changed");
     }
     const { providerName, modelId, largerWindow, effort, outputSpeed, options } = request.lead;
+    // Omission in an update retains the previous speed on this provider.
+    if (
+      providerName === session.lead.providerName &&
+      outputSpeed === undefined &&
+      session.lead.outputSpeed !== undefined
+    ) {
+      return refusedStart("speed-changed");
+    }
+    if (effort === null && session.lead.effort !== null) {
+      return refusedStart("effort-changed");
+    }
     const updated = await callDaemon(bridge, "agent.config.update", {
       agentId,
-      providerName,
-      modelId,
-      largerWindow: largerWindow ?? null,
+      firstSend,
+      ...(sameModel(request, previous)
+        ? {}
+        : { providerName, modelId, largerWindow: largerWindow ?? null }),
       ...(effort === null ? {} : { effort }),
       ...(outputSpeed === undefined ? {} : { outputSpeed }),
       ...(options === undefined ? {} : { options }),
@@ -239,62 +292,73 @@ async function reconcileStart(
     if (updated.status === "refused") {
       return updated;
     }
-  }
-  // Reviewed can be subject to a more restrictive account or model policy at activation.
-  // Send a deliberate edit on a retry even if the effective fallback already shows it.
-  const constrained =
-    permissionLevel === "reviewed" &&
-    (current.permissionLevel === "ask" || current.permissionLevel === "readonly");
-  const edited = original !== undefined && original.permissionLevel !== permissionLevel;
-  if (
-    permissionLevel !== undefined &&
-    (edited || (!constrained && current.permissionLevel !== permissionLevel))
-  ) {
-    if (!edited) {
-      return refusedStart("permission-changed", "Permission level changed");
+    if (updated.value.switch.status !== "pending") {
+      return refusedStart("model-changed");
     }
+    firstSend = { ...firstSend, pendingSwitchId: updated.value.switch.switchId };
+  }
+  // Send a deliberate edit on a retry even if the effective fallback already shows it.
+  if (permissionLevel !== undefined && previous.permissionLevel !== permissionLevel) {
     const updated = await callDaemon(bridge, "session.permissionLevel.update", {
       sessionId,
+      firstSend,
       level: permissionLevel,
     });
     if (updated.status === "refused") {
       return updated;
     }
     if (updated.value.level !== permissionLevel) {
-      return refusedStart("permission-changed", "Permission level changed");
+      return refusedStart("permission-changed");
     }
+    firstSend = { ...firstSend, permissionLevel };
   }
-  if (sessionMode !== undefined && current.sessionMode !== sessionMode) {
-    if (original === undefined || original.sessionMode === sessionMode) {
-      return refusedStart("mode-changed", "Session mode changed");
-    }
+  if (sessionMode !== undefined && previous.sessionMode !== sessionMode) {
     const updated = await callDaemon(bridge, "session.mode.update", {
       sessionId,
+      firstSend,
       mode: sessionMode,
     });
     if (updated.status === "refused") {
       return updated;
     }
     if (updated.value.mode !== sessionMode) {
-      return refusedStart("mode-changed", "Session mode changed");
+      return refusedStart("mode-changed");
     }
+    firstSend = { ...firstSend, sessionMode };
   }
-  return { status: "served", value: undefined };
+  return { status: "served", value: firstSend };
 }
 
-function sameLead(expected: PendingCreate["lead"], actual: PendingCreate["lead"]): boolean {
+type LeadChoice = Pick<PendingCreate, "lead" | "useProviderModel">;
+
+// A provider's first answer can differ from the preview without changing the draft's choice.
+function sameModel(left: LeadChoice, right: LeadChoice): boolean {
   return (
-    expected.providerName === actual.providerName &&
-    expected.modelId === actual.modelId &&
-    expected.largerWindow === actual.largerWindow &&
+    left.lead.providerName === right.lead.providerName &&
+    left.useProviderModel === right.useProviderModel &&
+    (left.useProviderModel === true ||
+      (left.lead.modelId === right.lead.modelId &&
+        left.lead.largerWindow === right.lead.largerWindow))
+  );
+}
+
+function sameLead(left: LeadChoice, right: LeadChoice): boolean {
+  const expected = left.lead;
+  const actual = right.lead;
+  return (
+    sameModel(left, right) &&
     expected.effort === actual.effort &&
     expected.outputSpeed === actual.outputSpeed &&
+    expected.options?.length === actual.options?.length &&
     expected.options?.every((choice) =>
       actual.options?.some((option) => option.id === choice.id && option.value === choice.value),
     ) !== false
   );
 }
 
-function refusedStart(code: string, detail: string): DaemonReply<never> {
+function refusedStart(
+  code: string,
+  detail = knownRefusalCause(code) ?? "Session unavailable",
+): DaemonReply<never> {
   return { status: "refused", refusal: refuse("sessions", code, detail) };
 }

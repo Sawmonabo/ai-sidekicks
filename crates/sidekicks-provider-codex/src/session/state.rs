@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use futures::future::{BoxFuture, Shared};
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
@@ -191,8 +190,6 @@ pub(crate) struct CodexSessionRecord {
     pub(crate) output_speed_request: Option<String>,
     /// The tier the conversation last declared; held for the binding's life, written nowhere.
     pub(crate) declared_output_speed: Option<ProviderOutputSpeedState>,
-    /// The effort Codex reported on this model. An explicit choice takes priority.
-    pub(crate) reasoning_effort: Option<ProviderToken>,
     /// The instruction files and folder the conversation's latest start, resume or fork reply
     /// named; a bare resume keeps them.
     pub(crate) thread_paths: CodexThreadPaths,
@@ -293,8 +290,6 @@ pub(crate) struct CodexEstablishedConversation {
     pub(crate) output_speed_request: Option<String>,
     /// The tier the establishment's reply declared.
     pub(crate) declared_output_speed: Option<ProviderOutputSpeedState>,
-    /// The reasoning effort the establishment's reply named.
-    pub(crate) reasoning_effort: Option<ProviderToken>,
     /// The instruction files and folder the establishment's reply named.
     pub(crate) thread_paths: CodexThreadPaths,
     /// The status sink the create or resume handed in, bound to the established leg.
@@ -371,7 +366,6 @@ impl CodexSessionRecord {
             output_speed_request: established.output_speed_request,
             daybreak_enabled: false,
             declared_output_speed: established.declared_output_speed,
-            reasoning_effort: established.reasoning_effort,
             thread_paths: established.thread_paths,
             unsettled_output_speed_runs: HashMap::new(),
             active_turns: Vec::new(),

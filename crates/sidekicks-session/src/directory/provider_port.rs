@@ -417,6 +417,7 @@ impl SessionDirectoryProviderPort {
             agent_id,
             config: Map::new(),
             model: binding.model_id,
+            use_provider_model: false,
             effort: binding.effort.map(RequestedEffort::from_token),
             larger_window: binding.larger_window,
             execution_posture: Some(standing.execution_posture),

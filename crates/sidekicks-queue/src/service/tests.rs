@@ -100,7 +100,7 @@ use crate::error::QueueError;
 use crate::memory_gate::{MemoryGate, MemoryGateFigures};
 use crate::provider_session::test_opening::{
     OrphanedAnswersStandIn, RecordedResumedRuns, record_first_provider_capabilities,
-    test_provider_sessions,
+    register_opening_account, test_provider_sessions,
 };
 use crate::run_token_limit::RunTokenLimitReader;
 use crate::test_items::{Form, insert_form};
@@ -246,6 +246,7 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         creating.creates.fetch_add(1, Ordering::SeqCst);
         async {
             Ok(ProviderSessionHandle {
+                resolved_model: None,
                 provider_session_id: "provider-session".to_owned(),
                 resume_handle: "conversation-1".to_owned(),
                 spawned_version: spawned_build("1.0.0", "/opt/provider/bin"),
@@ -446,6 +447,7 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
     let session_id = test_session_id();
     insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
     let lead_id = insert_lead(&database, session_id, first_provider().as_str());
+    register_opening_account(&database.reader());
     insert_test_agent_row(
         &database.reader(),
         &session_id,
@@ -736,6 +738,7 @@ impl Fixture {
             .create(
                 AgentQueueItemCreateRequest {
                     session_id: self.session_id,
+                    first_send: None,
                     to: None,
                     mentions: Vec::new(),
                     workspace_id: None,

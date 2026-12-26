@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::id::RunId;
@@ -23,6 +22,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg};
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink;
 use sidekicks_provider::driver::ports::BindingReports;
+use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_std::mutex_lock::lock;
 
@@ -44,7 +44,7 @@ struct CodexSessionView {
     daybreak_enabled: bool,
     model: String,
     run_id: Option<RunId>,
-    reasoning_effort: Option<ProviderToken>,
+    reasoning_effort: Option<RequestedEffort>,
     declared_output_speed: Option<ProviderOutputSpeedState>,
     open_turn_ids: Vec<String>,
     reported_level: Option<ProviderReportedLevel>,
@@ -92,7 +92,7 @@ impl CodexSessionView {
             daybreak_enabled: record.daybreak_enabled,
             model: record.thread_settings.model.clone(),
             run_id: record.sole_active_run(),
-            reasoning_effort: record.reasoning_effort.clone(),
+            reasoning_effort: record.thread_settings.applied_effort.clone(),
             declared_output_speed: record.declared_output_speed.clone(),
             open_turn_ids: record
                 .active_turns
@@ -119,7 +119,7 @@ impl CodexSessionView {
             && self.model == record.thread_settings.model
             && self.daybreak_enabled == record.daybreak_enabled
             && self.run_id == record.sole_active_run()
-            && self.reasoning_effort == record.reasoning_effort
+            && self.reasoning_effort == record.thread_settings.applied_effort
             && self.declared_output_speed == record.declared_output_speed
             && self
                 .open_turn_ids
@@ -153,7 +153,7 @@ impl CodexSessionViews {
         drop(views);
         if previous.is_none_or(|view| {
             view.model != record.thread_settings.model
-                || view.reasoning_effort != record.reasoning_effort
+                || view.reasoning_effort != record.thread_settings.applied_effort
                 || view.declared_output_speed != record.declared_output_speed
         }) && let Some(reports) = self.binding_reports.port()
         {
@@ -268,11 +268,12 @@ impl CodexSessionViews {
         self.lock()
             .get(&session_id)
             .map_or_default(|view| ObservedBinding {
-                effort: view
-                    .reasoning_effort
-                    .as_ref()
-                    .filter(|_| view.model == model)
-                    .cloned(),
+                effort: match &view.reasoning_effort {
+                    Some(RequestedEffort::Level(level)) if view.model == model => {
+                        Some(level.clone())
+                    }
+                    _ => None,
+                },
                 output_speed: view.declared_output_speed.clone(),
                 options: None,
             })

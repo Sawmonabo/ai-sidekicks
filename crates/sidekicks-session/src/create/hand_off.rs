@@ -427,7 +427,13 @@ impl SessionCreation {
         let inherited = same_provider.then(|| super::session_lead(&planning.binding));
         let (source, folder_guard) = self.checked_planning_folder(session_id, &folder).await?;
         let (lead, reading) = self
-            .read_initial_lead(&payer, source.place.clone(), source.path.clone(), inherited)
+            .read_initial_lead(
+                &payer,
+                source.place.clone(),
+                source.path.clone(),
+                inherited,
+                None,
+            )
             .await?;
         self.check_destination_model(
             driver.as_ref(),
@@ -742,7 +748,7 @@ impl SessionCreation {
                 || *folder != destination
             {
                 replacement = Some(
-                    self.read_initial_lead(&payer, destination.place, destination.path, None)
+                    self.read_initial_lead(&payer, destination.place, destination.path, None, None)
                         .await?,
                 );
             }
@@ -751,6 +757,7 @@ impl SessionCreation {
             .as_ref()
             .map_or_else(|| hand_off.lead.selected(), |(lead, _)| lead);
         let target = CreateTarget {
+            use_provider_model: false,
             key,
             lead,
             permission_level: None,

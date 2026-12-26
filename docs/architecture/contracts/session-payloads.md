@@ -16,6 +16,10 @@ interface SessionCreateRequest {
   // Without a definition, supply a complete SessionLead. The daemon chooses the current account.
   // With a definition, supply only the settings to change in its selected binding.
   lead?: SessionLead | AgentBindingOverrides;
+  // A fresh draft with no picked or remembered model can let the provider select it.
+  // Its modelId is then a preview. Omit largerWindow and leadDefinitionId.
+  // A chosen effort or speed still applies to the provider's selection.
+  useProviderModel?: true;
   // A draft can choose either control. Activation takes each missing value from the provider.
   // The service records these choices with the key while the project is still cloning.
   permissionLevel?: PermissionLevel;
@@ -69,6 +73,9 @@ interface SessionCreateResponse {
   agentId: AgentId;
   // The current lead binding. An unpinned account follows the provider's current account.
   lead: AgentProviderBinding;
+  // The current lead uses the preview or the model the provider chose when it opened.
+  // A successful model pick clears this even when the name matches the preview.
+  useProviderModel?: true;
   // These are the stored controls at the time of this reply. Only an active session can run.
   permissionLevel: PermissionLevel;
   sessionMode: SessionMode;
@@ -119,7 +126,8 @@ interface SessionReadResponse {
   // window) and session.context.compacted. Also keep the newest compaction outside a run,
   // terminal.control.changed per shell and without one, session.created, agent.run.queued with
   // resolvedAgent, the newest worktree.created without restoredFrom for its setup card, and
-  // each agent's newest agent.providerBinding.changed. Standing notices are
+  // each agent's newest agent.providerBinding.changed. An inherited switch describes the
+  // copied history only. The fork opens with its own lead binding. Standing notices are
   // the latest build change until the next send and distinct provider warnings. Other notices
   // such as session.notice.posted {kind: "capturesLeftBehind", sessionId, path} are log rows.
   standingEvents: Array<{ cursor: EventCursor; event: EventEnvelope }>;

@@ -11,6 +11,7 @@ use sidekicks_contracts::wire::number::Percent;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::context_window::{BOTTOM_STOP_HEADROOM_PERCENT, share_percent};
 
+use crate::config_read::{CodexConfigLayer, CodexConfigLayerSource};
 use crate::model_windows::{CODEX_DEFAULT_USABLE_PERCENT, CodexModelWindow};
 use crate::service::command::catalog::CatalogSelection;
 use crate::service::supervisor::CodexService;
@@ -22,6 +23,27 @@ pub(crate) struct CodexWindowConfig {
     pub(crate) model_context_window: Option<SafeInt<1>>,
     /// The point set in the provider's settings, replacing the catalog value.
     pub(crate) model_auto_compact_token_limit: Option<u64>,
+    /// Wait for a native report when the request's model or window is uncertain.
+    #[serde(skip)]
+    pub(crate) await_usage: bool,
+    /// Usage names the window but cannot reveal a project-specific compaction limit.
+    #[serde(skip)]
+    pub(crate) limit_unknown: bool,
+}
+
+/// A folder read cannot apply the thread's trust setting. Only Codex can resolve
+/// declarations in a project layer that may become active on the request.
+pub(crate) fn project_may_override(layers: Option<&[CodexConfigLayer]>, keys: &[&str]) -> bool {
+    layers.is_none_or(|layers| {
+        layers.iter().any(|layer| {
+            layer.name.kind == CodexConfigLayerSource::PROJECT_KIND
+                && layer.disabled_reason.is_some()
+                && ["profile", "profiles", "model_catalog_json"]
+                    .iter()
+                    .chain(keys)
+                    .any(|key| layer.config.get(*key).is_some())
+        })
+    })
 }
 
 /// What a conversation needs to map the provider's setting to its own model.
@@ -76,7 +98,7 @@ impl CodexCompactionRequest<'_> {
             reported_window: self.reported_window,
             token_limit: None,
         };
-        if self.percent.is_some() {
+        if self.percent.is_some() && settings.can_estimate() {
             let cache = &service.dependencies().model_windows;
             let selection = CatalogSelection::current(service);
             let windows = cache.read(service, selection.as_ref(), None).await;
@@ -99,6 +121,23 @@ impl CodexCompactionRequest<'_> {
 }
 
 impl CodexWindowConfig {
+    /// Keep only overrides that the thread's project trust cannot change.
+    pub(crate) fn for_thread(
+        mut self,
+        layers: Option<&[CodexConfigLayer]>,
+        picked_window: bool,
+    ) -> Self {
+        if !picked_window && project_may_override(layers, &["model_context_window"]) {
+            self.model_context_window = None;
+            self.await_usage = true;
+        }
+        if project_may_override(layers, &["model_auto_compact_token_limit"]) {
+            self.model_auto_compact_token_limit = None;
+            self.limit_unknown = true;
+        }
+        self
+    }
+
     /// A picked window overrides the provider's configured one.
     pub(crate) fn requested_window(self, larger_window: Option<u64>) -> Option<u64> {
         larger_window.or(self.model_context_window.map(SafeInt::get))
@@ -106,14 +145,21 @@ impl CodexWindowConfig {
 }
 
 impl CodexCompactionSettings {
+    fn can_estimate(&self) -> bool {
+        !self.config.limit_unknown && (!self.config.await_usage || self.reported_window.is_some())
+    }
+
     /// Maps a setting on the whole window, using Codex's actual usable window when it has
-    /// reported one. Returns no reading until either the catalog or a report names a window.
+    /// reported one. Both the window and the provider's top stop must be known.
     pub(crate) fn bound(
         &self,
         model: Option<&CodexModelWindow>,
         requested: Option<u64>,
         measured: Option<u64>,
     ) -> Option<CodexCompactionBound> {
+        if !self.can_estimate() {
+            return None;
+        }
         let window = model.copied().unwrap_or(CodexModelWindow {
             context_window: None,
             max_context_window: None,

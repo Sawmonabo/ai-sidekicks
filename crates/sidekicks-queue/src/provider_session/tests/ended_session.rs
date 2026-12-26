@@ -169,7 +169,7 @@ async fn an_ended_session_is_refused_an_opening_a_restart_a_binding_and_a_level_
         );
         let changed = opening
             .sessions
-            .change_level(session_id, PermissionLevel::Readonly)
+            .change_level(session_id, PermissionLevel::Readonly, None)
             .await;
         assert!(
             changed.as_ref().is_err_and(refused),

@@ -9,21 +9,21 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_provider::driver::run_control::OverrideDenialParams;
 use sidekicks_provider::driver::session_control::{
-    PermissionCheck, SelectedModel, UpdatePermissionLevelParams, UpdateSessionModeParams,
-    permission_level_not_offered,
+    PermissionCheck, RequestedEffort, SelectedModel, UpdatePermissionLevelParams,
+    UpdateSessionModeParams, permission_level_not_offered,
 };
 
 use crate::app_server_protocol::{
-    THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, THREAD_SETTINGS_UPDATE_METHOD,
+    CollaborationMode, THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, THREAD_SETTINGS_UPDATE_METHOD,
     THREAD_SETTINGS_UPDATED_METHOD, ThreadApproveGuardianDeniedActionParams,
 };
 use crate::lifecycle::CodexDriverParts;
 use crate::notification_routing::CodexRoutedFrames;
+use crate::output_speed::compose_codex_service_tier;
 use crate::permission_level::{
     CodexApprovalPolicy, compose_codex_approval_policy, compose_codex_approvals_reviewer,
     compose_codex_level_settings,
@@ -54,8 +54,8 @@ struct SettingsUpdatedFrame {
 struct EffortSettings {
     model: String,
     // Only an explicit null clears the reading. Ignore incomplete events.
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    effort: Option<ProviderToken>,
+    #[serde(deserialize_with = "crate::thread::view::read_applied_effort")]
+    effort: RequestedEffort,
 }
 
 /// Sends `Allow once` on the blocks Codex's reviewer made.
@@ -74,20 +74,37 @@ pub(crate) async fn update_codex_session_mode(
     reasoning_effort: Option<&str>,
     level: PermissionLevel,
 ) -> Result<(), CodexError> {
+    let collaboration = compose_codex_collaboration_mode(mode, model.to_owned(), reasoning_effort);
+    update_codex_turn_defaults(
+        connection,
+        thread_id,
+        Some(collaboration),
+        Some(level),
+        None,
+    )
+    .await
+}
+
+/// Apply only the defaults the next operation needs. Native reviews inherit
+/// these settings and cannot supply their own effort or service tier.
+pub(crate) async fn update_codex_turn_defaults(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    collaboration_mode: Option<CollaborationMode>,
+    level: Option<PermissionLevel>,
+    speed: Option<&str>,
+) -> Result<(), CodexError> {
     connection
         .request(
             THREAD_SETTINGS_UPDATE_METHOD,
             &CodexThreadSettingsUpdateParams {
                 thread_id: thread_id.to_owned(),
-                collaboration_mode: Some(compose_codex_collaboration_mode(
-                    mode,
-                    model.to_owned(),
-                    reasoning_effort,
-                )),
+                collaboration_mode,
                 permissions: None,
                 approval_policy: None,
-                approvals_reviewer: Some(compose_codex_approvals_reviewer(level).into()),
-                service_tier: None,
+                approvals_reviewer: level
+                    .map(|level| compose_codex_approvals_reviewer(level).into()),
+                service_tier: compose_codex_service_tier(speed),
             },
         )
         .await?;
@@ -143,8 +160,7 @@ impl CodexSessionRecord {
                 &self.thread_id,
                 params.mode,
                 model,
-                self.thread_settings
-                    .mode_effort(selected, self.reasoning_effort.as_ref()),
+                self.thread_settings.mode_effort(selected),
                 level,
             )
             .await
@@ -195,13 +211,6 @@ impl CodexSessionRecord {
         self.is_config_fork_owed |=
             settings.needs_model_fork(&selected.model, selected.larger_window);
         self.model_for_config_fork = None;
-        if settings.model != selected.model
-            || (settings.effort != selected.effort
-                && selected.effort.is_none()
-                && self.reasoning_effort != settings.personal_effort)
-        {
-            self.reasoning_effort = None;
-        }
         settings.select_model(selected);
     }
 }
@@ -332,9 +341,7 @@ pub(crate) async fn move_codex_level_in_place(
             compose_codex_collaboration_mode(
                 record.session_mode,
                 choice.model.clone(),
-                record
-                    .thread_settings
-                    .mode_effort(Some(choice), record.reasoning_effort.as_ref()),
+                record.thread_settings.mode_effort(Some(choice)),
             )
         });
         let connection = record.service.connection()?;
@@ -383,7 +390,7 @@ pub(crate) async fn move_codex_level_in_place(
 }
 
 /// Keeps the reasoning effort a `thread/settings/updated` of the session's own conversation names,
-/// none when it names none, so a mode move sends it back; any other frame changes nothing.
+/// including an explicit model default, so a mode move sends it back.
 pub(crate) fn observe_codex_reasoning_effort(
     record: &mut CodexSessionRecord,
     method: &str,
@@ -404,7 +411,7 @@ pub(crate) fn observe_codex_reasoning_effort(
     else {
         return;
     };
-    record.reasoning_effort = settings.effort;
+    record.thread_settings.applied_effort = Some(settings.effort);
 }
 
 impl CodexSessionControls {

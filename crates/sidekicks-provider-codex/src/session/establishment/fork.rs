@@ -63,7 +63,7 @@ impl CodexSessionEstablishment {
             turn_id
         };
         let mut config = compose_quiet_thread_config(&connection, &params.working_folder).await?;
-        apply_thread_effort(&mut config, source.effort.as_ref(), None);
+        apply_thread_effort(&mut config, source.effort.as_ref());
         let claim = service.begin_thread_claim();
         call.check()?;
         let reply = connection
@@ -147,6 +147,7 @@ impl CodexSessionEstablishment {
         let mut runtime_metadata = source.runtime_metadata;
         LiveRoutePatch::default().apply(&mut runtime_metadata);
         Ok(ProviderSessionHandle {
+            resolved_model: None,
             provider_session_id: thread.session_id,
             resume_handle: thread.id,
             spawned_version: to_binding_version_carriers(&version),

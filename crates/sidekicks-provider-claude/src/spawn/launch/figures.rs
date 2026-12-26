@@ -16,6 +16,7 @@ use tokio::time::Instant;
 
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::handshake_register::commands::ClaudeCommands;
+use crate::session::context_reading::claude_window_model_id;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::process::{ClaudeCodeProcess, ClaudeProcessOutput};
 use crate::session::reply_reserve::{
@@ -28,7 +29,7 @@ use crate::session::transport::control::{
     ClaudeContextUsageDetail, ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode,
     ClaudeSettingsReply,
 };
-use crate::session::transport::declarations::ClaudeOfferedModel;
+use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::session::transport::readings::{
     ClaudeCommandChoicesReading, ClaudeCreationFiguresReading, ClaudeLocalCommandReply,
@@ -46,13 +47,6 @@ use crate::spawn::launch::one_turn::answer_short_request;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::turn_evidence::classify_claude_turn_evidence;
 use crate::version::read_reported_version;
-
-// The members of a context-usage reply the window reads name the model by.
-#[derive(Deserialize)]
-struct ContextUsageModel {
-    #[serde(default)]
-    model: Option<Value>,
-}
 
 // The members of a frame a command's reply is read from.
 #[derive(Deserialize)]
@@ -78,13 +72,18 @@ pub(crate) async fn read_claude_settings_choices(
 async fn read_choices(
     short: &ClaudeShortProcess,
     commands: &Arc<ClaudeCommands>,
-) -> Result<(ClaudeCommandChoicesReading, Vec<ClaudeOfferedModel>), ClaudeLaunchError> {
+) -> Result<(ClaudeCommandChoicesReading, ClaudeInitializeDeclaration), ClaudeLaunchError> {
     let read = async {
         let initialize = short.initialize().await?;
-        let declaration = read_claude_initialize_declaration(initialize.as_deref());
-        commands.initialize(declaration.commands);
-        let choices = read_commands(short, commands, declaration.output_styles).await?;
-        Ok((choices, declaration.models))
+        let mut declaration = read_claude_initialize_declaration(initialize.as_deref());
+        commands.initialize(declaration.commands.take());
+        let choices = read_commands(
+            short,
+            commands,
+            std::mem::take(&mut declaration.output_styles),
+        )
+        .await?;
+        Ok((choices, declaration))
     }
     .await;
     // Remaining model and reserve reads wait only for control replies.
@@ -150,14 +149,20 @@ pub(crate) async fn read_claude_creation_figures(
     let commands = Arc::new(ClaudeCommands::default());
     let short = start_figure_read(launcher, executable, place, Some(&commands)).await?;
     let read = async {
-        let (commands, models) = read_choices(&short, &commands).await?;
+        let (commands, declaration) = read_choices(&short, &commands).await?;
         let reply_reserve_reads = read_reply_reserve(&short).await?;
+        // A refusal may leave a temporary cap in place. Only a completed sequence
+        // removes both reserve keys before the model windows are read.
+        let context_reads = match &reply_reserve_reads {
+            ClaudeReplyReserveReads::Read { .. } => {
+                read_context_windows(&short, &place.model, read_models, &declaration).await?
+            }
+            ClaudeReplyReserveReads::Refused { .. } => Vec::new(),
+        };
         Ok::<_, ClaudeLaunchError>(ClaudeCreationFiguresReading {
             commands,
             reply_reserve_reads,
-            // Last, once both reserve keys are removed, so each read reports the model's own
-            // window.
-            context_reads: read_context_windows(&short, &place.model, read_models, &models).await?,
+            context_reads,
         })
     }
     .await;
@@ -266,49 +271,47 @@ async fn read_context_windows(
     short: &ClaudeShortProcess,
     model: &str,
     mut read_models: HashSet<String>,
-    offered_models: &[ClaudeOfferedModel],
+    declaration: &ClaudeInitializeDeclaration,
 ) -> Result<Vec<ClaudeModelContextRead>, ClaudeSessionError> {
     let mut reads = Vec::new();
-    if !read_models.contains(model) {
-        let usage = read_claude_context_usage(&*short.process).await?;
-        let reported_model = usage
-            .as_deref()
-            .and_then(|usage| serde_json::from_str::<ContextUsageModel>(usage.get()).ok())
-            .and_then(|usage| usage.model)
-            .and_then(|model| {
-                model
-                    .as_str()
-                    .filter(|model| !model.is_empty())
-                    .map(str::to_owned)
-            });
-        read_models.insert(reported_model.unwrap_or_else(|| model.to_owned()));
-        reads.push(ClaudeModelContextRead {
-            requested_model: Some(model.to_owned()),
-            usage,
-        });
-    }
-    for resolved_model in offered_models
+    let initial = claude_window_model_id(declaration, model);
+    let models = declaration
+        .models
         .iter()
-        .filter_map(|offered| offered.resolved_model.as_deref())
-    {
+        .filter_map(|offered| offered.resolved_model.as_deref());
+    for resolved_model in std::iter::once(initial.as_str()).chain(models) {
         if !read_models.insert(resolved_model.to_owned()) {
             continue;
         }
-        let moved = short
-            .process
-            .send_control_request(ClaudeControlRequest::SetModel {
-                model: resolved_model.to_owned(),
-            })
-            .await;
-        let usage = match moved {
-            Ok(_) => read_claude_context_usage(&*short.process).await?,
-            Err(ClaudeSessionError::ControlRequestRefused { .. }) => None,
-            Err(error) => return Err(error),
+        let moved = if resolved_model == initial {
+            true
+        } else {
+            match short
+                .process
+                .send_control_request(ClaudeControlRequest::SetModel {
+                    model: resolved_model.to_owned(),
+                })
+                .await
+            {
+                Ok(_) => true,
+                Err(ClaudeSessionError::ControlRequestRefused { .. }) => false,
+                Err(error) => return Err(error),
+            }
         };
-        reads.push(ClaudeModelContextRead {
-            requested_model: Some(resolved_model.to_owned()),
-            usage,
-        });
+        let usage = if moved {
+            read_claude_context_usage(&*short.process).await?
+        } else {
+            None
+        };
+        let read = ClaudeModelContextRead::from_reply(
+            declaration,
+            Some(resolved_model.to_owned()),
+            usage.as_deref(),
+        );
+        if let Some((measured, _)) = &read.measured {
+            read_models.insert(measured.clone());
+        }
+        reads.push(read);
     }
     Ok(reads)
 }

@@ -1,6 +1,7 @@
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
+import { commandFailedRefusal } from "#renderer/registries/commands/refusal.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -11,12 +12,13 @@ import { voices } from "#renderer/services/voice/controller.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { readCanMoveToBackground, requestMoveToBackground } from "../../background-requests.js";
-import type { FollowedSessionContext } from "../../followed-session-context.js";
 import { splitFirstWord } from "../../slash-command-syntax.js";
 import { readComposerTarget } from "../../target.js";
 import type { CommandExecutor, CommandOutcome } from "../../types.js";
+import type { CompactionInput } from "../compaction.js";
 import { goalCommand } from "../goal.js";
 import { inspectFromComposer } from "../registry-view.js";
+import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
 import type { ConsoleWord } from "./words.js";
 
 const AS_TYPED = { status: "send-as-typed" } as const;
@@ -90,7 +92,6 @@ export function mountedActions(
       readonly sessionId: SessionId;
       readonly controls: ComposerControls;
       readonly destinations: SessionDestinations | undefined;
-      readonly sessionContext: FollowedSessionContext;
     },
 ): Map<string, CommandExecutor> {
   const { sessionId, sessionStore, bridge, project, session, controls, destinations } = input;
@@ -169,13 +170,43 @@ export function mountedActions(
     requestMoveToBackground();
     return true;
   });
-  actions.set("autocompact", async (line) => {
+  return actions;
+}
+
+/** Use the mounted preview for a bare command. Only a session reading can authorize a change. */
+export function autoCompactCommand(
+  input: CompactionInput | undefined,
+  controls: ComposerControls | undefined,
+): CommandExecutor {
+  const unavailable = (cause: string): CommandOutcome => ({
+    status: "refused",
+    refusal: commandFailedRefusal(
+      CONSOLE_COMMAND_REFUSAL_ORIGIN,
+      { title: "Set the compaction limit" },
+      cause,
+    ),
+  });
+  return async (line) => {
     const argument = splitFirstWord(line.text).rest.trim().toLowerCase();
-    if (argument === "") return controls.apply("autocompact", "") ? APPLIED : AS_TYPED;
-    const reading = input.sessionContext.readNewest();
-    if (reading === undefined || reading.usage === null) return AS_TYPED;
-    const bound = reading.compaction;
     const match = /^(\d+(?:\.\d+)?)(k|m|%)?$/u.exec(argument);
+    if (argument !== "" && argument !== "auto" && match === null)
+      return unavailable("Enter a percentage, a size like 500k, or auto");
+    const reading = input?.sessionContext?.readNewest();
+    const bound = reading?.compaction;
+    if (bound === null) return unavailable("The provider hasn’t reported a limit");
+    if (argument === "") {
+      return controls?.apply("autocompact", "")
+        ? APPLIED
+        : unavailable("The compaction slider isn’t available");
+    }
+    if (
+      input === undefined ||
+      reading === undefined ||
+      bound === undefined ||
+      reading.usage === null ||
+      bound.bottomStopPercent === null
+    )
+      return unavailable("Range opens after the first reply");
     const number = Number(match?.[1]);
     const percent =
       argument === "auto"
@@ -188,14 +219,19 @@ export function mountedActions(
     if (
       percent !== null &&
       (!Number.isFinite(percent) ||
-        bound.bottomStopPercent === null ||
         percent < bound.bottomStopPercent ||
         percent > bound.topStopPercent)
     )
-      return AS_TYPED;
-    return settled(await callDaemon(bridge, "session.autoCompact.update", { sessionId, percent }));
-  });
-  return actions;
+      return unavailable("Choose a value within the slider’s range");
+    return settled(
+      await callDaemon(input.bridge, "session.autoCompact.update", {
+        sessionId: input.sessionId,
+        provider: reading.provider,
+        modelWindowTokens: bound.modelWindowTokens,
+        percent,
+      }),
+    );
+  };
 }
 
 interface SessionActions {

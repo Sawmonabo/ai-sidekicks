@@ -22,14 +22,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::record_readers::{read_count, read_non_empty_string};
 use sidekicks_std::mutex_lock::lock;
 
 use crate::session::answered_commands::ClaudeCommandChoices;
+use crate::session::context_reading::{claude_window_model_id, matches_marked_request};
 use crate::session::permission_level::ClaudeOfferedLevels;
 use crate::session::reply_reserve::{ClaudeReplyReserve, read_context_reply};
+use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::readings::{ClaudeModelContextRead, ClaudeSessionFolderReadRequest};
 use crate::spawn::environment::{
     CLAUDE_GATEWAY_SWITCH_VARIABLE, CLAUDE_PROVIDER_SWITCH_VARIABLES, claude_config_folder,
@@ -120,7 +124,7 @@ impl ClaudeModelFigures {
     where
         Read: Future<Output = ClaudeFigureResult<ClaudeOfferedLevels>> + Send + 'static,
     {
-        read_once(&self.levels, account, read).await
+        read_once(&self.levels, account, read, Result::is_ok).await
     }
 
     /// Replaces any older answer when a draft or a catalog refresh reads the account.
@@ -131,36 +135,55 @@ impl ClaudeModelFigures {
     /// The style and advisor choices of `place`'s folder and config folder: the held read's
     /// result, else `read`'s, which runs once however many sessions wait on it. Fails with the
     /// read's failure, shared with every waiter, and then forgets it.
-    pub(crate) async fn command_choices<Read>(
+    pub(crate) fn command_choices<Read, Start>(
         &self,
         place: &ClaudeSessionFolderReadRequest,
-        read: impl FnOnce() -> Read,
-    ) -> ClaudeFigureResult<ClaudeCommandChoices>
+        read: Start,
+    ) -> impl Future<Output = ClaudeFigureResult<ClaudeCommandChoices>> + use<Read, Start>
     where
+        Start: FnOnce() -> Read,
         Read: Future<Output = ClaudeFigureResult<ClaudeCommandChoices>> + Send + 'static,
     {
         let key = ClaudeChoicesKey {
             working_directory: place.working_directory.clone(),
             config_folder: claude_config_folder(&place.spawn_environment, self.rules),
         };
-        read_once(&self.command_choices, key, read).await
+        read_once(&self.command_choices, key, read, Result::is_ok)
     }
 
-    /// The reply reserve of `place`'s model at its endpoint, read as
-    /// [`command_choices`](Self::command_choices) reads.
-    pub(crate) async fn reply_reserve<Read>(
+    /// Register a reply reserve before returning so a concurrent compaction request
+    /// joins the same read, including its failure.
+    pub(crate) fn reply_reserve<Read, Start>(
         &self,
         place: &ClaudeSessionFolderReadRequest,
-        read: impl FnOnce() -> Read,
-    ) -> ClaudeFigureResult<ClaudeReplyReserve>
+        read: Start,
+    ) -> impl Future<Output = ClaudeFigureResult<ClaudeReplyReserve>> + use<Read, Start>
     where
+        Start: FnOnce() -> Read,
         Read: Future<Output = ClaudeFigureResult<ClaudeReplyReserve>> + Send + 'static,
     {
         let key = ClaudeModelKey {
             endpoint: ClaudeEndpoint::of(&place.spawn_environment, self.rules),
             model: place.model.clone(),
         };
-        read_once(&self.reply_reserves, key, read).await
+        // A successful process can still refuse the measurement or send an unreadable reply.
+        read_once(&self.reply_reserves, key, read, |result| {
+            matches!(result, Ok(ClaudeReplyReserve::Read { .. }))
+        })
+    }
+
+    /// Record the uncapped window of the model resolved for a draft or a new session.
+    pub(crate) fn record_opening_window(
+        &self,
+        spawn_environment: &[(String, String)],
+        model: &str,
+        window: u64,
+    ) {
+        let endpoint = ClaudeEndpoint::of(spawn_environment, self.rules);
+        lock(&self.context_reads)
+            .entry(endpoint)
+            .or_default()
+            .record_window(model, window);
     }
 
     /// The context window read for a catalog row's model id at the endpoint `spawn_environment`
@@ -198,21 +221,47 @@ impl ClaudeModelFigures {
         let mut context_reads = lock(&self.context_reads);
         let endpoint_reads = context_reads.entry(endpoint).or_default();
         for read in reads {
+            if let Some((model, window)) = read.measured {
+                endpoint_reads.record_window(&model, window.get());
+            }
             if let Some(model) = read.requested_model {
                 endpoint_reads.read_models.insert(model);
             }
-            let usage = read_context_reply(read.usage.as_deref());
-            // The model the reply names and its whole window; a reply lacking either keeps none.
-            if let (Some(model), Some(window)) = (
-                read_non_empty_string(&usage, "model"),
-                read_count(&usage, "rawMaxTokens").filter(|window| *window > 0),
-            ) {
-                endpoint_reads.read_models.insert(model.to_owned());
-                endpoint_reads
-                    .context_windows
-                    .insert(model.to_owned(), window);
-            }
         }
+    }
+}
+
+impl ClaudeModelContextRead {
+    /// Resolve the measurement once, before the next catalog model is chosen.
+    /// A refused or incomplete read records only the requested full id.
+    pub(crate) fn from_reply(
+        declaration: &ClaudeInitializeDeclaration,
+        requested_model: Option<String>,
+        reply: Option<&RawValue>,
+    ) -> Self {
+        let usage = read_context_reply(reply);
+        let measured = read_non_empty_string(&usage, "model")
+            .zip(read_count(&usage, "rawMaxTokens").and_then(SafeInt::new))
+            .map(|(reported, window)| {
+                let running = claude_window_model_id(declaration, reported);
+                let model = requested_model
+                    .as_ref()
+                    .filter(|id| matches_marked_request(id, &running))
+                    .cloned()
+                    .unwrap_or(running);
+                (model, window)
+            });
+        Self {
+            requested_model,
+            measured,
+        }
+    }
+}
+
+impl EndpointContextReads {
+    fn record_window(&mut self, model: &str, window: u64) {
+        self.read_models.insert(model.to_owned());
+        self.context_windows.insert(model.to_owned(), window);
     }
 }
 
@@ -237,14 +286,16 @@ impl ClaudeEndpoint {
 // waiter left. A held read that already failed counts as none, so a new read replaces it even when
 // no waiter saw the failure; a failed read is also forgotten by the waiter that sees it, and only
 // while it is still the one held, so a later read in its place stays.
-async fn read_once<K, T, Read>(
+fn read_once<K, T, Read, Start>(
     held: &HeldReads<K, T>,
     key: K,
-    read: impl FnOnce() -> Read,
-) -> ClaudeFigureResult<T>
+    read: Start,
+    is_reusable: fn(&ClaudeFigureResult<T>) -> bool,
+) -> impl Future<Output = ClaudeFigureResult<T>> + use<K, T, Read, Start>
 where
     K: Clone + Eq + Hash,
     T: Clone + Send + Sync + 'static,
+    Start: FnOnce() -> Read,
     Read: Future<Output = ClaudeFigureResult<T>> + Send + 'static,
 {
     let shared = {
@@ -252,10 +303,10 @@ where
         let live_read = reads.get(&key).filter(|held_read| {
             // Polled once without waiting: a finished read answers at once, and `unconstrained`
             // keeps tokio's task budget from making it look unfinished.
-            !matches!(
-                tokio::task::unconstrained((*held_read).clone()).now_or_never(),
-                Some(Err(_))
-            )
+            tokio::task::unconstrained((*held_read).clone())
+                .now_or_never()
+                .as_ref()
+                .is_none_or(is_reusable)
         });
         if let Some(shared) = live_read {
             shared.clone()
@@ -271,15 +322,18 @@ where
             shared
         }
     };
-    let result = shared.clone().await;
-    if result.is_err() {
-        let mut reads = lock(held);
-        if reads
-            .get(&key)
-            .is_some_and(|held_read| held_read.ptr_eq(&shared))
-        {
-            reads.remove(&key);
+    let held = Arc::clone(held);
+    async move {
+        let result = shared.clone().await;
+        if !is_reusable(&result) {
+            let mut reads = lock(&held);
+            if reads
+                .get(&key)
+                .is_some_and(|held_read| held_read.ptr_eq(&shared))
+            {
+                reads.remove(&key);
+            }
         }
+        result
     }
-    result
 }

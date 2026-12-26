@@ -26,6 +26,7 @@ use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::create::SessionCreation;
 use sidekicks_session::permission_level::read_session_permission;
 use sidekicks_session::readings::context::ContextReadings;
+use sidekicks_session::run::agent::uses_provider_model;
 use sidekicks_session::service::read_session_record;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -148,14 +149,6 @@ async fn read_lead(
     let provider_account_id = account.into_required()?;
     let settings = file.read().await?.settings;
     let knobs = settings.provider_knobs.knobs_of(&request.provider);
-    let mut model_id = request.model_id;
-    let mut larger_window = request.larger_window;
-    let reads_current_model = model_id.is_none();
-    if reads_current_model && let Some((scope, _)) = &current {
-        let binding = &scope.lead.binding;
-        model_id = Some(binding.model_id.clone());
-        larger_window = binding.larger_window;
-    }
     let draft = if current.is_none() {
         Some(
             draft_credential(
@@ -169,18 +162,33 @@ async fn read_lead(
     } else {
         None
     };
-    let requested_level = if let Some((_, id)) = &current {
+    let (requested_level, preview) = if let Some((scope, id)) = &current {
         let id = *id;
-        Some(
-            sources
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    Ok::<_, DriverMethodReadError>(read_session_permission(reader, &id)?.requested)
-                })
-                .await?,
-        )
+        let agent_id = scope.lead.agent_id;
+        sources
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                Ok::<_, DriverMethodReadError>((
+                    Some(read_session_permission(&snapshot, &id)?.requested),
+                    uses_provider_model(&snapshot, &id, &agent_id)?,
+                ))
+            })
+            .await?
     } else {
-        None
+        (None, false)
+    };
+    // Promotion creates a binding before the provider has chosen its model and window.
+    let reads_current_model = request.model_id.is_none();
+    let (model_id, larger_window) = if reads_current_model && let Some((scope, _)) = &current {
+        let binding = &scope.lead.binding;
+        if preview {
+            (None, None)
+        } else {
+            (Some(binding.model_id.clone()), binding.larger_window)
+        }
+    } else {
+        (request.model_id, request.larger_window)
     };
     let mut lead = driver
         .read_lead(LeadReadParams {
@@ -223,24 +231,32 @@ async fn read_lead(
             }
         }
     }
-    if let Some(bound) = &lead.compaction {
-        readings.record_provider_stops(
-            request.provider,
-            bound.bottom_stop_percent,
-            bound.top_stop_percent,
-        );
-    }
+    let mut current_reading = None;
     if let Some((scope, id)) = current {
         if reads_current_model {
             sessions.reconcile_reviewed(id).await?;
         }
         // A choice may have landed while the provider was reading the model's settings.
-        let record = sources
+        let agent_id = scope.lead.agent_id;
+        let context = readings.clone();
+        let (record, kept) = sources
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, DriverMethodReadError>(
-                    read_session_record(reader, &id)?.ok_or_else(|| session_not_found(&id))?,
-                )
+                let snapshot = reader.unchecked_transaction()?;
+                let record =
+                    read_session_record(&snapshot, &id)?.ok_or_else(|| session_not_found(&id))?;
+                if uses_provider_model(&snapshot, &id, &agent_id)? != preview {
+                    return Err(DriverMethodReadError::from(DomainError::new(
+                        "Session settings changed",
+                        RefusalCode::SessionChangeRefused,
+                    )));
+                }
+                let kept = if reads_current_model {
+                    context.read_kept_if_unheld(&snapshot, id)?
+                } else {
+                    None
+                };
+                Ok((record, kept))
             })
             .await?;
         super::verify_permission_scope(sources, id, &scope).await?;
@@ -252,14 +268,27 @@ async fn read_lead(
         lead.permission_level = record.permission_level;
         lead.session_mode = record.session_mode;
         if reads_current_model {
-            lead.model_id = binding.model_id;
+            if !preview {
+                if lead.model_id != binding.model_id || binding.larger_window.is_some() {
+                    lead.larger_window = binding.larger_window;
+                }
+                lead.model_id = binding.model_id;
+            }
             lead.effort = driver
                 .observed_binding_for(&record.id, lead.model_id.as_str())
                 .effort
                 .or(binding.effort)
                 .or(lead.effort);
-            lead.compaction = readings.compaction(&record.id).or(lead.compaction);
+            current_reading = readings.latest(&record.id, kept);
         }
+    }
+    // The session reading may come from another provider during a handover. Its publisher
+    // already recorded those stops under the provider that produced them.
+    readings.record_provider_stops(&request.provider, lead.compaction.as_ref());
+    if let Some(reading) = current_reading {
+        lead.compaction = reading
+            .compaction
+            .filter(|_| reading.provider == request.provider);
     }
     Ok(lead)
 }

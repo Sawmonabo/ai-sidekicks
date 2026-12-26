@@ -175,10 +175,14 @@ pub struct SessionContextUsage {
 pub struct SessionContextReading {
     /// The session.
     pub session_id: SessionId,
+    /// The provider that measured this window and its compaction range.
+    pub provider: ProviderId,
     /// The window, in tokens.
     pub window_tokens: SafeInt<1>,
-    /// Where the session compacts.
-    pub compaction: SessionCompactionBound,
+    /// Where the session compacts, or `null` when the provider's limit is unknown.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<SessionCompactionBound>")]
+    pub compaction: Option<SessionCompactionBound>,
     /// The usage, `null` until the provider has reported one.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<SessionContextUsage>")]

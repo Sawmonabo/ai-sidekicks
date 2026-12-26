@@ -1,6 +1,5 @@
-//! A provider's move of the rest of a session onto another model, which the lead's binding then
-//! runs on: the `agent.providerBinding.changed` that moves the lead's model, written just before
-//! the reroute in the reroute's own write.
+//! A provider's initial model choice or session-wide reroute changes the lead's binding
+//! in the same write as the conversation or the rerouted turn.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -14,6 +13,9 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::usage::ModelRerouteScope;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_provider::driver::session_control::ResolvedModel;
 use sidekicks_provider::runtime_binding::store::read_binding;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -93,26 +95,49 @@ impl RunEngine {
         if lead.binding.model_id == reroute.to_model {
             return None;
         }
-        let to = AgentProviderBinding {
+        let resolved = ResolvedModel {
             model_id: reroute.to_model.clone(),
-            ..lead.binding.clone()
+            larger_window: lead.binding.larger_window,
         };
-        Some(SessionEvent::AgentProviderBindingChanged(
-            AgentProviderBindingChangedPayload {
-                switch_id: mint_switch_id(),
-                source: AgentBindingChangeSource::ModelReroute,
-                declared_losses: Vec::new(),
-                continuity: AgentBindingContinuity::InPlace,
-                session_id,
-                agent_id: lead.agent_id,
-                actor: self.machine_device_id.clone(),
-                from: lead.binding,
-                to,
-                landed_provider_account_id,
-                previous_landed_provider_account_id: None,
-                hand_over_brief_bytes: None,
-            },
+        Some(lead.provider_model_change(
+            session_id,
+            landed_provider_account_id,
+            self.machine_device_id.clone(),
+            resolved,
         ))
+    }
+}
+
+impl SessionLead {
+    /// Record a provider's model decision without changing the user's other choices.
+    /// Initial selection ends preview even when the provider confirms its model.
+    pub fn provider_model_change(
+        self,
+        session_id: SessionId,
+        landed_provider_account_id: ProviderAccountId,
+        actor: DeviceId,
+        resolved: ResolvedModel,
+    ) -> SessionEvent {
+        let to = AgentProviderBinding {
+            model_id: resolved.model_id,
+            larger_window: resolved.larger_window,
+            ..self.binding.clone()
+        };
+        SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
+            inherited_from_parent: None,
+            switch_id: mint_switch_id(),
+            source: AgentBindingChangeSource::ModelReroute,
+            declared_losses: Vec::new(),
+            continuity: AgentBindingContinuity::InPlace,
+            session_id,
+            agent_id: self.agent_id,
+            actor,
+            from: self.binding,
+            to,
+            landed_provider_account_id,
+            previous_landed_provider_account_id: None,
+            hand_over_brief_bytes: None,
+        })
     }
 }
 

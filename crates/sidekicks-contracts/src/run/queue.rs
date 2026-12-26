@@ -18,6 +18,7 @@ use self::summary::{
     QueueItemSummary, RunQueueStreamChange, RunQueueStreamFrame,
 };
 use crate::agent::definition::binding::ProviderToken;
+use crate::agent::provider_binding::SwitchId;
 use crate::agent::tree::ChildHandle;
 use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
 use crate::artifacts::id::ArtifactId;
@@ -33,6 +34,7 @@ use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::question::QuestionId;
 use crate::repo::mount::WorkspaceId;
 use crate::run::id::RunId;
+use crate::session::controls::methods::{PermissionLevel, SessionMode};
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -227,6 +229,38 @@ pub struct SessionMention {
     pub text: MessageContent,
 }
 
+/// The destination a draft confirmed. An omitted control must still match its activation value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FirstSendDestination {
+    /// The lead binding event returned by session creation.
+    pub lead_sequence: SafeInt<0>,
+    /// Only the switch accepted for this draft's own edit may be pending.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SwitchId")]
+    pub pending_switch_id: Option<SwitchId>,
+    /// The access the person explicitly selected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PermissionLevel")]
+    pub permission_level: Option<PermissionLevel>,
+    /// The mode the person explicitly selected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionMode")]
+    pub session_mode: Option<SessionMode>,
+}
+
 /// Sends one message to the lead, whether a turn is running or not (`agent.queueItem.create`). A
 /// message holds words or at least one file: its `content` is blank only beside a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -239,6 +273,14 @@ pub struct SessionMention {
 pub struct AgentQueueItemCreateRequest {
     /// The session.
     pub session_id: SessionId,
+    /// For the draft's own first message, checked in the write that accepts it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FirstSendDestination")]
+    pub first_send: Option<FirstSendDestination>,
     /// Another session to deliver to instead; the message arrives there as its own row.
     #[serde(
         default,
@@ -794,6 +836,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<QueueItemHandBackReason>(),
         Definition::read::<SessionMention>(),
         Definition::read::<QueuedSkillPick>(),
+        Definition::read::<FirstSendDestination>(),
         Definition::read::<AgentQueueItemCreateRequest>(),
         Definition::read::<PlanMessageKind>(),
         Definition::read::<PlanMessage>(),

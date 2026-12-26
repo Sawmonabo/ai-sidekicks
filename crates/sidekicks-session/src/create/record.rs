@@ -13,7 +13,9 @@ use sidekicks_contracts::session::directory::SessionCreateResponse;
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
@@ -22,15 +24,15 @@ use sidekicks_store::events::session::read::session_read_bound;
 use crate::agents::projection::read_agent_row;
 use crate::create::provisioning::SessionToFinish;
 use crate::create::{SessionCreateError, SessionCreation};
-use crate::run::agent::read_session_lead;
+use crate::run::agent::{LeadModelOrigin, lead_model_origin, read_lead_revision};
 use crate::service::read_session_record;
 
 /// Stores the request in the same transaction as the session's first event.
 pub(super) const RECORD_CREATE_REQUEST_SQL: &str = "INSERT INTO session_create_requests
   (client_idempotency_key, session_id, project_id, execution_mode, group_id, provider_account_id,
-   directory, directory_required, permission_level, session_mode)
+   directory, directory_required, provider_model_pending, permission_level, session_mode)
   VALUES (@key, @sessionId, @projectId, @executionMode, @groupId, @providerAccountId,
-          @directory, @directoryRequired, @permissionLevel, @sessionMode)";
+          @directory, @directoryRequired, @providerModelPending, @permissionLevel, @sessionMode)";
 
 // A create's record joined with the session it made as it reads now, the lead it was born on, the
 // account the record keeps it was born on and where in the mount it works.
@@ -114,12 +116,23 @@ impl SessionCreation {
                 let current = read_session_record(&snapshot, &session_id)?
                     .ok_or_else(|| session_not_found(&session_id))?;
                 let bound = session_read_bound(|_| None, &session_id, None);
-                let lead = read_session_lead(&snapshot, &session_id, bound)?
+                let (lead, sequence) = read_lead_revision(&snapshot, &session_id, bound)?
                     .ok_or_else(|| session_not_found(&session_id))?;
-                let resolved_configuration = read_agent_row(&snapshot, &lead.agent_id)?
+                let lead_sequence = u64::try_from(sequence)
+                    .ok()
+                    .and_then(SafeInt::new)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(2, sequence))?;
+                let use_provider_model =
+                    match lead_model_origin(&snapshot, &session_id, &lead.agent_id)? {
+                        Some(LeadModelOrigin::Preview | LeadModelOrigin::Provider) => {
+                            Some(True::default())
+                        }
+                        Some(LeadModelOrigin::Selected) => None,
+                        None => return Err(rusqlite::Error::QueryReturnedNoRows.into()),
+                    };
+                let agent = read_agent_row(&snapshot, &lead.agent_id)?
                     .filter(|agent| agent.session_id == session_id)
-                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?
-                    .resolved_configuration;
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
                 snapshot.commit()?;
                 Ok::<_, SessionCreateError>(SessionCreateResponse {
                     session_id,
@@ -130,7 +143,10 @@ impl SessionCreation {
                     execution_mode: session.execution_mode,
                     is_replay,
                     lead: lead.binding,
-                    resolved_configuration,
+                    lead_sequence,
+                    pending_switch_id: agent.pending_switch.map(|pending| pending.switch.switch_id),
+                    use_provider_model,
+                    resolved_configuration: agent.resolved_configuration,
                     permission_level: current.permission_level,
                     session_mode: current.session_mode,
                 })

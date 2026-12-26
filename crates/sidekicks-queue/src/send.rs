@@ -21,7 +21,9 @@ use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
-use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, QueueItemId, SessionMention};
+use sidekicks_contracts::run::queue::{
+    FirstSendDestination, MessageContent, PlanMessage, QueueItemId, SessionMention,
+};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
@@ -31,6 +33,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
+use sidekicks_provider::driver::session_control::PermissionCheck;
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::queue_store::limits::LimitRelease;
 use sidekicks_session::queue_store::summary::read_attachment_summaries;
@@ -162,8 +165,10 @@ pub(crate) struct QueueSendsDeps {
     pub(crate) attachments: Arc<dyn AttachmentResolver>,
 }
 
-/// A send acting on a prior delivery or a particular interrupted turn.
+/// The specific destination or prior delivery a send depends on.
 pub(crate) enum SendTarget {
+    /// Hold the first message to the draft's choice through the enqueue write.
+    First(FirstSendDestination),
     /// Retry a not-delivered message.
     Retry(Box<QueueItemRecord>),
     /// Continue an interruption whose trigger and version have already been checked.
@@ -210,10 +215,11 @@ impl QueueSends {
         target: Option<SendTarget>,
     ) -> Result<WrittenSend, QueueError> {
         let session_id = *hold.key();
-        let (retries, limit) = match target {
-            Some(SendTarget::Retry(item)) => (Some(*item), None),
-            Some(SendTarget::Limit(release)) => (None, Some(release)),
-            None => (None, None),
+        let (retries, limit, first_send) = match target {
+            Some(SendTarget::Retry(item)) => (Some(*item), None, None),
+            Some(SendTarget::Limit(release)) => (None, Some(release), None),
+            Some(SendTarget::First(destination)) => (None, None, Some(destination)),
+            None => (None, None, None),
         };
         let waits_behind_turn = match &item {
             QueueSendItem::Message { .. } => false,
@@ -226,6 +232,14 @@ impl QueueSends {
         let mut attempt = 1;
         loop {
             let (live_run_id, interrupted_run_id) = self.read_lead_runs(session_id).await?;
+            // A pending edit only settles when a new run opens. Never steer the old one.
+            if first_send
+                .as_ref()
+                .is_some_and(|expected| expected.pending_switch_id.is_some())
+                && (live_run_id.is_some() || interrupted_run_id.is_some())
+            {
+                return Err(PermissionCheck::expired().into());
+            }
             if let Some(release) = &limit
                 && release.handle.is_none()
                 && (live_run_id.is_some()
@@ -256,6 +270,7 @@ impl QueueSends {
             let continues = matches!(route, SendRoute::InterruptedRun);
             let reached = self.deps.admission.reached_limit(session_id).await?;
             let send = RecordedSend {
+                first_send: first_send.clone(),
                 release: limit.clone(),
                 verdict: if let QueueSendItem::PlanMessage { verdict, .. } = &item {
                     verdict.clone()
@@ -560,6 +575,7 @@ impl QueueSends {
             None
         };
         let send = RecordedSend {
+            first_send: None,
             release,
             verdict: None,
             mentions: Vec::new(),
@@ -616,6 +632,7 @@ impl QueueSends {
             return Err(unreturned_refusal(replaces.id, reason).into());
         }
         let send = RecordedSend {
+            first_send: None,
             release: None,
             verdict: None,
             mentions,
@@ -669,6 +686,9 @@ impl QueueSends {
             Err(RecordSendError::Refused(SendRefusal::RetryChanged)) => {
                 Err(SendFailure::RetryChanged)
             }
+            Err(RecordSendError::Refused(SendRefusal::DestinationChanged)) => Err(
+                SendFailure::Error(Box::new(PermissionCheck::expired().into())),
+            ),
             Err(RecordSendError::Refused(SendRefusal::SessionClosed)) => Err(SendFailure::Error(
                 Box::new(self.refuse_closed_session(session_id).await),
             )),

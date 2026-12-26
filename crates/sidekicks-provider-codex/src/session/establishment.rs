@@ -33,16 +33,13 @@ use sidekicks_std::port_registration::PortRegistration;
 use crate::agent_list::CodexCallbackTools;
 use crate::app_server_protocol::THREAD_START_METHOD;
 use crate::auth_status::classify_codex_resume_recovery_condition;
-use crate::capabilities::read_codex_service_model_catalog;
 use crate::commands::CodexProviderCommandCache;
 use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::exec_relay::session_environments::{SessionEnvironment, hold_codex_session_environment};
 use crate::hooks::tools::CodexHookTools;
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
-use crate::output_speed::{
-    compose_codex_service_tier, read_codex_declared_tier, resolve_codex_output_speed_level,
-};
+use crate::output_speed::read_codex_declared_tier;
 use crate::permission_level::{CodexProfileFolders, CodexProfileId};
 use crate::run::routes::CodexRunRoutes;
 use crate::service::home::CodexConversationHome;
@@ -75,12 +72,9 @@ use crate::thread::settings::tool_servers::{
     ChangedToolRoute, CodexDaemonToolServers, CodexToolHost,
 };
 use crate::thread::settings::{
-    CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_start_params,
-    set_codex_project_config,
+    CodexThreadSettings, compose_codex_thread_start_params, set_codex_project_config,
 };
-use crate::thread::view::{
-    CodexThreadStatus, read_thread, read_thread_paths, read_thread_reasoning_effort,
-};
+use crate::thread::view::{CodexThreadStatus, read_started_model, read_thread, read_thread_paths};
 
 pub(crate) mod adoption;
 pub(crate) mod answer_steer;
@@ -253,7 +247,7 @@ impl CodexSessionRecord {
             .and_then(|servers| servers.route().browser.clone())
             .expect("only a conversation with browser tools can owe a reopen");
         let connection = self.service.connection()?;
-        CodexCall::new(&self.service, &self.provider_account_id, &connection)?;
+        let call = CodexCall::new(&self.service, &self.provider_account_id, &connection)?;
         let started = tokio::time::Instant::now();
         let _claim = self.service.begin_thread_claim();
         switch.begin_reopen();
@@ -283,9 +277,10 @@ impl CodexSessionRecord {
             return Ok(false);
         }
         let resumed = resumed?;
+        self.thread_settings.applied_effort = self
+            .settle_opening_settings(call, &resumed.reply, None)
+            .await?;
         self.has_daemon_hook_rows = resumed.hooks.has_daemon;
-        self.reasoning_effort =
-            read_thread_reasoning_effort(&resumed.reply, &self.thread_settings.model);
         self.note_resumed_profile(resumed.fallback, true);
         switch.finish_reopen();
         tracing::debug!(
@@ -404,12 +399,13 @@ impl CodexSessionEstablishment {
         params: &CreateSessionParams,
     ) -> Result<(ProviderSessionHandle, CodexEstablishedSession), CodexError> {
         // Composed before the service is touched, so an unresolvable context costs nothing.
+        let selected = (!params.use_provider_model).then_some(params);
         let composed = self
             .compose_thread_settings(CodexSettingsRequest {
                 session_id: params.session_id,
                 model: params.model.as_str(),
-                larger_window: params.larger_window,
-                auto_compact_percent: params.auto_compact_percent,
+                larger_window: selected.and_then(|choice| choice.larger_window),
+                auto_compact_percent: selected.and_then(|choice| choice.auto_compact_percent),
                 fixed_start_tokens: None,
                 effort: params.effort.as_ref(),
                 execution_posture: params.execution_posture.as_ref(),
@@ -442,16 +438,6 @@ impl CodexSessionEstablishment {
         let connection = service.connection()?;
         let call = CodexCall::new(&service, &params.provider_account_id, &connection)?;
         settings.skill_pack = service.load_skill_pack(params.session_id).await?;
-        let output_speed = resolve_codex_output_speed_level(
-            || read_codex_service_model_catalog(&connection),
-            &settings.model,
-            params
-                .output_speed
-                .as_ref()
-                .map(|level| level.as_str().to_owned()),
-        )
-        .await
-        .map_err(CodexError::Driver)?;
         // Held until the conversation is established, so a start that fails retires it.
         let environment = hold_codex_session_environment(
             &service,
@@ -463,8 +449,6 @@ impl CodexSessionEstablishment {
             .await?
             .is_some();
         let claim = service.begin_thread_start_claim(params.session_id);
-        let service_tier =
-            compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
         // Opened once, so a start sent again carries the same secret.
         let tool_servers = self
             .open_tool_servers(
@@ -496,56 +480,65 @@ impl CodexSessionEstablishment {
             environment.environment_id.as_str(),
             &claim,
         );
-        let (reply, hooks, _payer) = send_with_stale_name_resend(
+        let start_service = &service;
+        let (reply, hooks, compaction, deferred_speed, _payer) = send_with_stale_name_resend(
             start_connection,
             &settings.working_directory,
             CodexServerRead::Session,
-            move |mut loaded| {
-                let service_tier = service_tier.clone();
-                async move {
-                    let (table, hooks) = compose_codex_call_table(
-                        services,
-                        call,
-                        start_settings,
-                        servers,
-                        &mut loaded,
-                        false,
-                    )
+            move |mut loaded| async move {
+                call.check()?;
+                let (compaction, service_tier) = start_settings
+                    .start_options(params, start_service, start_connection, &loaded)
                     .await?;
-                    let mut start = compose_codex_thread_start_params(
-                        start_settings,
-                        table,
-                        start_environment,
-                        loaded.is_legacy_memories_key_set(),
-                    );
-                    set_codex_project_config(
-                        &mut start.config,
-                        &start_settings.working_directory,
-                        true,
-                        &loaded,
-                        start_settings.level,
-                    )
-                    .await;
-                    hooks.apply(&mut start.config);
-                    start.service_tier = service_tier;
-                    if can_use_daybreak {
-                        start.daybreak_enabled = loaded.daybreak_enabled;
-                    }
-                    // The servers' read answered first, after every warning of `initialize`.
-                    start_claim
-                        .send_start(async {
-                            let payer = call.hold()?;
-                            let reply = start_connection
-                                .request(THREAD_START_METHOD, &start)
-                                .await?;
-                            Ok((reply, hooks, payer))
-                        })
-                        .await
+                let (table, hooks) = compose_codex_call_table(
+                    services,
+                    call,
+                    start_settings,
+                    servers,
+                    &mut loaded,
+                    false,
+                )
+                .await?;
+                let mut start = compose_codex_thread_start_params(
+                    start_settings,
+                    selected.map(|choice| choice.model.as_str()),
+                    compaction.token_limit,
+                    table,
+                    start_environment,
+                    loaded.is_legacy_memories_key_set(),
+                );
+                set_codex_project_config(
+                    &mut start.config,
+                    &start_settings.working_directory,
+                    true,
+                    &loaded,
+                    start_settings.level,
+                )
+                .await;
+                hooks.apply(&mut start.config);
+                let deferred_speed = params
+                    .output_speed
+                    .as_ref()
+                    .filter(|_| service_tier.is_none());
+                start.service_tier = service_tier;
+                if can_use_daybreak {
+                    start.daybreak_enabled = loaded.daybreak_enabled;
                 }
+                // The servers' read answered first, after every warning of `initialize`.
+                start_claim
+                    .send_start(async {
+                        let payer = call.hold()?;
+                        let reply = start_connection
+                            .request(THREAD_START_METHOD, &start)
+                            .await?;
+                        Ok((reply, hooks, compaction, deferred_speed, payer))
+                    })
+                    .await
             },
         )
         .await?;
         let thread = read_thread(&reply, THREAD_START_METHOD)?;
+        settings.compaction = compaction;
         let (inbound, receiver) = self.inbound(params.session_id);
         let mut record = CodexSessionRecord::new(CodexEstablishedConversation {
             session_id: params.session_id,
@@ -566,7 +559,6 @@ impl CodexSessionEstablishment {
                 .as_ref()
                 .map(|level| level.as_str().to_owned()),
             declared_output_speed: read_codex_declared_tier(params.session_id, &reply),
-            reasoning_effort: read_thread_reasoning_effort(&reply, params.model.as_str()),
             thread_paths: read_thread_paths(&reply),
             on_mcp_server_status: params.on_mcp_server_status.clone(),
             daemon_tool_servers: tool_servers,
@@ -582,9 +574,22 @@ impl CodexSessionEstablishment {
             adoption::registration::Opening::Adopt(std::slice::from_ref(&thread.id)),
         )?;
         let prepared = async {
+            let settings = &mut record.thread_settings;
+            let resolved_model = if params.use_provider_model {
+                Some(
+                    settings
+                        .settle_started_model(&service, read_started_model(&reply)?)
+                        .await,
+                )
+            } else {
+                None
+            };
             let fallback =
                 read_codex_profile_fallback(&connection, &reply, &record.thread_settings).await?;
             hooks.confirm(&connection, &thread.id, &reply).await?;
+            record.thread_settings.applied_effort = record
+                .settle_opening_settings(call, &reply, deferred_speed)
+                .await?;
             let version = service
                 .version_reading()
                 .ok_or_else(|| CodexError::Transport {
@@ -596,10 +601,10 @@ impl CodexSessionEstablishment {
             if let Some(opened) = &mut record.daemon_tool_servers {
                 opened.accept(false)?;
             }
-            Ok::<_, CodexError>((fallback, version))
+            Ok::<_, CodexError>((fallback, version, resolved_model))
         }
         .await;
-        let (fallback, version) = match prepared {
+        let (fallback, version, resolved_model) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 reservation.rollback().await;
@@ -614,6 +619,7 @@ impl CodexSessionEstablishment {
         live_route(&record, &thread.id, record.daemon_tool_servers.as_ref())
             .apply(&mut runtime_metadata);
         let handle = ProviderSessionHandle {
+            resolved_model,
             provider_session_id: thread.session_id,
             resume_handle: thread.id,
             spawned_version: to_binding_version_carriers(&version),
