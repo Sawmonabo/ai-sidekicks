@@ -82,6 +82,7 @@ use crate::rules::{ApprovalRuleError, ApprovalRules};
 use crate::service::{ApprovalService, ApprovalServiceError, RaisedCard, RaisedCardKey};
 use crate::store::StoredApprovalRequest;
 
+mod corrections;
 mod shared_shell;
 pub(crate) mod step_action;
 #[cfg(any(test, feature = "test-support"))]

@@ -265,6 +265,23 @@ pub(crate) fn classify_rewind_fork_failure(error: CodexError) -> CodexError {
     error
 }
 
+/// An approval decision went out. A failure carrying the rest of the answer must never
+/// authorize sending another decision on the same request.
+pub(crate) fn answer_delivery_failure(
+    message: &str,
+    failure: impl Error + Send + Sync + 'static,
+) -> DriverError {
+    DriverError::from(RequestUnanswered {
+        refusal: provider_failure_refusal(
+            &DESCRIPTOR.provider_id(),
+            message,
+            RefusalCode::ProviderUnavailable,
+            None,
+            failure,
+        ),
+    })
+}
+
 impl CodexError {
     /// A daemon turn's admission or binding that failed: its refusal as the refusal a client
     /// reads, and any other failure the binding port's.
@@ -589,15 +606,10 @@ impl From<CodexError> for DriverError {
                 None,
                 error,
             )),
-            CodexError::AnswerSubstituted => Self::from(RequestUnanswered {
-                refusal: provider_failure_refusal(
-                    &DESCRIPTOR.provider_id(),
-                    "The answer was too large, so Codex received a refusal",
-                    RefusalCode::ProviderUnavailable,
-                    None,
-                    error,
-                ),
-            }),
+            CodexError::AnswerSubstituted => answer_delivery_failure(
+                "The answer was too large, so Codex received a refusal",
+                error,
+            ),
             CodexError::RequestTooLarge { .. } => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
                 "The request is larger than the Codex service takes in one message",

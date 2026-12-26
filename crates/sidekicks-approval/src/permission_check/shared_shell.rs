@@ -13,7 +13,7 @@ use sidekicks_contracts::terminal::{TerminalAction, TerminalDirection};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_policy::shell_commands::ShellVisit;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
-use sidekicks_provider::port::permission_ask::ProviderAskAction;
+use sidekicks_provider::port::permission_ask::{CommandSyntax, ProviderAskAction};
 
 use super::{
     DaemonCardAsk, PermissionCheck, PermissionCheckError, ToolCallVerdict, review_command,
@@ -103,6 +103,7 @@ impl PermissionCheck {
         let mut prompt = None;
         let action = if command.is_some() {
             let action = ProviderAskAction::Command {
+                syntax: CommandSyntax::Shell,
                 command: card_words.clone(),
             };
             let forms = self.deps.background_work.for_provider(Some(provider));

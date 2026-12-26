@@ -2,9 +2,7 @@
 
 use sidekicks_contracts::approval::RememberedScopeKind;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
-use sidekicks_provider::port::permission_ask::{
-    DECLINED_REFUSAL, ProviderAskAction, ProviderPermissionAnswer,
-};
+use sidekicks_provider::port::permission_ask::{DECLINED_REFUSAL, ProviderPermissionAnswer};
 
 use crate::app_server_protocol::{COMMAND_EXECUTION_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE};
 use crate::server_requests::{CodexRoutedMethod, CodexServerRequestAnswer};
@@ -41,22 +39,6 @@ pub(super) fn compose_codex_answer(answer: &ProviderPermissionAnswer) -> CodexSe
                 payload: None,
             }
         }
-    }
-}
-
-/// What a corrected action is matched by when Codex asks for it again in the turn it was made in.
-pub(super) fn compose_correction_key(action: &ProviderAskAction) -> Option<String> {
-    match action {
-        ProviderAskAction::Command { command } => Some(format!("command\0{command}")),
-        ProviderAskAction::FileChange { paths } => match paths.as_slice() {
-            [path] => Some(format!("file_change\0{path}")),
-            _ => None,
-        },
-        ProviderAskAction::CommandInput { .. }
-        | ProviderAskAction::FileRead { .. }
-        | ProviderAskAction::Search { .. }
-        | ProviderAskAction::Network { .. }
-        | ProviderAskAction::Tool { .. } => None,
     }
 }
 

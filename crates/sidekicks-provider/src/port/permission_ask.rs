@@ -26,6 +26,17 @@ use sidekicks_policy::tool_call_approval::{
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_port;
 
+/// Which syntax may interpret this line for an approval. A native PowerShell call
+/// cannot be checked or granted as a Bash command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommandSyntax {
+    /// The shell line read by the shared command policy.
+    Shell,
+    /// A provider's native PowerShell tool.
+    PowerShell,
+}
+
 /// What the held call would do, read by the driver from its provider's own ask: run a command,
 /// send input to the running command the ask's tool call names, change files, read one file or
 /// folder, search for a pattern, reach a host, or call a tool none of those covers. Its kind
@@ -42,6 +53,8 @@ pub mod test_port;
 pub enum ProviderAskAction {
     /// Run a command.
     Command {
+        /// The syntax for this call and any approved replacement.
+        syntax: CommandSyntax,
         /// The command line.
         command: String,
     },
@@ -242,7 +255,8 @@ pub struct ProviderPermissionAsk {
     pub tool_name: String,
     /// The tool's own identity and settings when the daemon enforces them.
     pub mcp_tool: Option<McpToolAsk>,
-    /// The call's input as the provider sent it.
+    /// The call's input for recovery, including the digest of a change a provider
+    /// names indirectly through a separate item.
     pub input: Value,
     /// What the call would do, which the card shows and a rule names.
     pub action: ProviderAskAction,
@@ -357,10 +371,18 @@ pub trait PermissionAskPort: Send + Sync {
 }
 
 impl ProviderAskAction {
+    /// Which parser owns this command, including when its approval is reopened.
+    pub fn command_syntax(&self) -> Option<CommandSyntax> {
+        match self {
+            Self::Command { syntax, .. } => Some(*syntax),
+            _ => None,
+        }
+    }
+
     /// The entire command, independent of the words offered for a rule.
     pub fn command_line(&self) -> Option<&str> {
         match self {
-            Self::Command { command } => Some(command),
+            Self::Command { command, .. } => Some(command),
             Self::CommandInput { .. }
             | Self::FileChange { .. }
             | Self::FileRead { .. }
@@ -375,7 +397,7 @@ impl ProviderAskAction {
     /// path a file change touches, or a search's pattern and then the folder it names.
     pub fn targets(&self) -> Vec<&str> {
         match self {
-            Self::Command { command } => vec![command.as_str()],
+            Self::Command { command, .. } => vec![command.as_str()],
             Self::CommandInput { input } => vec![input.as_str()],
             Self::FileChange { paths } => paths.iter().map(String::as_str).collect(),
             Self::FileRead { path } => vec![path.as_str()],
@@ -393,7 +415,16 @@ impl ProviderAskAction {
     /// or a change's one path; `None` for any other action, which takes no correction.
     pub fn corrected_subject(&self) -> Option<&str> {
         match self {
-            Self::Command { command } => Some(command),
+            Self::Command {
+                syntax: CommandSyntax::Shell,
+                command,
+            } => Some(command),
+            // Native permission rules checked the original. The provider does not
+            // confirm a second PowerShell policy check on a substituted input.
+            Self::Command {
+                syntax: CommandSyntax::PowerShell,
+                ..
+            } => None,
             Self::FileRead { path } => Some(path),
             Self::Search { path, .. } => path.as_deref(),
             Self::FileChange { paths } => match paths.as_slice() {

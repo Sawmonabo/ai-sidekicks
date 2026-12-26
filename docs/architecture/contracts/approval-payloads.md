@@ -588,7 +588,7 @@ Plan-009's approval surface is exposed as the `approval.*` methods below (D-009-
 
 | Method | Procedure type | Request schema | Response schema | Refusals |
 | --- | --- | --- | --- | --- |
-| `approval.resolve` | `mutation` | `ApprovalResolveRequest` | `ApprovalResolveResponse` | `approval.notFound`, `approval.alreadyResolved`, `approval.requestCanceled`, `approval.resolutionInvalid`, `approval.persistenceUnavailable`, `approval.rule.notKept` |
+| `approval.resolve` | `mutation` | `ApprovalResolveRequest` | `ApprovalResolveResponse` | `approval.notFound`, `approval.alreadyResolved`, `approval.requestCanceled`, `approval.resolutionInvalid`, `approval.persistenceUnavailable`, `approval.rule.notKept`, `provider.unavailable`, `provider.timeout` |
 | `approval.list` | `query` | `ApprovalListRequest` | `ApprovalListResponse` | `session.notFound`, `approval.notFound` |
 | `approval.rule.list` | `query` | `ApprovalRuleListRequest` | `ApprovalRuleListResponse` | `session.notFound` |
 | `approval.rule.revoke` | `mutation` | `ApprovalRuleRevokeRequest` | `ApprovalRuleRevokeResponse` | `approval.rule.notFound`, `approval.rule.alreadyRevoked`, `approval.rule.notKept` |

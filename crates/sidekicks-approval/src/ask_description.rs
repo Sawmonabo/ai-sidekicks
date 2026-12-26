@@ -11,7 +11,7 @@ use sidekicks_contracts::wire::text::{NonEmptyText, is_ecmascript_whitespace};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::shell_commands::{ShellLineReader, ShellLineReading};
 use sidekicks_provider::port::permission_ask::{
-    CommandRuleOffer, McpToolAsk, ProviderAskAction, ProviderPermissionAsk,
+    CommandRuleOffer, CommandSyntax, McpToolAsk, ProviderAskAction, ProviderPermissionAsk,
 };
 use sidekicks_std::text_cut::cut_to_code_points;
 use tokio::task::JoinError;
@@ -70,7 +70,7 @@ pub(crate) fn describe_provider_ask(
         | ProviderAskAction::Tool { .. } => ApprovalCategory::ToolExecution,
     };
     let derived_subject = match (&ask.action, &ask.command_rule) {
-        (ProviderAskAction::Command { command }, Some(CommandRuleOffer::Exact { .. })) => {
+        (ProviderAskAction::Command { command, .. }, Some(CommandRuleOffer::Exact { .. })) => {
             Some(command.clone())
         }
         (ProviderAskAction::Command { .. }, Some(CommandRuleOffer::Suggested { patterns })) => {
@@ -158,14 +158,20 @@ pub(crate) fn action_subject(action: &ProviderAskAction) -> Option<&str> {
 }
 
 /// Reads `action`'s command line once, on its own reader under the daemon-wide `shell_lines`
-/// bound, and answers what `work` makes of the reader and that reading, `None` for an action that
-/// runs no command. Fails when `work` panics.
+/// bound. Actions without a shell command, including a native PowerShell tool, supply
+/// no Bash reading. Fails when `work` panics.
 pub(crate) async fn read_command_line<T: Send + 'static>(
     shell_lines: &ShellLineReadingBound,
     action: &ProviderAskAction,
     work: impl FnOnce(&mut ShellLineReader, Option<&ShellLineReading>) -> T + Send + 'static,
 ) -> Result<T, JoinError> {
-    let line = action.command_line().map(str::to_owned);
+    let line = match action {
+        ProviderAskAction::Command {
+            syntax: CommandSyntax::Shell,
+            command,
+        } => Some(command.clone()),
+        _ => None,
+    };
     shell_lines
         .read(line.as_ref().map_or(0, String::len), move |reader| {
             let reading = line.map(|line| reader.read(&line));

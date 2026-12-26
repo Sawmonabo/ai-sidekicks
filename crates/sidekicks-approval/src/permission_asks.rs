@@ -424,6 +424,7 @@ impl PermissionAsks {
         // Reattachment must observe either a pending card or its committed orphaned
         // answer. Never let a stale pending read bypass the durable call claim.
         let settlement = self.settlements.acquire(answer.approval_request_id).await;
+        self.deps.check.check_edit(&answer).await?;
         let ResolvedAnswer {
             response,
             request: stored,
@@ -662,15 +663,30 @@ impl PermissionAsks {
     async fn hand(
         &self,
         claim: &mut AnswerClaim<'_>,
-        answer: ProviderPermissionAnswer,
+        mut answer: ProviderPermissionAnswer,
     ) -> Result<(), PermissionAskError> {
         let run_id = claim.key.0;
-        let session_id = self
+        let (session_id, syntax) = self
             .lock_held()
             .get(claim.key)
             .filter(|ask| ask.ask_id == *claim.ask_id)
-            .map(|ask| ask.session_id)
+            .map(|ask| (ask.session_id, ask.action.command_syntax()))
             .ok_or(PermissionCheckError::Withdrawn)?;
+        // A recovered decision can predate the command restrictions in force today.
+        if let Some(syntax) = syntax
+            && let ProviderPermissionAnswer::Allow {
+                correction: Some(edit),
+                ..
+            } = &answer
+            && let Some(reason) = self
+                .deps
+                .check
+                .edited_command_refusal(syntax, &edit.edited_action)
+                .await?
+        {
+            self.keep_answer(claim.key, claim.ask_id, None, None);
+            answer = refusal(reason);
+        }
         // A plain refusal can still release the driver after its session closed.
         let requires_live = !matches!(
             answer,

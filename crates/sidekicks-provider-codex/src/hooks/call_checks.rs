@@ -27,9 +27,8 @@ use sidekicks_policy::shell_commands::unwrap_shell_command_line;
 use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 use sidekicks_provider::port::permission_ask::{
-    DECLINED_REFUSAL, DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision, PermissionAskPort,
-    ProviderAskAction, ProviderPermissionAnswer, ProviderPermissionAsk,
-    ProviderPermissionAskWithdrawal,
+    CommandSyntax, DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision, PermissionAskPort,
+    ProviderAskAction, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
 use sidekicks_provider::port::session_rules::{SessionRuleCheck, SessionRulePort};
 use sidekicks_std::mutex_lock::lock;
@@ -44,6 +43,7 @@ use crate::session::errors::CodexError;
 use crate::tools::{CODEX_COMMAND_TOOL, CODEX_PATCH_TOOL, CodexBuiltInAccess};
 use crate::transport::connection::read_codex_object;
 
+mod answers;
 pub(crate) mod runs;
 
 /// The tool Codex names a shell command by at its hooks.
@@ -130,7 +130,7 @@ pub(crate) struct CodexCallChecksDependencies {
 
 /// A call held for its card.
 struct HeldCall {
-    session_id: SessionId,
+    target: Arc<answers::HookTarget>,
     answer: oneshot::Sender<CodexHookAnswer>,
 }
 
@@ -165,33 +165,13 @@ impl CodexCallChecks {
         }
     }
 
-    /// Hands a held call its card's answer: an allow lets the call run, a refusal denies it with
-    /// the person's reason. Answers whether `request_id` named a held call; a Codex request id
-    /// names none.
-    pub(crate) fn settle(&self, request_id: &str, answer: &ProviderPermissionAnswer) -> bool {
-        let Some(held) = self.lock().remove(request_id) else {
-            return false;
-        };
-        let hook_answer = match answer {
-            ProviderPermissionAnswer::Allow { .. } => CodexHookAnswer::Pass,
-            ProviderPermissionAnswer::Refuse { reason, .. } => CodexHookAnswer::Deny {
-                reason: reason
-                    .clone()
-                    .unwrap_or_else(|| DECLINED_REFUSAL.to_owned()),
-            },
-        };
-        // A call that stopped waiting withdrew its card already.
-        let _unheard = held.answer.send(hook_answer);
-        true
-    }
-
     /// Refuses the calls a closed session held, whose cards are canceled with its runs.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
         let refused: Vec<HeldCall> = {
             let mut held_calls = self.lock();
             let request_ids: Vec<String> = held_calls
                 .iter()
-                .filter(|(_, held)| held.session_id == session_id)
+                .filter(|(_, held)| held.target.run.session_id == session_id)
                 .map(|(request_id, _)| request_id.clone())
                 .collect();
             request_ids
@@ -230,13 +210,7 @@ impl CodexCallChecks {
         if let Some(reason) = run.as_ref().and_then(|run| runs.read_limit_refusal(run)) {
             return Ok(Some(CodexHookAnswer::Deny { reason }));
         }
-        let tools = run.as_ref().and_then(|run| run.tools).or_else(|| {
-            self.dependencies
-                .agent
-                .as_deref()
-                .and_then(|agent| agent.agent_settings.as_ref())
-                .map(|settings| CodexBuiltInAccess::from_list(|name| settings.allows_tool(name)))
-        });
+        let tools = self.tools_for(run.as_ref());
         if let Some(tools) = tools
             && let Some(tool) = input.tool_name.as_deref()
         {
@@ -338,6 +312,16 @@ impl CodexCallChecks {
             .await
     }
 
+    fn tools_for(&self, run: Option<&CodexHookCallRun>) -> Option<CodexBuiltInAccess> {
+        run.and_then(|run| run.tools).or_else(|| {
+            self.dependencies
+                .agent
+                .as_deref()
+                .and_then(|agent| agent.agent_settings.as_ref())
+                .map(|settings| CodexBuiltInAccess::from_list(|name| settings.allows_tool(name)))
+        })
+    }
+
     // The line is read once, on the bound's blocking thread, its `-c` and `eval` strings with it.
     async fn refuse_shell_command(
         &self,
@@ -408,17 +392,18 @@ impl CodexCallChecks {
         action: ProviderAskAction,
         mcp_tool: Option<McpToolAsk>,
     ) -> Result<Option<CodexHookAnswer>, CodexError> {
-        let call_id = input
-            .tool_use_id
-            .clone()
-            // A call Codex named no id for is held under a minted one.
-            .unwrap_or_else(|| mint_uuid_v7().to_string());
-        let request_id = format!("{HOOK_REQUEST_ID_PREFIX}{call_id}");
+        // A repeated native call id must never replace the hook awaiting an earlier answer.
+        let request_id = format!("{HOOK_REQUEST_ID_PREFIX}{}", mint_uuid_v7());
+        let tool_input = input
+            .tool_input
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+            .unwrap_or(Value::Null);
         let (answer, answered) = oneshot::channel();
         self.lock().insert(
             request_id.clone(),
             HeldCall {
-                session_id: run.session_id,
+                target: Arc::new(answers::HookTarget::new(input, run, &action, &tool_input)),
                 answer,
             },
         );
@@ -428,11 +413,6 @@ impl CodexCallChecks {
             session_id: run.session_id,
             request_id: request_id.clone(),
         };
-        let tool_input = input
-            .tool_input
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-            .unwrap_or(Value::Null);
         // A revoked spelling alone can require a card, but cannot identify a new rule.
         let rule_scopes = if matches!(action, ProviderAskAction::Tool { .. })
             && !mcp_tool.as_ref().is_some_and(McpToolAsk::can_remember)
@@ -471,9 +451,11 @@ impl CodexCallChecks {
                 cause,
             });
         }
-        let answer = answered.await.ok();
+        let answer = answered.await.unwrap_or_else(|_| CodexHookAnswer::Deny {
+            reason: SESSION_CLOSED_REASON.to_owned(),
+        });
         drop(hold);
-        Ok(answer)
+        Ok(Some(answer))
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, HeldCall>> {
@@ -530,6 +512,7 @@ fn read_hook_action(
     let tool_name = input.tool_name.as_deref()?;
     if tool_name == CODEX_HOOK_SHELL_TOOL {
         return command.map(|command| ProviderAskAction::Command {
+            syntax: CommandSyntax::Shell,
             command: unwrap_shell_command_line(command, line_shells).into_owned(),
         });
     }
@@ -538,12 +521,7 @@ fn read_hook_action(
         let paths: Vec<String> = command
             .unwrap_or_default()
             .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                PATCH_FILE_HEADERS
-                    .iter()
-                    .find_map(|header| line.strip_prefix(header))
-            })
+            .filter_map(patch_file_name)
             .filter(|named| !named.is_empty())
             // A name that cannot be resolved keeps its own words, so its subject is still looked
             // up rather than the change let through.
@@ -554,6 +532,13 @@ fn read_hook_action(
     Some(ProviderAskAction::Tool {
         tool_name: tool_name.to_owned(),
     })
+}
+
+fn patch_file_name(line: &str) -> Option<&str> {
+    let line = line.trim();
+    PATCH_FILE_HEADERS
+        .iter()
+        .find_map(|header| line.strip_prefix(header))
 }
 
 #[cfg(test)]
@@ -683,7 +668,7 @@ mod tests {
             _mcp_tool: Option<sidekicks_provider::port::permission_ask::McpToolAsk>,
         ) -> BoxFuture<'_, Result<SessionRuleCheck, PortFailure>> {
             // Any subject whose words start `git push`, so a line read leniently would match too.
-            let is_push = if let ProviderAskAction::Command { command } = &action {
+            let is_push = if let ProviderAskAction::Command { command, .. } = &action {
                 command.split_whitespace().take(2).eq(["git", "push"])
             } else {
                 false
@@ -803,7 +788,7 @@ mod tests {
         let held = answer("call-1", CancellationToken::new());
         asks.changed().await;
         let card = asks.taken()[0].clone();
-        assert_eq!(card.request_id, "hook:call-1");
+        assert_eq!(card.tool_call_id.as_deref(), Some("call-1"));
         assert_eq!(card.run_id, run_id);
         tokio::task::yield_now().await;
         assert!(!held.is_finished(), "the call waits for its card's answer");
@@ -814,7 +799,12 @@ mod tests {
             answered_by_rule: None,
             agent_notes: None,
         };
-        assert!(checks.settle("hook:call-1", &allow));
+        assert!(
+            checks
+                .settle(run_id, &card.request_id, &allow)
+                .await
+                .expect("the held hook takes the answer")
+        );
         assert_eq!(
             held.await.expect("the call's task ends"),
             Some(CodexHookAnswer::Pass)
@@ -823,6 +813,7 @@ mod tests {
         let token = CancellationToken::new();
         let abandoned = answer("call-2", token.clone());
         asks.changed().await;
+        let request_id = asks.taken()[1].request_id.clone();
         token.cancel();
         assert_eq!(abandoned.await.expect("the call's task ends"), None);
         asks.changed().await;
@@ -830,9 +821,14 @@ mod tests {
             asks.withdrawn(),
             vec![ProviderPermissionAskWithdrawal {
                 session_id,
-                request_id: "hook:call-2".to_owned(),
+                request_id: request_id.clone(),
             }]
         );
-        assert!(!checks.settle("hook:call-2", &allow));
+        assert!(
+            !checks
+                .settle(run_id, &request_id, &allow)
+                .await
+                .expect("the call has already withdrawn")
+        );
     }
 }

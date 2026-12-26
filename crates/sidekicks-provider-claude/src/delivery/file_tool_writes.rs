@@ -377,10 +377,15 @@ impl ClaudeFileTool {
         file_path: Option<&'path str>,
         notebook_path: Option<&'path str>,
     ) -> Option<&'path str> {
-        filter_non_empty(match self {
+        filter_non_empty(self.path_field(file_path, notebook_path))
+    }
+
+    /// Select the same field for a path and for its replacement in a held input.
+    pub(super) fn path_field<T>(self, file_path: T, notebook_path: T) -> T {
+        match self {
             Self::Write | Self::Edit => file_path,
             Self::NotebookEdit => notebook_path,
-        })
+        }
     }
 
     /// The same tool-specific path identifies the patch and the file write.

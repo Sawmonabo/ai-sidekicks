@@ -29,8 +29,8 @@ use sidekicks_provider::driver::test_registry::{
     bind_run_to_first_provider, registry_of_first_providers,
 };
 use sidekicks_provider::port::permission_ask::{
-    CommandRuleOffer, McpToolAsk, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAnswer,
-    ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
+    CommandRuleOffer, CommandSyntax, McpToolAsk, ProviderAnswerRule, ProviderAskAction,
+    ProviderPermissionAnswer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -740,6 +740,7 @@ pub(crate) fn device() -> DeviceId {
 
 fn command(line: &str) -> ProviderAskAction {
     ProviderAskAction::Command {
+        syntax: CommandSyntax::Shell,
         command: line.to_owned(),
     }
 }

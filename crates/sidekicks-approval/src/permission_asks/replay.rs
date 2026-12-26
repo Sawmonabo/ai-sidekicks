@@ -84,7 +84,17 @@ impl HeldAsk {
         else {
             return Ok(None);
         };
-        if !allows_replay(ask) {
+        // A new delivery cannot steer or rewrite a call a second time. Only a known
+        // unsent correction can reclaim its card through the retry path.
+        if !allows_replay(ask)
+            || matches!(
+                answer,
+                ProviderPermissionAnswer::Allow {
+                    correction: Some(_),
+                    ..
+                }
+            )
+        {
             return Ok(None);
         }
         if let Some(hold) = hold

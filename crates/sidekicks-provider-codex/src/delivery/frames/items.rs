@@ -40,7 +40,7 @@ use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDispatch, CodexItemRun, CodexTakenMessage,
 };
 use crate::delivery::memory::{CodexRunningCommand, CodexStreamedProse};
-use crate::delivery::patches::read_codex_patch_files;
+use crate::delivery::patches::CodexFileChange;
 use crate::delivery::rows::{
     CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND, CodexItemRow, CodexProseRowType, CodexRow,
     CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_type, read_codex_frame_item,
@@ -151,13 +151,8 @@ impl CodexFrameDelivery {
                 );
             }
             Some(FILE_CHANGE_ITEM_TYPE) => {
-                let paths = read_codex_patch_files(&item)
-                    .iter()
-                    .map(|file| file.path().as_str().to_owned())
-                    .collect();
-                memory
-                    .changed_paths_by_item_id
-                    .insert(item_id.clone(), paths);
+                let change = CodexFileChange::read(run.row.run_id, &thread_id, &run.turn_id, &item);
+                memory.changes_by_item_id.insert(item_id.clone(), change);
             }
             Some(AGENT_MESSAGE_ITEM_TYPE) => {
                 memory.reply_started_turn_ids.insert(run.turn_id.clone());
@@ -297,7 +292,13 @@ impl CodexFrameDelivery {
                     });
                 }
                 // A decline's words land in their turn but are no message the queue holds.
-                (_, Some((message_id, CodexSteerContent::DeclineFollowUp))) => {
+                (
+                    _,
+                    Some((
+                        message_id,
+                        CodexSteerContent::DeclineFollowUp | CodexSteerContent::Correction,
+                    )),
+                ) => {
                     self.land_steer(record, turn_id, message_id).await;
                 }
                 (
@@ -509,7 +510,7 @@ impl CodexFrameDelivery {
         {
             record.settle_spawn_call(thread_id, item_id);
         }
-        record.delivery.changed_paths_by_item_id.remove(item_id);
+        record.delivery.changes_by_item_id.remove(item_id);
         let opening = record
             .delivery
             .tool_opening(item_id, run.run_id, &run.binding_id)

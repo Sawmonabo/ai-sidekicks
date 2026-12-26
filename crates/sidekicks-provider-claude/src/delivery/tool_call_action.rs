@@ -90,17 +90,14 @@ fn read_claude_tool_call_action(
     {
         return action;
     }
-    if let Some(action) = match tool_name.as_str() {
-        "PowerShell" => read_non_empty_string(&input, "command")
-            .and_then(|text| compose_tool_call_action(ToolCallActionKind::Command, text)),
-        "MultiEdit" => read_non_empty_string(&input, "file_path")
-            .and_then(|text| compose_tool_call_action(ToolCallActionKind::FileChange, text)),
-        _ => None,
-    } {
+    if tool_name.as_str() == "MultiEdit"
+        && let Some(action) = read_non_empty_string(&input, "file_path")
+            .and_then(|text| compose_tool_call_action(ToolCallActionKind::FileChange, text))
+    {
         return action;
     }
-    let mut action =
-        compose_ask_tool_call_action(&read_action(tool_name.as_str(), &input), tool_name);
+    let (reading, _) = read_action(tool_name.as_str(), &input);
+    let mut action = compose_ask_tool_call_action(&reading, tool_name);
     if action.kind == ToolCallActionKind::FileRead {
         action.line = line;
     }

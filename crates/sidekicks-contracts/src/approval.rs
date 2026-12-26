@@ -1,9 +1,5 @@
-//! The approval contract: the calls that answer an agent's ask, list the pending asks, list and
-//! revoke the remembered rules, and allow once an action the provider's own reviewer blocked, with
-//! the payloads of the `approval.*` events the daemon records for each.
-//!
-//! Only the daemon raises an ask. A person answers a provider call or workflow step,
-//! and may grant or block similar calls where the card offers a rule.
+//! Methods and events for answering asks, managing rules and overriding reviewer blocks.
+//! Only the daemon raises an ask. A person may keep a rule where the card offers one.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,6 +32,8 @@ ts_constants! {
     APPROVAL_ALREADY_RESOLVED_CODE = RefusalCode::ApprovalAlreadyResolved;
     /// The ask was canceled before this answer reached it.
     APPROVAL_REQUEST_CANCELED_CODE = RefusalCode::ApprovalRequestCanceled;
+    /// The card cannot take this answer and remains open.
+    APPROVAL_RESOLUTION_INVALID_CODE = RefusalCode::ApprovalResolutionInvalid;
     /// On an answer, the provider took the decision but could not keep its rule.
     APPROVAL_RULE_NOT_KEPT_CODE = RefusalCode::ApprovalRuleNotKept;
 }
@@ -209,6 +207,8 @@ pub enum ApprovalResolutionInvalidReason {
     EffectiveScopeBroader,
     /// A correction on an ask that cannot be corrected.
     EditNotOffered,
+    /// The new command would start unmanaged provider work.
+    EditedCommandBlocked,
     /// A correction and a rule together.
     EditWithRule,
 }
@@ -809,6 +809,8 @@ methods! {
                 ApprovalResolutionInvalid,
                 ApprovalPersistenceUnavailable,
                 ApprovalRuleNotKept,
+                ProviderUnavailable,
+                ProviderTimeout,
             ],
         },
         /// The session's asks.

@@ -13,7 +13,9 @@ import {
   type AgentDefinitionResolutionRefusedDetails,
 } from "@ai-sidekicks/contracts/agent/definition";
 import {
+  APPROVAL_RESOLUTION_INVALID_CODE,
   APPROVAL_RULE_NOT_KEPT_CODE,
+  type ApprovalResolutionInvalidReason,
   type ApprovalRuleSaveFailure,
 } from "@ai-sidekicks/contracts/approval";
 import { refuse, type Refusal } from "./refusal/contract.js";
@@ -163,6 +165,11 @@ export function knownRefusalCause(code: string, reason?: string): string | undef
     return readFrozenRecord(RESOLUTION_CAUSES, reason);
   if (code === APPROVAL_RULE_NOT_KEPT_CODE && reason !== undefined)
     return readFrozenRecord(RULE_FAILURES, reason)?.cause;
+  if (
+    code === APPROVAL_RESOLUTION_INVALID_CODE &&
+    reason === ("editedCommandBlocked" satisfies ApprovalResolutionInvalidReason)
+  )
+    return "Choose a command that won’t start a separate provider session";
   return code === CONNECTION_UNAVAILABLE_CODE
     ? refusalCause(code, reason, "")
     : readFrozenRecord(CODE_LABELS, code);

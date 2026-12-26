@@ -106,8 +106,10 @@ pub(crate) enum CodexSteerContent {
     Build,
     /// The answers to a held continuation. Never a queued message.
     HeldAnswer,
-    /// The reason or correction a declined approval is followed by.
+    /// The reason a declined approval is followed by.
     DeclineFollowUp,
+    /// An approved replacement for a declined action, authorized only after its own echo.
+    Correction,
     /// The person's move of the helpers to the background.
     HelperMoveNote,
     /// Results of the session's earlier sends, consumed only on echo.
@@ -576,14 +578,17 @@ impl CodexSessionRecord {
 }
 
 impl CodexUnechoedSteers {
-    /// A delivery note gets an exact receipt that resolves
-    /// on echo and closes if the steer leaves the turn unread.
+    /// Notes and corrections need an exact receipt that resolves on echo
+    /// and closes if the steer leaves the turn unread.
     pub(crate) fn register(
         &mut self,
         message_id: QueueItemId,
         content: CodexSteerContent,
     ) -> Option<oneshot::Receiver<()>> {
-        let (receipt, echoed) = if content == CodexSteerContent::DeliveryNote {
+        let (receipt, echoed) = if matches!(
+            content,
+            CodexSteerContent::DeliveryNote | CodexSteerContent::Correction
+        ) {
             let (send, receive) = oneshot::channel();
             (Some(send), Some(receive))
         } else {

@@ -5,11 +5,11 @@
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::approval::RememberedScopeKind;
-use sidekicks_provider::port::permission_ask::ProviderAskAction;
+use sidekicks_provider::port::permission_ask::{CommandSyntax, ProviderAskAction};
 use sidekicks_provider::record_readers::{read_non_empty_string, read_url_host};
 
 use crate::delivery::file_tool_writes::ClaudeFileTool;
-use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
+use crate::hooks::command_capture::{CLAUDE_BASH_TOOLS, CLAUDE_POWERSHELL_TOOL_NAME};
 
 const CLAUDE_RULE_SCOPES: [RememberedScopeKind; 2] =
     [RememberedScopeKind::Session, RememberedScopeKind::Project];
@@ -23,6 +23,8 @@ const CLAUDE_RULE_REASON: &str = "rule";
 pub(crate) struct ClaudeAskReading {
     /// What the call would do.
     pub(crate) action: ProviderAskAction,
+    /// Exact input member that supplied the editable subject, when present.
+    pub(crate) editable_member: Option<&'static str>,
     /// The scopes a standing rule on the call may take; none on a flagged call.
     pub(crate) rule_scopes: Vec<RememberedScopeKind>,
     /// Whether Claude Code's own safety check flagged the call.
@@ -40,8 +42,11 @@ pub(crate) fn read_claude_ask_action(
     is_provider_flagged: bool,
     decision_reason_type: Option<&str>,
 ) -> ClaudeAskReading {
+    let (action, editable_member) = read_action(tool_name, input);
+    let editable_member = editable_member.filter(|_| action.corrected_subject().is_some());
     ClaudeAskReading {
-        action: read_action(tool_name, input),
+        action,
+        editable_member,
         rule_scopes: if is_provider_flagged {
             Vec::new()
         } else {
@@ -54,49 +59,74 @@ pub(crate) fn read_claude_ask_action(
 
 /// What a call to `tool_name` with `input` would do, as its ask names it: a command, a changed or
 /// read file, a search's pattern and folder, a fetched address, else the tool itself.
-pub(super) fn read_action(tool_name: &str, input: &Map<String, Value>) -> ProviderAskAction {
-    if tool_name == CLAUDE_SHELL_TOOL_NAME
+pub(super) fn read_action(
+    tool_name: &str,
+    input: &Map<String, Value>,
+) -> (ProviderAskAction, Option<&'static str>) {
+    if (CLAUDE_BASH_TOOLS.contains(&tool_name) || tool_name == CLAUDE_POWERSHELL_TOOL_NAME)
         && let Some(command) = read_non_empty_string(input, "command")
     {
-        return ProviderAskAction::Command {
-            command: command.to_owned(),
-        };
+        return (
+            ProviderAskAction::Command {
+                syntax: if tool_name == CLAUDE_POWERSHELL_TOOL_NAME {
+                    CommandSyntax::PowerShell
+                } else {
+                    CommandSyntax::Shell
+                },
+                command: command.to_owned(),
+            },
+            Some("command"),
+        );
     }
-    if let Some(tool) = ClaudeFileTool::of(tool_name)
-        && let Some(path) = tool.select_path(
-            input.get("file_path").and_then(Value::as_str),
-            input.get("notebook_path").and_then(Value::as_str),
-        )
-    {
-        return ProviderAskAction::FileChange {
-            paths: vec![path.to_owned()],
-        };
+    if let Some(tool) = ClaudeFileTool::of(tool_name) {
+        let member = tool.path_field("file_path", "notebook_path");
+        if let Some(path) = read_non_empty_string(input, member) {
+            return (
+                ProviderAskAction::FileChange {
+                    paths: vec![path.to_owned()],
+                },
+                Some(member),
+            );
+        }
     }
     if tool_name == "Read"
         && let Some(path) = read_non_empty_string(input, "file_path")
     {
-        return ProviderAskAction::FileRead {
-            path: path.to_owned(),
-        };
+        return (
+            ProviderAskAction::FileRead {
+                path: path.to_owned(),
+            },
+            Some("file_path"),
+        );
     }
     if matches!(tool_name, "Grep" | "Glob")
         && let Some(pattern) = read_non_empty_string(input, "pattern")
     {
-        return ProviderAskAction::Search {
-            pattern: pattern.to_owned(),
-            path: read_non_empty_string(input, "path").map(str::to_owned),
-        };
+        let path = read_non_empty_string(input, "path");
+        return (
+            ProviderAskAction::Search {
+                pattern: pattern.to_owned(),
+                path: path.map(str::to_owned),
+            },
+            path.map(|_| "path"),
+        );
     }
     if tool_name == "WebFetch"
         && let Some(host) = read_url_host(input.get("url"))
     {
         // Claude Code's own prompt shows the URL whole, so the card does too.
-        return ProviderAskAction::Network {
-            host,
-            url: read_non_empty_string(input, "url").map(str::to_owned),
-        };
+        return (
+            ProviderAskAction::Network {
+                host,
+                url: read_non_empty_string(input, "url").map(str::to_owned),
+            },
+            None,
+        );
     }
-    ProviderAskAction::Tool {
-        tool_name: tool_name.to_owned(),
-    }
+    (
+        ProviderAskAction::Tool {
+            tool_name: tool_name.to_owned(),
+        },
+        None,
+    )
 }

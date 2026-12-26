@@ -24,7 +24,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::tool_call_approval::{ASKING_TOOL_REFUSAL, requires_tool_call_approval};
 use sidekicks_provider::background_work::BackgroundWorkForms;
-use sidekicks_provider::port::permission_ask::ProviderAskAction;
+use sidekicks_provider::port::permission_ask::{CommandSyntax, ProviderAskAction};
 use sidekicks_workflow::runs::step_action::StepAction;
 use tokio::task::JoinError;
 
@@ -169,6 +169,7 @@ impl StepActionAsk for StepAction {
                 tool_name: self.subject(),
             },
             Self::Command { .. } | Self::Code { .. } => ProviderAskAction::Command {
+                syntax: CommandSyntax::Shell,
                 command: self.subject(),
             },
         }

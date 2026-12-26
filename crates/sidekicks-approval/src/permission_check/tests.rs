@@ -21,7 +21,7 @@ use sidekicks_provider::callback_tools::host::CallbackToolApprovalOutcome;
 use sidekicks_provider::driver::session_control::RevokeRuleParams;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::port::permission_ask::{
-    CommandRuleOffer, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAsk,
+    CommandRuleOffer, CommandSyntax, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAsk,
 };
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_std::mutex_lock::lock;
@@ -516,6 +516,7 @@ async fn a_withdrawn_ask_leaves_its_correction_unspent() {
 
 fn command(line: &str) -> ProviderAskAction {
     ProviderAskAction::Command {
+        syntax: CommandSyntax::Shell,
         command: line.to_owned(),
     }
 }

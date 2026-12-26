@@ -12,6 +12,7 @@ use std::sync::Arc;
 use futures::future::{join_all, try_join_all};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::approval::RememberedScopeKind;
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::question::{QuestionAnswer, QuestionPrompt};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
@@ -22,7 +23,7 @@ use sidekicks_provider::driver::question_answers::{
     QUESTION_UNSHOWN_REASON, read_question_answer_texts,
 };
 use sidekicks_provider::port::permission_ask::{
-    DECLINED_REFUSAL, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAnswer,
+    DECLINED_REFUSAL, ProviderAnswerRule, ProviderPermissionAnswer,
 };
 use sidekicks_provider::port::repository_reader::{RepositoryReader, RepositoryReading};
 use sidekicks_provider::port::session_rules::SessionRulePort;
@@ -41,9 +42,6 @@ use crate::session::rules::{
 use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
 use crate::session::waiting_changes::ClaudeWaitingChanges;
-
-// The input members a file tool names its file or folder by, in the order they are read.
-const CLAUDE_PATH_MEMBERS: [&str; 3] = ["file_path", "notebook_path", "path"];
 
 /// Why an ask its run did not admit is denied, which the agent reads in place of an answer.
 pub(super) const UNADMITTED_ASK_REASON: &str =
@@ -76,8 +74,8 @@ pub(crate) struct ClaudeHeldAsk {
     pub(crate) input: Map<String, Value>,
     /// Command allows as proposed on this call, including any grouping.
     pub(crate) suggestions: Vec<Value>,
-    /// What the call would do.
-    pub(crate) action: ProviderAskAction,
+    /// The member read for the card, never inferred from unrelated fields in the input.
+    pub(crate) editable_member: Option<&'static str>,
     /// The call's tool-use id, whose command's window a refusal closes.
     pub(crate) tool_use_id: Option<String>,
 }
@@ -216,7 +214,7 @@ pub(crate) fn compose_claude_ask_answer(
         ("updatedInput".to_owned(), Value::Object(updated_input)),
     ]);
     if let Some(made) = made_rule {
-        if ask.action.command_line().is_some() {
+        if made.rule.action == ToolCallActionKind::Command {
             if !ask.suggestions.is_empty() && !covers_destructive_git(&made.rule) {
                 let destination = match made.rule.kind {
                     RememberedScopeKind::Session => "session",
@@ -294,18 +292,9 @@ fn with_edited_action(
     edited_action: &str,
 ) -> Result<Map<String, Value>, ClaudeAskAnswerError> {
     let mut input = ask.input.clone();
-    let member = match &ask.action {
-        ProviderAskAction::Command { .. } => "command",
-        ProviderAskAction::FileChange { .. }
-        | ProviderAskAction::FileRead { .. }
-        | ProviderAskAction::Search { .. } => CLAUDE_PATH_MEMBERS
-            .into_iter()
-            .find(|member| input.get(*member).is_some_and(Value::is_string))
-            .ok_or(ClaudeAskAnswerError::CorrectionUnfit)?,
-        ProviderAskAction::CommandInput { .. }
-        | ProviderAskAction::Network { .. }
-        | ProviderAskAction::Tool { .. } => return Err(ClaudeAskAnswerError::CorrectionUnfit),
-    };
+    let member = ask
+        .editable_member
+        .ok_or(ClaudeAskAnswerError::CorrectionUnfit)?;
     input.insert(member.to_owned(), Value::from(edited_action));
     Ok(input)
 }
@@ -431,7 +420,7 @@ pub(crate) async fn read_claude_repository(
 mod tests {
     use serde_json::Map;
     use sidekicks_platforms::PathRules;
-    use sidekicks_provider::port::permission_ask::{ProviderAskAction, ProviderPermissionAnswer};
+    use sidekicks_provider::port::permission_ask::ProviderPermissionAnswer;
 
     use super::{ClaudeHeldAsk, compose_claude_ask_answer};
 
@@ -442,9 +431,7 @@ mod tests {
         let ask = ClaudeHeldAsk {
             suggestions: Vec::new(),
             input: Map::new(),
-            action: ProviderAskAction::Command {
-                command: "ls".to_owned(),
-            },
+            editable_member: Some("command"),
             tool_use_id: None,
         };
         let refusal = ProviderPermissionAnswer::Refuse {

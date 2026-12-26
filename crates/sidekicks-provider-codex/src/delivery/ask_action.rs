@@ -8,7 +8,9 @@ use sidekicks_contracts::approval::RememberedScopeKind;
 use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_policy::shell_commands::{ShellLineReader, unwrap_shell_command_line};
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
-use sidekicks_provider::port::permission_ask::{CommandRuleOffer, McpToolAsk, ProviderAskAction};
+use sidekicks_provider::port::permission_ask::{
+    CommandRuleOffer, CommandSyntax, McpToolAsk, ProviderAskAction,
+};
 use sidekicks_provider::record_readers::read_non_empty_string;
 
 use crate::app_server_protocol::{
@@ -152,6 +154,7 @@ fn read_command_ask(
     let reading = reader.read(command);
     CodexAskReading {
         action: ProviderAskAction::Command {
+            syntax: CommandSyntax::Shell,
             command: unwrap_shell_command_line(command, line_shells).into_owned(),
         },
         command_rule: (!rule_scopes.is_empty())

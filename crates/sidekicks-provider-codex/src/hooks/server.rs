@@ -130,12 +130,16 @@ pub(crate) struct CodexHookInput {
     pub(crate) cwd: Option<String>,
 }
 
-/// The daemon's answer to one hook call: nothing, a pre-tool denial whose reason the model reads,
-/// or words a post-tool hook adds to the model's context.
+/// The daemon can pass a hook, deny or rewrite a pending call, or add context after it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CodexHookAnswer {
     /// No decision: the call runs, or its result stands.
     Pass,
+    /// Change only the command or patch of the current pre-tool call.
+    Rewrite {
+        /// The full revised shell input or patch.
+        command: String,
+    },
     /// Denies the pre-tool call.
     Deny {
         /// What the model reads as why.
@@ -298,6 +302,11 @@ impl CodexHookAnswer {
         let hook_event_name = event.config_name();
         let output = match self {
             Self::Pass => return String::new(),
+            Self::Rewrite { command } => json!({
+                "hookEventName": hook_event_name,
+                "permissionDecision": "allow",
+                "updatedInput": { "command": command },
+            }),
             Self::Deny { reason } => json!({
                 "hookEventName": hook_event_name,
                 "permissionDecision": "deny",

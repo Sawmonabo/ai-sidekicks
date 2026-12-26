@@ -62,7 +62,10 @@ impl CodexDriver {
     ) -> Result<(), DriverError> {
         let parts = self.run_parts(params.run_id)?;
         if let ProviderRequestAnswer::Permission(answer) = &params.response
-            && parts.call_checks.settle(&params.request_id, answer)
+            && parts
+                .call_checks
+                .settle(params.run_id, &params.request_id, answer)
+                .await?
         {
             return Ok(());
         }

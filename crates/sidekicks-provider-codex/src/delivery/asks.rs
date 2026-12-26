@@ -20,10 +20,9 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::approval::{ApprovalRequestId, RememberedScopeKind};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::QuestionClose;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::BackgroundWorkForms;
@@ -49,26 +48,26 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::task::TaskTracker;
 
 use self::attribution::HeldCard;
-use self::decision::{codex_approval_tool, compose_codex_answer, compose_correction_key};
-use crate::attachments::compose_codex_text_input;
+use self::corrections::{CorrectionKey, correction_context};
+use self::decision::{codex_approval_tool, compose_codex_answer};
 use crate::delivery::ask_action::read_codex_ask_action;
 use crate::delivery::asks::questions::observe_answer;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::hooks::agents::AgentHookTarget;
 use crate::rules::file_holds::{CodexRuleFileHold, hold_codex_project_rule_files};
 use crate::rules::{CodexProjectRuleWrite, CodexRulesError};
-use crate::run::steer::steer_codex_run;
 use crate::server_requests::{
     CodexAnswerSent, CodexAskKind, CodexAskOwner, CodexInboundServerRequest, CodexRoutedMethod,
     CodexServerRequestAnswer, CodexServerRequestDecision,
 };
 use crate::service::supervisor::CodexService;
-use crate::session::errors::CodexError;
+use crate::session::errors::{CodexError, answer_delivery_failure};
 use crate::session::inbound::CodexSessionInboundSender;
-use crate::session::state::{CodexSessionRecord, CodexSteerContent};
+use crate::session::state::CodexSessionRecord;
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
 pub(crate) mod attribution;
+mod corrections;
 mod decision;
 pub(crate) mod questions;
 
@@ -162,6 +161,7 @@ struct CodexHeldApproval {
     turn_id: Option<String>,
     run_id: RunId,
     action: ProviderAskAction,
+    context: Option<Sha256Hex>,
     /// The scopes a rule on it may take, handed to its card.
     rule_scopes: Vec<RememberedScopeKind>,
     command_rule: Option<CommandRuleOffer>,
@@ -175,7 +175,7 @@ struct CodexAskState {
     /// The corrected commands and paths approved, by session then turn, each with the card it was
     /// approved on, taken by Codex's next ask for it in the same turn and dropped when the turn
     /// ends.
-    corrections: HashMap<SessionId, HashMap<String, HashMap<String, ApprovalRequestId>>>,
+    corrections: HashMap<SessionId, HashMap<String, HashMap<CorrectionKey, ApprovalRequestId>>>,
     /// The questions held for their card, by session then delivery key.
     pending_questions: HashMap<SessionId, HashMap<String, HeldCard<Option<String>>>>,
 }
@@ -282,8 +282,8 @@ impl CodexAskHandOff {
         }
     }
 
-    /// Delivers the answer before any follow-up text or project rule. Reports
-    /// steering errors separately. Returns a delivery error or
+    /// Delivers the answer before steering its replacement or writing a project rule.
+    /// Returns a delivery error for an unconfirmed replacement or
     /// [`ProviderRuleNotKeptError`] when the answer landed but saving the rule failed.
     pub(crate) async fn answer(
         &self,
@@ -331,31 +331,37 @@ impl CodexAskHandOff {
         connection
             .answer_held_request(&params.request_id, &compose_codex_answer(&answer))
             .await?;
-        if let Some(held) = self.take_held(session_id, &params.request_id)
-            && let Some(turn_id) = held.details.turn_id.clone()
-            && let Some(steer) = self.compose_steer_after(session_id, &held.details, &answer)
-            && let Err(error) =
-                steer_after_answer(inbound, held.details.run_id, turn_id.clone(), steer).await
-        {
-            // The decision already reached Codex. A missing follow-up cannot
-            // reopen the decision or leave a correction for a later command.
-            if let ProviderPermissionAnswer::Allow {
-                correction: Some(correction),
-                ..
-            } = &answer
-                && let Some(corrections) = lock(&self.state)
-                    .corrections
-                    .get_mut(&session_id)
-                    .and_then(|turns| turns.get_mut(&turn_id))
-            {
-                corrections.retain(|_, id| *id != correction.approval_request_id);
+        let held = self.take_held(session_id, &params.request_id);
+        let steering = match &held {
+            Some(held) => {
+                self.steer_after_answer(inbound, session_id, &held.details, &answer)
+                    .await
             }
-            report_owner_failure(
-                Some(held.account.clone()),
-                CodexDeliveryPort::PermissionAsk,
-                session_id,
-                Box::new(error),
-            );
+            None => Err(corrections::missing_turn().into()),
+        };
+        if let Err(error) = steering {
+            if matches!(
+                &answer,
+                ProviderPermissionAnswer::Allow {
+                    correction: Some(_),
+                    ..
+                }
+            ) {
+                return Err(answer_delivery_failure(
+                    "Codex declined the original action but did not confirm the edit.",
+                    error,
+                ));
+            }
+            // A decline is effective even when its explanation fails. Preserve the
+            // separate result of any rule that the person asked to keep.
+            if let Some(held) = held {
+                report_owner_failure(
+                    Some(held.account.clone()),
+                    CodexDeliveryPort::PermissionAsk,
+                    session_id,
+                    Box::new(error),
+                );
+            }
         }
         let made_rule = match &answer {
             ProviderPermissionAnswer::Allow { made_rule, .. }
@@ -475,9 +481,11 @@ impl CodexAskHandOff {
         params: &Map<String, Value>,
         proxy: Option<&crate::mcp::proxy::CodexProxy>,
     ) -> Result<CodexHeldApproval, CodexServerRequestDecision> {
-        let changed_paths = read_non_empty_string(params, "itemId")
-            .and_then(|item_id| record.delivery.changed_paths_by_item_id.get(item_id))
-            .cloned()
+        let change = read_non_empty_string(params, "itemId")
+            .and_then(|id| record.delivery.changes_by_item_id.get(id))
+            .filter(|change| change.matches(run_id, params));
+        let changed_paths = change
+            .map(|change| change.paths.clone())
             .unwrap_or_default();
         let line_length = read_non_empty_string(params, "command").map_or(0, str::len);
         let method = request.method.method();
@@ -517,6 +525,11 @@ impl CodexAskHandOff {
             mcp_tool,
             turn_id: turn_id.map(str::to_owned),
             run_id,
+            context: correction_context(
+                &reading.action,
+                params,
+                change.and_then(|change| change.patch.as_ref()),
+            ),
             action: reading.action,
             rule_scopes: reading.rule_scopes,
             command_rule: reading.command_rule,
@@ -535,18 +548,6 @@ impl CodexAskHandOff {
         on_sent: Option<CodexAnswerSent>,
     ) -> CodexServerRequestDecision {
         let session_id = record.session_id;
-        let correction_key = compose_correction_key(&approval.action);
-        let correction_of = {
-            let mut state = lock(&self.state);
-            let corrections = approval
-                .turn_id
-                .as_deref()
-                .and_then(|turn_id| state.corrections.get_mut(&session_id)?.get_mut(turn_id));
-            correction_key
-                .as_deref()
-                .zip(corrections)
-                .and_then(|(key, corrections)| corrections.remove(key))
-        };
         let mcp_tool = approval.mcp_tool.take();
         let action = approval.action.clone();
         let rule_scopes = std::mem::take(&mut approval.rule_scopes);
@@ -554,6 +555,14 @@ impl CodexAskHandOff {
         let run_id = approval.run_id;
         let Some(held) = HeldCard::hold(record, request, run_id, approval) else {
             return refuse("Codex withdrew this approval.".to_owned());
+        };
+        let correction_of = self.take_correction(session_id, &held.details);
+        // A file approval names only an item. Include the actual change when matching
+        // its card after a restart, even if the provider reuses that item id.
+        let change = if matches!(action, ProviderAskAction::FileChange { .. }) {
+            held.details.context.clone()
+        } else {
+            None
         };
         let let_go = held.let_go.clone();
         let connection = held.connection.clone();
@@ -592,7 +601,10 @@ impl CodexAskHandOff {
             run_id,
             request_id: request.request_id.clone(),
             tool_name,
-            input: Value::Object(params),
+            input: match change {
+                Some(change) => serde_json::json!([params, change]),
+                None => Value::Object(params),
+            },
             action,
             rule_scopes,
             command_rule,
@@ -679,54 +691,6 @@ impl CodexAskHandOff {
         }
     }
 
-    // The words a decline is followed by: its reason, or the corrected command or path, which
-    // Codex's next ask for in the same turn then carries out on the card it was approved on.
-    fn compose_steer_after(
-        &self,
-        session_id: SessionId,
-        held: &CodexHeldApproval,
-        answer: &ProviderPermissionAnswer,
-    ) -> Option<String> {
-        let correction = match answer {
-            ProviderPermissionAnswer::Refuse { reason, .. } => {
-                return reason.clone().filter(|reason| !reason.trim().is_empty());
-            }
-            ProviderPermissionAnswer::Allow { correction, .. } => correction.as_ref()?,
-        };
-        let is_command = matches!(held.action, ProviderAskAction::Command { .. });
-        let corrected = if is_command {
-            ProviderAskAction::Command {
-                command: correction.edited_action.clone(),
-            }
-        } else {
-            ProviderAskAction::FileChange {
-                paths: vec![correction.edited_action.clone()],
-            }
-        };
-        if let Some(turn_id) = &held.turn_id
-            && let Some(key) = compose_correction_key(&corrected)
-        {
-            lock(&self.state)
-                .corrections
-                .entry(session_id)
-                .or_default()
-                .entry(turn_id.clone())
-                .or_default()
-                .insert(key, correction.approval_request_id);
-        }
-        Some(if is_command {
-            format!(
-                "The person changed this command before approving it. Run this instead: {}",
-                correction.edited_action
-            )
-        } else {
-            format!(
-                "The person changed this path before approving it. Use this path instead: {}",
-                correction.edited_action
-            )
-        })
-    }
-
     fn take_held(
         &self,
         session_id: SessionId,
@@ -765,29 +729,6 @@ impl CodexAskHandOff {
             }
         });
     }
-}
-
-// Steers `text` into the turn `turn_id` of `run_id` after its ask was answered, registered on the
-// session's task first. A failed steer leaves the original answer in force.
-async fn steer_after_answer(
-    inbound: &CodexSessionInboundSender,
-    run_id: RunId,
-    turn_id: String,
-    text: String,
-) -> Result<(), DriverError> {
-    let message_id =
-        QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id");
-    let input = async { Ok(vec![compose_codex_text_input(text)]) };
-    steer_codex_run(
-        inbound,
-        run_id,
-        Some(turn_id),
-        message_id,
-        CodexSteerContent::DeclineFollowUp,
-        input,
-    )
-    .await
-    .map(drop)
 }
 
 fn report_owner_failure(

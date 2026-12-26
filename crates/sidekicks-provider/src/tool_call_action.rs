@@ -54,7 +54,7 @@ pub fn compose_ask_tool_call_action(
     tool_name: &FreeFormText<EVENT_FIELD_MAX_LEN>,
 ) -> ToolCallAction {
     let subject = match action {
-        ProviderAskAction::Command { command } => Some(command.as_str()),
+        ProviderAskAction::Command { command, .. } => Some(command.as_str()),
         ProviderAskAction::CommandInput { input } => Some(input.as_str()),
         ProviderAskAction::FileChange { paths } => paths.first().map(String::as_str),
         ProviderAskAction::FileRead { path } => Some(path.as_str()),

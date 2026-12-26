@@ -301,7 +301,7 @@ mod tests {
     use sidekicks_contracts::wire::id::UuidTextForm;
     use sidekicks_contracts::wire::text::NonEmptyText;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-    use sidekicks_provider::port::permission_ask::ProviderAskAction;
+    use sidekicks_provider::port::permission_ask::{CommandSyntax, ProviderAskAction};
 
     use super::{projection_row_of, reason_of};
     use crate::request_create::ApprovalResourceDescriptor;
@@ -350,6 +350,7 @@ mod tests {
             },
             ApprovalCategory::ToolExecution,
             Some(ProviderAskAction::Command {
+                syntax: CommandSyntax::Shell,
                 command: command.clone(),
             }),
         );

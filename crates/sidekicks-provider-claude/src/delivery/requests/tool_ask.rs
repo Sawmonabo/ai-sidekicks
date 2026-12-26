@@ -69,7 +69,9 @@ impl ClaudeInboundRequests {
         let prompt = ask.title.filter(|title| !title.is_empty()).or(ask
             .description
             .filter(|description| !description.is_empty()));
-        let (command_rule, suggestions) = if reading.action.command_line().is_some() && !is_flagged
+        let (command_rule, suggestions) = if tool_name == CLAUDE_SHELL_TOOL_NAME
+            && reading.action.command_line().is_some()
+            && !is_flagged
         {
             ask.permission_suggestions
                 .as_deref()
@@ -94,7 +96,7 @@ impl ClaudeInboundRequests {
         let held = HeldRequest::Ask(ClaudeHeldAsk {
             suggestions,
             input: input.clone(),
-            action: reading.action.clone(),
+            editable_member: reading.editable_member,
             tool_use_id: tool_call_id.clone(),
         });
         let (admitted, admission, let_go) = match self
@@ -143,7 +145,8 @@ impl ClaudeInboundRequests {
             Some(&tool_name),
         );
         let cannot_remember = mcp_tool.as_ref().is_some_and(|tool| !tool.can_remember())
-            || (tool_name == CLAUDE_SHELL_TOOL_NAME && command_rule.is_none());
+            || ((tool_name == CLAUDE_SHELL_TOOL_NAME || reading.action.command_line().is_some())
+                && command_rule.is_none());
         let permission_ask = ProviderPermissionAsk {
             agent_notes,
             session_id,
