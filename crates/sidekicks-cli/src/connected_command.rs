@@ -2,27 +2,99 @@
 //! for that command so `--help` and `--version` start none, a connection to this machine's daemon,
 //! and the person's Ctrl-C turned into a cancel of what the command waits on.
 
+use std::ffi::OsString;
+
 use anyhow::Context as _;
 use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint};
 use sidekicks_client::error::ClientError;
-use sidekicks_platforms::{CtrlCListener, DaemonInstance, ctrl_c};
+use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
+use sidekicks_platforms::wsl::{GuestCli, HostCli};
+use sidekicks_platforms::{CtrlCListener, DaemonInstance, can_open_browser_here, ctrl_c};
 use tokio_util::sync::CancellationToken;
 
-use crate::exit_codes::{ProcessEnding, exit_code_for_failure};
+use crate::commands::one_line;
+use crate::exit_codes::{ExitCode, ProcessEnding, exit_code_for_failure};
+
+/// What the command may do if the installed distribution has no listener.
+#[derive(Clone, Copy)]
+pub(crate) enum MissingGateway {
+    /// Ask Windows to start the distribution, then use its socket.
+    Start,
+    /// Report the host's own state without waking a distribution.
+    Status { json: bool },
+    /// Windows owns a sign-in when the service itself needs to start.
+    Login { no_browser: bool },
+    /// Windows owns a sign-out when the service itself needs to start.
+    Logout,
+}
+
+enum Destination {
+    Service(DaemonConnection),
+    Windows(HostCli, Vec<OsString>),
+}
+
+/// Resolve the host and its arguments before taking over the terminal. Only a
+/// cancellation or a failed lookup, translation or launch returns.
+pub(crate) fn run_on_host(
+    guest: GuestCli,
+    arguments: impl Future<Output = anyhow::Result<Vec<OsString>>>,
+) -> anyhow::Result<ExitCode> {
+    run_listening_for_ctrl_c(async move |ctrl_c| {
+        let (host, arguments) = before_dispatch(ctrl_c, async {
+            Ok((guest.host_cli().await?, arguments.await?))
+        })
+        .await?;
+        Err(host.run(&arguments).into())
+    })
+}
+
+/// Prefer an already received Ctrl-C to any command about to be dispatched.
+async fn before_dispatch<T>(
+    ctrl_c: &mut CtrlCListener,
+    prepare: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        biased;
+        _ = ctrl_c.recv() => Err(ClientError::Canceled.into()),
+        prepared = prepare => prepared,
+    }
+}
+
+/// Start the terminal listener through the distribution's installed CLI.
+/// Fails on cancellation or if Windows could not start the listener.
+pub(crate) fn start_terminal_bridge(guest: GuestCli) -> anyhow::Result<ExitCode> {
+    let (_, wake) = run_listening_for_ctrl_c(async |ctrl_c| {
+        before_dispatch(ctrl_c, async { Ok(guest.start_gateway().await?) }).await
+    })?;
+    if !wake.status.success() {
+        anyhow::bail!(bridge_failure(&wake));
+    }
+    Ok(ExitCode::Success)
+}
+
+fn bridge_failure(wake: &std::process::Output) -> String {
+    let details = one_line(String::from_utf8_lossy(&wake.stderr).trim());
+    let mut message = format!("the Windows CLI ended with {}", wake.status);
+    if !details.is_empty() {
+        message.push_str(": ");
+        message.push_str(&details);
+    }
+    message
+}
 
 /// Run `body` on the instance's daemon, giving it until the second Ctrl-C to clean up.
 /// Propagate connection and command failures, or `ClientError::Canceled` on Ctrl-C
 /// even if the operation already took effect.
 pub(crate) fn run_connected<T>(
     instance: &DaemonInstance,
+    guest: Option<GuestCli>,
+    missing: MissingGateway,
     body: impl AsyncFnOnce(&DaemonConnection, &CancellationToken) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     run_listening_for_ctrl_c(async |ctrl_c| {
-        let endpoint = daemon_endpoint(instance)?;
-        let connection = tokio::select! {
-            biased;
-            _ = ctrl_c.recv() => return Err(ClientError::Canceled.into()),
-            connected = DaemonConnection::connect(endpoint) => connected?,
+        let connection = match before_dispatch(ctrl_c, connect(instance, guest, missing)).await? {
+            Destination::Service(connection) => connection,
+            Destination::Windows(host, arguments) => return Err(host.run(&arguments).into()),
         };
         let cancel = CancellationToken::new();
         let outcome = tokio::select! {
@@ -37,6 +109,81 @@ pub(crate) fn run_connected<T>(
             outcome
         }
     })
+}
+
+/// Only an absent socket is evidence of a stopped listener. Never switch clients
+/// after a refusal, an uncertain handshake or a lost reply to the command.
+async fn connect(
+    instance: &DaemonInstance,
+    guest: Option<GuestCli>,
+    missing: MissingGateway,
+) -> anyhow::Result<Destination> {
+    let instance = instance.clone();
+    let endpoint = tokio::task::spawn_blocking(move || daemon_endpoint(&instance)).await??;
+    let first = DaemonConnection::connect(endpoint.clone()).await;
+    let Some(guest) = guest else {
+        return Ok(Destination::Service(first?));
+    };
+    if !matches!(&first, Err(error) if not_listening(error)) {
+        return Ok(Destination::Service(first?));
+    }
+    if let MissingGateway::Status { json } = missing {
+        let mut arguments = vec![OsString::from("daemon"), OsString::from("status")];
+        if json {
+            arguments.push("--json".into());
+        }
+        return Ok(Destination::Windows(guest.host_cli().await?, arguments));
+    }
+
+    // The terminal listener can fail after RPC has already bound. Try the socket
+    // once more even if the Windows CLI reported that failure.
+    let (host, wake) = guest.start_gateway().await?;
+    match DaemonConnection::connect(endpoint).await {
+        Ok(connection) => Ok(Destination::Service(connection)),
+        Err(error) if not_listening(&error) && !wake.status.success() => {
+            // A refusal or a dropped link must never start the account service.
+            if wake.status.code() == Some(i32::from(ExitCode::Unavailable.code()))
+                && matches!(
+                    serde_json::from_slice(&wake.stdout),
+                    Ok(ConnectionUnavailableReason::NotListening)
+                )
+            {
+                match missing {
+                    MissingGateway::Login { no_browser } => {
+                        let mut arguments =
+                            vec![OsString::from("account"), OsString::from("login")];
+                        if no_browser || !tokio::task::spawn_blocking(can_open_browser_here).await?
+                        {
+                            arguments.push("--no-browser".into());
+                        }
+                        return Ok(Destination::Windows(host, arguments));
+                    }
+                    MissingGateway::Logout => {
+                        return Ok(Destination::Windows(
+                            host,
+                            vec!["account".into(), "logout".into()],
+                        ));
+                    }
+                    MissingGateway::Status { .. } | MissingGateway::Start => {
+                        return Err(error.into());
+                    }
+                }
+            }
+            Err(anyhow::Error::from(error).context(bridge_failure(&wake)))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether the connection ended before a listener received any bytes.
+pub(crate) fn not_listening(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Unavailable {
+            reason: ConnectionUnavailableReason::NotListening,
+            ..
+        }
+    )
 }
 
 /// Resolves the run folder and connection address for the given daemon instance.

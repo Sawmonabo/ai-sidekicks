@@ -8,7 +8,9 @@ use anyhow::Context as _;
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory as _};
 use sidekicks_contracts::app_link::parse_app_link;
+use sidekicks_platforms::wsl::GuestCli;
 
+use crate::connected_command::run_on_host;
 use crate::exit_codes::{CommandFailure, ExitCode};
 use crate::program::Cli;
 
@@ -23,15 +25,26 @@ pub(crate) struct OpenArgs {
 /// when the argument is not a `sidekicks://` address, with
 /// `CommandFailure::AddressHandlerMissing` when no app is registered for one, and as the system's
 /// call fails otherwise.
-pub(crate) fn open(args: &OpenArgs) -> anyhow::Result<ExitCode> {
-    open_with(&args.address, sidekicks_platforms::open_address)
+pub(crate) fn open(args: &OpenArgs, guest: Option<GuestCli>) -> anyhow::Result<ExitCode> {
+    open_with(&args.address, |address| {
+        if let Some(guest) = guest {
+            return run_on_host(guest, async { Ok(vec!["open".into(), address.into()]) });
+        }
+        match sidekicks_platforms::open_address(address) {
+            Ok(()) => Ok(ExitCode::Success),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(CommandFailure::AddressHandlerMissing.into())
+            }
+            Err(error) => Err(error).context("could not open the address"),
+        }
+    })
 }
 
 /// [`open`] with the system's opener passed in, which is called only with an address the app's
 /// parser accepts.
 fn open_with(
     address: &str,
-    opener: impl FnOnce(&str) -> io::Result<()>,
+    opener: impl FnOnce(&str) -> anyhow::Result<ExitCode>,
 ) -> anyhow::Result<ExitCode> {
     if parse_app_link(address).is_none() {
         let mut command = Cli::command();
@@ -47,13 +60,7 @@ fn open_with(
             )
             .into());
     }
-    match opener(address) {
-        Ok(()) => Ok(ExitCode::Success),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Err(CommandFailure::AddressHandlerMissing.into())
-        }
-        Err(error) => Err(error).context("could not open the address"),
-    }
+    opener(address)
 }
 
 #[cfg(test)]
@@ -70,7 +77,7 @@ mod tests {
         let was_opened = Cell::new(false);
         let failure = open_with("https://example.com/session/1", |_| {
             was_opened.set(true);
-            Ok(())
+            Ok(ExitCode::Success)
         })
         .expect_err("the address is refused");
         let mut context = CommandContext {

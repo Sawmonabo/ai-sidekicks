@@ -34,6 +34,7 @@ use sidekicks_platforms::service::{
     SERVICE_MISMATCH, ScheduledProcess, ScheduledRegistration, ScheduledStartup, WhileSignedOut,
     scheduled_service,
 };
+use sidekicks_platforms::wsl::GuestCli;
 use sidekicks_platforms::{DaemonInstance, service_registration};
 use tokio_util::sync::CancellationToken;
 
@@ -43,7 +44,7 @@ use crate::commands::daemon::registration::{LoginStart, read_login_start};
 use crate::commands::daemon::service_status::{
     StopRecordReader, describe_cannot_start, describe_failed_stop, read_status_file,
 };
-use crate::connected_command::run_connected;
+use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
 use crate::local::LocalClock;
 
@@ -72,6 +73,7 @@ enum StatusReply {
 /// to stderr and answers 69.
 pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
     args: &StatusArgs,
+    guest: Option<GuestCli>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     let clock = if args.json {
@@ -79,13 +81,17 @@ pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
     } else {
         Some(LocalClock::read()?)
     };
-    let reply = match run_connected(&context.instance, async |connection, cancel| {
-        read_status(connection, cancel).await
-    }) {
+    let reply = match run_connected(
+        &context.instance,
+        guest,
+        MissingGateway::Status { json: args.json },
+        async |connection, cancel| read_status(connection, cancel).await,
+    ) {
         Ok(reply) => reply,
+        Err(failure) if guest.is_some() => return Err(failure),
         Err(failure) => return report_not_answering(failure, clock.is_some(), context),
     };
-    let login = if clock.is_some() {
+    let login = if clock.is_some() && guest.is_none() {
         read_status_login_start(&context.instance, &mut context.stderr)?
     } else {
         None

@@ -26,153 +26,137 @@ impl DaemonRunFolder {
     }
 }
 
-/// Asks the host service to start this distribution's server. Fails outside WSL or if
-/// interop is off, the Windows service is down or its CLI refuses the request.
-pub fn start_terminal_bridge() -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    return start_in_distribution();
-    #[cfg(not(target_os = "linux"))]
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "this terminal is outside WSL",
-    ))
+/// The distribution cannot reach the Windows CLI through its terminal.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "This terminal cannot start Windows programs, so sidekicks cannot do this from here. \
+     Run it from a Windows terminal, or turn WSL interop back on."
+)]
+pub struct InteropDisabled;
+
+/// The CLI installed in a distribution by Windows. An isolated installation
+/// can reach its own gateway but cannot run the account's Windows CLI.
+#[derive(Clone, Copy)]
+pub struct GuestCli {
+    isolated: bool,
 }
 
-#[cfg(target_os = "linux")]
-fn start_in_distribution() -> io::Result<()> {
-    use std::process::{Command, Stdio};
-
-    let distribution = std::env::var("WSL_DISTRO_NAME")
-        .map_err(|_| io::Error::other("this terminal is outside WSL"))?;
-    let program = host_program()?;
-    let status = Command::new(program)
-        .args(["daemon", "bridge", "--distribution", &distribution])
-        .stdin(Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "the Windows CLI ended with {status}"
-        )));
+impl GuestCli {
+    /// Recognizes the installed program, including a login with no WSL variables.
+    /// Fails if this system cannot identify the executable.
+    pub fn installed() -> io::Result<Option<Self>> {
+        #[cfg(target_os = "linux")]
+        if let Some(data) = super::guest::runtime_data(&std::env::current_exe()?) {
+            let home = data
+                .parent()
+                .ok_or_else(|| io::Error::other("no WSL service home"))?;
+            return Ok(Some(Self {
+                isolated: super::guest::is_isolated_home(home),
+            }));
+        }
+        Ok(None)
     }
-    Ok(())
-}
 
-#[cfg(target_os = "linux")]
-fn host_options(arguments: &[std::ffi::OsString]) -> Option<&[std::ffi::OsString]> {
-    // A file after -- may itself be named --help or --isolated-home.
-    let options = arguments
-        .split(|arg| arg == "--")
-        .next()
-        .unwrap_or_default();
-    let forward = options.first().is_some_and(|arg| {
-        arg == "daemon"
-            || ((arg == "account"
-                || arg == "data"
-                || arg == "crash"
-                || arg == "open"
-                || arg == "workflow")
-                && arguments.len() > 1
-                && !options.iter().any(|arg| arg == "--help" || arg == "-h"))
-    }) && !options.iter().any(|arg| {
-        arg == crate::ISOLATED_HOME_OPTION
-            || arg
-                .to_string_lossy()
-                .starts_with(&format!("{}=", crate::ISOLATED_HOME_OPTION))
-    });
-    forward.then_some(options)
-}
-
-// Interop leaves paths in guest spelling. Only commands with a positional
-// file need translation. Their options are flags and take no values.
-#[cfg(target_os = "linux")]
-fn file_argument(arguments: &[std::ffi::OsString]) -> Option<usize> {
-    let group = arguments.first()?;
-    let mut after_separator = false;
-    let mut positional = arguments
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(_, argument)| {
-            if after_separator {
-                return true;
-            }
-            after_separator = *argument == "--";
-            !argument.as_encoded_bytes().starts_with(b"-")
-        });
-    let (_, verb) = positional.next()?;
-    if group == "workflow" && verb == "export" {
-        positional.next()?; // The definition id stays in its original spelling.
-    } else if !(group == "workflow" && verb == "import"
-        || group == "data" && (verb == "restore" || verb == "export"))
-    {
-        return None;
-    }
-    positional.next().map(|(index, _)| index)
-}
-
-/// Replaces an installed guest CLI with the Windows CLI for commands owned by the host.
-/// Other commands continue here. Fails if the host cannot be reached or launched.
-pub fn run_host_daemon_command(arguments: &[std::ffi::OsString]) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if let Some(options) = host_options(arguments)
-        && let Some(home) =
-            super::guest::runtime_data(&std::env::current_exe()?).and_then(std::path::Path::parent)
-    {
-        use std::os::unix::process::CommandExt as _;
-
-        if super::guest::is_isolated_home(home) {
+    /// Prepare the Windows CLI without launching the person's command. Fails if
+    /// the service is isolated, interop is off or discovery fails or times out.
+    pub async fn host_cli(self) -> io::Result<HostCli> {
+        if self.isolated {
             return Err(io::Error::other(
                 "An isolated terminal cannot use the account's service.",
             ));
         }
-        // A stripped login environment must never redirect a guest data command to Linux.
-        let distribution = std::env::var_os("WSL_DISTRO_NAME")
-            .ok_or_else(|| io::Error::other("this terminal is outside WSL"))?;
-        let mut command = std::process::Command::new(host_program()?);
-        if let Some(index) = file_argument(arguments) {
-            let path = std::path::absolute(&arguments[index])?;
-            command
-                .args(&arguments[..index])
-                .arg(translated_path(&path, crate::PathRules::Windows)?)
-                .args(&arguments[index + 1..]);
-        } else {
-            command.args(options);
-            if matches!(options, [group, verb] if group == "daemon" && verb == "bridge") {
-                command.arg("--distribution").arg(distribution);
-            }
-            // Windows may have a desktop even when this terminal belongs to an SSH session.
-            if matches!(options, [group, verb, ..] if group == "account" && verb == "login")
-                && !options.iter().any(|arg| arg == "--no-browser")
-                && !crate::can_open_browser_here()
-            {
-                command.arg("--no-browser");
-            }
-            command.args(&arguments[options.len()..]);
-        }
-        // Keep the interop program's own terminal, signal handling and exit status.
-        return Err(command.exec());
+        #[cfg(target_os = "linux")]
+        return tokio::time::timeout(super::CALL_DEADLINE, host_program())
+            .await?
+            .map(HostCli);
+        #[cfg(not(target_os = "linux"))]
+        Err(io::ErrorKind::Unsupported.into())
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = arguments;
-    Ok(())
+
+    /// Translates a distribution path for the service, using WSL's own mounts.
+    /// Fails on an invalid path or a failed translation. No Windows program runs.
+    pub async fn service_path(self, path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            if path
+                .to_str()
+                .is_some_and(|name| crate::PathRules::Windows.names_complete_location(name))
+            {
+                return Ok(path.to_owned());
+            }
+            let path = path.to_owned();
+            tokio::time::timeout(super::CALL_DEADLINE, async {
+                let absolute =
+                    tokio::task::spawn_blocking(move || std::path::absolute(path)).await??;
+                translated_path(&absolute, crate::PathRules::Windows).await
+            })
+            .await?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Ask Windows to start this distribution before a first call. Capture the CLI's
+    /// failure so a terminal-only bind failure need not spoil a working RPC connection.
+    /// Fails when discovery or launch fails or the combined deadline expires.
+    pub async fn start_gateway(self) -> io::Result<(HostCli, std::process::Output)> {
+        tokio::time::timeout(super::CALL_DEADLINE, async {
+            let host = self.host_cli().await?;
+            let distribution = std::env::var("WSL_DISTRO_NAME").map_err(io::Error::other)?;
+            let output = tokio::process::Command::new(&host.0)
+                .args(["daemon", "bridge"])
+                .arg(format!("--distribution={distribution}"))
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            Ok((host, output))
+        })
+        .await?
+    }
+}
+
+/// The Windows program discovered for this guest invocation.
+pub struct HostCli(std::path::PathBuf);
+
+impl HostCli {
+    /// Replaces the CLI on this terminal, preserving the Windows command's exit.
+    /// Only a failed launch returns.
+    pub fn run(self, arguments: &[std::ffi::OsString]) -> io::Error {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt as _;
+
+            std::process::Command::new(self.0).args(arguments).exec()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = arguments;
+            io::ErrorKind::Unsupported.into()
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn host_program() -> io::Result<std::path::PathBuf> {
+async fn host_program() -> io::Result<std::path::PathBuf> {
     use crate::linux::address_opening::can_reach_display;
     use crate::run_folder::RUN_FOLDER_NAME;
-    use std::process::Command;
+    use tokio::process::Command;
 
-    if !can_reach_display(&[]) {
-        return Err(io::Error::other(
-            "This terminal cannot start Windows programs, so sidekicks cannot do this from here. \
-             Run it from a Windows terminal, or turn WSL interop back on.",
-        ));
+    if std::env::var_os("WSL_DISTRO_NAME").is_none()
+        || !tokio::task::spawn_blocking(|| can_reach_display(&[])).await?
+    {
+        return Err(io::Error::other(InteropDisabled));
     }
     // /u preserves non-ASCII profile names. With /d no command processor AutoRun script runs.
     let output = Command::new("cmd.exe")
         .args(["/d", "/u", "/c", "set", "LOCALAPPDATA"])
-        .output()?;
+        .kill_on_drop(true)
+        .output()
+        .await?;
     let (words, remainder) = output.stdout.as_chunks::<2>();
     if !output.status.success() || !remainder.is_empty() {
         return Err(io::Error::other(
@@ -192,18 +176,25 @@ fn host_program() -> io::Result<std::path::PathBuf> {
         .filter_map(|line| line.split_once('='))
         .find_map(|(key, value)| key.eq_ignore_ascii_case("LOCALAPPDATA").then_some(value))
         .ok_or_else(|| io::Error::other("the Windows account folder is missing"))?;
-    let record = translated_path(folder.as_ref(), crate::PathRules::Posix)?
+    let run = translated_path(folder.as_ref(), crate::PathRules::Posix)
+        .await?
         .join(RUN_FOLDER_NAME)
-        .join("run")
-        .join(PROGRAM_FILE);
-    translated_path(
-        std::fs::read_to_string(record)?.as_ref(),
-        crate::PathRules::Posix,
-    )
+        .join("run");
+    let program = tokio::task::spawn_blocking(move || {
+        match crate::open_regular_file(&run, PROGRAM_FILE.as_ref())? {
+            crate::RegularFileOpen::Opened(file) => io::read_to_string(file),
+            crate::RegularFileOpen::Gone => Err(io::ErrorKind::NotFound.into()),
+            crate::RegularFileOpen::Link | crate::RegularFileOpen::SpecialFile => Err(
+                io::Error::other("the Windows CLI record is not a regular file"),
+            ),
+        }
+    })
+    .await??;
+    translated_path(program.as_ref(), crate::PathRules::Posix).await
 }
 
 #[cfg(target_os = "linux")]
-fn translated_path(
+async fn translated_path(
     path: &std::path::Path,
     target: crate::PathRules,
 ) -> io::Result<std::path::PathBuf> {
@@ -211,10 +202,12 @@ fn translated_path(
         crate::PathRules::Posix => "-u",
         crate::PathRules::Windows => "-w",
     };
-    let output = std::process::Command::new("wslpath")
+    let output = tokio::process::Command::new("wslpath")
         .arg(option)
         .arg(path)
-        .output()?;
+        .kill_on_drop(true)
+        .output()
+        .await?;
     let text = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
     let path = text.strip_suffix('\n').unwrap_or(text);
     if !output.status.success()
@@ -224,17 +217,4 @@ fn translated_path(
         return Err(io::Error::other("WSL could not translate the path"));
     }
     Ok(path.into())
-}
-
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn a_backup_name_cannot_redirect_a_guest_restore_to_the_linux_service() {
-    use std::ffi::OsString;
-
-    for name in ["--help", "-h", "--isolated-home", "--isolated-home=folder"] {
-        let restore = ["data", "restore", "--yes", "--", name].map(OsString::from);
-        assert_eq!(host_options(&restore), Some(&restore[..3]));
-        let options = ["data", "restore", name].map(OsString::from);
-        assert!(host_options(&options).is_none());
-    }
 }

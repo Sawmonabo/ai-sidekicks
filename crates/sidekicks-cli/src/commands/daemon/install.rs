@@ -52,14 +52,14 @@ pub(crate) struct InstallArgs {
     /// The background service's program to register, in place of the one installed beside this
     /// program.
     #[arg(long, value_name = "PATH")]
-    daemon_path: Option<PathBuf>,
+    pub(super) daemon_path: Option<PathBuf>,
     /// The parser adds the signed-out option only where the service manager offers it.
     #[arg(skip)]
     pub(crate) while_signed_out: bool,
     /// How long to wait for the installed background service to answer, in milliseconds
     /// [default: 10000].
     #[arg(long, value_name = "MS")]
-    timeout: Option<u64>,
+    pub(super) timeout: Option<u64>,
 }
 
 /// Installs the background service on this computer through `registration`, to start at login

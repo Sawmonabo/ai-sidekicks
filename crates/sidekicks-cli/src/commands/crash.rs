@@ -8,9 +8,10 @@ use std::io::Write;
 use clap::Subcommand;
 use sidekicks_contracts::daemon::status::{CrashReport, DaemonCrashReportList};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_platforms::wsl::GuestCli;
 
 use crate::command_context::CommandContext;
-use crate::connected_command::run_connected;
+use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
 use crate::local::LocalClock;
 
@@ -25,23 +26,30 @@ pub(crate) enum CrashCommand {
 /// person's time zone or hour cycle, or the write to stdout does.
 pub(crate) fn run_crash_command<Output: Write, ErrorOutput: Write>(
     command: &CrashCommand,
+    guest: Option<GuestCli>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     match command {
-        CrashCommand::List => list_crash_reports(context),
+        CrashCommand::List => list_crash_reports(guest, context),
     }
 }
 
 fn list_crash_reports<Output: Write, ErrorOutput: Write>(
+    guest: Option<GuestCli>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     let clock = LocalClock::read()?;
-    let response = run_connected(&context.instance, async |connection, cancel| {
-        Ok(connection
-            .client()
-            .call_until::<DaemonCrashReportList>(&EmptyPayload {}, cancel)
-            .await?)
-    })?;
+    let response = run_connected(
+        &context.instance,
+        guest,
+        MissingGateway::Start,
+        async |connection, cancel| {
+            Ok(connection
+                .client()
+                .call_until::<DaemonCrashReportList>(&EmptyPayload {}, cancel)
+                .await?)
+        },
+    )?;
     // A blank line between reports.
     let text = response
         .reports

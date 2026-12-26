@@ -3,6 +3,7 @@
 use std::io::Write;
 
 use clap::Subcommand;
+use sidekicks_platforms::wsl::GuestCli;
 
 use crate::command_context::CommandContext;
 use crate::commands::data::erase::{EraseArgs, erase_data};
@@ -29,11 +30,12 @@ pub(crate) enum DataCommand {
 /// Runs a `data` command and answers its exit code; fails as the command does.
 pub(crate) fn run_data_command<Output: Write, ErrorOutput: Write>(
     command: &DataCommand,
+    guest: Option<GuestCli>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     match command {
         DataCommand::Erase(args) => erase_data(args, context),
-        DataCommand::Export(args) => export_data(args, context),
+        DataCommand::Export(args) => export_data(args, guest, context),
         DataCommand::Restore(args) => restore_data(args, context),
     }
 }

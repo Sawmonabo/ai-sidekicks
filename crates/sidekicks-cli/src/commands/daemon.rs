@@ -3,14 +3,18 @@
 //! under a `HOME` other than the account's own. Under `sudo`, root starts this account's system
 //! service, and every other command that reaches the service runs again as the account.
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::process::Stdio;
 
 use clap::Subcommand;
+use sidekicks_client::error::ClientError;
 use sidekicks_contracts::daemon::lifecycle::DaemonDistributionStart;
+use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
 use sidekicks_contracts::place::{DistroName, WslPlace};
 use sidekicks_platforms::service::{ScheduledRegistration, ServiceSchedule, scheduled_service};
-use sidekicks_platforms::{ServiceRegistration, service_registration, wsl};
+use sidekicks_platforms::wsl::GuestCli;
+use sidekicks_platforms::{ServiceRegistration, service_registration};
 
 use crate::command_context::CommandContext;
 use crate::commands::daemon::install::{InstallArgs, install};
@@ -22,7 +26,9 @@ use crate::commands::daemon::start::{
 use crate::commands::daemon::status::{StatusArgs, show_status};
 use crate::commands::daemon::stop::{StopArgs, stop};
 use crate::commands::daemon::uninstall::uninstall;
-use crate::connected_command::run_connected;
+use crate::connected_command::{
+    MissingGateway, not_listening, run_connected, start_terminal_bridge,
+};
 use crate::exit_codes::ExitCode;
 
 mod ending;
@@ -42,8 +48,8 @@ pub(crate) enum DaemonCommand {
     /// Wake the distribution's terminal endpoint through the Windows CLI.
     #[command(hide = true)]
     Bridge {
-        #[arg(long)]
-        distribution: Option<String>,
+        #[arg(long, value_parser = parse_distribution)]
+        distribution: Option<DistroName>,
     },
     /// Stop the background service and start it again, asking first.
     Restart(RestartArgs),
@@ -57,6 +63,51 @@ pub(crate) enum DaemonCommand {
     /// offer only where there is one.
     #[command(skip)]
     Registration(ServiceManager, ServiceRegistrationCommand),
+}
+
+impl DaemonCommand {
+    /// Rebuild commands with a program option from the parsed fields so either
+    /// spelling of the option names the same file in Windows. Fails on translation.
+    pub(crate) async fn host_arguments(
+        &self,
+        guest: GuestCli,
+        original: &[OsString],
+    ) -> anyhow::Result<Vec<OsString>> {
+        let mut arguments = vec![OsString::from("daemon")];
+        let (path, timeout) = match self {
+            Self::Registration(_, ServiceRegistrationCommand::Install(install)) => {
+                arguments.push("install".into());
+                if install.while_signed_out {
+                    arguments.push("--while-signed-out".into());
+                }
+                (&install.daemon_path, install.timeout)
+            }
+            Self::Start(start) => {
+                arguments.push("start".into());
+                (&start.daemon_path, start.timeout)
+            }
+            Self::Restart(restart) => {
+                arguments.push("restart".into());
+                if restart.confirmation.yes {
+                    arguments.push("--yes".into());
+                }
+                (&restart.start.daemon_path, restart.start.timeout)
+            }
+            _ => return Ok(original.to_vec()),
+        };
+        if let Some(path) = path {
+            arguments.push("--daemon-path".into());
+            arguments.push(guest.service_path(path).await?.into_os_string());
+        }
+        if let Some(timeout) = timeout {
+            arguments.push(format!("--timeout={timeout}").into());
+        }
+        Ok(arguments)
+    }
+}
+
+fn parse_distribution(name: &str) -> Result<DistroName, &'static str> {
+    DistroName::new(name.to_owned()).ok_or("The distribution name is invalid.")
 }
 
 /// How this computer registers the account service.
@@ -100,6 +151,7 @@ pub(crate) enum ServiceRegistrationCommand {
 /// answers its own account alone. Fails as the command does.
 pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
     command: &DaemonCommand,
+    guest: Option<GuestCli>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     let root_registration = if context.instance.isolated_home().is_none() {
@@ -110,21 +162,46 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
     match command {
         DaemonCommand::Bridge { distribution } => {
             if let Some(distribution) = distribution {
-                let distro = DistroName::new(distribution.clone())
-                    .ok_or_else(|| anyhow::anyhow!("The distribution name is invalid."))?;
-                let place = WslPlace { distro };
-                run_connected(&context.instance, async |connection, cancel| {
-                    connection
-                        .client()
-                        .call_until::<DaemonDistributionStart>(&place, cancel)
-                        .await?;
-                    Ok(ExitCode::Success)
-                })
+                let place = WslPlace {
+                    distro: distribution.clone(),
+                };
+                let started = run_connected(
+                    &context.instance,
+                    None,
+                    MissingGateway::Start,
+                    async |connection, cancel| {
+                        connection
+                            .client()
+                            .call_until::<DaemonDistributionStart>(&place, cancel)
+                            .await?;
+                        Ok(ExitCode::Success)
+                    },
+                );
+                match started {
+                    Err(error)
+                        if error
+                            .downcast_ref::<ClientError>()
+                            .is_some_and(not_listening) =>
+                    {
+                        // Only this result lets a guest ask Windows to start the service.
+                        serde_json::to_writer(
+                            &mut context.stdout,
+                            &ConnectionUnavailableReason::NotListening,
+                        )?;
+                        context.stdout.flush()?;
+                        Ok(ExitCode::Unavailable)
+                    }
+                    result => result,
+                }
             } else if context.instance.isolated_home().is_some() {
                 anyhow::bail!("An isolated terminal cannot start the account's service.")
             } else {
-                wsl::start_terminal_bridge()?;
-                Ok(ExitCode::Success)
+                let guest = guest.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Only the CLI installed by Windows can start this terminal bridge."
+                    )
+                })?;
+                start_terminal_bridge(guest)
             }
         }
         DaemonCommand::Restart(args) => match root_registration {
@@ -143,7 +220,7 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
         },
         DaemonCommand::Status(args) => match root_registration {
             Some(registration) => run_again_as_account(registration),
-            None => show_status(args, context),
+            None => show_status(args, guest, context),
         },
         DaemonCommand::Stop(args) => match root_registration {
             Some(registration) => run_again_as_account(registration),

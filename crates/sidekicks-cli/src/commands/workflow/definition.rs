@@ -122,7 +122,7 @@ impl WorkflowClient<'_> {
             definition_id,
             version: None,
             include_layout: without_layout.then_some(false),
-            file_path: service_path(file)?,
+            file_path: service_path(file, self.guest, self.cancel).await?,
         };
         let exported = self.call::<WorkflowDefinitionExport>(&request).await?;
         self.render(&exported, |row| {
@@ -137,7 +137,7 @@ impl WorkflowClient<'_> {
 
     pub(super) async fn import(&self, file: &Path) -> anyhow::Result<String> {
         let request = WorkflowDefinitionImportRequest {
-            file_path: service_path(file)?,
+            file_path: service_path(file, self.guest, self.cancel).await?,
         };
         let imported = self.call::<WorkflowDefinitionImport>(&request).await?;
         self.render(&imported, |row| {

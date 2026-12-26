@@ -19,6 +19,7 @@ use sidekicks_contracts::daemon::recovery::{
 #[cfg(feature = "test-support")]
 use sidekicks_platforms::DaemonInstance;
 use sidekicks_platforms::end_as_ctrl_c;
+use sidekicks_platforms::wsl::{GuestCli, InteropDisabled};
 use sidekicks_std::number::LocalNumberFormat;
 
 use crate::command_context::CommandContext;
@@ -30,6 +31,7 @@ use crate::commands::daemon::{
 use crate::commands::data::{DataCommand, run_data_command};
 use crate::commands::open::{OpenArgs, open};
 use crate::commands::workflow::{WorkflowArgs, run_workflow_command};
+use crate::connected_command::run_on_host;
 use crate::exit_codes::{ExitCode, ProcessEnding, exit_code_for_failure};
 
 /// The program's arguments; each command joins [`Command`].
@@ -81,7 +83,9 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
     args: impl IntoIterator<Item = OsString>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> ProcessEnding {
-    let cli = match parse_arguments(args) {
+    let args: Vec<_> = args.into_iter().collect();
+    let guest = GuestCli::installed();
+    let cli = match parse_arguments(args.iter().cloned(), matches!(&guest, Ok(Some(_)))) {
         Ok(cli) => cli,
         Err(refusal) => return report_parse_refusal(&refusal, context),
     };
@@ -103,7 +107,10 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
     }
     let default_hook = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| run_command(cli.command, context)));
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        let guest = guest?.filter(|_| context.instance.isolated_home().is_none());
+        run_command(cli.command, &args[1..], guest, context)
+    }));
     panic::set_hook(default_hook);
     match outcome {
         Ok(Ok(code)) => ProcessEnding::Exit(code),
@@ -115,13 +122,18 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
 /// The program's arguments read against its command tree, which holds `daemon install` and
 /// `uninstall` only where this system registers the service, so elsewhere clap refuses them as
 /// unknown and its help leaves them out. Fails with clap's refusal, help or version.
-fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
+fn parse_arguments(
+    args: impl IntoIterator<Item = OsString>,
+    is_guest: bool,
+) -> Result<Cli, clap::Error> {
     let registration = ServiceManager::local();
     let mut command = Cli::command();
     let signed_out = "while-signed-out";
-    if let Some(manager) = registration {
+    let offers_signed_out =
+        is_guest || registration.is_some_and(ServiceManager::offers_signed_out_install);
+    if registration.is_some() {
         command = command.mut_subcommand("daemon", ServiceRegistrationCommand::augment_subcommands);
-        if manager.offers_signed_out_install() {
+        if offers_signed_out {
             command = command.mut_subcommand("daemon", |daemon| {
                 daemon.mut_subcommand("install", |install| {
                     install.arg(
@@ -144,7 +156,7 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap
         let mut registration_command = ServiceRegistrationCommand::from_arg_matches(daemon)
             .map_err(|refusal| refusal.format(&mut command))?;
         if let ServiceRegistrationCommand::Install(install) = &mut registration_command
-            && registration.offers_signed_out_install()
+            && offers_signed_out
             && let Some(options) = daemon.subcommand_matches("install")
         {
             install.while_signed_out = options.get_flag(signed_out);
@@ -164,6 +176,8 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap
 /// Runs one command and answers the exit code its run ends with.
 fn run_command<Output: Write, ErrorOutput: Write>(
     command: Command,
+    arguments: &[OsString],
+    guest: Option<GuestCli>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     if context.instance.isolated_home().is_some()
@@ -179,13 +193,44 @@ fn run_command<Output: Write, ErrorOutput: Write>(
             )
             .into());
     }
+    if let Some(guest) = guest {
+        // Only a parsed command may cross to Windows. The guest never runs a local
+        // service manager or opens the Linux account's offline storage.
+        match &command {
+            Command::Daemon(
+                daemon @ (DaemonCommand::Registration(..)
+                | DaemonCommand::Start(_)
+                | DaemonCommand::Restart(_)
+                | DaemonCommand::Stop(_)
+                | DaemonCommand::Bridge {
+                    distribution: Some(_),
+                }),
+            ) => {
+                return run_on_host(guest, daemon.host_arguments(guest, arguments));
+            }
+            Command::Data(DataCommand::Erase(_)) => {
+                return run_on_host(guest, async { Ok(arguments.to_vec()) });
+            }
+            Command::Data(DataCommand::Restore(restore)) => {
+                return restore.run_on_host(guest);
+            }
+            Command::Account(_)
+            | Command::Crash(_)
+            | Command::Daemon(
+                DaemonCommand::Status(_) | DaemonCommand::Bridge { distribution: None },
+            )
+            | Command::Data(DataCommand::Export(_))
+            | Command::Open(_)
+            | Command::Workflow(_) => {}
+        }
+    }
     match command {
-        Command::Account(command) => run_account_command(&command, context),
-        Command::Crash(command) => run_crash_command(&command, context),
-        Command::Daemon(command) => run_daemon_command(&command, context),
-        Command::Data(command) => run_data_command(&command, context),
-        Command::Open(args) => open(&args),
-        Command::Workflow(args) => run_workflow_command(&args, context),
+        Command::Account(command) => run_account_command(&command, guest, context),
+        Command::Crash(command) => run_crash_command(&command, guest, context),
+        Command::Daemon(command) => run_daemon_command(&command, guest, context),
+        Command::Data(command) => run_data_command(&command, guest, context),
+        Command::Open(args) => open(&args, guest),
+        Command::Workflow(args) => run_workflow_command(&args, guest, context),
     }
 }
 
@@ -236,6 +281,19 @@ pub(crate) fn report_failure<Output: Write, ErrorOutput: Write>(
         .find_map(|cause| cause.downcast_ref::<clap::Error>())
     {
         return report_parse_refusal(refusal, context);
+    }
+    // The terminal pane also reads this exact diagnostic from its bridge command.
+    if failure.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|source| source.is::<InteropDisabled>())
+    }) {
+        return ProcessEnding::Exit(write_error_lines(
+            &format!("{InteropDisabled}\n"),
+            ExitCode::Unavailable,
+            context,
+        ));
     }
     let (code, lines) = match exit_code_for_failure(failure) {
         Ok(ProcessEnding::CtrlC) => return ProcessEnding::CtrlC,
@@ -349,4 +407,21 @@ fn panic_failure(payload: &(dyn Any + Send)) -> anyhow::Error {
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("no message");
     anyhow::anyhow!("the command failed unexpectedly: {message}")
+}
+
+#[cfg(test)]
+#[test]
+fn a_backup_name_cannot_redirect_a_guest_restore_to_the_linux_service() {
+    for name in ["--help", "-h", "--isolated-home", "--isolated-home=folder"] {
+        let restore = ["sidekicks", "data", "restore", "--yes", "--", name].map(OsString::from);
+        let cli = parse_arguments(restore, true).expect("a positional backup name");
+        assert!(matches!(
+            cli.command,
+            Command::Data(DataCommand::Restore(_))
+        ));
+        #[cfg(feature = "test-support")]
+        assert!(cli.isolated_home.is_none());
+        let options = ["sidekicks", "data", "restore", name].map(OsString::from);
+        assert!(parse_arguments(options, true).is_err());
+    }
 }

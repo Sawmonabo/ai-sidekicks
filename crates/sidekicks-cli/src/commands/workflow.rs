@@ -14,11 +14,12 @@ use sidekicks_contracts::wire::id::IdError;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_platforms::wsl::GuestCli;
 use tokio_util::sync::CancellationToken;
 
 use super::one_line;
 use crate::command_context::CommandContext;
-use crate::connected_command::run_connected;
+use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
 
 mod definition;
@@ -103,6 +104,7 @@ fn parse_input(text: &str) -> serde_json::Result<JsonRecord> {
 }
 
 struct WorkflowClient<'a> {
+    guest: Option<GuestCli>,
     client: &'a JsonRpcClient,
     cancel: &'a CancellationToken,
     json: bool,
@@ -174,16 +176,23 @@ impl WorkflowClient<'_> {
 /// A connection or output failure also ends the command.
 pub(crate) fn run_workflow_command<Output: Write, ErrorOutput: Write>(
     args: &WorkflowArgs,
+    guest: Option<GuestCli>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
-    let result = run_connected(&context.instance, async |connection, cancel| {
-        let workflows = WorkflowClient {
-            client: connection.client(),
-            cancel,
-            json: args.json,
-        };
-        workflows.execute(&args.command).await
-    })?;
+    let result = run_connected(
+        &context.instance,
+        guest,
+        MissingGateway::Start,
+        async |connection, cancel| {
+            let workflows = WorkflowClient {
+                guest,
+                client: connection.client(),
+                cancel,
+                json: args.json,
+            };
+            workflows.execute(&args.command).await
+        },
+    )?;
     writeln!(context.stdout, "{result}")?;
     context.stdout.flush()?;
     Ok(ExitCode::Success)

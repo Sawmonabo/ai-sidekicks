@@ -52,7 +52,7 @@ pub use guest::{
     GuestRequestHold, guest_environment, guest_folders, hold_guest_request, is_isolated_home,
     prepare_guest, runtime_folders, serve, stop_recorded_server,
 };
-pub use interop::{run_host_daemon_command, start_terminal_bridge};
+pub use interop::{GuestCli, HostCli, InteropDisabled};
 pub use stream::{MAX_FRAME_BYTES, WslReceiver, WslSender, WslStream, read_frame, write_frame};
 
 /// Whether this platform can launch a WSL distribution.

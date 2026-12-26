@@ -9,7 +9,7 @@ use std::io;
 
 use anstream::stream::RawStream;
 use anstream::{AutoStream, ColorChoice};
-use sidekicks_platforms::{DaemonInstance, wsl};
+use sidekicks_platforms::DaemonInstance;
 
 use crate::command_context::CommandContext;
 
@@ -32,11 +32,7 @@ fn main() -> std::process::ExitCode {
         stdout,
         stderr,
     };
-    let arguments: Vec<_> = std::env::args_os().collect();
-    let ending = match wsl::run_host_daemon_command(arguments.get(1..).unwrap_or_default()) {
-        Ok(()) => program::run_program(arguments, &mut context),
-        Err(failure) => program::report_failure(&failure.into(), &mut context),
-    };
+    let ending = program::run_program(std::env::args_os(), &mut context);
     program::end_process(ending, &mut context).into()
 }
 

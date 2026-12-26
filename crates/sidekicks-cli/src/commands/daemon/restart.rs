@@ -42,9 +42,9 @@ const RESTARTED_LINE: &str = "Restarted the background service.\n";
 #[derive(Debug, Args)]
 pub(crate) struct RestartArgs {
     #[command(flatten)]
-    confirmation: ConfirmationArgs,
+    pub(super) confirmation: ConfirmationArgs,
     #[command(flatten)]
-    start: StartArgs,
+    pub(super) start: StartArgs,
 }
 
 /// What the restart's first half did.

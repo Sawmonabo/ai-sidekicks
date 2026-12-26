@@ -15,11 +15,12 @@ use sidekicks_contracts::daemon::data::{
     DaemonDataExportStartRequest, DaemonDataExportSubscribe, DaemonDataExportSubscribeRequest,
     DataExportJobId, DataExportProgress,
 };
+use sidekicks_platforms::wsl::GuestCli;
 use sidekicks_std::number::LocalNumberFormat;
 
 use crate::command_context::CommandContext;
 use crate::commands::{one_line, service_path};
-use crate::connected_command::run_connected;
+use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
 
 /// The `data export` command's argument.
@@ -34,68 +35,76 @@ pub(crate) struct ExportArgs {
 /// export, as a write to the output fails, and as a canceled call after a Ctrl-C.
 pub(crate) fn export_data<Output: Write, ErrorOutput: Write>(
     args: &ExportArgs,
+    guest: Option<GuestCli>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
-    let destination = service_path(&args.folder)?;
     let stderr = &mut context.stderr;
     let numbers = LocalNumberFormat::read();
-    let exported = run_connected(&context.instance, async |connection, cancel| {
-        let client = connection.client();
-        // Not canceled by the token: an export the service started is canceled by its id below.
-        let job_id = client
-            .call::<DaemonDataExportStart>(&DaemonDataExportStartRequest { destination })
-            .await?
-            .job_id;
-        let request = DaemonDataExportSubscribeRequest { job_id };
-        let (_, mut progress) = tokio::select! {
-            opened = client.subscribe::<DaemonDataExportSubscribe>(&request) => opened?,
-            () = cancel.cancelled() => return cancel_export(client, job_id).await,
-        };
-        loop {
-            let emission = tokio::select! {
-                emission = progress.next() => emission,
+    let exported = run_connected(
+        &context.instance,
+        guest,
+        MissingGateway::Start,
+        async |connection, cancel| {
+            let destination = service_path(&args.folder, guest, cancel).await?;
+            let client = connection.client();
+            // Not canceled by the token: an export the service started is canceled by its id below.
+            let job_id = client
+                .call::<DaemonDataExportStart>(&DaemonDataExportStartRequest { destination })
+                .await?
+                .job_id;
+            let request = DaemonDataExportSubscribeRequest { job_id };
+            let (_, mut progress) = tokio::select! {
+                opened = client.subscribe::<DaemonDataExportSubscribe>(&request) => opened?,
                 () = cancel.cancelled() => return cancel_export(client, job_id).await,
             };
-            match emission.ok_or_else(|| {
-                anyhow!(
-                    "the background service stopped telling the export's progress before it ended"
-                )
-            })?? {
-                DataExportProgress::Running {
-                    sessions_exported,
-                    sessions_total,
-                } => {
-                    let line = format!(
-                        "Exporting… {} of {}.\n",
-                        numbers.count(sessions_exported.get()),
-                        describe_session_count(sessions_total.get(), &numbers)
-                    );
-                    stderr.write_all(line.as_bytes())?;
-                    stderr.flush()?;
-                }
-                DataExportProgress::Completed {
-                    path,
-                    sessions_exported,
-                    ..
-                } => {
-                    return Ok(format!(
-                        "Exported {} to {}.\n",
-                        describe_session_count(sessions_exported.get(), &numbers),
-                        one_line(path.as_str())
-                    ));
-                }
-                DataExportProgress::Failed { message } => {
-                    return Err(anyhow!("the export failed: {}", one_line(message.as_str())));
-                }
-                DataExportProgress::Canceled { path } => {
-                    return Err(anyhow!(
-                        "the export was canceled; {} holds what was written before it stopped",
-                        one_line(path.as_str())
-                    ));
+            loop {
+                let emission = tokio::select! {
+                    emission = progress.next() => emission,
+                    () = cancel.cancelled() => return cancel_export(client, job_id).await,
+                };
+                let update = emission.ok_or_else(|| {
+                    anyhow!(
+                        "the background service stopped telling the export's progress \
+                         before it ended"
+                    )
+                })??;
+                match update {
+                    DataExportProgress::Running {
+                        sessions_exported,
+                        sessions_total,
+                    } => {
+                        let line = format!(
+                            "Exporting… {} of {}.\n",
+                            numbers.count(sessions_exported.get()),
+                            describe_session_count(sessions_total.get(), &numbers)
+                        );
+                        stderr.write_all(line.as_bytes())?;
+                        stderr.flush()?;
+                    }
+                    DataExportProgress::Completed {
+                        path,
+                        sessions_exported,
+                        ..
+                    } => {
+                        return Ok(format!(
+                            "Exported {} to {}.\n",
+                            describe_session_count(sessions_exported.get(), &numbers),
+                            one_line(path.as_str())
+                        ));
+                    }
+                    DataExportProgress::Failed { message } => {
+                        return Err(anyhow!("the export failed: {}", one_line(message.as_str())));
+                    }
+                    DataExportProgress::Canceled { path } => {
+                        return Err(anyhow!(
+                            "the export was canceled; {} holds what was written before it stopped",
+                            one_line(path.as_str())
+                        ));
+                    }
                 }
             }
-        }
-    })?;
+        },
+    )?;
     context.stdout.write_all(exported.as_bytes())?;
     context.stdout.flush()?;
     Ok(ExitCode::Success)

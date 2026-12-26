@@ -10,12 +10,13 @@ use sidekicks_client::error::ClientError;
 use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_contracts::account::sign_in::{AccountSignInState, AccountSignOut};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_platforms::wsl::GuestCli;
 
 use self::login::login;
 use self::show::show;
 use crate::command_context::CommandContext;
 use crate::commands::daemon::start::{DaemonStart, RepairLine, start_daemon};
-use crate::connected_command::run_connected;
+use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
 
 mod login;
@@ -41,13 +42,18 @@ pub(crate) enum AccountCommand {
 /// Starts a stopped service for sign-in and sign-out only. Fails on service or terminal errors.
 pub(crate) fn run_account_command<Output: Write, ErrorOutput: Write>(
     command: &AccountCommand,
+    guest: Option<GuestCli>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     let stderr = &mut context.stderr;
-    if matches!(
-        command,
-        AccountCommand::Login { .. } | AccountCommand::Logout
-    ) {
+    let missing = match command {
+        AccountCommand::Login { no_browser } => MissingGateway::Login {
+            no_browser: *no_browser,
+        },
+        AccountCommand::Logout => MissingGateway::Logout,
+        AccountCommand::Show => MissingGateway::Start,
+    };
+    if guest.is_none() && !matches!(command, AccountCommand::Show) {
         let mut repair = RepairLine::new(stderr);
         let started = start_daemon(&context.instance, None, HANDSHAKE_DEADLINE, |details| {
             repair.show(details);
@@ -63,24 +69,29 @@ pub(crate) fn run_account_command<Output: Write, ErrorOutput: Write>(
             )?;
         }
     }
-    let result = run_connected(&context.instance, async |connection, cancel| {
-        let client = connection.client();
-        match command {
-            AccountCommand::Login { no_browser } => {
-                login(client, *no_browser, stderr, cancel).await
+    let result = run_connected(
+        &context.instance,
+        guest,
+        missing,
+        async |connection, cancel| {
+            let client = connection.client();
+            match command {
+                AccountCommand::Login { no_browser } => {
+                    login(client, *no_browser, stderr, cancel).await
+                }
+                AccountCommand::Logout => {
+                    client
+                        .call_until::<AccountSignOut>(&EmptyPayload {}, cancel)
+                        .await?;
+                    Ok(Some("Signed out".to_owned()))
+                }
+                AccountCommand::Show => tokio::select! {
+                    result = show(client) => result.map(Some),
+                    () = cancel.cancelled() => Err(ClientError::Canceled.into()),
+                },
             }
-            AccountCommand::Logout => {
-                client
-                    .call_until::<AccountSignOut>(&EmptyPayload {}, cancel)
-                    .await?;
-                Ok(Some("Signed out".to_owned()))
-            }
-            AccountCommand::Show => tokio::select! {
-                result = show(client) => result.map(Some),
-                () = cancel.cancelled() => Err(ClientError::Canceled.into()),
-            },
-        }
-    })?;
+        },
+    )?;
     let Some(line) = result else {
         // A cancellation in another window has no diagnostic and is not a local Ctrl-C.
         return Ok(ExitCode::TemporaryFailure);

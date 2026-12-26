@@ -70,7 +70,7 @@ pub(crate) struct StartArgs {
     /// How long to wait for the started background service to answer, in milliseconds [default:
     /// 10000].
     #[arg(long, value_name = "MS")]
-    timeout: Option<u64>,
+    pub(super) timeout: Option<u64>,
 }
 
 /// How a start ended without failing.

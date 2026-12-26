@@ -12,12 +12,14 @@ use sidekicks_contracts::daemon::backup::{
     BACKUP_MISSING_DISTRIBUTION_MESSAGE, BackupManifest, DATABASE_RESTORE_MODE,
     DaemonBackupRestoredPayload, read_backup_manifest,
 };
+use sidekicks_platforms::wsl::GuestCli;
 use sidekicks_std::file::manifest::manifest_reader;
 use tokio_util::sync::CancellationToken;
 
 use crate::command_context::CommandContext;
 use crate::commands::data::offline_mode::run_offline_command;
 use crate::confirmation::{ConfirmationArgs, confirm};
+use crate::connected_command::run_on_host;
 use crate::exit_codes::{CommandFailure, ExitCode};
 use crate::local::LocalClock;
 
@@ -28,6 +30,21 @@ pub(crate) struct RestoreArgs {
     backup: PathBuf,
     #[command(flatten)]
     confirmation: ConfirmationArgs,
+}
+
+impl RestoreArgs {
+    /// Hand the translated backup to Windows as a positional argument. Only failure returns.
+    pub(crate) fn run_on_host(&self, guest: GuestCli) -> anyhow::Result<ExitCode> {
+        run_on_host(guest, async {
+            let mut arguments = vec![OsString::from("data"), OsString::from("restore")];
+            if self.confirmation.yes {
+                arguments.push("--yes".into());
+            }
+            arguments.push("--".into());
+            arguments.push(guest.service_path(&self.backup).await?.into_os_string());
+            Ok(arguments)
+        })
+    }
 }
 
 /// Restores the backup, resolved against the working folder, once the person confirms, and
