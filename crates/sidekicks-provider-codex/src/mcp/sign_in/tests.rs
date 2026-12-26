@@ -2,39 +2,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use futures::future::BoxFuture;
-use futures::{SinkExt as _, StreamExt as _};
-use interprocess::local_socket::tokio::Listener;
-use interprocess::local_socket::traits::tokio::Listener as _;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
-use sidekicks_platforms::{
-    CAN_BIND_A_SOCKET_LISTENER, LeftoverSweep, ProgramStart, bind_socket_listener,
-    create_file_atomically, short_socket_folder,
-};
+use sidekicks_platforms::{CAN_BIND_A_SOCKET_LISTENER, short_socket_folder};
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
     ProviderSignInReturn, ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
-use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio::sync::oneshot;
-use tokio_tungstenite::tungstenite::Message;
 
 use super::{CODEX_CREDENTIALS_FILE, read_codex_saved_sign_in, sign_in_with_codex_client};
 use crate::DESCRIPTOR;
-use crate::app_server_protocol::{
-    MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD,
-};
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::registry::{CodexServiceRegistry, OneHome, home_socket_path};
+use crate::service::supervisor::CodexServiceSocket;
 use crate::service::supervisor::test_service::{
-    STAND_IN_CODEX, UnheardEvents, script_codex_service, test_codex_service_dependencies,
+    APP_SERVER_STAND_IN, CodexServiceScript, ProgramPerHome, SAVED_LOGIN_NAME, TestCodexProgram,
+    UnheardEvents, script_codex_service, test_codex_service_dependencies,
+    write_codex_service_script,
 };
-use crate::service::supervisor::{CodexProgramResolver, CodexServiceSocket};
 use crate::transport::connection::scripted_service::ScriptedService;
 
 /// The server signed in to.
@@ -59,15 +49,11 @@ const PERSON_SIGN_INS: &str = concat!(
 /// A registry whose throwaway services answer logins, beside a person's Codex folder holding
 /// their own saved sign-ins, the scripted service on that folder, and where those sign-ins are.
 struct CodexSignInFixture {
+    _service_script: CodexServiceScript,
     folder: tempfile::TempDir,
     registry: Arc<CodexServiceRegistry>,
     script: ScriptedService,
     person_sign_ins: PathBuf,
-}
-
-// The program each throwaway service resolves to, saving its sign-ins in its own home.
-struct LoginAnsweringProgram {
-    program: PathBuf,
 }
 
 // Killed by reading the expiry as seconds, by matching a saved sign-in on its name alone or
@@ -129,95 +115,21 @@ async fn a_codex_takeover_leaves_the_persons_saved_sign_ins_as_they_were() {
     assert_eq!(left, 0, "the sign-in's own folder is removed");
 }
 
-impl CodexProgramResolver for LoginAnsweringProgram {
-    fn resolve<'call>(
-        &'call self,
-        home: &'call CodexServiceHome,
-    ) -> BoxFuture<'call, Result<ResolvedProviderExecutable, DriverError>> {
-        let socket = home_socket_path(&home.codex_home);
-        std::fs::create_dir_all(socket.parent().expect("the socket has a folder"))
-            .expect("the socket's folder is made");
-        let listener = bind_socket_listener(&socket).expect("the stand-in listens");
-        tokio::spawn(answer_logins(listener, home.codex_home.clone()));
-        let resolved = ResolvedProviderExecutable {
-            guest: None,
-            requested_command: "codex".to_owned(),
-            resolved_executable_path: self.program.clone(),
-            start: ProgramStart {
-                program: self.program.clone(),
-                leading_arguments: Vec::new(),
-            },
-            environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
-        };
-        Box::pin(async move { Ok(resolved) })
-    }
-}
-
-async fn answer_logins(listener: Listener, codex_home: PathBuf) {
-    while let Ok(stream) = listener.accept().await {
-        let codex_home = codex_home.clone();
-        tokio::spawn(async move {
-            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
-                return;
-            };
-            while let Some(Ok(message)) = socket.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let request: Value = serde_json::from_str(&text).expect("the daemon sends JSON");
-                if request.get("id").is_none() {
-                    continue;
-                }
-                let mut messages = Vec::new();
-                let result = match request["method"].as_str() {
-                    Some("initialize") => {
-                        json!({"userAgent": "ai-sidekicks-daemon/0.130.0 (test)"})
-                    }
-                    Some(MCP_SERVER_OAUTH_LOGIN_METHOD) => {
-                        let saved = json!({"docs|key": saved(
-                            request["params"]["name"].as_str().expect("a name"),
-                            SERVER_ADDRESS,
-                            SIGNED_IN_ACCESS,
-                        )});
-                        std::fs::write(codex_home.join(CODEX_CREDENTIALS_FILE), saved.to_string())
-                            .expect("the stand-in saves its sign-in");
-                        messages.push(json!({"jsonrpc": "2.0",
-                            "method": MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD,
-                            "params": {"name": request["params"]["name"],
-                                "loginId": "login-one", "success": true}}));
-                        json!({"authorizationUrl": "https://auth.example.test/authorize",
-                            "loginId": "login-one"})
-                    }
-                    _ => json!({}),
-                };
-                let reply = json!({"id": request["id"], "result": result});
-                for message in std::iter::once(reply).chain(messages) {
-                    if socket
-                        .send(Message::Text(message.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        });
-    }
-}
-
 fn codex_sign_in_fixture() -> CodexSignInFixture {
     let folder = short_socket_folder().expect("a scratch folder is made");
-    let program = folder.path().join("codex");
-    create_file_atomically(
-        &program,
-        STAND_IN_CODEX.as_bytes(),
-        0o755,
-        LeftoverSweep::Unswept,
-    )
-    .expect("the stand-in is written");
+    let service_script = write_codex_service_script(folder.path(), APP_SERVER_STAND_IN, None);
     let dependencies = test_codex_service_dependencies(
         folder.path(),
-        Arc::new(LoginAnsweringProgram { program }),
+        Arc::new(ProgramPerHome {
+            program: TestCodexProgram {
+                program: service_script.path().to_owned(),
+                environment: vec![(
+                    SAVED_LOGIN_NAME.to_owned(),
+                    saved(SERVER_NAME, SERVER_ADDRESS, SIGNED_IN_ACCESS).to_string(),
+                )],
+            },
+            records_folder: folder.path().to_owned(),
+        }),
         Arc::new(UnheardEvents),
         Arc::new(UnrecordedChildren),
     );
@@ -244,6 +156,7 @@ fn codex_sign_in_fixture() -> CodexSignInFixture {
         Arc::new(OneHome(person_home)),
     );
     CodexSignInFixture {
+        _service_script: service_script,
         folder,
         registry,
         script,

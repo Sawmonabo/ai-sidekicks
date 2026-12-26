@@ -12,25 +12,14 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{TEST_DISPATCHES_HOOK_MODE, TEST_SESSION_SHELL_KIND};
+use crate::app_server_protocol::{
+    MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD,
+};
 use crate::service::command_line::{
     CODEX_HOOK_TIMEOUT, TerminalServiceHooks, read_terminal_service_hooks,
 };
 use crate::session::errors::{CODEX_ACTIVE_WRITER_MESSAGE, CODEX_INVALID_REQUEST_CODE};
 use crate::thread::settings::hook_rows::codex_daemon_hook_rows;
-
-/// A Codex stand-in: as the executor it answers the relay's `initialize` and waits on its input;
-/// as the service it waits, the test's listener answering in its place.
-#[cfg(test)]
-pub(crate) const STAND_IN_CODEX: &str = r#"#!/bin/sh
-case " $* " in
-  *" exec-server "*)
-    IFS= read -r _initialize
-    printf '%s\n' '{"id":"sidekicks-relay-1","result":{}}'
-    exec cat >/dev/null
-    ;;
-esac
-exec sleep 30
-"#;
 
 /// The conversation a machine probe's ephemeral start opens on a test service.
 pub(crate) const PROBE_THREAD_ID: &str = "probe-thread";
@@ -55,6 +44,8 @@ pub(crate) struct StandInReplies {
     pub(crate) lists_tool_hooks: bool,
     /// The reply to a config read.
     pub(crate) config_read: Option<Value>,
+    /// Where and what to save on a successful MCP sign-in.
+    pub(crate) saved_sign_in: Option<(PathBuf, Value)>,
     /// The one turn listed on every conversation the service resumes, which the resume answers as
     /// running while the turn is in progress.
     pub(crate) resumed_turn: Option<Value>,
@@ -193,11 +184,32 @@ pub(crate) async fn answer_as_codex_service(
                 json!({"id": id, "result": {"data": own_written(&replies)}})
             }
             Some("thread/loaded/list") => json!({"id": id, "result": {"data": []}}),
+            Some(MCP_SERVER_OAUTH_LOGIN_METHOD) => {
+                let (file, mut saved) = replies.saved_sign_in.clone().expect("a login is set");
+                saved["server_name"] = request["params"]["name"].clone();
+                std::fs::write(file, json!({"docs|key": saved}).to_string())
+                    .expect("the stand-in saves its sign-in");
+                notices.push(json!({"jsonrpc": "2.0",
+                    "method": MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD,
+                    "params": {"name": request["params"]["name"],
+                        "loginId": "login-one", "success": true}}));
+                json!({"id": id, "result": {
+                    "authorizationUrl": "https://auth.example.test/authorize",
+                    "loginId": "login-one"}})
+            }
             Some("account/login/start") if request["params"]["type"] == "chatgptDeviceCode" => {
                 json!({"id": id, "result": {"type": "chatgptDeviceCode",
                     "loginId": STAND_IN_LOGIN_ID,
                     "verificationUrl": "https://auth.openai.com/codex/device",
                     "userCode": "ABCD-1234"}})
+            }
+            Some("account/login/start")
+                if matches!(
+                    request["params"]["type"].as_str(),
+                    Some("apiKey" | "chatgptAuthTokens")
+                ) =>
+            {
+                json!({"id": id, "result": {"type": request["params"]["type"]}})
             }
             Some("account/login/cancel") => {
                 notices.push(

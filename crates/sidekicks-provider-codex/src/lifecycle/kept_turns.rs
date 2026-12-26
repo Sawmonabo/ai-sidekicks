@@ -12,6 +12,7 @@ use std::sync::Arc;
 use futures::future::join_all;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::ProcessRecord;
 use sidekicks_provider::driver::session_control::{EndKeptTurnsParams, KeptTurnsEnding};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -64,8 +65,8 @@ pub(super) enum KeptTurnInterrupt {
 
 /// A connection on one running service the home's records keep.
 pub(crate) struct KeptConnection {
-    /// The service's process's id.
-    pub(crate) process_id: u32,
+    /// The exact service that received these interrupts.
+    pub(crate) process: ProcessRecord,
     /// The connection: the daemon's own, or one of its own on a service it only joins.
     pub(crate) connection: Arc<CodexAppServerConnection>,
     /// The notifications of a connection of its own, in arrival order; `None` on the daemon's own.
@@ -119,33 +120,49 @@ pub(crate) async fn join_kept_service(
         &service.home().codex_home,
     )
     .await?;
-    let own_process = service.process_identity().map(|own| own.process_id);
+    let own = service.lasting_connection();
+    let own_process = own.as_ref().map(|(process, _)| process);
     // The daemon's own first, where the moved conversations run.
-    running.sort_by_key(|kept| Some(kept.process_id) != own_process);
+    running.sort_by_key(|kept| Some(&kept.process) != own_process);
+    // Dial the neighbors together. Even if one never answers, keep half of the remaining
+    // time for the interrupts or unloads on services that did answer.
+    let now = Instant::now();
+    let join_by = now + deadline.saturating_duration_since(now) / 2;
+    let own = own.as_ref();
+    let joined = join_all(running.iter().map(|kept| async move {
+        if let Some((process, connection)) = own
+            && *process == kept.process
+        {
+            return Ok(Some(KeptConnection {
+                process: kept.process.clone(),
+                connection: Arc::clone(connection),
+                frames: None,
+            }));
+        }
+        let join = join_one_kept_service(service, kept, join_by);
+        let joined = tokio::time::timeout_at(join_by, join)
+            .await
+            .map_err(|error| CodexError::Transport {
+                detail: "The kept Codex service did not answer in time.".to_owned(),
+                cause: Some(Box::new(error)),
+            })??;
+        Ok(joined.map(|(connection, frames)| KeptConnection {
+            process: kept.process.clone(),
+            connection: Arc::new(connection),
+            frames: Some(frames),
+        }))
+    }))
+    .await;
     let mut connections = Vec::new();
     let mut unjoined = None;
-    for kept in running {
-        if Some(kept.process_id) == own_process
-            && let Ok(connection) = service.connection()
-        {
-            connections.push(KeptConnection {
-                process_id: kept.process_id,
-                connection,
-                frames: None,
-            });
-            continue;
-        }
-        match join_one_kept_service(service, &kept, deadline).await {
-            Ok(Some((connection, frames))) => connections.push(KeptConnection {
-                process_id: kept.process_id,
-                connection: Arc::new(connection),
-                frames: Some(frames),
-            }),
+    for (kept, result) in running.iter().zip(joined) {
+        match result {
+            Ok(Some(connection)) => connections.push(connection),
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
-                    process_id = kept.process_id,
+                    process_id = kept.process.id(),
                     "a running codex service the home's records keep could not be joined; the \
                      others are"
                 );
@@ -159,13 +176,13 @@ pub(crate) async fn join_kept_service(
     }
 }
 
-/// A kept turn's end `ended` on the service whose process is `process_id`, read again where its
+/// A kept turn's end `ended` on the service whose process is `process`, read again where its
 /// connection closed before Codex answered: the turn ended with its service once that process has
 /// ended, read from the home's records by `deadline`; any other end, and a close while the service
 /// still runs, stands as it was.
 pub(super) async fn read_end_after_close(
     service: &CodexService,
-    process_id: u32,
+    process: &ProcessRecord,
     ended: Result<KeptTurnInterrupt, CodexError>,
     deadline: Instant,
 ) -> Result<KeptTurnInterrupt, CodexError> {
@@ -177,7 +194,7 @@ pub(super) async fn read_end_after_close(
                 ..
             }),
         ) => {
-            if has_kept_service_ended(service, process_id, deadline).await {
+            if has_kept_service_ended(service, process, deadline).await {
                 return Ok(KeptTurnInterrupt::EndedWithService);
             }
             Err(error)
@@ -260,7 +277,7 @@ async fn end_turns_holding_session(
                     deadline,
                 )
                 .await;
-                ended = read_end_after_close(service, kept.process_id, ended, deadline).await;
+                ended = read_end_after_close(service, &kept.process, ended, deadline).await;
                 if !matches!(ended, Ok(KeptTurnInterrupt::ThreadGone)) {
                     break;
                 }
@@ -359,12 +376,12 @@ async fn join_one_kept_service(
     let (events, frames) = CodexDetachedFrames::new();
     let bound = deadline.saturating_duration_since(Instant::now());
     match service
-        .dial_detached_connection(kept_socket, events, bound)
+        .dial_detached_connection(kept_socket, kept.listener.clone(), events, bound)
         .await
     {
         Ok(connection) => Ok(Some((connection, frames))),
         Err(error) => {
-            if has_kept_service_ended(service, kept.process_id, deadline).await {
+            if has_kept_service_ended(service, &kept.process, deadline).await {
                 return Ok(None);
             }
             Err(error)
@@ -372,12 +389,12 @@ async fn join_one_kept_service(
     }
 }
 
-// Whether the service whose process is `process_id` on `service`'s home has ended, read again
+// Whether the service whose process is `process` on `service`'s home has ended, read again
 // from the home's records by `deadline`; `false` where it still runs, and where the read failed,
 // which is logged, or ran past `deadline`.
 async fn has_kept_service_ended(
     service: &CodexService,
-    process_id: u32,
+    process: &ProcessRecord,
     deadline: Instant,
 ) -> bool {
     let read = read_running_kept_services(
@@ -385,7 +402,7 @@ async fn has_kept_service_ended(
         &service.home().codex_home,
     );
     match tokio::time::timeout_at(deadline, read).await {
-        Ok(Ok(running)) => !running.iter().any(|kept| kept.process_id == process_id),
+        Ok(Ok(running)) => !running.iter().any(|kept| kept.process == *process),
         Ok(Err(error)) => {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),

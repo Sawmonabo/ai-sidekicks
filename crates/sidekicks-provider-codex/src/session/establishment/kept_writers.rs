@@ -56,7 +56,7 @@ pub(super) async fn let_go_on_kept_services(
     let let_go = join_all(joined.into_iter().filter_map(|kept| {
         let frames = kept.frames?;
         Some(let_go_on_kept_service(
-            kept.process_id,
+            kept.process.id(),
             kept.connection,
             frames,
             thread_id,
@@ -107,39 +107,41 @@ async fn let_go_on_kept_service(
     thread_id: &str,
     deadline: Instant,
 ) -> (u32, bool) {
-    unsubscribe_codex_thread(&connection, thread_id).await;
-    let is_unloaded = await_unloaded_on(&connection, &mut frames, thread_id, deadline).await;
+    let release = async {
+        unsubscribe_codex_thread(&connection, thread_id).await;
+        await_unloaded_on(&connection, &mut frames, thread_id).await
+    };
+    let is_unloaded = tokio::time::timeout_at(deadline, release)
+        .await
+        .unwrap_or(false);
     (process_id, is_unloaded)
 }
 
 // Waits until the service on `connection` no longer holds `thread_id` loaded, each `thread/closed`
 // among `frames` confirmed by reading the loaded conversations, since a close can be stale; a
-// connection that dropped holds nothing. `false` once `deadline` passed.
+// connection that dropped holds nothing.
 async fn await_unloaded_on(
     connection: &CodexAppServerConnection,
     frames: &mut mpsc::UnboundedReceiver<CodexDetachedFrame>,
     thread_id: &str,
-    deadline: Instant,
 ) -> bool {
     loop {
         // Frames queue from the dial on, so a close before the read is not missed.
         if is_thread_unloaded(connection, thread_id).await {
             return true;
         }
-        let closed = async {
-            while let Some((method, params)) = frames.recv().await {
-                if method == THREAD_CLOSED_METHOD
-                    && read_codex_frame_threads(&method, &params)
-                        .thread_id
-                        .as_deref()
-                        == Some(thread_id)
-                {
-                    return;
-                }
+        loop {
+            let Some((method, params)) = frames.recv().await else {
+                return true;
+            };
+            if method == THREAD_CLOSED_METHOD
+                && read_codex_frame_threads(&method, &params)
+                    .thread_id
+                    .as_deref()
+                    == Some(thread_id)
+            {
+                break;
             }
-        };
-        if tokio::time::timeout_at(deadline, closed).await.is_err() {
-            return false;
         }
     }
 }

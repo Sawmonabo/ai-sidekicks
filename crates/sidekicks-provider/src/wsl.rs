@@ -9,6 +9,9 @@ use serde_json::Value;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_ipc::caller_process::provider_services::{
+    ProviderServiceConnectionId, ServiceDial, guest_services,
+};
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_platforms::{PathRules, PinnedUnixDomainStream, Spawner};
 use tokio::io::AsyncReadExt as _;
@@ -174,8 +177,10 @@ pub enum Request {
         provider: ProviderId,
         /// The service's socket path inside the distribution.
         socket: PathBuf,
-        /// Wait only when the caller just launched this service.
-        wait_for_listener: bool,
+        /// The selected guest's storage roots.
+        roots: GuestRoots,
+        /// The guest process or existing connection that must own the listener.
+        dial: ServiceDial<uuid::Uuid>,
     },
 }
 
@@ -353,25 +358,29 @@ pub async fn serve(
         Request::Connect {
             socket,
             provider,
-            wait_for_listener,
+            roots,
+            dial,
         } => {
             let provider = descriptor(&provider)?;
+            roots.checked(spawner).await?;
+            let dial = dial.try_map_owner(guest_child_process)?;
             let connect = async {
-                let service = if wait_for_listener {
+                let service = if dial.waits_for_listener() {
                     PinnedUnixDomainStream::connect_when_listening(&socket).await?
                 } else {
                     PinnedUnixDomainStream::connect(&socket).await?
                 };
-                sidekicks_ipc::caller_process::provider_services::guest_services()
-                    .hold_serving(provider.id, service)
+                guest_services()
+                    .hold_serving(provider.id, service, dial)
                     .await
                     .map_err(io::Error::other)
             };
-            let (mut service, _hold) = tokio::select! {
+            let (mut service, hold) = tokio::select! {
                 result = connect => result?,
                 result = wait_for_end(&mut stream) => return result,
             };
-            stream.reply(&()).await?;
+            let _serving = wsl::hold_guest_request();
+            stream.reply(&hold.id()).await?;
             tokio::io::copy_bidirectional(&mut stream, &mut service).await?;
             Ok(())
         }
@@ -405,23 +414,20 @@ pub async fn inspect_socket(
 /// Dials a Linux provider service through its local Unix socket. No TCP port is exposed.
 pub async fn connect(
     spawner: &Spawner,
-    place: &WslPlace,
+    guest: &GuestHome,
     provider: &ProviderDescriptor,
     socket: &Path,
-    wait_for_listener: bool,
-) -> io::Result<WslStream> {
-    let mut stream = wsl::open(
-        spawner,
-        place,
-        &Request::Connect {
-            provider: provider.provider_id(),
-            socket: socket.to_owned(),
-            wait_for_listener,
-        },
-    )
-    .await?;
-    stream.read_reply::<()>().await?;
-    Ok(stream)
+    dial: ServiceDial<uuid::Uuid>,
+) -> io::Result<(WslStream, ProviderServiceConnectionId)> {
+    let request = Request::Connect {
+        provider: provider.provider_id(),
+        socket: socket.to_owned(),
+        roots: guest.roots(),
+        dial,
+    };
+    let mut stream = GuestTarget::Selected(guest).open(spawner, &request).await?;
+    let id = stream.read_reply().await?;
+    Ok((stream, id))
 }
 
 fn user_home(environment: &[(String, String)]) -> io::Result<&Path> {

@@ -37,7 +37,7 @@ use crate::privacy::read_codex_privacy;
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{
-    CodexProcessLaunch, CodexServiceExit, LastingCodexService, ManagedCodexService,
+    CodexListener, CodexProcessLaunch, CodexServiceExit, LastingCodexService, ManagedCodexService,
     start_managed_codex_service,
 };
 use crate::service::record::{KeptLaunchTelemetry, LastingServiceRecordFile, LockedServiceRecord};
@@ -58,7 +58,7 @@ use crate::service::trust::{TerminalHooks, terminal_restart_owed};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
-use crate::transport::socket::{CodexSocketWait, UpgradeTimeout};
+use crate::transport::socket::{CodexDial, UpgradeTimeout};
 use crate::version::{CODEX_CLIENT_NAME, CodexInitializeReply, read_reported_version};
 
 mod account;
@@ -155,6 +155,14 @@ impl From<CodexError> for StartFailure {
 }
 
 impl CodexServiceProcess {
+    /// The original process to verify when reconnecting after a drop.
+    pub(super) fn listener(&self) -> CodexListener {
+        match self {
+            Self::Managed(managed) => managed.listener(),
+            Self::Lasting { service, .. } => service.listener(),
+        }
+    }
+
     /// The process's exit, `None` for a lasting service a former daemon started, whose end reads
     /// from its connection's end.
     pub(super) fn exited(&self) -> Option<CodexServiceExit> {
@@ -374,20 +382,20 @@ async fn start_own_child_service(
     let (managed, reserved) = if executable.guest.is_some() {
         while_starting(cancel, deadline, launching).await?
     } else {
+        // A dispatched native launch must finish recording its child for teardown.
         launching.await?
     };
-    let opened = connect(
+    let opening = connect(
         service,
         service.socket_path(),
         launch,
-        CodexSocketWait::UntilListening,
+        CodexDial::Start(managed.listener()),
         Some(managed.exited()),
         cancel,
-    )
-    .await;
+    );
     let process = Some(CodexServiceProcess::Managed(managed));
     let started = async {
-        let (connection, reply) = opened?;
+        let (connection, reply) = opening.await?;
         let version = read_service_version(&reply, &executable.resolved_executable_path)?;
         if let Some(hooks) = hooks {
             hooks.confirm(service, &connection).await?;
@@ -495,7 +503,7 @@ pub(super) async fn join_former_service(
         service,
         &physical_socket,
         launch,
-        CodexSocketWait::Rejoin(&lasting),
+        CodexDial::Rejoin(lasting.listener()),
         None,
         cancel,
     )

@@ -13,13 +13,17 @@ use tokio::io::AsyncRead;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::service::command::{start_codex_child_tree, stop_codex_child_tree};
-use crate::service::process::CodexProcessLaunch;
+use crate::service::process::{CodexListener, CodexProcessLaunch};
 use crate::service::supervisor::CodexService;
 
 /// The calibration child, held through its final trace and stopped before removing the folder.
 pub(super) enum CalibrationChild {
     Native(ChildTree),
-    Guest(Arc<ChildEnds>, AbortOnDropHandle<io::Result<ChildExit>>),
+    Guest(
+        uuid::Uuid,
+        Arc<ChildEnds>,
+        AbortOnDropHandle<io::Result<ChildExit>>,
+    ),
 }
 
 impl CalibrationChild {
@@ -37,7 +41,10 @@ impl CalibrationChild {
                 None,
             )
             .await?;
-            return Ok((Self::Guest(child.ends, child.exit), Box::new(child.error)));
+            return Ok((
+                Self::Guest(child.key, child.ends, child.exit),
+                Box::new(child.error),
+            ));
         }
         let mut command = launch.into_command();
         command
@@ -51,11 +58,22 @@ impl CalibrationChild {
         Ok((Self::Native(child), Box::new(error)))
     }
 
+    /// Identifies the measured process before its socket can receive a request.
+    pub(super) fn listener(&mut self) -> io::Result<CodexListener> {
+        match self {
+            Self::Native(child) => child
+                .pin_leader()?
+                .map(CodexListener::Native)
+                .ok_or_else(|| io::Error::other("the calibration service has ended")),
+            Self::Guest(key, ..) => Ok(CodexListener::Guest(*key)),
+        }
+    }
+
     /// Ends the measured process tree and awaits its exit, killing it after the grace period.
     pub(super) async fn stop(self, grace: Duration) -> io::Result<()> {
         match self {
             Self::Native(mut child) => stop_codex_child_tree(&mut child, grace).await,
-            Self::Guest(ends, mut exit) => {
+            Self::Guest(_, ends, mut exit) => {
                 ends.ask(ChildEnd::Stop);
                 let status = match tokio::time::timeout(grace, &mut exit).await {
                     Ok(status) => status,

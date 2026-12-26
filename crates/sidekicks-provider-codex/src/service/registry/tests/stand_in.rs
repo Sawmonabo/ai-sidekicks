@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
 use sidekicks_platforms::{pin_running_process, short_socket_folder};
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, daemon_stop_deadline};
@@ -21,7 +20,7 @@ use crate::service::registry::OneHome;
 use crate::service::registry::{CodexServiceRegistry, home_socket_path};
 use crate::service::supervisor::test_service::{
     APP_SERVER_STAND_IN, CODEX_HOME_NAME, CodexServiceScript, ExitsHeard, LAUNCH_ARGUMENTS_FILE,
-    ProgramPerHome, StandInLaunch, TestCodexProgram, UnheardEvents, request_record,
+    ProgramPerHome, StandInLaunch, TestCodexProgram, UnheardEvents,
     test_codex_service_dependencies, write_codex_service_script,
 };
 use crate::service::supervisor::{CodexProgramResolver, CodexServiceDependencies};
@@ -41,8 +40,8 @@ pub(super) struct StandInServices {
     pub(super) dependencies: Arc<CodexServiceDependencies>,
     /// One message per service back after a crash.
     pub(super) recoveries: mpsc::UnboundedReceiver<()>,
-    // The script the stand-in starts through, which ends its launches when it drops.
-    script: CodexServiceScript,
+    /// The script the stand-in starts through, which ends its launches when it drops.
+    pub(super) script: CodexServiceScript,
     /// The folder the data, logs and home sit in; declared after the script, so its launches are
     /// read before the folder is removed.
     pub(super) folder: TempDir,
@@ -98,16 +97,6 @@ pub(super) fn account_home(folder: &Path, kind: CodexHomeKind) -> CodexServiceHo
     let codex_home = folder.join("account");
     std::fs::create_dir_all(&codex_home).expect("the home is made");
     CodexServiceHome { codex_home, kind }
-}
-
-/// The requests the service on `codex_home` under [`per_home_services`] was sent, whole and in
-/// order.
-pub(super) fn recorded_requests(services: &StandInServices, codex_home: &Path) -> Vec<Value> {
-    std::fs::read_to_string(request_record(services.folder.path(), codex_home))
-        .expect("the service's requests were recorded")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("a request is JSON"))
-        .collect()
 }
 
 /// The services of one test on `home` in `folder`, which they own, the stand-in resolved through

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_platforms::{PinnedProcess, PinnedUnixDomainStream, ProcessRecord, UnixDomainStream};
 use sidekicks_std::mutex_lock::lock;
 
@@ -18,18 +20,64 @@ struct Serving {
     connections: Vec<Arc<ServicePeer>>,
 }
 
+/// One dial's identity on the private service and hook channels. A reconnect mints another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderServiceConnectionId(UuidTextForm);
+
+/// The expected listener for one provider dial. Launches carry a local pin on the
+/// serving machine and an opaque launch key across the private distribution channel.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum ServiceDial<Owner> {
+    /// A new child. Only this dial waits for a listener.
+    Start(Owner),
+    /// Reconnect to the launched or re-pinned process.
+    Rejoin(Owner),
+    /// Open another connection to this exact held peer.
+    Additional(ProviderServiceConnectionId),
+    /// Join the user's listener without claiming ownership of its process.
+    Personal,
+}
+
+impl<Owner> ServiceDial<Owner> {
+    /// Only a fresh launch may still be preparing its socket.
+    pub fn waits_for_listener(&self) -> bool {
+        matches!(self, Self::Start(_))
+    }
+
+    /// Translates a launch identity for this transport, failing if its place changed.
+    pub fn try_map_owner<T, E>(
+        self,
+        resolve: impl FnOnce(Owner) -> Result<T, E>,
+    ) -> Result<ServiceDial<T>, E> {
+        Ok(match self {
+            Self::Start(owner) => ServiceDial::Start(resolve(owner)?),
+            Self::Rejoin(owner) => ServiceDial::Rejoin(resolve(owner)?),
+            Self::Additional(id) => ServiceDial::Additional(id),
+            Self::Personal => ServiceDial::Personal,
+        })
+    }
+}
+
 /// The pin from one socket and the identity it reported at connection time.
 pub(super) struct ServicePeer {
+    id: ProviderServiceConnectionId,
     process: PinnedProcess,
-    record: Option<ProcessRecord>,
+    record: ProcessRecord,
 }
 
 impl ServicePeer {
-    /// Reads the pinned peer on the blocking pool. A missing or unreadable record still
-    /// restricts descendants but cannot authorize a hook or identify a reconnect.
-    pub(super) fn read(process: PinnedProcess) -> Self {
-        let record = process.record().unwrap_or_default();
-        Self { process, record }
+    /// Reads the pinned peer on the blocking pool. A closed or unreadable
+    /// listener cannot become a service, even for a personal connection.
+    pub(super) fn read(process: PinnedProcess) -> Result<Self, HoldServingError> {
+        let record = process
+            .record()
+            .map_err(HoldServingError::Read)?
+            .ok_or(HoldServingError::PeerClosed)?;
+        Ok(Self {
+            id: ProviderServiceConnectionId(mint_uuid_v7().into()),
+            process,
+            record,
+        })
     }
 }
 
@@ -42,6 +90,9 @@ pub enum HoldServingError {
     /// The same process is already held as another provider's service.
     #[error("the provider service is registered to another provider")]
     WrongProvider,
+    /// The expected process ended, changed or could not be verified.
+    #[error("the socket does not belong to the expected provider service")]
+    WrongListener,
     /// The system could not name the process at the other end.
     #[error("the provider service's process could not be read")]
     Read(#[source] io::Error),
@@ -81,22 +132,61 @@ impl ProviderServiceProcesses {
         &self,
         provider: &'static str,
         connection: Option<PinnedUnixDomainStream>,
+        dial: ServiceDial<PinnedProcess>,
     ) -> Result<(UnixDomainStream, ProviderServiceHold), HoldServingError> {
         let (stream, process) = connection.ok_or(HoldServingError::PeerClosed)?.into_parts();
-        let peer = tokio::task::spawn_blocking(move || ServicePeer::read(process))
-            .await
-            .map_err(|join_error| HoldServingError::Read(io::Error::other(join_error)))?;
-        Ok((stream, self.hold(provider, peer)?))
+        let (expected, previous) = match dial {
+            ServiceDial::Start(owner) | ServiceDial::Rejoin(owner) => (Some(owner), None),
+            ServiceDial::Additional(id) => {
+                let holds = lock(&self.holds);
+                let original = holds
+                    .get(&process.id())
+                    .filter(|serving| serving.provider == provider)
+                    .and_then(|serving| serving.connections.iter().find(|peer| peer.id == id))
+                    .ok_or(HoldServingError::WrongListener)?;
+                (Some(original.process.clone()), Some(Arc::clone(original)))
+            }
+            ServiceDial::Personal => (None, None),
+        };
+        let peer = tokio::task::spawn_blocking(move || {
+            let peer = ServicePeer::read(process)?;
+            if let Some(expected) = expected {
+                let record = expected.record().map_err(HoldServingError::Read)?;
+                let same = record.is_some_and(|owner| owner.same_process(&peer.record));
+                if !same {
+                    return Err(HoldServingError::WrongListener);
+                }
+            }
+            Ok(peer)
+        })
+        .await
+        .map_err(|error| HoldServingError::Read(io::Error::other(error)))??;
+        Ok((stream, self.hold(provider, peer, previous.as_ref())?))
     }
 
-    /// Registers this socket's peer until its hold drops. Refuses conflicting providers.
+    /// Registers this socket's peer until its hold drops. Refuses conflicting
+    /// providers or a second dial whose original registration has expired.
     pub(super) fn hold(
         &self,
         provider: &'static str,
         peer: ServicePeer,
+        previous: Option<&Arc<ServicePeer>>,
     ) -> Result<ProviderServiceHold, HoldServingError> {
         let peer = Arc::new(peer);
         let mut holds = lock(&self.holds);
+        // The blocking read kept the original pin alive. Check its registration
+        // under the same lock as insertion so no caller can see an unverified dial.
+        if let Some(previous) = previous {
+            let still_held = holds.get(&peer.process.id()).is_some_and(|serving| {
+                serving
+                    .connections
+                    .iter()
+                    .any(|held| Arc::ptr_eq(held, previous))
+            });
+            if !still_held || previous.record != peer.record {
+                return Err(HoldServingError::WrongListener);
+            }
+        }
         let serving = holds.entry(peer.process.id()).or_insert(Serving {
             provider,
             connections: Vec::new(),
@@ -123,7 +213,7 @@ impl ProviderServiceProcesses {
         })
     }
 
-    /// Whether this id is restricted, including connections without a readable peer record.
+    /// Whether any held connection restricts this process id.
     pub(super) fn has(&self, process_id: u32) -> bool {
         lock(&self.holds).contains_key(&process_id)
     }
@@ -143,18 +233,13 @@ impl HookService<'_> {
             peers,
             ancestor,
         } = self;
-        if peers.iter().all(|peer| peer.record.is_none()) {
-            return Ok(None);
-        }
         let id = ancestor.id();
         // Read pins outside the lock. A snapshot keeps pins alive, never their registrations.
         let verified = tokio::task::spawn_blocking(move || {
             let mut verified = Vec::new();
             if let Some(record) = ancestor.record()? {
                 for peer in peers {
-                    if peer.record.as_ref() == Some(&record)
-                        && peer.process.record()?.as_ref() == Some(&record)
-                    {
+                    if peer.record == record && peer.process.record()?.as_ref() == Some(&record) {
                         verified.push(peer);
                     }
                 }
@@ -176,10 +261,14 @@ impl HookService<'_> {
 }
 
 impl ProviderServiceHold {
-    /// The serving process's record: its id with its start, so a later dial tells the same
-    /// process from a new one; `None` where the system could not read it.
-    pub fn serving_process(&self) -> Option<&ProcessRecord> {
-        self.peer.record.as_ref()
+    /// Identifies this connection independently of process and thread IDs.
+    pub fn id(&self) -> ProviderServiceConnectionId {
+        self.peer.id
+    }
+
+    /// The stable record of the process identified at connection time.
+    pub fn serving_process(&self) -> &ProcessRecord {
+        &self.peer.record
     }
 }
 

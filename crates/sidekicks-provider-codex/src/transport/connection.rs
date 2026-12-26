@@ -41,10 +41,11 @@ use crate::transport::connection::asks::{
 };
 use crate::transport::connection::write::Outgoing;
 use crate::transport::socket::{
-    CodexServiceSocketReceiver, CodexServiceSocketSender, CodexSocketEvent,
+    CodexDial, CodexServiceSocketReceiver, CodexServiceSocketSender, CodexSocketEvent,
 };
 
 mod asks;
+mod origin;
 mod receive;
 #[cfg(test)]
 pub(crate) mod scripted_service;
@@ -97,6 +98,8 @@ pub(crate) struct CodexConnectionHandlers {
 /// reader task owns the receiving half and ends when the socket closes; letting go of the
 /// connection closes it and ends that task.
 pub(crate) struct CodexAppServerConnection {
+    /// How an additional socket can prove it belongs to the same service.
+    peer: CodexDial,
     /// What the connection and its reader share.
     shared: Arc<ConnectionShared>,
     /// The reader task, ended when the connection is let go of.
@@ -251,8 +254,12 @@ pub(crate) async fn open_codex_connection(
     client_name: &str,
     handshake_timeout: Duration,
 ) -> Result<(CodexAppServerConnection, Box<RawValue>), CodexError> {
-    let connection =
-        CodexAppServerConnection::start(Box::new(sender), Box::new(receiver), handlers);
+    let connection = CodexAppServerConnection::start(
+        CodexDial::Additional(sender.id),
+        Box::new(sender),
+        Box::new(receiver),
+        handlers,
+    );
     // On because `thread/settings/update`, `thread/backgroundTerminals/*`, the thread's
     // `permissions` member and `thread/turns/list` answer only then. One service has one opt-out
     // list, so it is every notification no conversation on it reads.
@@ -289,6 +296,7 @@ pub(crate) async fn open_codex_connection(
 impl CodexAppServerConnection {
     // Starts the reader on `reader` and answers the connection that writes to `writer`.
     fn start(
+        peer: CodexDial,
         writer: Box<dyn ServiceMessageWriter>,
         mut reader: Box<dyn ServiceMessageReader>,
         handlers: CodexConnectionHandlers,
@@ -343,7 +351,11 @@ impl CodexAppServerConnection {
                 }
             }
         });
-        Self { shared, reader }
+        Self {
+            peer,
+            shared,
+            reader,
+        }
     }
 
     /// Sends a request and answers its `result`, waiting at most [`CODEX_REQUEST_TIMEOUT`]. Fails
@@ -409,7 +421,12 @@ impl CodexAppServerConnection {
 
     /// Whether the connection has closed, by either end.
     pub(crate) fn is_closed(&self) -> bool {
-        self.shared.lock_state().close_reason.is_some()
+        self.shared.retired.is_cancelled() || self.shared.lock_state().close_reason.is_some()
+    }
+
+    /// Retirement invalidates work authorized by this specific connection.
+    pub(crate) fn disconnected(&self) -> CancellationToken {
+        self.shared.retired.child_token()
     }
 
     /// Closes the socket, failing every request in flight and letting go of every held ask;

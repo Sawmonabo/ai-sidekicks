@@ -71,7 +71,7 @@ const CREDENTIALS_STORE_SETTING: (&str, &str) = ("mcp_oauth_credentials_store", 
 const CODEX_CONFIG_FILE: &str = "config.toml";
 
 /// The file under its home Codex saves MCP sign-ins in when told to keep them in a file.
-const CODEX_CREDENTIALS_FILE: &str = ".credentials.json";
+pub(crate) const CODEX_CREDENTIALS_FILE: &str = ".credentials.json";
 
 /// The prefix Codex gives the saved name of a server whose own name starts with one of its
 /// reserved prefixes.

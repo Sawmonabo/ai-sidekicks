@@ -25,8 +25,8 @@ use sidekicks_ipc::caller_process::provider_services::ProviderServiceProcesses;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 #[cfg(test)]
 use sidekicks_platforms::{
-    CAN_BIND_A_SOCKET_LISTENER, LeftoverSweep, StandInAnswer, StandInProgram, bind_socket_listener,
-    create_file_atomically, write_stand_in_program,
+    CAN_BIND_A_SOCKET_LISTENER, CAN_LINK_A_SOCKET, PinnedUnixDomainStream, StandInAnswer,
+    StandInProgram, bind_socket_listener, write_stand_in_program,
 };
 use sidekicks_platforms::{ProgramStart, Spawner};
 use sidekicks_provider::command::askpass::command_askpass_program_path;
@@ -85,7 +85,11 @@ use crate::service::supervisor::CodexServiceSocket;
 use crate::service::supervisor::drain::LastingServiceDrains;
 use crate::service::supervisor::events::{CodexServiceEvents, CodexServiceRecoveryCause};
 #[cfg(test)]
+use crate::service::supervisor::own_record::PublishedRecordFile;
+#[cfg(test)]
 use crate::service::supervisor::start::compose_exec_relay;
+#[cfg(test)]
+use crate::service::supervisor::start::lasting_launch::read_physical_socket;
 #[cfg(test)]
 use crate::service::supervisor::transition::CodexServiceAvailability;
 #[cfg(test)]
@@ -109,13 +113,13 @@ mod answers;
 mod stand_in;
 
 #[cfg(test)]
-pub(crate) use self::answers::{STAND_IN_CODEX, listed_daemon_hook_rows};
+pub(crate) use self::answers::listed_daemon_hook_rows;
 pub(crate) use self::answers::{StandInReplies, answer_as_codex_service};
 #[cfg(test)]
 pub(crate) use self::stand_in::{
     APP_SERVER_STAND_IN, CODEX_HOME_NAME, CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME,
-    LAUNCH_ARGUMENTS_FILE, ProgramPerHome, STOP_IGNORED_NAME, StandInLaunch, StandInLaunches,
-    WRITER_LET_GO_NAME, read_tree, request_record,
+    LAUNCH_ARGUMENTS_FILE, ProgramPerHome, SAVED_LOGIN_NAME, STOP_IGNORED_NAME, StandInLaunch,
+    StandInLaunches, WRITER_LET_GO_NAME, read_tree,
 };
 pub use self::stand_in::{
     CodexServiceScript, CodexServiceStandIn, CodexServicesBeside, RESUMED_TURN_NAME,
@@ -733,52 +737,38 @@ pub(crate) fn bind_test_listener(socket: &Path) -> Option<Listener> {
         .then(|| bind_socket_listener(socket).expect("the test's socket listens"))
 }
 
-/// Starts a stand-in Codex process in `folder` and keeps it in the record of `service`'s home as
-/// a former daemon's service on `physical_socket`, draining toward its exit when `is_draining`,
-/// the record's lock let go; answers the process, which the test ends. Panics where the start or
-/// the record fails.
+/// Runs the existing stand-in on its own socket and records its process. The caller retains
+/// the launch guard. The non-draining case also publishes this as the active process.
+/// Returns None on platforms that cannot link and bind a local test socket.
 #[cfg(test)]
 pub(crate) async fn keep_former_service(
     service: &CodexService,
     folder: &Path,
-    physical_socket: &Path,
+    socket: &Path,
     is_draining: bool,
-) -> LastingCodexService {
-    keep_service_in_record(
-        service,
-        folder,
-        service.socket_path(),
-        physical_socket,
-        is_draining,
-    )
-    .await
-}
-
-// Starts a stand-in Codex process in `folder` and keeps it in the record of `service`'s home named
-// for `record_socket`, on `physical_socket`, draining when `is_draining`.
-#[cfg(test)]
-async fn keep_service_in_record(
-    service: &CodexService,
-    folder: &Path,
-    record_socket: &Path,
-    physical_socket: &Path,
-    is_draining: bool,
-) -> LastingCodexService {
-    let program = folder.join("stand-in");
-    create_file_atomically(
-        &program,
-        STAND_IN_CODEX.as_bytes(),
-        0o755,
-        LeftoverSweep::Unswept,
-    )
-    .expect("the stand-in is written");
+) -> Option<(LastingCodexService, CodexServiceScript)> {
+    if !CAN_LINK_A_SOCKET || !CAN_BIND_A_SOCKET_LISTENER {
+        return None;
+    }
+    let script = write_codex_service_script(folder, APP_SERVER_STAND_IN, None);
     let kept = start_lasting_codex_service(
         &service.dependencies().spawner,
         CodexProcessLaunch {
             distribution: None,
-            program,
-            arguments: Vec::new(),
-            environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            program: script.path().to_owned(),
+            arguments: vec![
+                "--listen".to_owned(),
+                format!("unix://{}", socket.display()),
+            ],
+            environment: vec![
+                (CODEX_HOME_NAME.to_owned(), folder.display().to_string()),
+                (
+                    stand_in::REQUEST_RECORD_NAME.to_owned(),
+                    stand_in::request_record(folder, folder)
+                        .display()
+                        .to_string(),
+                ),
+            ],
             working_folder: folder.to_owned(),
         },
         None,
@@ -787,27 +777,41 @@ async fn keep_service_in_record(
     )
     .await
     .expect("the kept service starts");
-    // A former daemon's service ran on the home, so the home is there.
+    let listener = tokio::time::timeout(
+        service.dependencies().startup_timeout,
+        PinnedUnixDomainStream::connect_when_listening(socket),
+    )
+    .await
+    .expect("the stand-in listens in time")
+    .expect("its socket connects")
+    .expect("the stand-in holds its socket");
+    drop(listener);
+    let physical_socket = read_physical_socket(socket)
+        .await
+        .expect("the socket is named");
     std::fs::create_dir_all(&service.home().codex_home).expect("the home is made");
-    LastingServiceRecordFile::of_socket(
+    let file = LastingServiceRecordFile::of_socket(
         &service.dependencies().data_folder,
         &service.home().codex_home,
-        record_socket,
+        service.socket_path(),
     )
-    .expect("the record file is named")
-    .lock()
-    .expect("the record is locked")
-    .write(&LastingServiceRecord {
-        physical_socket: Some(physical_socket.to_owned()),
-        is_draining,
-        ..LastingServiceRecord::launched(
-            kept.record().clone(),
-            service.socket.home_socket.clone(),
-            None,
-        )
-    })
-    .expect("the record is written");
-    kept
+    .expect("the record file is named");
+    file.lock()
+        .expect("the record is locked")
+        .write(&LastingServiceRecord {
+            physical_socket: Some(physical_socket),
+            is_draining,
+            ..LastingServiceRecord::launched(
+                kept.record().clone(),
+                service.socket.home_socket.clone(),
+                None,
+            )
+        })
+        .expect("the record is written");
+    if !is_draining {
+        let _former = PublishedRecordFile::publish(service, file, kept.record()).hand_back();
+    }
+    Some((kept, script))
 }
 
 /// The next request the daemon sent on `socket`, its notifications skipped.

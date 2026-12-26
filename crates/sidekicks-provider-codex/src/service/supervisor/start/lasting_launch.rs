@@ -21,7 +21,7 @@ use crate::service::supervisor::start::{CodexServiceProcess, StartFailure, start
 use crate::service::telemetry_switches::CodexLaunchTelemetry;
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, open_codex_connection};
-use crate::transport::socket::{CodexSocketWait, dial_service};
+use crate::transport::socket::{CodexDial, dial_service};
 use crate::version::CODEX_CLIENT_NAME;
 
 /// A lasting service launched and answering on its socket, kept in its record: its process, the
@@ -105,7 +105,7 @@ pub(super) async fn launch_lasting_service(
         service,
         launch_socket,
         launch,
-        CodexSocketWait::UntilListening,
+        CodexDial::Start(lasting.listener()),
         lasting.exited(),
         cancel,
     )
@@ -166,7 +166,7 @@ pub(in crate::service::supervisor) async fn connect(
     service: &Arc<CodexService>,
     socket: &Path,
     dial: u64,
-    wait: CodexSocketWait<'_>,
+    target: CodexDial,
     exit: Option<CodexServiceExit>,
     cancel: &CancellationToken,
 ) -> Result<(Arc<CodexAppServerConnection>, Box<RawValue>), CodexError> {
@@ -174,7 +174,7 @@ pub(in crate::service::supervisor) async fn connect(
     let startup_timeout = dependencies.startup_timeout;
     let opening = async {
         let deadline = tokio::time::Instant::now() + startup_timeout;
-        let (sender, receiver) = dial_service(socket, wait, dependencies, cancel).await?;
+        let (sender, receiver) = dial_service(socket, target, dependencies, cancel).await?;
         service.start_connection(sender.serving_process().cloned());
         open_codex_connection(
             sender,
@@ -210,7 +210,9 @@ pub(in crate::service::supervisor) async fn connect(
 /// Where the socket at `socket` really is: the link's target, or `socket` itself where it is no
 /// link. Fails with the link's read error, since a socket recorded wrong leaves the home's link on
 /// nothing later.
-pub(super) async fn read_physical_socket(socket: &Path) -> Result<PathBuf, CodexError> {
+pub(in crate::service::supervisor) async fn read_physical_socket(
+    socket: &Path,
+) -> Result<PathBuf, CodexError> {
     let path = socket.to_owned();
     tokio::task::spawn_blocking(move || read_socket_link(&path))
         .await

@@ -21,7 +21,8 @@ use sidekicks_std::missing_entry::MissingEntry;
 use tokio::time::Instant;
 
 use crate::service::process::{
-    LastingCodexService, codex_lasting_service_environment_entry, repin_lasting_codex_service,
+    CodexListener, LastingCodexService, codex_lasting_service_environment_entry,
+    repin_lasting_codex_service,
 };
 use crate::service::record::{
     KeptLaunchTelemetry, LastingServiceRecord, LastingServiceRecordFile, LockedServiceRecord,
@@ -93,8 +94,10 @@ struct KeptRecordEnd {
 /// A service a record of a home keeps running: the daemon's own, or one a former daemon kept,
 /// draining or not.
 pub(crate) struct RunningKeptService {
-    /// Its process's id.
-    pub(crate) process_id: u32,
+    /// The recorded identity used to match the current service and observe its end.
+    pub(crate) process: ProcessRecord,
+    /// The pin retained across the dial after the record lock is released.
+    pub(crate) listener: CodexListener,
     /// Where its record says its socket really is; `None` until it answered on one.
     pub(crate) physical_socket: Option<PathBuf>,
 }
@@ -333,7 +336,8 @@ pub(crate) async fn read_running_kept_services(
             running
                 .into_iter()
                 .map(|running| RunningKeptService {
-                    process_id: running.record.process.id(),
+                    process: running.record.process,
+                    listener: running.lasting.listener(),
                     physical_socket: running.record.physical_socket,
                 })
                 .collect(),

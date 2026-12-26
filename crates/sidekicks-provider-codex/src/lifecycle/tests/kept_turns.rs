@@ -4,24 +4,18 @@
 //! and the daemon's own taken only where the record names it, a close or a cut join read against
 //! whether that service ended, and a service that cannot be joined passed over for the next.
 
-use std::path::Path;
 use std::pin::pin;
 
-use interprocess::local_socket::traits::tokio::Listener as _;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_platforms::short_socket_folder;
 use sidekicks_provider::driver::session_control::{EndKeptTurnsParams, KeptRunTurns};
 use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
-use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_util::sync::CancellationToken;
 
 use super::driver_holding;
-use crate::service::supervisor::test_service::{
-    StandInReplies, answer_as_codex_service, bind_test_listener, keep_former_service,
-    start_scripted_codex_service,
-};
+use crate::service::supervisor::test_service::{keep_former_service, start_scripted_codex_service};
 use crate::transport::connection::scripted_service::ScriptedService;
 
 /// The conversation the kept turn runs on.
@@ -37,12 +31,16 @@ const KEPT_TURN: &str = "turn-kept";
 // refused), and by the ending sent at the claim (it reads ended while the interrupt is held).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_session_is_held_until_its_kept_turns_are_ended() {
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
+    let folder = short_socket_folder().expect("a scratch folder is made");
     let mut scripted = start_scripted_codex_service();
     let driver = driver_holding(&scripted, folder.path());
     // The home's record names the daemon's own process, so the turns go over its connection.
     let own_socket = folder.path().join("own.sock");
-    let own = keep_former_service(&scripted.service, folder.path(), &own_socket, false).await;
+    let Some((own, _script)) =
+        keep_former_service(&scripted.service, folder.path(), &own_socket, false).await
+    else {
+        return;
+    };
     scripted.report_process(own.record().id());
     let params = kept_lead_turn(CancellationToken::new());
     let session_id = params.session_id;
@@ -80,10 +78,13 @@ async fn the_session_is_held_until_its_kept_turns_are_ended() {
 async fn a_draining_record_beside_a_fresh_service_takes_the_interrupt() {
     let folder = short_socket_folder().expect("a scratch folder is made");
     let kept_socket = folder.path().join("kept.sock");
-    let mut received = answer_as_kept_service(&kept_socket);
     let mut fresh = start_scripted_codex_service();
     let driver = driver_holding(&fresh, folder.path());
-    let kept = keep_former_service(&fresh.service, folder.path(), &kept_socket, true).await;
+    let Some((kept, script)) =
+        keep_former_service(&fresh.service, folder.path(), &kept_socket, true).await
+    else {
+        return;
+    };
 
     driver
         .end_kept_turns(kept_lead_turn(CancellationToken::new()))
@@ -93,39 +94,15 @@ async fn a_draining_record_beside_a_fresh_service_takes_the_interrupt() {
     // The stand-in outlives the test otherwise, so it ends before any assertion can fail.
     kept.kill().expect("the kept service is ended");
 
-    assert_kept_turn_interrupted(&mut received);
+    assert_kept_turn_interrupted(&script.recorded_requests(folder.path()));
     assert!(
         fresh.script.sent.try_recv().is_err(),
         "nothing goes over the daemon's own connection"
     );
 }
 
-// Answers as a kept Codex service on `kept_socket`, each request it is sent told on the answer.
-fn answer_as_kept_service(kept_socket: &Path) -> UnboundedReceiver<Value> {
-    let listener =
-        bind_test_listener(kept_socket).expect("the system binds a local socket listener");
-    let (requests, received) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Ok(stream) = listener.accept().await {
-            let requests = requests.clone();
-            tokio::spawn(answer_as_codex_service(
-                stream,
-                StandInReplies::default(),
-                move |request| {
-                    let _unread = requests.send(request.clone());
-                },
-            ));
-        }
-    });
-    received
-}
-
-// Checks the kept turn's interrupt was among the requests `received` was told.
-fn assert_kept_turn_interrupted(received: &mut UnboundedReceiver<Value>) {
-    let mut sent = Vec::new();
-    while let Ok(request) = received.try_recv() {
-        sent.push(request);
-    }
+// Checks the kept turn's interrupt was among the requests the kept process received.
+fn assert_kept_turn_interrupted(sent: &[Value]) {
     assert!(
         sent.iter()
             .any(|request| request["method"] == "turn/interrupt"

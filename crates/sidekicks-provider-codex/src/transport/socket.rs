@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _};
-use sidekicks_ipc::caller_process::provider_services::ProviderServiceHold;
+use sidekicks_ipc::caller_process::provider_services::{
+    ProviderServiceConnectionId, ProviderServiceHold, ServiceDial,
+};
 use sidekicks_platforms::{PinnedUnixDomainStream, ProcessRecord, found_no_listener};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
@@ -17,7 +19,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_util::sync::CancellationToken;
 
-use crate::service::process::LastingCodexService;
+use crate::service::process::CodexListener;
 use crate::service::supervisor::CodexServiceDependencies;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 
@@ -40,16 +42,8 @@ const CODEX_SOCKET_ADDRESS: &str = "ws://localhost/";
 const CODEX_MAX_UNFRAGMENTED_MESSAGE_BYTES_HEADER: &str =
     "x-codex-websocket-max-unfragmented-message-bytes";
 
-/// Whether to wait for a listener or require a previously pinned process.
-#[derive(Clone, Copy)]
-pub(crate) enum CodexSocketWait<'a> {
-    /// A service the daemon just started: the dial waits until it listens.
-    UntilListening,
-    /// The person's own service: the dial takes the socket as it is.
-    Never,
-    /// A retained service must still answer through its own listener.
-    Rejoin(&'a LastingCodexService),
-}
+/// The exact process or existing peer expected on this connection.
+pub(crate) type CodexDial = ServiceDial<CodexListener>;
 
 /// A connected listener that did not answer the WebSocket upgrade in time.
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +66,8 @@ pub(crate) enum CodexSocketEvent {
 /// The sending half of one open WebSocket to a Codex service, which refuses a message past the
 /// largest the service takes before it goes.
 pub(crate) struct CodexServiceSocketSender {
+    /// The dial held on the machine serving this socket.
+    pub(crate) id: ProviderServiceConnectionId,
     /// The socket's sending half.
     sink: SplitSink<WebSocketStream<Box<dyn ServiceStream>>, Message>,
     /// The largest message the service takes, in UTF-8 bytes.
@@ -95,9 +91,11 @@ impl CodexServiceSocketSender {
         self.sent_message_byte_limit
     }
 
-    /// The record of the process serving the socket, `None` where the system could not read it.
+    /// The pinned native process. Guest records stay in their distribution.
     pub(crate) fn serving_process(&self) -> Option<&ProcessRecord> {
-        self.hold.as_ref()?.serving_process()
+        self.hold
+            .as_deref()
+            .map(ProviderServiceHold::serving_process)
     }
 
     /// Sends `text`, the encoded message of `method`, as one text frame. Fails with
@@ -141,19 +139,24 @@ impl CodexServiceSocketReceiver {
 /// drop. A guest holds its own listener process. Fails on cancellation, timeout or dial error.
 pub(crate) async fn dial_service(
     socket: &Path,
-    wait: CodexSocketWait<'_>,
+    target: CodexDial,
     dependencies: &CodexServiceDependencies,
     cancel: &CancellationToken,
 ) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), CodexError> {
     let connect = async {
+        let changed_place = || CodexError::Transport {
+            detail: "The Codex service changed where it runs.".to_owned(),
+            cause: None,
+        };
         let Some(guest) = &dependencies.guest else {
-            let connection = match wait {
-                CodexSocketWait::UntilListening => {
-                    PinnedUnixDomainStream::connect_when_listening(socket).await
-                }
-                CodexSocketWait::Never | CodexSocketWait::Rejoin(_) => {
-                    PinnedUnixDomainStream::connect(socket).await
-                }
+            let target = target.try_map_owner(|owner| match owner {
+                CodexListener::Native(owner) => Ok(owner),
+                CodexListener::Guest(_) => Err(changed_place()),
+            })?;
+            let connection = if target.waits_for_listener() {
+                PinnedUnixDomainStream::connect_when_listening(socket).await
+            } else {
+                PinnedUnixDomainStream::connect(socket).await
             }
             .map_err(|error| {
                 let what = if found_no_listener(&error) {
@@ -165,7 +168,7 @@ pub(crate) async fn dial_service(
             })?;
             let (stream, hold) = dependencies
                 .provider_services
-                .hold_serving(crate::DESCRIPTOR.id, connection)
+                .hold_serving(crate::DESCRIPTOR.id, connection, target)
                 .await
                 .map_err(|error| {
                     transport_failure(
@@ -173,74 +176,70 @@ pub(crate) async fn dial_service(
                         error,
                     )
                 })?;
-            if let CodexSocketWait::Rejoin(service) = wait {
-                let same = hold
-                    .serving_process()
-                    .is_some_and(|peer| service.record().same_process(peer));
-                if !same
-                    || service.has_ended().await.map_err(|error| {
-                        transport_failure("the retained Codex service could not be checked", error)
-                    })?
-                {
-                    return Err(CodexError::Transport {
-                        detail: "The retained Codex service changed its listener.".to_owned(),
-                        cause: None,
-                    });
-                }
-            }
             return Ok((
                 Box::new(stream) as Box<dyn ServiceStream>,
+                hold.id(),
                 Some(Arc::new(hold)),
             ));
         };
-        if matches!(wait, CodexSocketWait::Rejoin(_)) {
-            return Err(CodexError::Transport {
-                detail: "A retained Codex service cannot move to a distribution.".to_owned(),
-                cause: None,
-            });
-        }
-        let stream = sidekicks_provider::wsl::connect(
+        let (stream, id) = sidekicks_provider::wsl::connect(
             &dependencies.spawner,
-            &guest.place,
+            guest,
             &crate::DESCRIPTOR,
             socket,
-            matches!(wait, CodexSocketWait::UntilListening),
+            target.try_map_owner(|owner| match owner {
+                CodexListener::Guest(key) => Ok(key),
+                CodexListener::Native(_) => Err(changed_place()),
+            })?,
         )
         .await
         .map_err(|error| transport_failure("the Codex service could not be reached", error))?;
-        Ok((Box::new(stream) as Box<dyn ServiceStream>, None))
+        Ok::<_, CodexError>((Box::new(stream) as Box<dyn ServiceStream>, id, None))
+    };
+    let canceled = || CodexError::Transport {
+        detail: "the dial to the Codex service was canceled".to_owned(),
+        cause: None,
     };
     let dial = async {
         let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
-        let (stream, hold) =
+        let (stream, id, hold) =
             tokio::time::timeout_at(deadline, connect)
                 .await
                 .map_err(|error| {
                     transport_failure("the Codex service could not be reached", error)
                 })??;
-        tokio::time::timeout_at(deadline, upgrade(stream, hold))
+        // The original connection can retire in the same poll that verifies
+        // the peer. Check again before writing and before handing it back.
+        if cancel.is_cancelled() {
+            return Err(canceled());
+        }
+        let socket = tokio::time::timeout_at(deadline, upgrade(stream, id, hold))
             .await
             .map_err(|error| {
                 transport_failure("the Codex service did not answer", UpgradeTimeout(error))
-            })?
+            })??;
+        if cancel.is_cancelled() {
+            return Err(canceled());
+        }
+        Ok(socket)
     };
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(CodexError::Transport {
-            detail: "the dial to the Codex service was canceled".to_owned(), cause: None,
-        }),
+        () = cancel.cancelled() => Err(canceled()),
         result = dial => result,
     }
 }
 
 async fn upgrade(
     stream: Box<dyn ServiceStream>,
+    id: ProviderServiceConnectionId,
     hold: Option<Arc<ProviderServiceHold>>,
 ) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), CodexError> {
     let (web_socket, sent_message_byte_limit) = open_codex_web_socket(stream).await?;
     let (sink, frames) = web_socket.split();
     Ok((
         CodexServiceSocketSender {
+            id,
             sink,
             sent_message_byte_limit,
             hold: hold.clone(),

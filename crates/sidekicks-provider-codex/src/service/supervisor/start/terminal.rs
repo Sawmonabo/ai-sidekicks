@@ -42,7 +42,7 @@ use crate::service::trust::TerminalHooks;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
-use crate::transport::socket::CodexSocketWait;
+use crate::transport::socket::CodexDial;
 
 /// A vacancy observed while holding the folder's records first, then Codex's own lock.
 /// Both travel to the launch, so a joined socket cannot change hands in between.
@@ -132,15 +132,8 @@ pub(super) async fn start_terminal_service(
                 })?.map_err(socket_unreached)?,
         };
         if listening {
-            let (connection, reply) = connect(
-                service,
-                &socket,
-                launch,
-                CodexSocketWait::Never,
-                None,
-                cancel,
-            )
-            .await?;
+            let (connection, reply) =
+                connect(service, &socket, launch, CodexDial::Personal, None, cancel).await?;
             return join_listener(connection, &reply, executable, &socket).await;
         }
         let vacancy =
@@ -225,15 +218,8 @@ pub(super) async fn start_terminal_service(
         if is_listening(&socket).await.map_err(socket_unreached)? {
             // Something answers that is not the daemon's: Codex's own managed daemon or another
             // service on the folder.
-            let (connection, reply) = connect(
-                service,
-                &socket,
-                launch,
-                CodexSocketWait::Never,
-                None,
-                cancel,
-            )
-            .await?;
+            let (connection, reply) =
+                connect(service, &socket, launch, CodexDial::Personal, None, cancel).await?;
             // An empty thread listing cannot exclude a new client or identify the process
             // a subsequent provider stop command would actually terminate.
             return join_listener(connection, &reply, executable, &socket).await;

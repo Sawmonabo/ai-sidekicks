@@ -200,29 +200,34 @@ impl ChildTree {
     /// waits. A child already exited, or already reaped, answers at once. Must be called within
     /// the runtime. Fails with the system's error from the child's pin or its wait.
     pub async fn wait_for_exit(&mut self) -> io::Result<()> {
+        match self.pin_leader()? {
+            Some(pinned) => pinned.wait_for_end().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Pins the unreaped leader for an identity check. A missing leader has already
+    /// exited or been reaped. Fails when the system cannot pin a live process.
+    pub fn pin_leader(&mut self) -> io::Result<Option<PinnedProcess>> {
         if self.is_reaped {
-            return Ok(());
+            return Ok(None);
         }
         if self.pinned.is_none() {
             // Only a reaped child has no id, and an unreaped child's id is no other process's.
             let Some(id) = self.process().id() else {
-                return Ok(());
+                return Ok(None);
             };
             match pin_child_process(id) {
                 Ok(pinned) => self.pinned = Some(pinned),
                 // macOS pins only a running process, so an exited child is not found.
                 #[cfg(unix)]
                 Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) => {
-                    return Ok(());
+                    return Ok(None);
                 }
                 Err(error) => return Err(error),
             }
         }
-        self.pinned
-            .as_ref()
-            .expect("the child was pinned above")
-            .wait_for_end()
-            .await
+        Ok(self.pinned.clone())
     }
 
     /// Ends the child's whole tree, every process it started that is still in its group or job,

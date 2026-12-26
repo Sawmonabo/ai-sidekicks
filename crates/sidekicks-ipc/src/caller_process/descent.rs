@@ -412,7 +412,14 @@ pub(crate) mod tests {
         let (mut caller_child, caller) = pinned_child();
         let (mut shell_child, shell) = pinned_child();
         let (mut other_child, other_service) = pinned_child();
-        let service = this_process();
+        // Only the held peer needs a live process record. The scripted children
+        // can already have exited when the registration reads that record.
+        let serving = this_process();
+        let service = if chain == HookChain::ServiceNotHeld {
+            other_service
+        } else {
+            serving.clone()
+        };
         let service_link = if chain == HookChain::ServiceLinkEnded {
             ParentProcess::Ended
         } else {
@@ -432,13 +439,9 @@ pub(crate) mod tests {
             | HookChain::ServiceNotHeld => PathBuf::from("/bin/zsh"),
         };
         let provider_services = Arc::new(ProviderServiceProcesses::default());
-        let serving = if chain == HookChain::ServiceNotHeld {
-            other_service
-        } else {
-            service.clone()
-        };
+        let peer = ServicePeer::read(serving).expect("the pinned test service");
         let _hold = provider_services
-            .hold("test", ServicePeer::read(serving))
+            .hold("test", peer, None)
             .expect("one provider holds this service");
         let reader = ScriptedReader {
             // As for a service the daemon started: every check after the chain's refuses.

@@ -83,6 +83,9 @@ pub(crate) const REQUEST_RECORD_NAME: &str = "SIDEKICKS_TEST_REQUEST_RECORD";
 /// The reply a stand-in answers a config read with, as JSON text; only a test's program sets it.
 pub(crate) const CONFIG_READ_REPLY_NAME: &str = "SIDEKICKS_TEST_CONFIG_READ_REPLY";
 
+/// The saved login a stand-in writes on request in its own home.
+pub(crate) const SAVED_LOGIN_NAME: &str = "SIDEKICKS_TEST_SAVED_LOGIN";
+
 /// The one turn a stand-in lists on every conversation it resumes, as JSON text; only a test's
 /// program sets it, and a stand-in it is not set for answers a resume with nothing.
 pub const RESUMED_TURN_NAME: &str = "SIDEKICKS_TEST_RESUMED_TURN";
@@ -206,6 +209,17 @@ impl CodexServiceScript {
         &self.path
     }
 
+    /// The requests the service on `codex_home` received in order.
+    #[cfg(test)]
+    pub(crate) fn recorded_requests(&self, codex_home: &Path) -> Vec<serde_json::Value> {
+        let folder = self.path.parent().expect("the script is in a folder");
+        std::fs::read_to_string(request_record(folder, codex_home))
+            .expect("the service's requests were recorded")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a request is JSON"))
+            .collect()
+    }
+
     /// The guard over the script's launches, through which a test reads them; a guard of the
     /// test's own would end each launch still running as it drops.
     #[cfg(test)]
@@ -312,6 +326,12 @@ pub async fn serve_as_codex_service_stand_in() {
         config_read: std::env::var(CONFIG_READ_REPLY_NAME)
             .ok()
             .map(|reply| serde_json::from_str(&reply).expect("the config read's reply is JSON")),
+        saved_sign_in: std::env::var(SAVED_LOGIN_NAME).ok().map(|text| {
+            (
+                codex_home.join(crate::mcp::sign_in::CODEX_CREDENTIALS_FILE),
+                serde_json::from_str(&text).expect("a saved sign-in is JSON"),
+            )
+        }),
         resumed_turn: std::env::var(RESUMED_TURN_NAME)
             .ok()
             .map(|turn| serde_json::from_str(&turn).expect("the resumed turn is JSON")),

@@ -37,7 +37,7 @@ use crate::service::telemetry_switches::exporters_off_overrides;
 use crate::session::errors::CodexError;
 use crate::thread::settings::hook_rows::{CodexHookRow, compose_codex_hooks_config};
 use crate::transport::connection::{CodexConnectionHandlers, open_codex_connection};
-use crate::transport::socket::{CodexSocketWait, dial_service};
+use crate::transport::socket::{CodexDial, dial_service};
 use crate::version::CODEX_CLIENT_NAME;
 
 /// Keep the ordinary set warm alongside a few recent side questions and agent definitions.
@@ -283,7 +283,7 @@ async fn list_privately(
         }
         let (sender, receiver) = dial_service(
             &socket,
-            CodexSocketWait::UntilListening,
+            CodexDial::Start(child.listener()),
             dependencies,
             &CancellationToken::new(),
         )

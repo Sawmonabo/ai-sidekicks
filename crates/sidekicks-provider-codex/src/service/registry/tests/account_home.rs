@@ -27,8 +27,7 @@ use sidekicks_std::port_registration::PortRegistration;
 
 use super::stand_in::{
     CRASH_WAIT, account_home, another_daemon, cut_short_planned_restart, is_running,
-    per_home_services, recorded_requests, services_on, this_daemon,
-    wait_for_end_and_record_removal, wait_until_gone,
+    per_home_services, services_on, this_daemon, wait_for_end_and_record_removal, wait_until_gone,
 };
 use crate::DESCRIPTOR;
 use crate::account::CodexAccountLegs;
@@ -218,7 +217,7 @@ async fn an_api_key_accounts_service_is_handed_its_key_at_each_start() {
     seal_key(&joined.dependencies().provider_accounts);
     let rejoined = joined.ensure_started(startup_timeout).await;
     // Read as the start answered: anything sent after, a resume among it, comes later.
-    let sent = recorded_requests(&services, &codex_home);
+    let sent = services.script.recorded_requests(&codex_home);
     next.shutdown(DaemonStopIntent::Stop, daemon_stop_deadline())
         .await;
 

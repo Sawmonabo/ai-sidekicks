@@ -35,7 +35,7 @@ use crate::session::errors::CodexError;
 use crate::transport::connection::{
     CodexConnectionHandlers, open_codex_connection, read_codex_object,
 };
-use crate::transport::socket::{CodexSocketWait, dial_service};
+use crate::transport::socket::{CodexDial, dial_service};
 use crate::version::CODEX_CLIENT_NAME;
 
 /// The folder under the daemon's data folder that holds the runs' scratch folder.
@@ -353,7 +353,7 @@ async fn run_calibration_turn(
         launch.environment.push((name.to_owned(), value));
     }
     launch.working_folder = folder.to_owned();
-    let (child, standard_error) = CalibrationChild::start(service, launch)
+    let (mut child, standard_error) = CalibrationChild::start(service, launch)
         .await
         .map_err(CodexCalibrationError::Process)?;
     let (limit_logged, logged_limit) = oneshot::channel();
@@ -371,7 +371,7 @@ async fn run_calibration_turn(
         }
         io::Result::Ok(())
     }));
-    let asked = ask_one_turn(service, &home, model_id, window_tokens, folder).await;
+    let asked = ask_one_turn(service, &mut child, &home, model_id, window_tokens, folder).await;
     let measured = match asked {
         Ok(turn_id) => match logged_limit.await {
             Ok(CodexTurnLimit {
@@ -402,6 +402,7 @@ async fn run_calibration_turn(
 // the model and window, and sends its one turn, answering the turn's id.
 async fn ask_one_turn(
     service: &CodexService,
+    child: &mut CalibrationChild,
     home: &Path,
     model_id: &str,
     window_tokens: u64,
@@ -416,7 +417,7 @@ async fn ask_one_turn(
     };
     let (sender, receiver) = dial_service(
         &socket,
-        CodexSocketWait::UntilListening,
+        CodexDial::Start(child.listener().map_err(CodexCalibrationError::Process)?),
         dependencies,
         &CancellationToken::new(),
     )

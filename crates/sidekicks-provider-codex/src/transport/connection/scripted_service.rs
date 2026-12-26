@@ -11,12 +11,13 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Bytes;
 
+use crate::service::process::CodexListener;
 use crate::session::detached_conversation::{CodexDetachedFrame, CodexDetachedFrames};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{
     CodexAppServerConnection, CodexConnectionHandlers, ServiceMessageReader, ServiceMessageWriter,
 };
-use crate::transport::socket::CodexSocketEvent;
+use crate::transport::socket::{CodexDial, CodexSocketEvent};
 
 /// The largest message a test's scripted service takes, far above any a test sends.
 pub(crate) const SCRIPTED_MESSAGE_LIMIT: usize = 1 << 20;
@@ -85,6 +86,7 @@ pub(crate) fn connect_scripted_service(
     let (sent_sender, sent) = mpsc::unbounded_channel();
     let (inbound, inbound_receiver) = mpsc::unbounded_channel();
     let connection = CodexAppServerConnection::start(
+        CodexDial::Rejoin(CodexListener::Native(sidekicks_platforms::this_process())),
         Box::new(ScriptedWriter {
             sent: sent_sender,
             limit,

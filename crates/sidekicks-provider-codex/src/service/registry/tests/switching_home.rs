@@ -13,7 +13,7 @@ use sidekicks_provider::driver::session_control::{PurgeSessionParams, SessionCon
 use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 
-use super::stand_in::{per_home_services, recorded_requests, this_daemon};
+use super::stand_in::{per_home_services, this_daemon};
 use crate::service::home::{CodexConversationHome, CodexHomeKind};
 use crate::service::registry::switching_home;
 use crate::service::supervisor::test_service::read_tree;
@@ -94,14 +94,13 @@ async fn a_purge_deletes_an_unpinned_conversation_from_the_switching_home_alone(
     registry
         .shutdown(DaemonStopIntent::Stop, daemon_stop_deadline())
         .await;
-    let deleted: Vec<Value> = recorded_requests(
-        &services,
-        &switching_home(&services.dependencies.data_folder),
-    )
-    .into_iter()
-    .filter(|request| request["method"] == "thread/delete")
-    .map(|request| request["params"]["threadId"].clone())
-    .collect();
+    let deleted: Vec<Value> = services
+        .script
+        .recorded_requests(&switching_home(&services.dependencies.data_folder))
+        .into_iter()
+        .filter(|request| request["method"] == "thread/delete")
+        .map(|request| request["params"]["threadId"].clone())
+        .collect();
 
     assert!(purged.is_ok(), "{purged:?}");
     assert_eq!(deleted, vec![Value::from(SWITCHING_THREAD)]);

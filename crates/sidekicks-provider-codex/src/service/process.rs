@@ -15,14 +15,12 @@ use std::time::Duration;
 
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt as _, SinkExt, StreamExt};
-use process_wrap::tokio::ChildWrapper;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_platforms::{
-    CAN_SIGNAL_A_STOP, ChildEnd, LastingChild, LastingCommand, PinnedProcess,
-    PinnedUnixDomainStream, ProcessRecord, Spawner, UnixDomainStream, ask_child_tree_to_stop,
-    end_child_tree, lasting_child_asked_end, leave_daemon_scope, read_child_exit,
-    spawn_lasting_child,
+    CAN_SIGNAL_A_STOP, ChildEnd, ChildExit, ChildTree, LastingChild, LastingCommand, PinnedProcess,
+    PinnedUnixDomainStream, ProcessRecord, Spawner, UnixDomainStream, lasting_child_asked_end,
+    leave_daemon_scope, read_child_exit, spawn_lasting_child,
 };
 use sidekicks_provider::child_ending::ChildEnds;
 use sidekicks_provider::driver::child_records::{
@@ -54,6 +52,9 @@ const CODEX_SHUTDOWN_ADDRESS: &str = "ws://localhost/daemon/shutdown";
 /// How long the shutdown request waits for the control socket's answer, as Codex's own does.
 const CODEX_CONTROL_SOCKET_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+// Keep buffered output after the leader exits without waiting on a descendant's open pipe.
+const OUTPUT_DRAIN: Duration = Duration::from_millis(250);
+
 /// What one Codex process runs: a service start or a short command. Its debug form names each
 /// environment variable but never its value, which may be a token.
 #[derive(Clone, PartialEq, Eq)]
@@ -77,11 +78,20 @@ pub(crate) struct CodexProcessLaunch {
 /// a stop's wait both read it. Fails when the wait or a read failed.
 pub(crate) type CodexServiceExit = Shared<BoxFuture<'static, Result<ProcessExit, Arc<io::Error>>>>;
 
+/// The launched service, verified on the machine that owns its listener.
+#[derive(Clone)]
+pub(crate) enum CodexListener {
+    /// A local process, held from launch or re-pinned from its record.
+    Native(PinnedProcess),
+    /// The distribution's private key to the pin it took at launch.
+    Guest(uuid::Uuid),
+}
+
 /// A Codex service of the daemon's own that no session runs on: a child of the daemon, prepared as
 /// every one is and recorded in the daemon's child records until its reap, killed when this handle
 /// drops, with the tail of what it printed kept for its exit.
 pub(crate) struct ManagedCodexService {
-    process_id: Option<u32>,
+    listener: CodexListener,
     ends: Arc<ChildEnds>,
     exit: CodexServiceExit,
 }
@@ -182,27 +192,31 @@ impl ManagedCodexService {
     ) -> Self {
         let (exit, received) = oneshot::channel();
         tokio::spawn(async move {
-            let (waited, read) =
-                tokio::join!(child.exit, read_output_tail(child.output, child.error));
-            let result = waited
-                .map_err(io::Error::other)
-                .and_then(|result| result)
-                .and_then(|status| read.map(|tail| compose_process_exit(status, tail)));
+            let waiting = async { child.exit.await.map_err(io::Error::other)? };
+            let result = wait_with_output_tail(waiting, child.output, child.error).await;
             drop(telemetry);
             if exit.send(result).is_err() {
                 tracing::debug!("the Codex service's handle dropped before its exit");
             }
         });
         Self {
-            process_id: None,
+            listener: CodexListener::Guest(child.key),
             ends: child.ends,
             exit: share_service_exit(received),
         }
     }
 
-    /// The process's id, or `None` when the system gave it none.
+    /// The original launch identity required by every dial.
+    pub(crate) fn listener(&self) -> CodexListener {
+        self.listener.clone()
+    }
+
+    /// The process's id on this host. Guest ids have no meaning here.
     pub(crate) fn process_id(&self) -> Option<u32> {
-        self.process_id
+        match &self.listener {
+            CodexListener::Native(process) => Some(process.id()),
+            CodexListener::Guest(_) => None,
+        }
     }
 
     /// Asks the service to stop and kills it once `kill_at` passes with it still running. Answers
@@ -214,7 +228,7 @@ impl ManagedCodexService {
         self.ends.stop_until(self.exited(), kill_at).await
     }
 
-    /// How the service ended, answered once it has exited and both its outputs have ended.
+    /// How the service ended, with its output through the bounded final read.
     pub(crate) fn exited(&self) -> CodexServiceExit {
         self.exit.clone()
     }
@@ -236,18 +250,28 @@ pub(crate) async fn start_managed_codex_service(
         .stderr(Stdio::piped());
     let RecordedChild { child, record } =
         spawn_recorded_child(spawner, child_records, command, None, |_, _| Ok(())).await?;
-    let process_id = child.id();
+    // Pin before the owner can reap it. Even a failed pin hands the child to its owner
+    // so dropping the request kills it, reaps it and retires the record.
+    let mut child = ChildTree::from_process(child);
+    let pinned = child.pin_leader().and_then(|pinned| {
+        pinned.ok_or_else(|| io::Error::other("the Codex service has already ended"))
+    });
     let (ends, ends_received) = ChildEnds::new();
     let (exit, exit_received) = oneshot::channel();
     tokio::spawn(own_managed_child(child, record, ends_received, exit));
     Ok(ManagedCodexService {
-        process_id,
+        listener: CodexListener::Native(pinned?),
         ends: Arc::new(ends),
         exit: share_service_exit(exit_received),
     })
 }
 
 impl LastingCodexService {
+    /// The original launch or restored pin required on each connection.
+    pub(crate) fn listener(&self) -> CodexListener {
+        CodexListener::Native(self.process.clone())
+    }
+
     /// The token and tag of the launch's export to the daemon, which the service's record keeps
     /// for a later daemon to admit again; `None` where it exports nowhere.
     pub(crate) fn kept_telemetry(&self) -> Option<KeptLaunchTelemetry> {
@@ -600,83 +624,90 @@ fn share_service_exit(answer: oneshot::Receiver<io::Result<ProcessExit>>) -> Cod
     .shared()
 }
 
-// Owns a managed service's child: ends it as asked, with everything it started, since it leads a
-// group of its own, a dropped handle as a kill; retires its record once its reap saw it end, and
-// answers its exit once it has exited and both its outputs have ended.
+// The leader remains pinned and unreaped until the tree has been ended. Retire
+// its record only after both the end and reap succeed.
 async fn own_managed_child(
-    mut child: Box<dyn ChildWrapper>,
+    mut child: ChildTree,
     record: ChildRecord,
     mut ends: watch::Receiver<Option<ChildEnd>>,
     exit: oneshot::Sender<io::Result<ProcessExit>>,
 ) {
-    let standard_output = child
-        .stdout()
-        .take()
+    let output = child
+        .take_stdout()
         .expect("the service's standard output is piped");
-    let standard_error = child
-        .stderr()
-        .take()
+    let error = child
+        .take_stderr()
         .expect("the service's standard error is piped");
     let waiting = async {
         let mut asked_end = None;
-        let mut is_handle_held = true;
-        let waited = loop {
+        loop {
             tokio::select! {
                 biased;
-                status = child.wait() => break status.map(|status| (status, asked_end)),
-                changed = ends.changed(), if is_handle_held => {
-                    let end = if changed.is_ok() {
-                        let Some(end) = *ends.borrow_and_update() else {
-                            continue;
-                        };
-                        end
-                    } else {
-                        is_handle_held = false;
-                        ChildEnd::Kill
-                    };
-                    // A stop asked after a kill changes nothing.
-                    if matches!(asked_end, Some(ChildEnd::Kill)) {
-                        continue;
+                ended = child.wait_for_exit() => {
+                    ended?;
+                    break;
+                }
+                changed = ends.changed() => {
+                    if changed.is_err() || *ends.borrow_and_update() == Some(ChildEnd::Kill) {
+                        asked_end = Some(ChildEnd::Kill);
+                        break;
                     }
-                    let asked = match end {
-                        ChildEnd::Stop => ask_child_tree_to_stop(&mut *child).await,
-                        ChildEnd::Kill => end_child_tree(&mut *child).await,
-                    };
-                    if let Err(error) = asked {
+                    if let Err(error) = child.ask_tree_to_stop().await {
                         tracing::warn!(
                             error = &error as &(dyn Error + 'static),
-                            "the Codex service could not be asked to end"
+                            "the Codex service could not be asked to stop"
                         );
                     }
-                    asked_end = Some(end);
+                    asked_end = Some(ChildEnd::Stop);
                 }
             }
-        };
-        // A wait that failed leaves the record for the next start's sweep.
-        if waited.is_ok() {
-            record.retire().await;
         }
-        waited
+        child.end_tree().await?;
+        let status = child.wait().await?;
+        record.retire().await;
+        Ok(read_child_exit(&status, asked_end))
     };
-    let (waited, read) = tokio::join!(waiting, read_output_tail(standard_output, standard_error));
-    let composed = match (waited, read) {
-        (Ok((status, asked_end)), Ok(tail)) => Ok(compose_process_exit(
-            read_child_exit(&status, asked_end),
-            tail,
-        )),
-        (Err(error), _) | (_, Err(error)) => Err(error),
-    };
+    let composed = wait_with_output_tail(waiting, output, error).await;
     if exit.send(composed).is_err() {
         tracing::debug!("the Codex service's handle dropped before its exit");
     }
+}
+
+// A failed read must not release a running process. A child that exited can
+// leave a descriptor open elsewhere, so bound the last read and keep its tail.
+async fn wait_with_output_tail(
+    waiting: impl Future<Output = io::Result<ChildExit>>,
+    standard_output: impl AsyncRead + Unpin,
+    standard_error: impl AsyncRead + Unpin,
+) -> io::Result<ProcessExit> {
+    let mut tail = OutputTail::<PROVIDER_FAILURE_DETAIL_MAX_LEN>::new();
+    let status = {
+        let reading = read_output_tail(standard_output, standard_error, &mut tail);
+        tokio::pin!(reading, waiting);
+        tokio::select! {
+            status = &mut waiting => {
+                let status = status?;
+                if let Ok(read) = tokio::time::timeout(OUTPUT_DRAIN, reading).await {
+                    read?;
+                }
+                status
+            }
+            read = &mut reading => {
+                let status = waiting.await?;
+                read?;
+                status
+            }
+        }
+    };
+    Ok(compose_process_exit(status, tail))
 }
 
 // Reads both outputs to their ends into one tail, chunk by chunk as each arrives.
 async fn read_output_tail(
     mut standard_output: impl AsyncRead + Unpin,
     mut standard_error: impl AsyncRead + Unpin,
-) -> io::Result<OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
-    let mut tail = OutputTail::new();
+    tail: &mut OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+) -> io::Result<()> {
     let mut output_chunk = vec![0; OUTPUT_CHUNK_BYTES];
     let mut error_chunk = vec![0; OUTPUT_CHUNK_BYTES];
     let mut is_output_open = true;
@@ -693,7 +724,7 @@ async fn read_output_tail(
             },
         }
     }
-    Ok(tail)
+    Ok(())
 }
 
 // Waits for the exit of a lasting service this daemon started and answers it, with its log's
