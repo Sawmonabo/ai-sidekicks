@@ -420,9 +420,7 @@ impl CodexService {
             if !self.is_routed_dial(dial) {
                 return;
             }
-            if self.uses_handed_login()
-                && let Some(thread) = thread_id.as_deref()
-            {
+            if let Some(thread) = thread_id.as_deref() {
                 routing
                     .running_turns
                     .observe_key(self, dial, thread, method, &params);

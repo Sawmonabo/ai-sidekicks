@@ -2,7 +2,7 @@
 //! agent's providers publish, and the provider sessions typed in a terminal that a provider's
 //! shared service holds, with each one's provider words. A call that names a session is refused by
 //! the session first, then the agent it names, then the binding, and only then by a driver; the
-//! model list that names none reads each provider once, on its current account, and the terminal
+//! model list with no session previews one named account or each provider’s default. The terminal
 //! sessions' list names none and is refused by none but a driver.
 
 use std::sync::Arc;
@@ -22,9 +22,9 @@ use sidekicks_contracts::provider::driver::commands::{
 };
 use sidekicks_contracts::provider::driver::methods::{
     ProviderCommandList, ProviderCommandListRequest, ProviderModeList, ProviderModeListResponse,
-    ProviderModeReport, ProviderModelList, ProviderModelListResponse, ProviderModelReport,
-    ProviderModelsFailed, ProviderModelsListed, ProviderModesFailed, ProviderModesListed,
-    ProviderReadFailure,
+    ProviderModeReport, ProviderModelList, ProviderModelListRequest, ProviderModelListResponse,
+    ProviderModelReport, ProviderModelsFailed, ProviderModelsListed, ProviderModesFailed,
+    ProviderModesListed, ProviderReadFailure,
 };
 use sidekicks_contracts::provider::hook::{
     ProviderHookCall, ProviderHookCallParams, ProviderHookCallResult,
@@ -119,7 +119,7 @@ pub(crate) fn register_driver_methods(
     let model_sources = Arc::clone(sources);
     registry.register::<ProviderModelList, _>(move |request, _context: HandlerContext| {
         let sources = Arc::clone(&model_sources);
-        async move { list_models(&sources, request.session_id).await }.boxed()
+        async move { list_models(&sources, request).await }.boxed()
     })?;
     let mode_sources = Arc::clone(sources);
     registry.register::<ProviderModeList, _>(move |request, _context: HandlerContext| {
@@ -201,8 +201,8 @@ impl DriverMethodSources {
     }
 }
 
-// Each installed provider's catalog, read once per provider and kept nowhere: with a session, its
-// own provider first, read against its bound account; with none, every provider in the table's
+// An explicit workflow payer selects only its own catalog. Otherwise list each provider, with the
+// session’s provider first on its bound account. Without a session, use the provider table’s
 // order, read against its current account. A provider whose bare command name no search found is
 // not installed and is left out, and one whose read failed, a typed command path with nothing
 // runnable at it or no account registered among them, carries its failure. Every model listed is
@@ -210,13 +210,49 @@ impl DriverMethodSources {
 // held copy carries but prices at no rate for a speed the listing offers is fetched for at once.
 async fn list_models(
     sources: &DriverMethodSources,
-    session_id: Option<SessionId>,
+    request: ProviderModelListRequest,
 ) -> Result<ProviderModelListResponse, HandlerError> {
-    let lead = match session_id {
-        Some(id) => read_catalog_lead(sources, id).await?,
-        None => None,
+    let (session_id, lead, credential) = match request {
+        ProviderModelListRequest::Catalog { session_id } => {
+            let lead = match session_id {
+                Some(id) => read_catalog_lead(sources, id).await?,
+                None => None,
+            };
+            (session_id, lead, None)
+        }
+        ProviderModelListRequest::Binding { payer } => {
+            sources.providers.lookup(&payer.provider_name)?;
+            let credential = lead::draft_credential(
+                sources,
+                &payer.provider_account_id,
+                &payer.provider_name,
+                false,
+            )
+            .await?;
+            check_catalog_sign_in(credential.1)?;
+            (
+                None,
+                Some(CatalogLead {
+                    provider: payer.provider_name.clone(),
+                    payer: Some(payer.provider_account_id.clone()),
+                }),
+                Some((payer, credential)),
+            )
+        }
     };
     let reads = read_catalogs(sources, session_id, lead.as_ref()).await;
+    if let Some((payer, before)) = credential
+        && lead::draft_credential(
+            sources,
+            &payer.provider_account_id,
+            &payer.provider_name,
+            false,
+        )
+        .await?
+            != before
+    {
+        return Err(settings_changed());
+    }
     if let Some(price_list) = sources.price_list.port() {
         let listed = || {
             (reads.iter())
@@ -487,15 +523,17 @@ async fn read_catalogs(
     let drivers = drivers_own_first(sources, lead.map(|lead| &lead.provider));
     let reads = drivers
         .into_iter()
+        .filter(|(_, _, own)| session_id.is_some() || lead.is_none() || *own)
         .map(|(provider, driver, own)| async move {
             let read = async {
-                let provider_account_id = if session_id.is_none() {
+                let provider_account_id = if session_id.is_none() && lead.is_none() {
                     Some(catalog_account(&sources.pool, provider.clone()).await?)
                 } else {
                     lead.filter(|_| own).and_then(|lead| lead.payer.clone())
                 };
                 driver
                     .list_models(ListModelsParams {
+                        independent_agent: None,
                         session_id,
                         provider_account_id,
                     })
@@ -525,15 +563,22 @@ async fn catalog_account(
         )
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    match reading {
-        Some((_, Some(ProviderAccountHealthState::ReauthRequired))) => Err(DomainError::new(
+    if let Some((account, health)) = reading {
+        check_catalog_sign_in(health)?;
+        Ok(account)
+    } else {
+        CurrentProviderAccount::NoneRegistered.into_required()
+    }
+}
+
+fn check_catalog_sign_in(health: Option<ProviderAccountHealthState>) -> Result<(), DomainError> {
+    if health == Some(ProviderAccountHealthState::ReauthRequired) {
+        return Err(DomainError::new(
             "Sign in again to list models.",
             RefusalCode::ProviderAccountNotAuthenticated,
-        )
-        .into()),
-        Some((account, _)) => Ok(account),
-        None => CurrentProviderAccount::NoneRegistered.into_required(),
+        ));
     }
+    Ok(())
 }
 
 // A session without a lead still lists the installed providers. Only a missing session is

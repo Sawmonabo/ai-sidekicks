@@ -6,6 +6,7 @@ import {
   COMPACTION_LABEL,
   CONVERSATION_RELOADED_LABEL,
   FAST_OUTPUT_UNAVAILABLE_LABEL,
+  OUTPUT_SPEED_CHANGED_LABEL,
   FORKED_FROM_LABEL,
   GOAL_BLOCKED_LABEL,
   GOAL_BUDGET_LABEL,
@@ -134,7 +135,7 @@ export type SystemMessageKind =
   | "review-finished"
   | "reviewer-flagged"
   | "model-switched"
-  | "fast-output-unavailable"
+  | "output-speed-unavailable"
   | "level-unavailable"
   | "steered-words-blocked"
   | "chromium-fetching"
@@ -418,12 +419,16 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       };
     },
   },
-  "fast-output-unavailable": {
-    noticeKind: "fastOutputUnavailable",
+  "output-speed-unavailable": {
+    noticeKind: "outputSpeedUnavailable",
     read: (row) => {
-      const { reason } = row.payload as unknown as Notice<"fastOutputUnavailable">;
+      const { requested, declared, reason } =
+        row.payload as unknown as Notice<"outputSpeedUnavailable">;
       return {
-        label: FAST_OUTPUT_UNAVAILABLE_LABEL,
+        label:
+          requested.kind === "fast" && declared.kind === "standard"
+            ? FAST_OUTPUT_UNAVAILABLE_LABEL
+            : `${OUTPUT_SPEED_CHANGED_LABEL} · ${requested.name} → ${declared.name}`,
         ...(reason === undefined ? {} : { detail: reason }),
       };
     },

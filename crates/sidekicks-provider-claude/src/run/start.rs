@@ -41,7 +41,7 @@ use crate::attachments::{ClaudeAttachmentError, compose_claude_attachment_blocks
 use crate::delivery::stream::ClaudeSessionStreams;
 use crate::handshake_register::ClaudeHandshakeRegister;
 use crate::intervention::{interrupt_claude_turn, no_live_run};
-use crate::output_speed::{apply_claude_output_speed, resolve_claude_output_speed};
+use crate::output_speed::apply_turn_speed;
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
 use crate::session::controls::claude_full_model_id;
@@ -641,37 +641,54 @@ impl ClaudeRunStart {
             servers.refresh_browser_tools();
         }
         live.record_served_binding(binding_id);
-        if let OpeningSource::Message(params, _) = &source {
-            if let Err(error) = self.apply_turn_settings(live, params).await {
-                if self.is_live(live) {
-                    self.routes.unbind_run(run_id);
-                    self.restarts.start_moves_waiting_for_turn(live);
+        let params = match &source {
+            OpeningSource::Message(params, _) => {
+                if let Err(error) = self.apply_turn_settings(live, params).await {
+                    if self.is_live(live) {
+                        self.routes.unbind_run(run_id);
+                        self.restarts.start_moves_waiting_for_turn(live);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+                Some(*params)
             }
-            if let Some(level) = params
-                .output_speed_for_turn
-                .as_ref()
-                .or(params.output_speed.as_ref())
-            {
-                self.apply_output_speed(live, run_id, level.as_str())
-                    .await?;
-            }
-        }
+            OpeningSource::Daemon(..) | OpeningSource::Narration(..) => None,
+        };
         let _permissions = hold_claude_permission_sends(session_id).await;
+        self.refuse_unless_live(live, run_id)?;
+        let stream = self.streams.get(session_id);
+        if let Err(error) = apply_turn_speed(live, params, stream.as_deref(), run_id).await {
+            self.routes.unbind_run(run_id);
+            self.restarts.start_moves_waiting_for_turn(live);
+            return Err(error);
+        }
+        let restore = async || {
+            if let Some(stream) = &stream {
+                let _ = stream.restore_turn_speed(live, run_id).await;
+            }
+        };
+        if !self.is_live(live) {
+            restore().await;
+            self.refuse_unless_live(live, run_id)?;
+        }
         let delivery = match &source {
             OpeningSource::Message(params, _) => params.delivery.as_ref(),
             OpeningSource::Daemon(delivery, _) | OpeningSource::Narration(_, delivery) => {
                 Some(*delivery)
             }
         };
-        let sent = self
+        let sent = match self
             .confirm_delivery(live, run_id, delivery, ClaudeTurnAuthority::Live)
             .await
-            .inspect_err(|_| {
+        {
+            Ok(sent) => sent,
+            Err(error) => {
+                restore().await;
                 self.routes.unbind_run(run_id);
                 self.restarts.start_moves_waiting_for_turn(live);
-            })?;
+                return Err(error);
+            }
+        };
         // Armed before the write, so the turn's handshake cannot outrun it; recorded before the
         // write, since Claude Code may report the message taken before the write returns.
         self.handshakes
@@ -722,6 +739,9 @@ impl ClaudeRunStart {
             },
             |_| {},
         ));
+        if let Some(stream) = &stream {
+            stream.guard_turn_speed(&mut frame);
+        }
         match live.channel.write_user_frame(frame).await {
             ClaudeWriteAttempt::Written => Ok(sent),
             // A write that never left releases the hold now, as a settled turn would, a move
@@ -731,6 +751,7 @@ impl ClaudeRunStart {
                 cause,
             } => {
                 self.handshakes.disarm_run_output_speed(session_id);
+                restore().await;
                 lock(&self.prompts).record_dropped(session_id, &message_id);
                 self.routes.unbind_run(run_id);
                 self.restarts.start_moves_waiting_for_turn(live);
@@ -752,36 +773,6 @@ impl ClaudeRunStart {
                 Ok(sent)
             }
         }
-    }
-
-    // Sends the run's output-speed level once, before the turn it governs, only when it differs
-    // from the level the process took; a refusal runs the turn on the level the process holds. A
-    // failed request lets the run's hold go, a move parked for the turn starting.
-    async fn apply_output_speed(
-        &self,
-        live: &Arc<LiveClaudeSession>,
-        run_id: RunId,
-        level: &str,
-    ) -> Result<(), ClaudeSessionError> {
-        let session_id = live.session_id;
-        let applied = lock(&live.settings).applied_output_speed.clone();
-        if applied.as_deref() == Some(resolve_claude_output_speed(level)) {
-            return Ok(());
-        }
-        match apply_claude_output_speed(&*live.channel, session_id, level).await {
-            Ok(Some(level)) => {
-                lock(&live.settings).applied_output_speed = Some(level.to_owned());
-            }
-            Ok(None) => {}
-            Err(error) => {
-                self.routes.unbind_run(run_id);
-                self.restarts.start_moves_waiting_for_turn(live);
-                return Err(error);
-            }
-        }
-        // A close or rewind during the request retired this process and its routes, so nothing is
-        // armed or written on it.
-        self.refuse_unless_live(live, run_id)
     }
 
     /// Whether `live` is its session's live process now, no transition holding the slot.

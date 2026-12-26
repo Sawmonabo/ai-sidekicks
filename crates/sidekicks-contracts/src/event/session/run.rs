@@ -197,7 +197,7 @@ pub(super) fn run_queued_run(payload: &AgentRunQueuedPayload) -> Option<EventRun
 /// The run a notice is about, where the notice names one.
 pub(super) fn session_notice_run(payload: &SessionNoticePostedPayload) -> Option<EventRun> {
     let SessionNoticePostedPayload::Notice(
-        SessionNotice::FastOutputUnavailable { run_id, .. }
+        SessionNotice::OutputSpeedUnavailable { run_id, .. }
         | SessionNotice::SteeredWordsBlocked { run_id, .. }
         | SessionNotice::MainCheckoutOperationAppeared { run_id, .. },
     ) = payload

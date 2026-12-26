@@ -633,10 +633,13 @@ fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool
         && settings.execution_posture == params.execution_posture
         && settings.session_mode == params.mode
         && settings.applied_output_speed.as_deref()
-            == params
-                .output_speed
-                .as_ref()
-                .map(|level| resolve_claude_output_speed(level.as_str()))
+            == params.output_speed.as_ref().map(|level| {
+                resolve_claude_output_speed(
+                    &live.initialize,
+                    &settings.running_model,
+                    level.as_str(),
+                )
+            })
         && settings.ultracode_requested == requested_claude_ultracode(&params.options)
 }
 

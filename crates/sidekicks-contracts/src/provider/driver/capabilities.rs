@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::free_form_string::FilesystemPath;
 use crate::provider::driver::methods::{PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN};
+use crate::provider::driver::output_speed::ProviderOutputSpeedLevel;
 use crate::session::controls::methods::PermissionLevel;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::integer::SafeInt;
@@ -37,17 +38,17 @@ pub struct ProviderModel {
     /// This evidence stays with the service when it sends the picker its readable levels.
     #[serde(skip)]
     pub effort_levels_incomplete: bool,
-    /// The model's output-speed levels where its provider publishes them per model; absent means
-    /// the model exposes no speed selection.
+    /// Named levels this model offers on the selected account, including the standard reset.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "Vec<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>")]
-    pub output_speed_levels: Option<Vec<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>>,
-    /// Whether the model supports fast output. When true, the driver lists fast last.
-    pub fast: bool,
+    #[schemars(with = "Vec<ProviderOutputSpeedLevel>")]
+    pub output_speed_levels: Option<Vec<ProviderOutputSpeedLevel>>,
+    /// A driver may accept an explicit request without advertising it in the picker.
+    #[serde(skip)]
+    pub unlisted_output_speed: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
     /// Whether this row is the model's larger window, offered beside its default row.
     pub larger_window: bool,
     /// Whether the provider's own catalog marks this model as the one a new session starts on, a

@@ -42,7 +42,7 @@ export function useDriverCatalog(
   const listing = useWindowTriggeredRead(bridge.transportReconnect, bridge, key, () =>
     accounts.state.kind === "not-loaded"
       ? undefined
-      : createDriverCatalogRead(bridge, clock, sessionId),
+      : createDriverCatalogRead(bridge, clock, sessionId === undefined ? {} : { sessionId }),
   );
   return { accounts, registry, identities, listing };
 }

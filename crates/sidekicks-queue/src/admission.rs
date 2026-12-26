@@ -614,6 +614,10 @@ impl QueueAdmission {
                 None
             };
             let hand_over = binding.hand_over.clone();
+            let output_speed = driver_opening
+                .output_speed_for_turn
+                .clone()
+                .or_else(|| binding.target.lead.binding.output_speed.clone());
             let started = self
                 .deps
                 .engine
@@ -628,10 +632,7 @@ impl QueueAdmission {
                     ),
                     opening_words: opening.as_ref().and_then(|item| opening_words(&item.body)),
                     provider,
-                    output_speed: opening
-                        .as_ref()
-                        .and_then(|item| item.body.as_message())
-                        .and_then(|message| message.output_speed_for_turn.clone()),
+                    output_speed,
                     running_statements: None,
                 })
                 .await;

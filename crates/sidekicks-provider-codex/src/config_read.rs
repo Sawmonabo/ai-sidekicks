@@ -166,16 +166,22 @@ pub(crate) enum CodexProcessingRegion {
     UnknownHost,
 }
 
-// The effective config's keys that name where model requests go: the provider, the built-in
-// provider's base URL and each other provider's.
+/// The effective model provider and the base URLs where model requests go.
 #[derive(Deserialize)]
-struct CodexEndpointConfig {
+pub(crate) struct CodexEndpointConfig {
     #[serde(default)]
     model_provider: Option<String>,
     #[serde(default)]
     openai_base_url: Option<String>,
     #[serde(default)]
     model_providers: HashMap<String, CodexModelProviderEndpoint>,
+}
+
+impl CodexEndpointConfig {
+    /// Codex defaults a successfully read configuration to its built-in provider.
+    pub(crate) fn provider_id(&self) -> &str {
+        self.model_provider.as_deref().unwrap_or(OPENAI_PROVIDER_ID)
+    }
 }
 
 #[derive(Deserialize)]
@@ -232,29 +238,46 @@ pub(crate) async fn read_feature_switch(
     thread_id: Option<String>,
     name: &str,
 ) -> Result<Option<bool>, CodexError> {
+    let [enabled] = read_feature_switches(connection.into(), thread_id, [name]).await?;
+    Ok(enabled)
+}
+
+/// Reads a set of feature switches in one guarded traversal. Missing names stay unknown.
+/// Fails on a request or page error.
+pub(crate) async fn read_feature_switches<const N: usize>(
+    connection: CodexRequests<'_>,
+    thread_id: Option<String>,
+    names: [&str; N],
+) -> Result<[Option<bool>; N], CodexError> {
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
+    let mut switches = [None; N];
     loop {
         let reply = connection
             .request(
                 EXPERIMENTAL_FEATURE_LIST_METHOD,
                 &ExperimentalFeatureListParams {
                     compact: None,
-                    cursor: cursor.clone(),
+                    cursor,
                     limit: None,
-                    names: None,
+                    names: Some(names.iter().map(|name| (*name).to_owned()).collect()),
                     thread_id: thread_id.clone(),
                 },
             )
             .await?;
         let page = read_codex_object::<CodexFeaturePage>(reply.get())
             .ok_or_else(|| unreadable_reply(EXPERIMENTAL_FEATURE_LIST_METHOD))?;
-        if let Some(row) = page.data.iter().find(|row| row.name == name) {
-            return Ok(Some(row.enabled));
+        for row in page.data {
+            if let Some(index) = names.iter().position(|name| *name == row.name) {
+                switches[index] = Some(row.enabled);
+            }
+        }
+        if switches.iter().all(Option::is_some) {
+            return Ok(switches);
         }
         cursor = cursors.next(EXPERIMENTAL_FEATURE_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
-            return Ok(None);
+            return Ok(switches);
         }
     }
 }
@@ -371,8 +394,8 @@ impl CodexConfigLayerSource {
 // setting, unset or empty meaning OpenAI's host as Codex reads it, or another provider's entry,
 // which has no default host.
 fn processing_region_of(config: &CodexEndpointConfig) -> CodexProcessingRegion {
-    let base_url = match config.model_provider.as_deref() {
-        None | Some(OPENAI_PROVIDER_ID) => {
+    let base_url = match config.provider_id() {
+        OPENAI_PROVIDER_ID => {
             let Some(base_url) = config
                 .openai_base_url
                 .as_deref()
@@ -382,7 +405,7 @@ fn processing_region_of(config: &CodexEndpointConfig) -> CodexProcessingRegion {
             };
             base_url
         }
-        Some(provider_id) => {
+        provider_id => {
             let Some(base_url) = config
                 .model_providers
                 .get(provider_id)

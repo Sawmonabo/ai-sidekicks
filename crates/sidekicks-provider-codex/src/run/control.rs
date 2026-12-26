@@ -449,11 +449,7 @@ impl CodexRunControl {
             larger_window: None,
             effort: None,
             output_speed: None,
-            // The level the run alone was asked to run at holds for each turn it takes.
-            output_speed_for_turn: self
-                .dependencies
-                .run_routes
-                .output_speed_for_turn_of(run_id),
+            output_speed_for_turn: None,
             output_schema: self.dependencies.run_routes.output_schema_of(run_id),
         };
         self.dependencies

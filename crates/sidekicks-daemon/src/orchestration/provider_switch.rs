@@ -16,7 +16,7 @@ use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_provider::driver::ProviderAccountReader;
-use sidekicks_provider::driver::binding_switch::check_binding_switch;
+use sidekicks_provider::driver::binding_switch::target_binding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::PermissionCheck;
@@ -148,32 +148,22 @@ impl ProviderSwitches {
             options: request.options,
             larger_window: request.larger_window,
         };
-        // Checked before the lock, so a slow catalog read holds no other switch of the agent.
-        let mut applies_at = check_binding_switch(
-            &self.providers,
-            agent_id,
-            checked.session_id,
-            &checked.binding,
-            &target,
-        )
-        .await?
-        .applies_at;
-
+        // A slow catalog read need not block another pick. A cancellation needs no
+        // catalog at all, even when the old level can no longer be selected.
+        let preliminary = if is_pick_back(&checked.binding, &target) {
+            None
+        } else {
+            let to = target_binding(&checked.binding, &target, None);
+            let landing = self.switch_landing(&checked, &to).await?;
+            let answer = self.check_landing(&checked, &target, &landing).await;
+            Some((landing, answer))
+        };
         let _hold = self.locks.acquire(agent_id).await;
         let row = self.read_row(agent_id).await?;
-        // A binding that moved since the first read is checked again before anything is written.
-        if row.binding != checked.binding {
-            applies_at = check_binding_switch(
-                &self.providers,
-                agent_id,
-                row.session_id,
-                &row.binding,
-                &target,
-            )
-            .await?
-            .applies_at;
-        }
-        let replaced_switch_id = row.pending_switch.map(|pending| pending.switch.switch_id);
+        let replaced_switch_id = row
+            .pending_switch
+            .as_ref()
+            .map(|pending| pending.switch.switch_id.clone());
         let session_id = row.session_id;
         // A retry edits a new draft once. It cannot interrupt or replace another pick,
         // even when picking back the visible binding would normally cancel that pick.
@@ -214,6 +204,23 @@ impl ProviderSwitches {
                 replaced_switch_id: Some(canceled),
             }
         } else {
+            let to = target_binding(&row.binding, &target, None);
+            let landing = self.switch_landing(&row, &to).await?;
+            let applies_at = match preliminary {
+                Some((before, answer)) if row.binding == checked.binding && before == landing => {
+                    answer?
+                }
+                _ => {
+                    let answer = self.check_landing(&row, &target, &landing).await;
+                    self.verify_landing(&row, &to, &landing).await?;
+                    answer?
+                }
+            }
+            .applies_at;
+            let mut changes = Vec::new();
+            if target.output_speed.is_some() {
+                changes.extend(self.landing_guards(&row, &to, &landing));
+            }
             let record = StoredPendingSwitch {
                 switch: AgentBindingSwitchPending {
                     status: PendingSwitchStatus::Value,
@@ -226,7 +233,6 @@ impl ProviderSwitches {
                 actor,
                 interrupt_dispatch: interrupt_requested.then_some(InterruptDispatch::Requested),
             };
-            let mut changes = Vec::new();
             if let Some(expected) = &request.first_send {
                 changes.push(first_send_guard(
                     &session_id,
@@ -234,9 +240,13 @@ impl ProviderSwitches {
                     FirstSendAction::Switch(&agent_id),
                 ));
             }
+            let guard_count = changes.len();
             changes.push(write_pending_switch(&agent_id, &record));
             if let Err(error) = self.writer.write(changes).await {
-                if request.first_send.is_some() && error.refused_statement_index() == Some(0) {
+                if error
+                    .refused_statement_index()
+                    .is_some_and(|index| index < guard_count)
+                {
                     return Err(PermissionCheck::expired().into());
                 }
                 return Err(error.into());

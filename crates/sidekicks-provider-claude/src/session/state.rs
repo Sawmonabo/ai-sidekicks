@@ -205,8 +205,7 @@ pub(crate) struct ClaudeLiveSettings {
     pub(crate) running_model: String,
     /// The advisor Claude Code says it attaches, read after the start and after each change.
     pub(crate) attached_advisor: ClaudeAttachedAdvisor,
-    /// The output-speed level the process last took, which a rewind applies to its fork; `None`
-    /// when it took none.
+    /// The persistent level the process took, which a rewind applies to its fork.
     pub(crate) applied_output_speed: Option<String>,
     /// The Ultracode value the agent asked for, which a relaunch starts with; `None` keeps Claude
     /// Code's own.

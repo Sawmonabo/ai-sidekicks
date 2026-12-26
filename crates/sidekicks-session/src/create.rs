@@ -442,12 +442,15 @@ impl SessionCreation {
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         let session_id =
             SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-        let place = resolved
-            .as_ref()
-            .and_then(|resolved| resolved.place.clone());
-        let project = resolved.as_ref().and_then(|resolved| resolved.project_id);
-        let agent = resolved.map(|resolved| resolved.agent);
+        let (place, project, agent) = resolved
+            .map(|lead| (lead.place, lead.project_id, Some(lead.agent)))
+            .unwrap_or_default();
+        let fresh = agent.is_none();
         let (mut new_session, account) = self.prepare_birth(target, session_id, agent).await?;
+        if fresh {
+            self.check_initial_speed(&new_session.agent, &account)
+                .await?;
+        }
         new_session.place = place;
         if scratch_for.is_some() {
             let title = format!("Try {}", new_session.agent.name.as_str());

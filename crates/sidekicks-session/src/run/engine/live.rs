@@ -115,9 +115,14 @@ pub(super) struct LiveRuns {
     pub(super) provider_changes: HashMap<RunId, Vec<Arc<ProviderChange>>>,
     /// The newest terminal write in flight of each run.
     pub(super) ending: HashMap<RunId, Arc<EndingWrite>>,
-    /// The fast output level each started run carried, until its settled state is reported or it
-    /// ends.
-    pub(super) carried_output_speeds: HashMap<RunId, ProviderToken>,
+    /// The requested speed and driver until the provider declares a speed or the run ends.
+    pub(super) carried_output_speeds: HashMap<
+        RunId,
+        (
+            ProviderToken,
+            &'static sidekicks_provider::driver::ProviderDescriptor,
+        ),
+    >,
     /// The open turn's steps, counted against its step bound.
     pub(super) step_counts: HashMap<RunId, StepCount>,
     /// Usage-counted agent turns, independent of the session's tool-step counter.

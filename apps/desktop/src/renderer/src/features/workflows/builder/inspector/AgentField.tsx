@@ -15,9 +15,9 @@ import {
   modelKeyOf,
   modelLabel,
   modelsFor,
-  outputSpeedLevelsFor,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
+import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
 import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
 import { createLeadRead } from "#renderer/services/provider-models/lead.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
@@ -35,7 +35,7 @@ export function AgentField(props: {
 }): React.JSX.Element {
   const { registry, agents } = props.inspection.editing;
   const { field, params, reading } = props;
-  const { catalog, sections } = reading;
+  const { sections } = reading;
   const { selected, binding, general, providerName, saved, issue } = agentChoice(
     agents,
     field,
@@ -56,6 +56,40 @@ export function AgentField(props: {
   }, [latest, prefill]);
   const section = sections.find((section) => section.provider === providerName);
   const provider = section?.provider;
+  const accounts = reading.accounts?.filter((row) => row.provider === provider) ?? [];
+  const account = axis("providerAccountId");
+  const payer = accounts.find((row) =>
+    account.value === "" ? row.isDefault : row.accountId === account.value,
+  );
+  const { bridge, clock } = props.inspection.location.sources;
+  const pinned = account.value !== "";
+  const selectedPayer = pinned ? payer : undefined;
+  const { state, read } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    bridge,
+    JSON.stringify([
+      selectedPayer?.provider,
+      selectedPayer?.accountId,
+      selectedPayer?.credentialGeneration,
+      selectedPayer?.healthState,
+    ]),
+    () =>
+      selectedPayer === undefined
+        ? undefined
+        : createDriverCatalogRead(bridge, clock, {
+            payer: {
+              providerName: selectedPayer.provider,
+              providerAccountId: selectedPayer.accountId,
+            },
+          }),
+  );
+  const catalog = pinned ? (state.kind === "loaded" ? state.value : undefined) : reading.catalog;
+  const modelError = pinned
+    ? state.kind === "failed"
+      ? refusedActWords("load models", state.refusal)
+      : undefined
+    : reading.modelError;
+  const retryModels = pinned ? () => read?.refresh("user-request") : reading.retryModels;
   const report = catalog?.models.providers.find((row) => row.providerName === provider);
   const models = catalog === undefined ? [] : modelsFor(catalog, provider);
   const ids =
@@ -79,17 +113,21 @@ export function AgentField(props: {
       )
     : inherited;
   const levels = model?.effortLevels;
-  const speeds =
-    catalog === undefined || model === undefined
-      ? undefined
-      : outputSpeedLevelsFor(catalog, sections, provider, {
-          modelId: model.id,
-          largerWindow: model.largerWindow,
-        });
-  const accounts = reading.accounts?.filter((row) => row.provider === provider) ?? [];
+  const speeds = model?.outputSpeedLevels ?? [];
+  const speed = axis("outputSpeed");
   const { binding: _binding, ...other } = params;
   function bind(patch: Record<string, unknown>, replace = false): void {
-    const changed = replace ? patch : { ...binding, ...patch };
+    const changesTarget =
+      Object.hasOwn(patch, "modelId") || Object.hasOwn(patch, "providerAccountId");
+    const changed = replace
+      ? patch
+      : {
+          ...binding,
+          ...(changesTarget && typeof binding["outputSpeed"] === "string"
+            ? { outputSpeed: undefined }
+            : {}),
+          ...patch,
+        };
     const overrides = Object.fromEntries(
       Object.entries(changed).filter(([, value]) => value !== undefined),
     );
@@ -119,10 +157,6 @@ export function AgentField(props: {
   const choice = general ? "" : selected?.definitionId;
   const options = [...(field.required === true ? [] : [""]), ...(agents?.keys() ?? [])];
   const ready = general || selected !== undefined;
-  const account = axis("providerAccountId");
-  const payer = accounts.find((row) =>
-    account.value === "" ? row.isDefault : row.accountId === account.value,
-  );
   const project = props.inspection.editing.document.trigger?.params["project"];
   return (
     <fieldset>
@@ -179,7 +213,7 @@ export function AgentField(props: {
         <>
           {report?.failure !== undefined ? (
             <p role="alert">
-              Couldn’t load models. <TryAgainButton onPress={reading.retryModels} />
+              Couldn’t load models. <TryAgainButton onPress={retryModels} />
             </p>
           ) : (
             <div className="meridian-workflow-line">
@@ -219,15 +253,22 @@ export function AgentField(props: {
                 }}
               />
               {catalog !== undefined && models.length === 0 && <small>No models available</small>}
-              {speeds !== undefined && speeds.length > 0 && (
-                <AxisCombobox
-                  label="Output speed"
-                  options={["", ...speeds]}
-                  labelOf={(value) => value || "Default"}
-                  {...axis("outputSpeed")}
-                />
-              )}
             </div>
+          )}
+          {(speeds.length > 1 || speed.value !== "" || speed.onReset !== undefined) && (
+            <AxisCombobox
+              label="Output speed"
+              options={["", ...speeds.map(({ id }) => id)]}
+              labelOf={(value) =>
+                speeds.find(({ id }) => id === value)?.name ?? (value || "Default")
+              }
+              {...speed}
+              advisory={
+                speed.value !== "" && !speeds.some(({ id }) => id === speed.value)
+                  ? `Stored speed · ${speed.value}`
+                  : undefined
+              }
+            />
           )}
           {levels !== undefined && levels.length > 0 && (
             <AxisCombobox
@@ -288,10 +329,10 @@ export function AgentField(props: {
         </>
       )}
       {reading.accountError && <InlineRefusal {...reading.accountError} />}
-      {reading.modelError !== undefined && (
+      {modelError !== undefined && (
         <p role="alert">
-          {reading.modelError}
-          <TryAgainButton onPress={reading.retryModels} />
+          {modelError}
+          <TryAgainButton onPress={retryModels} />
         </p>
       )}
     </fieldset>

@@ -18,6 +18,7 @@ use crate::machine::settings::VoiceMode;
 use crate::place::{DistroName, Place};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::{PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN};
+use crate::provider::driver::output_speed::ProviderOutputSpeedLevel;
 use crate::provider::id::ProviderId;
 use crate::provider::settings::ProviderVersion;
 use crate::run::id::RunId;
@@ -453,13 +454,16 @@ pub enum SessionNotice {
         #[schemars(with = "bool")]
         is_end_unread: Option<bool>,
     },
-    /// The provider says fast output is not on for the run that asked for it, with its own reason
-    /// when it sent one.
-    FastOutputUnavailable {
+    /// The provider declared a different speed from the one requested for this run.
+    OutputSpeedUnavailable {
         /// The session.
         session_id: SessionId,
-        /// The run that asked for fast output.
+        /// The run whose speed changed.
         run_id: RunId,
+        /// The requested level.
+        requested: ProviderOutputSpeedLevel,
+        /// The provider's actual reading, including an unrecognized state.
+        declared: ProviderOutputSpeedLevel,
         /// The provider's reason, where it sent one.
         #[serde(
             default,
@@ -618,7 +622,7 @@ impl SessionNotice {
             | Self::LevelMoved { .. }
             | Self::ProviderUpdated { .. }
             | Self::ProviderRestarted { .. }
-            | Self::FastOutputUnavailable { .. }
+            | Self::OutputSpeedUnavailable { .. }
             | Self::SteeredWordsBlocked { .. }
             | Self::ProviderMissing { .. }
             | Self::DistributionRemoved { .. }

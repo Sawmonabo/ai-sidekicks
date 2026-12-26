@@ -199,6 +199,9 @@ impl ClaudeSessionTask {
     }
 
     async fn take_routed_frame(&mut self, routed: ClaudeRoutedFrame) {
+        if self.is_bound() {
+            self.stream.settle_turn_speed(&self.live, &routed).await;
+        }
         // Held until the `Terminal` the reader queued behind the frame.
         if self.take_frame(routed).await {
             self.is_settlement_withheld = true;

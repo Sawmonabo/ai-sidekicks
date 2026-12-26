@@ -35,6 +35,10 @@ use crate::spawn::settings::ClaudeSpawnSettings;
 use crate::tools::CLAUDE_BUILT_IN_TOOLS;
 use crate::written_names::CLAUDE_WRITTEN_NAME_FORMS;
 
+/// The request values for the process's fast mode switch.
+const CLAUDE_STANDARD_OUTPUT: &str = "off";
+const CLAUDE_FAST_OUTPUT: &str = "on";
+
 /// A host app's own id for the session it runs Claude Code in, which only that app sets; Claude
 /// Code writes it into its registry entry, where other sessions send to it.
 const CLAUDE_HOST_SESSION_ID_VARIABLE: &str = "CLAUDE_CODE_HOST_SESSION_ID";
@@ -194,10 +198,11 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         process_bytes: 182_000_000,
         conversation_bytes: None,
     },
-    standard_output_speed: "off",
+    standard_output_speed: CLAUDE_STANDARD_OUTPUT,
+    fast_output_speed: Some(CLAUDE_FAST_OUTPUT),
     // Its declared state has a third value, which the provider enters after a rate limit and no
     // request asks for.
-    output_speed_levels: Some(&["off", "on"]),
+    output_speed_levels: Some(&[CLAUDE_STANDARD_OUTPUT, CLAUDE_FAST_OUTPUT]),
     // Claude Code takes each in its running process between turns.
     switch_boundaries: ProviderSwitchBoundaries {
         model_id: AgentBindingSwitchBoundary::TurnBoundary,

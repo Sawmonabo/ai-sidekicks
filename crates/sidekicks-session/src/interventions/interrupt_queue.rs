@@ -114,8 +114,8 @@ pub enum SendNowOutcome {
     },
     /// The run moved past the version the person decided against; nothing was handed.
     Expired,
-    /// The item is a compaction, which no turn takes: nothing was handed or marked, and the
-    /// request goes on as the interrupt it names, whose end runs the compaction first.
+    /// A compaction or a message with an explicit turn speed needs its own turn.
+    /// The interrupt puts it first without a priority hand or mark.
     Interrupts,
     /// The message has left the queue, or its provider did not give it back; nothing was handed.
     Refused(DomainError),
@@ -144,7 +144,7 @@ pub trait InterruptQueue: Send + Sync {
     /// run that takes no message now keeps it first in the queue, marked, for its next hand. No
     /// interrupt is made. A message a `Send now` marked before, under any key, keeps that mark and
     /// answers its id, handed again first only when its provider no longer holds it. A compaction
-    /// is answered [`SendNowOutcome::Interrupts`], nothing changed. Fails as the queue's read,
+    /// or a speed choice returns [`SendNowOutcome::Interrupts`]. Fails as the queue's read,
     /// write or hand fails, every row taken back handed again first.
     fn send_now(&self, send: SendNow)
     -> BoxFuture<'_, Result<SendNowOutcome, InterruptQueueError>>;

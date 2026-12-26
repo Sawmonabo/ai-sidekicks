@@ -48,7 +48,7 @@ fn low_effort_catalog() -> Vec<ProviderModel> {
         effort_levels_incomplete: false,
         effort_levels: Some(vec![test_token("low")]),
         output_speed_levels: None,
-        fast: false,
+        unlisted_output_speed: None,
         larger_window: false,
         is_default: false,
         context_window: None,
@@ -309,7 +309,7 @@ async fn a_switch_applies_on_its_own_leg_or_after_the_first_delivery(#[case] act
         Some(id)
     };
     let choice = if action == Move::Speed {
-        json!({ "outputSpeed": "fast" })
+        json!({ "outputSpeed": "standard" })
     } else {
         json!({ "providerName":second_provider(), "modelId":"model-b", "largerWindow":null })
     };
@@ -445,7 +445,10 @@ async fn a_switch_applies_on_its_own_leg_or_after_the_first_delivery(#[case] act
             |row| row.get(0),
         )
         .expect("the leg reads");
-    assert_eq!(speed.as_deref(), (action == Move::Speed).then_some("fast"));
+    assert_eq!(
+        speed.as_deref(),
+        (action == Move::Speed).then_some("standard")
+    );
     if action == Move::ExportFailed {
         // A deferred attempt must tell the queue to keep the opening for the person.
         let (retry, _) = pending_ids(fixture.accept(choice).await.expect("a second request"));

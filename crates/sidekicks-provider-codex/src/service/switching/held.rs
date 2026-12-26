@@ -394,9 +394,8 @@ impl CodexSwitchingAccount {
         })
     }
 
-    // A replacement follows its key account only. Never join an unrelated
-    // pending switch or reactivate an account a newer login left.
-    fn uses_key(&self, service: &CodexService, account: &ProviderAccountId) -> bool {
+    /// Whether this service holds the named account's key, including a handed login.
+    pub(crate) fn uses_key(&self, service: &CodexService, account: &ProviderAccountId) -> bool {
         matches!(&service.home().kind, CodexHomeKind::ApiKeyAccount(id) if id == account)
             || self.is_serving(service)
                 && matches!(self.carried_token(), Some((id, None)) if id == *account)

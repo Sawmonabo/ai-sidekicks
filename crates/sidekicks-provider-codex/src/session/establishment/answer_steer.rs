@@ -458,7 +458,6 @@ impl CodexAnswerSteers {
         steer: &CodexAnswerSteer,
         inbound: &CodexSessionInboundSender,
     ) -> Result<(), CodexError> {
-        let run_routes = &self.dependencies.run_routes;
         let turn = CodexTurnRequest {
             held_target: Some(Arc::clone(&steer.target)),
             messages: vec![CodexTurnMessage {
@@ -471,7 +470,7 @@ impl CodexAnswerSteers {
             larger_window: None,
             effort: None,
             output_speed: None,
-            output_speed_for_turn: run_routes.output_speed_for_turn_of(steer.run_id),
+            output_speed_for_turn: None,
             output_schema: None,
         };
         self.dependencies

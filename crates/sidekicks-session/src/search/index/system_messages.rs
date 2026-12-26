@@ -264,8 +264,20 @@ fn notice(event: &Value, for_lead: bool, provider: Option<&str>, settings: &str)
             format!("{} · {target}", words::REVIEW_STARTED_LABEL)
         }
         "reviewFinished" => words::REVIEW_FINISHED_LABEL.into(),
-        "fastOutputUnavailable" => {
-            with_detail(words::FAST_OUTPUT_UNAVAILABLE_LABEL, text("reason"))
+        "outputSpeedUnavailable" => {
+            let requested = &event["requested"];
+            let declared = &event["declared"];
+            if requested["kind"] == "fast" && declared["kind"] == "standard" {
+                with_detail(words::FAST_OUTPUT_UNAVAILABLE_LABEL, text("reason"))
+            } else {
+                let label = format!(
+                    "{} · {} → {}",
+                    words::OUTPUT_SPEED_CHANGED_LABEL,
+                    requested["name"].as_str()?,
+                    declared["name"].as_str()?
+                );
+                with_detail(&label, text("reason"))
+            }
         }
         "levelUnavailable" => match text("level")? {
             "sandboxed" => format!(

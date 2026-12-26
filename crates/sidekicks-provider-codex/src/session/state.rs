@@ -10,7 +10,9 @@ use futures::future::{BoxFuture, Shared};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
+use sidekicks_contracts::provider::driver::output_speed::{
+    ProviderOutputSpeedLevel, ProviderOutputSpeedState,
+};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -79,19 +81,19 @@ pub(crate) struct CodexTurnInput {
     pub(crate) client_message_ids: Vec<String>,
     /// The level the turn alone asked for, which a resend of the turn keeps.
     pub(crate) output_speed_for_turn: Option<String>,
-    /// The level the turn alone was sent at, after the catalog check.
-    pub(crate) sent_output_speed_for_turn: Option<String>,
     /// The model the turn was sent at, until a reroute moves it.
     pub(crate) model: String,
 }
 
 /// A run whose turn is accepted and whose settled output speed is not yet reported.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct CodexUnsettledOutputSpeedRun {
     /// The run.
     pub(crate) run_id: RunId,
     /// Whether the turn changed the declared tier, so it settles on the notice that change sends.
     pub(crate) awaits_settings_notice: bool,
+    /// The tier names and roles read for this turn.
+    pub(crate) levels: Vec<ProviderOutputSpeedLevel>,
 }
 
 /// A queued message or build instruction settles on echo. Follow-ups and notes have their own

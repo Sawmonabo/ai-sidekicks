@@ -11,7 +11,7 @@ use super::{ClaudeModelCheck, ClaudeSessionEstablishment};
 use crate::compaction::bound::{
     ClaudeCompaction, ClaudeCompactionProcess, apply_claude_compaction_bound,
 };
-use crate::output_speed::apply_claude_output_speed;
+use crate::output_speed::{apply_claude_output_speed, resolve_claude_output_speed};
 use crate::session::context_reading::{
     read_claude_draft_context, request_claude_context_usage, resolve_claude_model,
 };
@@ -138,10 +138,16 @@ impl ClaudeSessionEstablishment {
             }
         }
         // A fresh process holds no flag setting until it is told again.
-        let applied = match output_speed {
-            Some(level) => apply_claude_output_speed(channel, session_id, level)
-                .await?
-                .map(str::to_owned),
+        let applied = match output_speed
+            .map(|level| resolve_claude_output_speed(&started.initialize, &legs.model, level))
+        {
+            Some(level) => {
+                match apply_claude_output_speed(channel, session_id, Some(level)).await {
+                    Ok(()) => Some(level.to_owned()),
+                    Err(ClaudeSessionError::ControlRequestRefused { .. }) => None,
+                    Err(error) => return Err(error.into()),
+                }
+            }
             None => None,
         };
         let ultracode = match ultracode {

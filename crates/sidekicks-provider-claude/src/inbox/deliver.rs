@@ -262,6 +262,12 @@ pub(crate) async fn deliver_claude_peer_message(
     match receiver {
         ClaudeInboxReceiver::Hosted { inbox, start, live } => {
             let _hold = hold_claude_permission_sends(live.session_id).await;
+            if let Some(stream) = start.streams.get(live.session_id) {
+                stream
+                    .prepare_speed_send(live)
+                    .await
+                    .map_err(|error| ClaudeInboxDeliveryError::Refused(io::Error::other(error)))?;
+            }
             let level = lock(&live.settings)
                 .execution_posture
                 .as_ref()
@@ -434,7 +440,13 @@ pub(crate) async fn write_frame(
     // A full socket may wake after a new permission report. Check until
     // the first byte goes out, then finish the same frame.
     let sent = std::future::poll_fn(|cx| {
-        if hosted.is_some_and(|(start, live)| !start.accepts_frame(live)) {
+        if hosted.is_some_and(|(start, live)| {
+            !start.accepts_frame(live)
+                || start
+                    .streams
+                    .get(live.session_id)
+                    .is_some_and(|stream| !stream.allows_speed_send())
+        }) {
             return std::task::Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
         }
         tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut connection), cx, &line)

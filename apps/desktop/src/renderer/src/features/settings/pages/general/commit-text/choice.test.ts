@@ -110,5 +110,5 @@ function labelsOf(
 }
 
 function modelRow(id: string, name: string): ProviderModel {
-  return { id, name, capabilities: [], fast: false, largerWindow: false, isDefault: false };
+  return { id, name, capabilities: [], largerWindow: false, isDefault: false };
 }

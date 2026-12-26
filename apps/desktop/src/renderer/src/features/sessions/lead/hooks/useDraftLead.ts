@@ -162,7 +162,6 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
       modelId,
       largerWindow,
       effort: effort ?? resolved?.effort ?? null,
-      speedLevels: controls.speedLevels,
       sessionMode,
       permissionLevel,
       resolved,
@@ -172,7 +171,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
       catalog,
       retryCatalog: controls.retryCatalog,
       isDraft: true,
-      outputSpeed: lead?.outputSpeed,
+      outputSpeed: chosen.outputSpeed,
       // A click on the remembered row pins it here even if the preference later changes.
       onModel: (model, isCurrent) =>
         selection.chooseModel({ ...model, effort }, isCurrent ? chosen.outputSpeed : undefined),
@@ -180,6 +179,10 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
         lead === undefined || choice === undefined
           ? undefined
           : (level) => selection.choose({ model: { ...choice, effort: level } }),
+      onClearSpeed:
+        chosen.outputSpeed === undefined || choice === undefined
+          ? undefined
+          : () => selection.chooseModel({ ...choice, effort }, undefined),
       onSpeed: (outputSpeed) => {
         if (lead !== undefined && choice !== undefined) {
           selection.choose({ model: choice, outputSpeed });

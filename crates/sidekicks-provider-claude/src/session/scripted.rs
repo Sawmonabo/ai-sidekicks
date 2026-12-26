@@ -323,6 +323,7 @@ impl ScriptedSession {
                 value: "opus".to_owned(),
                 resolved_model: None,
                 display_name: None,
+                supports_fast_mode: false,
                 effort_levels: None,
             }],
             ..ClaudeInitializeDeclaration::default()

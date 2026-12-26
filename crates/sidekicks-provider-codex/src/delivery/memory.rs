@@ -181,6 +181,8 @@ pub(crate) struct CodexStreamedProse {
 /// A turn's requested output and any messages it took at its start, in send order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexTurnOpening {
+    /// The tier this request sends for this turn alone, including before acknowledgement.
+    pub(crate) output_speed_for_turn: Option<String>,
     /// The queue item opening the turn, absent on a continuation with no queued messages.
     pub(crate) opening: Option<QueueItemId>,
     /// The queue items of the start's later messages.

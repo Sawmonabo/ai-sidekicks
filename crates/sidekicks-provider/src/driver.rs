@@ -20,6 +20,9 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountId, ProviderAuthMode,
 };
+use sidekicks_contracts::provider::driver::output_speed::{
+    OutputSpeedKind, ProviderOutputSpeedLevel,
+};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::{ProviderPlanWord, ProviderVersion};
 use sidekicks_contracts::session::controls::events::SessionNotice;
@@ -149,12 +152,11 @@ pub struct ProviderDescriptor {
     pub managed_settings_folders: SystemFolders,
     /// What one start of the provider costs in memory before this machine has measured it.
     pub memory: ProviderMemoryEstimates,
-    /// The provider's own word for standard output speed, as its declared state reads it; a run
-    /// that carried another level and settles on another state is told fast output is unavailable.
+    /// The provider's reset value, also used when it explicitly declares no tier.
     pub standard_output_speed: &'static str,
-    /// The output-speed levels a person may request, for a provider that lists none per model;
-    /// `None` where the provider lists them on each model of its catalog, so the two never both
-    /// apply.
+    /// The canonical Fast request value when the provider defines one.
+    pub fast_output_speed: Option<&'static str>,
+    /// A fixed request vocabulary, where the driver knows one before reading individual models.
     pub output_speed_levels: Option<&'static [&'static str]>,
     /// Where a switch of each axis that settles in place applies on the provider: the next turn,
     /// or the end of the run in flight where the axis takes a new process.
@@ -706,6 +708,30 @@ impl ProviderDescriptor {
     /// from, `None` where it names none there; the WSL server, a Linux build, answers Linux's.
     pub fn managed_settings_folder(&self) -> Option<PathBuf> {
         self.managed_settings_folders.native_path()
+    }
+
+    /// Names a level for display and identifies the provider's two speed shortcuts.
+    pub fn output_speed_level(
+        &self,
+        id: ProviderToken,
+        name: Option<ProviderToken>,
+    ) -> ProviderOutputSpeedLevel {
+        let kind = if id.as_str() == self.standard_output_speed {
+            OutputSpeedKind::Standard
+        } else if Some(id.as_str()) == self.fast_output_speed {
+            OutputSpeedKind::Fast
+        } else {
+            OutputSpeedKind::Other
+        };
+        let name = name.unwrap_or_else(|| {
+            let word = match kind {
+                OutputSpeedKind::Standard => "Standard",
+                OutputSpeedKind::Fast => "Fast",
+                OutputSpeedKind::Other => return id.clone(),
+            };
+            ProviderToken::new(word.to_owned()).expect("a short speed label")
+        });
+        ProviderOutputSpeedLevel { id, name, kind }
     }
 
     /// The output-speed levels a capability report carries: the driver's fixed set where

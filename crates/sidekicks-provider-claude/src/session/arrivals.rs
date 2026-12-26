@@ -68,8 +68,7 @@ pub(crate) struct ClaudeRoutedFrame {
     pub(crate) routed: ClaudeRoutedObservation,
     /// Whether it is the lead's `result` that ends the turn; a `now` steer's abort ends none.
     pub(crate) is_turn_ending: bool,
-    /// The session's turn as the reader read the frame, which the task reads it under: the reader
-    /// releases a turn's hold as it reads the turn's end, ahead of the task.
+    /// The session's turn before the reader released its hold or deferred release for a flag reset.
     pub(crate) turn_at_read: ClaudeTurnAtRead,
 }
 
@@ -411,21 +410,18 @@ impl ClaudeProcessListener for ClaudeSessionListener {
         };
         let is_lead_result = frame.observation.subagent_id.is_none()
             && is_claude_result_frame_kind(&frame.observation.frame_kind);
+        // A result belongs to the turn at read time, even if a new turn has taken the route.
         let decided = lock(&self.turn_ending).take();
-        let is_turn_ending = is_lead_result
-            && decided.as_ref().map_or_else(
-                || {
-                    self.stream
-                        .is_turn_ending(&frame.text, frame.observation.result_input_uuid)
-                },
-                |(is_ending, _)| *is_ending,
-            );
-        // A `result` the reader released the turn for is read as the turn was before the release,
-        // so a run or command that took the turn since is not handed it.
-        let turn_at_read = match decided {
-            Some((_, before_release)) => before_release,
-            None => self.stream.turn_at_read(),
-        };
+        let (is_turn_ending, turn_at_read) = decided.unwrap_or_else(|| {
+            let at_read = self.stream.turn_at_read();
+            let ending = is_lead_result
+                && self.stream.is_turn_ending(
+                    &frame.text,
+                    frame.observation.result_input_uuid,
+                    at_read.lead.as_ref(),
+                );
+            (ending, at_read)
+        });
         self.arrivals
             .push(ClaudeSessionArrival::Frame(Box::new(ClaudeRoutedFrame {
                 frame,
@@ -458,9 +454,11 @@ impl ClaudeProcessListener for ClaudeSessionListener {
 
     fn is_turn_ending(&self, frame: &ClaudeStreamFrame) -> bool {
         let before_release = self.stream.turn_at_read();
-        let is_turn_ending = self
-            .stream
-            .is_turn_ending(&frame.text, frame.observation.result_input_uuid);
+        let is_turn_ending = self.stream.is_turn_ending(
+            &frame.text,
+            frame.observation.result_input_uuid,
+            before_release.lead.as_ref(),
+        );
         *lock(&self.turn_ending) = Some((is_turn_ending, before_release));
         is_turn_ending
     }

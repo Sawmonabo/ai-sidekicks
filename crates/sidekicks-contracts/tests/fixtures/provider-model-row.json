@@ -4,7 +4,6 @@
       "id": "opus",
       "name": "Opus",
       "capabilities": [],
-      "fast": false,
       "largerWindow": false,
       "isDefault": false
     },
@@ -12,7 +11,6 @@
       "id": "opus",
       "name": "Opus (1M)",
       "capabilities": [],
-      "fast": false,
       "largerWindow": true,
       "isDefault": false,
       "contextWindow": 1000000
@@ -21,7 +19,6 @@
       "id": "sonnet",
       "name": "Sonnet",
       "capabilities": [],
-      "fast": true,
       "largerWindow": false,
       "isDefault": false
     }

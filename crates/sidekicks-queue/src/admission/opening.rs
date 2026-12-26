@@ -73,15 +73,15 @@ struct OpeningsTable {
     compacting: HashSet<QueueItemId>,
 }
 
-/// A waiting item a turn opens with, as the driver is handed it: a message's words with its files,
-/// skills, output speed and repository, a review's target, or a plan message's words alone. A
-/// compaction opens no turn, so none is ever made of one.
+/// A turn opens with a message and its settings, a review target or a plan message.
+/// Compactions finish before a turn opens.
 #[derive(Clone)]
 pub(super) struct DriverOpening {
     id: QueueItemId,
     /// The item the driver receives.
     pub(super) item: RunOpeningItem,
-    output_speed_for_turn: Option<ProviderToken>,
+    /// The same one-turn selection the driver receives and the engine compares.
+    pub(super) output_speed_for_turn: Option<ProviderToken>,
     workspace_id: Option<WorkspaceId>,
 }
 

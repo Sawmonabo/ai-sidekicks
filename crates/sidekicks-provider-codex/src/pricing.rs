@@ -352,8 +352,11 @@ impl RequestPricer for CodexRequestPricer {
     // Each tier the model lists is a speed its requests may run at.
     fn prices_listed_model(&self, table: &PriceTable, model: &ProviderModel) -> bool {
         table.row(model.id.as_str()).is_some_and(|row| {
-            (model.output_speed_levels.iter().flatten())
-                .map(FreeFormText::as_str)
+            model
+                .output_speed_levels
+                .iter()
+                .flatten()
+                .map(|level| level.id.as_str())
                 .filter(|tier| *tier != DESCRIPTOR.standard_output_speed)
                 .all(|tier| prices_tier(row, Some(tier)))
         })

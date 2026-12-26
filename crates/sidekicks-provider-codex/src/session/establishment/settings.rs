@@ -33,7 +33,7 @@ use sidekicks_provider::spawn_environment::{
 use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest};
 
 use crate::DESCRIPTOR;
-use crate::capabilities::read_codex_service_model_catalog;
+use crate::capabilities::{read_codex_service_model_catalog, read_codex_turn_catalog};
 use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
 use crate::config_read::permission_profiles::{CodexPermissionRequirements, resolve_active_denies};
 use crate::config_read::{read_codex_config, read_codex_requirements};
@@ -464,7 +464,12 @@ impl CodexSessionRecord {
         }
         let _payer = call.hold()?;
         let speed = resolve_codex_output_speed_level(
-            || read_codex_service_model_catalog(call.connection),
+            || {
+                read_codex_service_model_catalog(
+                    call.connection,
+                    Some((call.service, &self.thread_id)),
+                )
+            },
             &settings.model,
             deferred_speed.map(|level| level.as_str().to_owned()),
         )
@@ -548,7 +553,14 @@ impl CodexThreadSettings {
             && !loaded.window.limit_unknown
             && params.auto_compact_percent.is_some();
         let catalog = if !pending && (needs_tiers || (model.is_none() && estimate)) {
-            match read_codex_service_model_catalog(connection).await {
+            let read = if needs_tiers {
+                read_codex_service_model_catalog(connection, None).await
+            } else {
+                read_codex_turn_catalog(connection, None, None)
+                    .await
+                    .map(|(rows, _)| rows)
+            };
+            match read {
                 Ok(rows) => rows,
                 Err(error) if needs_tiers => return Err(CodexError::Driver(error)),
                 Err(error) => {

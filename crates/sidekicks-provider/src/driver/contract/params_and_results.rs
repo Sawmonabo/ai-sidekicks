@@ -317,6 +317,9 @@ pub struct ListModelsParams {
     /// The session whose installation to use, including for another provider's catalog.
     /// Without a session the driver uses its preferred installation.
     pub session_id: Option<SessionId>,
+    /// The independent agent whose conversation owns this read. A cold agent never uses
+    /// the session lead's live view.
+    pub independent_agent: Option<AgentId>,
     /// The account for this provider, or its current account when absent. A session's
     /// account pin applies only to its own provider.
     pub provider_account_id: Option<ProviderAccountId>,

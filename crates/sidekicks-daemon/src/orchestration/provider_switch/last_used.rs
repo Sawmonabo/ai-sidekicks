@@ -120,7 +120,7 @@ mod tests {
             larger_window: Some(SafeInt::new(870_000).expect("the window fits")),
         })
     )]
-    #[case::speed_alone(json!({ "outputSpeed": "fast" }), true, false, None)]
+    #[case::speed_alone(json!({ "outputSpeed": "standard" }), true, false, None)]
     #[case::helper_model(json!({ "modelId": "model-b", "largerWindow": null }), false, false, None)]
     #[case::abandoned(json!({ "modelId": "model-b", "largerWindow": null }), true, true, None)]
     #[tokio::test]

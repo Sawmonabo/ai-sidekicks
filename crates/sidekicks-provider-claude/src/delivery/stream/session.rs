@@ -38,13 +38,16 @@ use crate::hooks::peer_send::ClaudeTurnSenders;
 use crate::pricing::ClaudeResultPricing;
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeChildRunRoute, ClaudeRunRoutes};
-use crate::session::arrivals::{ClaudeArrivalSender, ClaudeTurnAtRead};
+use crate::session::arrivals::{ClaudeArrivalSender, ClaudeRoutedFrame, ClaudeTurnAtRead};
+use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::mcp_server_readings::ClaudeMcpCallName;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
+use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::restart::account_move::ClaudeAccountWatch;
 use crate::session::state::{ClaudeToolCallThread, LiveClaudeSession};
 use crate::session::transport::inbound::ClaudeMcpMessage;
+use crate::session::transport::user_message::ClaudeUserFrame;
 
 /// Claude Code's error word for a request refused for its login.
 pub(crate) const CLAUDE_LOGIN_REFUSAL: &str = "authentication_failed";
@@ -88,6 +91,8 @@ pub(crate) struct ClaudeSessionStream {
     // from.
     pub(super) goal: ClaudeProcessGoal,
     readings: Mutex<ClaudeStreamSession>,
+    // The reader marks the flag due for restoration before releasing the turn.
+    temporary_speed: Mutex<Option<TemporarySpeed>>,
     arrivals: ClaudeArrivalSender,
     routes: Arc<ClaudeRunRoutes>,
     prompts: Arc<Mutex<ClaudeSentPrompts>>,
@@ -126,6 +131,11 @@ pub(crate) struct ClaudeSessionStream {
     // Whether that frame named another conversation, after which nothing of the process reaches
     // the session.
     pub(super) is_answering_other_conversation: AtomicBool,
+}
+
+struct TemporarySpeed {
+    run_id: RunId,
+    ending: bool,
 }
 
 /// Every live session's stream, by session.
@@ -172,6 +182,7 @@ impl ClaudeSessionStream {
                 .filter_map(|agent| agent.turn_cap.map(|cap| (agent.name.clone(), cap)))
                 .collect(),
             readings: Mutex::new(ClaudeStreamSession::new()),
+            temporary_speed: Mutex::default(),
             account: ClaudeProcessAccount::new(Some(provider_account_id)),
             step_bound,
             goal,
@@ -570,7 +581,12 @@ impl ClaudeSessionStream {
     /// otherwise. The session's own `/compact`'s `result` always ends its turn, since a `now` steer
     /// belongs to a run's turn, never to it, and carries no run over, since a run holding the turn
     /// over that command ends no turn there.
-    pub(crate) fn is_turn_ending(&self, text: &str, result_input_uuid: Option<Uuid>) -> bool {
+    pub(crate) fn is_turn_ending(
+        &self,
+        text: &str,
+        result_input_uuid: Option<Uuid>,
+        lead: Option<&ClaudeBoundRun>,
+    ) -> bool {
         if is_claude_task_notification_result(text)
             && self.routes.is_turn_held_by_daemon(self.session_id)
         {
@@ -595,16 +611,122 @@ impl ClaudeSessionStream {
         if !is_ending {
             return false;
         }
-        let lead = self.routes.lead_run_on(self.session_id);
+        if let Some(lead) = lead {
+            self.end_turn_speed(lead.run_id);
+        }
         // The reader can be ahead of the background task list queued on the session's task.
         let carried = lead.filter(|lead| {
             self.is_independent_agent || self.lock_prompts().has_untaken_message(lead.run_id)
         });
-        if let Some(lead) = &carried {
+        if let Some(lead) = carried {
             self.routes.carry_turn_over(lead.run_id);
         }
         self.lock().reader_carried_run = carried.map(|lead| lead.run_id);
         true
+    }
+
+    /// Mark the one turn whose process flag must be cleared even on a confirmed unsent write.
+    pub(crate) fn hold_turn_speed(&self, run_id: RunId) {
+        *lock(&self.temporary_speed) = Some(TemporarySpeed {
+            run_id,
+            ending: false,
+        });
+    }
+
+    /// Do this before releasing the route, without waiting on the reader for a control reply.
+    pub(crate) fn end_turn_speed(&self, run_id: RunId) {
+        if let Some(speed) = lock(&self.temporary_speed)
+            .as_mut()
+            .filter(|speed| speed.run_id == run_id)
+        {
+            speed.ending = true;
+        }
+    }
+
+    /// A queued write can join an active turn but cannot start another on its temporary flag.
+    pub(crate) fn allows_speed_send(&self) -> bool {
+        let lead = self.routes.lead_run_on(self.session_id);
+        lock(&self.temporary_speed).as_ref().is_none_or(|speed| {
+            !speed.ending && lead.is_some_and(|lead| lead.run_id == speed.run_id)
+        })
+    }
+
+    /// The arrival task can await the reply after the reader has released the turn.
+    pub(crate) async fn settle_turn_speed(
+        &self,
+        live: &LiveClaudeSession,
+        routed: &ClaudeRoutedFrame,
+    ) {
+        let Some(lead) = &routed.turn_at_read.lead else {
+            return;
+        };
+        let due = routed.is_turn_ending
+            && lock(&self.temporary_speed)
+                .as_ref()
+                .is_some_and(|speed| speed.ending && speed.run_id == lead.run_id);
+        if due {
+            let _hold = hold_claude_permission_sends(self.session_id).await;
+            let _ = self.restore_turn_speed(live, lead.run_id).await;
+        }
+    }
+
+    /// Under the send hold, finish an ended or retired turn before another input.
+    pub(crate) async fn prepare_speed_send(
+        &self,
+        live: &LiveClaudeSession,
+    ) -> Result<(), ClaudeSessionError> {
+        let previous = lock(&self.temporary_speed)
+            .as_ref()
+            .map(|speed| speed.run_id);
+        if let Some(run_id) = previous {
+            self.check_speed_owner(live)?;
+            if !self.allows_speed_send() {
+                self.restore_turn_speed(live, run_id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Only this process and its stream share the permission mode record.
+    pub(crate) fn check_speed_owner(
+        &self,
+        live: &LiveClaudeSession,
+    ) -> Result<(), ClaudeSessionError> {
+        if !Arc::ptr_eq(&self.permission_mode, &live.permission_mode) {
+            return Err(crate::run::start::claude_session_unavailable(
+                ClaudeSessionUnavailableReason::NoLiveSession,
+                live.session_id,
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Attach the same check to an input waiting on a full pipe. An ordinary turn
+    /// needs no extra guard.
+    pub(crate) fn guard_turn_speed(self: &Arc<Self>, frame: &mut ClaudeUserFrame) {
+        if lock(&self.temporary_speed).is_some() {
+            let stream = Arc::clone(self);
+            frame.require_current(move || stream.allows_speed_send());
+        }
+    }
+
+    /// The caller owns the process's send hold. A delayed result cannot reset a new
+    /// process or a later run. A failed restore retires the process.
+    pub(crate) async fn restore_turn_speed(
+        &self,
+        live: &LiveClaudeSession,
+        run_id: RunId,
+    ) -> Result<(), ClaudeSessionError> {
+        if lock(&self.temporary_speed)
+            .as_ref()
+            .is_some_and(|speed| speed.run_id == run_id)
+        {
+            self.check_speed_owner(live)?;
+            crate::output_speed::restore_output_speed(live).await?;
+            *lock(&self.temporary_speed) = None;
+        }
+        Ok(())
     }
 
     /// How many of the session's tasks other than its commands run in the background, which a stop

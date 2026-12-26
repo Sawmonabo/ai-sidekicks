@@ -29,7 +29,7 @@ use super::tools::claude_tool_metadata;
 
 /// The capability contract's version, which the writer compares to see a change; it moves
 /// whenever the shape of what this driver declares changes.
-const CLAUDE_CAPABILITY_CONTRACT_VERSION: &str = "4.0.0";
+const CLAUDE_CAPABILITY_CONTRACT_VERSION: &str = "5.0.0";
 
 /// The reply the catalog is read from, as Claude Code's wire names it.
 const CLAUDE_CATALOG_REPLY_NAME: &str = "Claude list_models";
@@ -96,13 +96,17 @@ pub(crate) fn resolve_claude_model_catalog(
     provider_account_id: ProviderAccountId,
 ) -> Result<Vec<ProviderModel>, DriverError> {
     let declaration = read_claude_initialize_declaration(reading.initialize.as_deref());
+    let speed_available = declaration.fast_mode.fast_mode_state.is_some();
     let context =
         ClaudeModelContextRead::from_reply(&declaration, None, reading.context_usage.as_deref());
     figures.record_levels(
         provider_account_id,
         ClaudeOfferedLevels::from_declaration(declaration, reading.sandbox_unavailable_reason),
     );
-    let models = normalize_claude_model_catalog(reading.models.as_ref().map(|reply| reply.get()))?;
+    let models = normalize_claude_model_catalog(
+        reading.models.as_ref().map(|reply| reply.get()),
+        speed_available,
+    )?;
     figures.record_context_reads(spawn_environment, vec![context]);
     Ok(models
         .into_iter()
@@ -124,6 +128,7 @@ pub(crate) fn resolve_claude_model_catalog(
 /// is never a parser failure.
 pub(crate) fn normalize_claude_model_catalog(
     reply: Option<&str>,
+    speed_available: bool,
 ) -> Result<Vec<ProviderModel>, DriverError> {
     let Some(ModelListReply { models: rows }) =
         reply.and_then(|text| serde_json::from_str(text).ok())
@@ -140,7 +145,7 @@ pub(crate) fn normalize_claude_model_catalog(
         let row = serde_json::from_str::<CatalogRow>(row.get()).map_err(|error| {
             catalog_unreadable(&format!("a `models` entry is unreadable: {error}"))
         })?;
-        let (model, from_pointer) = read_catalog_row(row)?;
+        let (model, from_pointer) = read_catalog_row(row, speed_available)?;
         if from_pointer && default_model.is_none() {
             default_model = Some(model.id.clone());
         }
@@ -212,7 +217,10 @@ const fn is_claude_flag_declared(flag: DriverCapabilityFlag) -> bool {
 }
 
 // One catalog row as a model, with whether it is the `default` pointer's row.
-fn read_catalog_row(row: CatalogRow) -> Result<(ProviderModel, bool), DriverError> {
+fn read_catalog_row(
+    row: CatalogRow,
+    speed_available: bool,
+) -> Result<(ProviderModel, bool), DriverError> {
     let Some(id) = catalog_text(row.resolved_model) else {
         return Err(catalog_unreadable(
             "a `models` entry has no `resolvedModel`",
@@ -235,8 +243,15 @@ fn read_catalog_row(row: CatalogRow) -> Result<(ProviderModel, bool), DriverErro
         capabilities: Vec::new(),
         effort_levels,
         effort_levels_incomplete,
-        output_speed_levels: None,
-        fast: row.supports_fast_mode.unwrap_or(false),
+        output_speed_levels: DESCRIPTOR
+            .static_output_speed_levels(speed_available && row.supports_fast_mode == Some(true))
+            .map(|levels| {
+                levels
+                    .into_iter()
+                    .map(|id| DESCRIPTOR.output_speed_level(id, None))
+                    .collect()
+            }),
+        unlisted_output_speed: None,
         // Marked once the whole catalog is read, since the pointer may follow its named row.
         is_default: false,
         context_window: None,

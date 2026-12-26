@@ -29,7 +29,8 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::RunQueue;
 use crate::delivery::{
-    LeadHand, QueueDelivery, QueueWithdrawal, accepts_steer, movable_first, reordered_of,
+    LeadHand, QueueDelivery, QueueWithdrawal, accepts_steer, movable_first, needs_speed_opening,
+    reordered_of,
 };
 use crate::error::QueueError;
 use crate::refusals::{
@@ -47,6 +48,11 @@ fn require_movable(waiting: &[QueueItemRecord], item: QueueItemId) -> Result<(),
         AgentQueueItemChangeRefusedReason::HandOffSeed,
         "A hand-off's seed must keep its place",
     ))
+}
+
+// These items must go first after the interrupt, including ahead of provider-held words.
+fn requires_interrupt(item: &QueueItemRecord) -> bool {
+    matches!(item.body, QueueItemBody::Compaction {}) || needs_speed_opening(item)
 }
 
 impl RunQueue {
@@ -105,7 +111,7 @@ impl RunQueue {
         self.delivery
             .run_between_hands(session_id, async {
                 let waiting = self.send_now_queue(run_id, &item).await?;
-                let takes_back = matches!(item.body, QueueItemBody::Compaction {})
+                let takes_back = requires_interrupt(&item)
                     && waiting.iter().any(|row| self.delivery.is_handed(&row.id));
                 let movable = self.delivery.send_now_waiting(
                     run_id,
@@ -269,8 +275,7 @@ impl RunQueue {
         if let Err(error) = require_movable(&waiting, item_id) {
             return Ok(SendNowOutcome::Refused(error));
         }
-        // No turn takes a compaction, so the interrupt itself puts it first and its end runs it.
-        if matches!(item.body, QueueItemBody::Compaction {}) {
+        if requires_interrupt(&item) {
             return Ok(SendNowOutcome::Interrupts);
         }
         let marked_id = item.sent_now_id;
@@ -357,7 +362,7 @@ impl RunQueue {
             ..item
         };
         let first = takes_now
-            .then(|| LeadHand::of(marked, SteerRank::Priority, |_| true))
+            .then(|| LeadHand::of(marked, SteerRank::Priority))
             .flatten();
         let handed = match first {
             Some(first) => self.delivery.hand_first(&hold, run_id, first).await,

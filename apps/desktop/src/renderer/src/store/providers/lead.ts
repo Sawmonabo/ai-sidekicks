@@ -6,7 +6,6 @@ import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings"
 import type { InlineRefusalProps } from "#renderer/components/Refusal/InlineRefusal.js";
 import {
   modelForBinding,
-  outputSpeedLevelsFor,
   type DriverCatalogReading,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import type { WindowTriggeredReadHold } from "../reads/hooks/useWindowTriggeredRead.js";
@@ -25,20 +24,12 @@ export function readLeadControls(input: LeadReading): LeadControlsReading {
   const largerWindow =
     selected?.largerWindow ?? (modelId === resolved?.modelId ? resolved?.largerWindow : undefined);
   const model = modelForBinding(catalog, provider, modelId, largerWindow);
-  const speedLevels =
-    catalog === undefined || model === undefined
-      ? undefined
-      : outputSpeedLevelsFor(catalog, sections, provider, {
-          modelId: model.id,
-          largerWindow: model.largerWindow,
-        });
   return {
     catalog,
     resolved,
     modelId,
     largerWindow: largerWindow ?? (model?.largerWindow ? model.contextWindow : undefined),
     model,
-    speedLevels,
     sectionOf: (name) => providerSectionOf(sections, name),
     failure:
       failedRead(listing, "Couldn't load models") ??
@@ -73,7 +64,6 @@ interface LeadControlsReading {
   readonly largerWindow: number | undefined;
   readonly sectionOf: (provider: ProviderId) => ProviderSection;
   readonly model: ProviderModel | undefined;
-  readonly speedLevels: readonly string[] | undefined;
   readonly failure: InlineRefusalProps | undefined;
   readonly retryCatalog: (() => void) | undefined;
 }

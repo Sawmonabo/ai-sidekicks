@@ -125,7 +125,6 @@ pub(crate) struct CodexRunRoutes {
 struct Routes {
     sessions: HashMap<RunId, SessionId>,
     bindings: HashMap<RunId, CodexRunBinding>,
-    output_speeds_for_turn: HashMap<RunId, String>,
     output_schemas: HashMap<RunId, Value>,
     helpers: HashMap<RunId, CodexHelperRoute>,
     // A provider turn id can recur on a different service.
@@ -314,18 +313,6 @@ impl CodexRunRoutes {
         self.lock().bindings.get(&run_id).cloned()
     }
 
-    /// Keeps the output speed a run alone was asked to run at, for every turn it takes.
-    pub(crate) fn keep_output_speed_for_turn(&self, run_id: RunId, output_speed_for_turn: String) {
-        self.lock()
-            .output_speeds_for_turn
-            .insert(run_id, output_speed_for_turn);
-    }
-
-    /// The output speed a run alone was asked to run at; `None` when it runs at the session's.
-    pub(crate) fn output_speed_for_turn_of(&self, run_id: RunId) -> Option<String> {
-        self.lock().output_speeds_for_turn.get(&run_id).cloned()
-    }
-
     /// Keeps the run's schema through pauses and retries. Codex needs it on every turn start.
     pub(crate) fn keep_output_schema(&self, run_id: RunId, schema: Value) {
         self.lock().output_schemas.insert(run_id, schema);
@@ -349,7 +336,6 @@ impl CodexRunRoutes {
         }
         self.background_tasks.end_run(run_id);
         routes.bindings.remove(&run_id);
-        routes.output_speeds_for_turn.remove(&run_id);
         routes.output_schemas.remove(&run_id);
     }
 
@@ -374,7 +360,6 @@ impl CodexRunRoutes {
             sessions,
             helpers,
             turn_runs,
-            output_speeds_for_turn,
             output_schemas,
             ..
         } = &mut *routes;
@@ -386,7 +371,6 @@ impl CodexRunRoutes {
                 return true;
             }
             sessions.remove(run);
-            output_speeds_for_turn.remove(run);
             output_schemas.remove(run);
             self.background_tasks.end_run(*run);
             false
@@ -821,7 +805,6 @@ impl CodexRunRoutes {
         let Routes {
             sessions,
             bindings,
-            output_speeds_for_turn,
             output_schemas,
             helpers,
             turn_runs,
@@ -846,7 +829,6 @@ impl CodexRunRoutes {
             let is_kept = binding.session_id != session_id;
             if !is_kept {
                 self.background_tasks.end_run(*run_id);
-                output_speeds_for_turn.remove(run_id);
                 output_schemas.remove(run_id);
             }
             is_kept

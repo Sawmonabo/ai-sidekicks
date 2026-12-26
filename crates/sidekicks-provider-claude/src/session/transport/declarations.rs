@@ -56,6 +56,8 @@ pub(crate) struct ClaudeOfferedModel {
     pub(crate) resolved_model: Option<String>,
     /// The name Claude Code shows for it, where the reply gives one.
     pub(crate) display_name: Option<String>,
+    /// Whether this process offers fast output on this model.
+    pub(crate) supports_fast_mode: bool,
     /// The effort levels it takes; `None` for a model with no effort axis.
     pub(crate) effort_levels: Option<Vec<String>>,
 }

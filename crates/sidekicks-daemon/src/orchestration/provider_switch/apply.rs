@@ -12,13 +12,17 @@ use sidekicks_contracts::agent::provider_binding::{
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_provider::account::resolver::{current_account_guard, registered_account_guard};
-use sidekicks_provider::driver::binding_switch::{check_binding_switch, target_binding};
+use sidekicks_provider::driver::binding_switch::{
+    CheckedBindingSwitch, check_binding_switch, target_binding,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::error_causes::ProviderAxis;
+use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
+use sidekicks_provider::driver::error_causes::{ProviderAxis, ProviderAxisInvalid};
 use sidekicks_provider::driver::session_control::PermissionCheck;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, write_output_speed};
 use sidekicks_queue::agent_switch::RunTarget;
@@ -53,7 +57,103 @@ pub(crate) enum SwitchSettlement {
     },
 }
 
+/// The actual payer and the conversation that fixed it, if one exists. Neither
+/// changes a saved choice to follow the provider's current account.
+#[derive(PartialEq, Eq)]
+pub(super) struct SwitchLanding {
+    leg: Option<RuntimeBindingId>,
+    payer: ProviderAccountId,
+}
+
 impl ProviderSwitches {
+    /// Resolves the payer before reading the destination catalog.
+    pub(super) async fn switch_landing(
+        &self,
+        row: &AgentRow,
+        to: &AgentProviderBinding,
+    ) -> Result<SwitchLanding, ProviderSwitchError> {
+        let (leg, payer) = self.landing(row, to).await.map_err(|error| {
+            if self.providers.descriptor(&to.provider_name).is_err() {
+                DriverError::from(ProviderAxisInvalid::provider_not_registered(
+                    row.agent_id,
+                    &to.provider_name,
+                ))
+                .into()
+            } else {
+                error
+            }
+        })?;
+        Ok(SwitchLanding {
+            leg: leg.map(|binding| binding.id),
+            payer,
+        })
+    }
+
+    /// Both acceptance and settlement address this agent's own catalog.
+    pub(super) async fn check_landing(
+        &self,
+        row: &AgentRow,
+        target: &AgentBindingSwitchTarget,
+        landing: &SwitchLanding,
+    ) -> Result<CheckedBindingSwitch, DriverError> {
+        check_binding_switch(
+            &self.providers,
+            row.agent_id,
+            ListModelsParams {
+                session_id: Some(row.session_id),
+                independent_agent: (!row.ancestry.is_empty()).then_some(row.agent_id),
+                provider_account_id: Some(landing.payer.clone()),
+            },
+            &row.binding,
+            target,
+        )
+        .await
+    }
+
+    /// Discard even a refusal if another binding or account took over during a locked read.
+    pub(super) async fn verify_landing(
+        &self,
+        row: &AgentRow,
+        to: &AgentProviderBinding,
+        landing: &SwitchLanding,
+    ) -> Result<(), ProviderSwitchError> {
+        if self.read_row(row.agent_id).await?.binding != row.binding
+            || self.switch_landing(row, to).await? != *landing
+        {
+            return Err(PermissionCheck::expired().into());
+        }
+        Ok(())
+    }
+
+    /// Hold the payer through the write. On a first opening the pin or the current
+    /// account must still apply. A retained conversation supplies its own account.
+    pub(super) fn landing_guards(
+        &self,
+        row: &AgentRow,
+        to: &AgentProviderBinding,
+        landing: &SwitchLanding,
+    ) -> Vec<WriteStatement> {
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &row.session_id, None);
+        let mut guards = vec![runtime_payer_guard(
+            &row.session_id,
+            &SessionLead {
+                agent_id: row.agent_id,
+                binding: to.clone(),
+            },
+            bound,
+            true,
+            landing.leg.as_ref().map(|leg| (leg, &landing.payer)),
+        )];
+        if landing.leg.is_none() {
+            guards.push(if to.provider_account_id.is_some() {
+                registered_account_guard(&landing.payer, &to.provider_name)
+            } else {
+                current_account_guard(&landing.payer, &to.provider_name)
+            });
+        }
+        guards
+    }
+
     /// Checks the pending switch, returning a brief only when the destination needs history.
     /// Storage failures leave the pending record intact.
     pub(crate) async fn settle(
@@ -72,15 +172,34 @@ impl ProviderSwitches {
             return Ok(SwitchSettlement::Abandoned);
         };
         let target = &pending.switch.pending_axes;
-        let checked = match check_binding_switch(
-            &self.providers,
-            agent_id,
-            row.session_id,
-            &row.binding,
-            target,
-        )
-        .await
-        {
+        let mut to = target_binding(&row.binding, target, None);
+        let admitted = admitted.filter(|admitted| {
+            admitted.lead.binding.provider_name == to.provider_name
+                && admitted.lead.binding.provider_account_id == to.provider_account_id
+        });
+        let landing = match self.switch_landing(&row, &to).await {
+            Ok(landing) => landing,
+            Err(ProviderSwitchError::Driver(error)) => {
+                let Some((reason, account_state)) = failure_of(&error, target) else {
+                    return Err(error.into());
+                };
+                if admitted.is_some() && account_state.is_some() {
+                    return Err(error.into());
+                }
+                return self
+                    .settle_failed(&row, &pending, reason, account_state)
+                    .await;
+            }
+            Err(error) => return Err(error),
+        };
+        // Only a first opening uses the admitted account. A failed account switch
+        // can leave an existing conversation on its original payer.
+        if landing.leg.is_none() && admitted.is_some_and(|start| start.account != landing.payer) {
+            return Err(PermissionCheck::expired().into());
+        }
+        let answer = self.check_landing(&row, target, &landing).await;
+        self.verify_landing(&row, &to, &landing).await?;
+        let checked = match answer {
             Ok(checked) => checked,
             Err(error) => {
                 let Some((reason, account_state)) = failure_of(&error, target) else {
@@ -91,50 +210,16 @@ impl ProviderSwitches {
                     .await;
             }
         };
-        let to = target_binding(&row.binding, target, checked.effort);
-        let admitted = admitted.filter(|admitted| {
-            admitted.lead.binding.provider_name == to.provider_name
-                && admitted.lead.binding.provider_account_id == to.provider_account_id
-        });
-        let (leg, landed_provider_account_id) = match self.landing(&row, &to).await {
-            Ok(landing) => landing,
-            Err(ProviderSwitchError::Driver(error)) if admitted.is_none() => {
-                return self
-                    .settle_failed(
-                        &row,
-                        &pending,
-                        AgentBindingSwitchFailureReason::AccountUnavailable,
-                        Some(account_state_of(&error)),
-                    )
-                    .await;
-            }
-            Err(error) => return Err(error),
+        to.effort = checked.effort;
+        let mut patch = if admitted.is_some() || target.output_speed.is_some() {
+            self.landing_guards(&row, &to, &landing)
+        } else {
+            Vec::new()
         };
-        let mut patch = Vec::new();
-        // A resumed conversation keeps its actual payer even after a failed
-        // account switch. Only a first opening uses the admitted account.
-        if let Some(admitted) = admitted {
-            let bound =
-                session_read_bound(&*self.read_damaged_from_sequence, &row.session_id, None);
-            patch.push(runtime_payer_guard(
-                &row.session_id,
-                &admitted.lead,
-                bound,
-                true,
-                leg.as_ref()
-                    .map(|leg| (&leg.id, &landed_provider_account_id)),
-            ));
-            if leg.is_none() {
-                if admitted.account != landed_provider_account_id {
-                    return Err(PermissionCheck::expired().into());
-                }
-                patch.push(if to.provider_account_id.is_some() {
-                    registered_account_guard(&admitted.account, &to.provider_name)
-                } else {
-                    current_account_guard(&admitted.account, &to.provider_name)
-                });
-            }
-        }
+        let SwitchLanding {
+            leg,
+            payer: landed_provider_account_id,
+        } = landing;
         let changes_provider = row.binding.provider_name != to.provider_name;
         if changes_provider
             && let Some(previous) = read_agent_leg(
@@ -167,7 +252,7 @@ impl ProviderSwitches {
                 .output_speed
                 .as_ref()
                 .zip(leg.as_ref().filter(|_| !changes_provider))
-                .map(|(output_speed, leg)| write_output_speed(&leg.id, output_speed)),
+                .map(|(output_speed, leg)| write_output_speed(leg, output_speed)),
         );
         let changed =
             SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {

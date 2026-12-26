@@ -170,6 +170,7 @@ impl Changes {
                     let driver = self.sources.providers.lookup(&provider)?;
                     if let Err(error) = driver
                         .list_models(ListModelsParams {
+                            independent_agent: None,
                             session_id: None,
                             provider_account_id: None,
                         })

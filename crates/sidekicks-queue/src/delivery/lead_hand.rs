@@ -10,7 +10,7 @@ use sidekicks_provider::driver::message_handing::{
     HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
 };
 use sidekicks_provider::driver::run_control::{SteerPayload, SteerRank};
-use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, QueueMessageBody};
+use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
 
 use crate::delivery::state::DeliveryState;
 
@@ -22,22 +22,33 @@ pub(crate) struct LeadHand {
     pub(super) payload: SteerPayload,
 }
 
+/// Only a run opening carries a turn speed. Even explicit Standard can differ
+/// from the level of the active turn.
+pub(crate) fn needs_speed_opening(item: &QueueItemRecord) -> bool {
+    item.body
+        .as_message()
+        .is_some_and(|message| message.output_speed_for_turn.is_some())
+}
+
 impl LeadHand {
-    /// The hand of `item` at `rank`: a lead message whose message `is_handed` accepts, or, for
-    /// after the turn, a review of the working tree or the branch, which the turn the provider then
-    /// starts runs as its own run; `None` for a review of the staged set, which
-    /// runs in a process of its own, any other review, a compaction or a plan message.
-    pub(crate) fn of(
-        item: QueueItemRecord,
-        rank: SteerRank,
-        is_handed: impl FnOnce(&QueueMessageBody) -> bool,
-    ) -> Option<Self> {
+    /// A steer can carry ordinary messages and, after a turn, a review of the working tree or branch.
+    /// A question answer or workspace choice needs its own opening for after-turn delivery.
+    pub(crate) fn of(item: QueueItemRecord, rank: SteerRank) -> Option<Self> {
+        if needs_speed_opening(&item) {
+            return None;
+        }
         let opening = match &item.body {
-            QueueItemBody::Message(message) if is_handed(message) => RunOpeningItem::Message {
-                content: message.provider_words().clone(),
-                attachments: message.attachment_ids(),
-                skills: message.skills.clone().unwrap_or_default(),
-            },
+            QueueItemBody::Message(message)
+                if rank != SteerRank::AfterTurn
+                    || (message.workspace_id.is_none()
+                        && message.answers_question_id.is_none()) =>
+            {
+                RunOpeningItem::Message {
+                    content: message.provider_words().clone(),
+                    attachments: message.attachment_ids(),
+                    skills: message.skills.clone().unwrap_or_default(),
+                }
+            }
             QueueItemBody::Review { target }
                 if rank == SteerRank::AfterTurn && *target != SessionReviewTarget::Staged =>
             {
@@ -78,7 +89,7 @@ pub(super) fn after_turn_hands(
             if state.next_turn_runs.contains_key(&item.id) {
                 return None;
             }
-            LeadHand::of(item, SteerRank::AfterTurn, is_after_turn_message)
+            LeadHand::of(item, SteerRank::AfterTurn)
         })
         .collect()
 }
@@ -97,7 +108,11 @@ pub(super) fn now_and_reviews_behind_turn(
     for item in lead_waiting {
         is_order_kept &= !state.next_turn_runs.contains_key(&item.id);
         if item.body.as_message().is_some() {
-            hands.extend(LeadHand::of(item, rank, |_| true));
+            // Nothing behind a turn-speed choice can pass it into the current turn.
+            let Some(hand) = LeadHand::of(item, rank) else {
+                break;
+            };
+            hands.push(hand);
             continue;
         }
         // Never pass an earlier compaction or a message reserved for the next turn.
@@ -125,7 +140,7 @@ pub(super) fn now_and_reviews_behind_turn(
             continue;
         }
         let review = (handing.hands_next_turn_at == NextTurnHandMoment::DuringTurn)
-            .then(|| LeadHand::of(item, SteerRank::AfterTurn, |_| false))
+            .then(|| LeadHand::of(item, SteerRank::AfterTurn))
             .flatten();
         match review {
             Some(review) => hands.push(review),
@@ -133,12 +148,4 @@ pub(super) fn now_and_reviews_behind_turn(
         }
     }
     hands
-}
-
-// Whether a hand can send `message` for after the turn: one answering a question, or setting a
-// speed or a workspace that only a turn it opens reads, goes as a turn of its own.
-pub(super) fn is_after_turn_message(message: &QueueMessageBody) -> bool {
-    message.output_speed_for_turn.is_none()
-        && message.workspace_id.is_none()
-        && message.answers_question_id.is_none()
 }

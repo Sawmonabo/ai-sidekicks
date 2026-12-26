@@ -42,6 +42,29 @@ pub(crate) struct ClaudeUserFrame {
     origin: Option<ClaudeMessageOrigin>,
 }
 
+impl ClaudeUserFrame {
+    /// A second condition shares the dispatch and settlement of the existing write.
+    pub(crate) fn require_current(&mut self, check: impl Fn() -> bool + Send + 'static) {
+        if let Some(hand) = &self.continuation {
+            let mut held = lock(&hand.owner);
+            if let Some(ContinueOwner {
+                current,
+                dispatch,
+                settle,
+            }) = held.take()
+            {
+                *held = Some(ContinueOwner {
+                    current: Box::new(move || current() && check()),
+                    dispatch,
+                    settle,
+                });
+            }
+        } else {
+            self.continuation = Some(ClaudeContinueWrite::new(None, check, |_| {}));
+        }
+    }
+}
+
 /// Who wrote a user message, as Claude Code's input reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

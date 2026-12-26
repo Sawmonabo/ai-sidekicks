@@ -375,7 +375,7 @@ async fn request_codex_fork(
     }
     let settings = &next;
     let output_speed = resolve_codex_output_speed_level(
-        || read_codex_service_model_catalog(connection),
+        || read_codex_service_model_catalog(connection, Some((service, &record.thread_id))),
         &settings.model,
         record.output_speed_request.clone(),
     )

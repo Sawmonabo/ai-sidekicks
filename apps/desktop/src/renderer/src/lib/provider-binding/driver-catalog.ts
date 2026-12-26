@@ -1,8 +1,7 @@
 // The driver catalog's shape, the answer of `provider.model.list`, and the selectors every axis
 // control asks of it. A row is found by its model id and whether it is the larger window, since a
 // model's two rows share the id. Effort levels are per model, and an absent list (`undefined`) is
-// a different answer from an empty one. Speed levels are per model where the provider publishes
-// them so, else the one list its section in the service's provider list carries.
+// a different answer from an empty one. A model lists its own supported speed levels.
 
 import {
   PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
@@ -14,7 +13,6 @@ import type {
   ProviderReadFailure,
 } from "@ai-sidekicks/contracts/provider/driver/methods";
 import { findProviderModelRow } from "@ai-sidekicks/contracts/provider/driver/model-row";
-import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 import { formatCompactCount } from "../wire/figures.js";
@@ -133,28 +131,6 @@ export function catalogCarriesEffortLevel(
     return false;
   }
   return effortLevelsFor(catalog, driverName, choice)?.includes(effort) === true;
-}
-
-/**
- * One model's output-speed vocabulary, on the row the choice names: the model's own list where
- * its provider publishes one, else the list its section in `providerSections` carries.
- * `undefined` where neither publishes one or the row is not listed, so a form shows no speed
- * control.
- */
-export function outputSpeedLevelsFor(
-  catalog: DriverCatalogReading,
-  providerSections: readonly ProviderSection[],
-  driverName: string | undefined,
-  choice: ModelRowChoice | undefined,
-): readonly string[] | undefined {
-  const model = findModelRow(catalog, driverName, choice);
-  if (model === undefined) {
-    return undefined;
-  }
-  return (
-    model.outputSpeedLevels ??
-    providerSections.find((section) => section.provider === driverName)?.outputSpeedLevels
-  );
 }
 
 // The driver's row a choice names, or `undefined` with no choice or no such row.

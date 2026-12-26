@@ -24,12 +24,11 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::attachments::compose_codex_message_input;
-use crate::capabilities::read_codex_turn_catalog;
 use crate::delivery::memory::{CodexStartingTurn, CodexTurnOpening};
 use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
 use crate::output_speed::{
-    CodexSettledOutputSpeed, arm_codex_run_output_speed, choose_speed, compose_codex_service_tier,
-    needs_speed_catalog,
+    CodexSettledOutputSpeed, CodexTurnSpeed, apply_review_speed, arm_codex_run_output_speed,
+    compose_codex_service_tier, prepare_turn_speed,
 };
 use crate::permission_level::compose_codex_approvals_reviewer;
 use crate::run::routes::CodexRunRoutes;
@@ -90,6 +89,8 @@ pub(crate) enum CodexTurnKind {
         larger_window: Option<SafeInt<1>>,
         /// The requested effort, or `None` to keep the conversation's.
         effort: Option<RequestedEffort>,
+        /// The review inherits the thread tier set before dispatch.
+        output_speed: Option<String>,
     },
 }
 
@@ -146,14 +147,12 @@ pub(crate) struct CodexAcceptedTurn {
     adoption: CodexBindingAdoption,
     /// What a run's own turn carries; `None` for a turn the daemon starts.
     run_turn: Option<CodexAcceptedRunTurn>,
+    review_speed: Option<CodexTurnSpeed>,
 }
 
 /// What a run's own turn changes on the record once Codex accepts it.
 pub(crate) struct CodexAcceptedRunTurn {
-    /// The output speed the conversation is asked to run at from the turn on.
-    output_speed_request: Option<String>,
-    /// The level the turn was sent at, which its speed report compares.
-    sent_output_speed: Option<String>,
+    speed: CodexTurnSpeed,
     /// The turn's input, kept for a faster-model retry.
     input: CodexTurnInput,
 }
@@ -347,6 +346,7 @@ pub(crate) async fn begin_codex_turn_start(
     {
         return CodexTurnBeginAnswer::Refused(error);
     }
+    let mut review_speed = None;
     let run_turn = match begin.turn {
         CodexTurnKind::Message(turn) => match compose_run_turn(record, &connection, turn).await {
             Ok((params, mut accepted)) => {
@@ -357,7 +357,13 @@ pub(crate) async fn begin_codex_turn_start(
             }
             Err(error) => return CodexTurnBeginAnswer::Refused(error),
         },
-        CodexTurnKind::Review { .. } => None,
+        CodexTurnKind::Review { output_speed, .. } => {
+            match apply_review_speed(record, &connection, output_speed).await {
+                Ok(speed) => review_speed = Some(speed),
+                Err(error) => return CodexTurnBeginAnswer::Refused(error),
+            }
+            None
+        }
     };
     if begin.withdrawn.is_cancelled() {
         return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {
@@ -401,14 +407,16 @@ pub(crate) async fn begin_codex_turn_start(
             .next()
             .and_then(|first| QueueItemId::new(first).ok());
         let expects_structured_output = params.output_schema.is_some();
-        (opening.is_some() || expects_structured_output).then(|| CodexTurnOpening {
-            opening,
-            expects_structured_output,
-            structured_output: None,
-            later: messages
-                .filter_map(|message_id| QueueItemId::new(message_id).ok())
-                .collect(),
-        })
+        (opening.is_some() || expects_structured_output || params.service_tier_for_turn.is_some())
+            .then(|| CodexTurnOpening {
+                output_speed_for_turn: params.service_tier_for_turn.clone(),
+                opening,
+                expects_structured_output,
+                structured_output: None,
+                later: messages
+                    .filter_map(|message_id| QueueItemId::new(message_id).ok())
+                    .collect(),
+            })
     });
     record.delivery.starting_turns.push_back(CodexStartingTurn {
         run_id: begin.run_id,
@@ -428,6 +436,7 @@ pub(crate) async fn begin_codex_turn_start(
         accepted: CodexAcceptedTurn {
             _payer: payer,
             adoption,
+            review_speed,
             run_turn: run_turn.map(|(_, accepted)| accepted),
         },
     }))
@@ -551,23 +560,16 @@ pub(crate) async fn compose_run_turn(
     turn: CodexTurnRequest,
 ) -> Result<(CodexTurnStartParams, CodexAcceptedRunTurn), CodexError> {
     let model = record.thread_settings.model.clone();
-    let output_speed_request = turn
-        .output_speed
-        .clone()
-        .or_else(|| record.output_speed_request.clone());
     let access = crate::daybreak::access(&record.service, &record.provider_account_id).await?;
-    let (catalog, programs) = if access.is_some()
-        || needs_speed_catalog(output_speed_request.as_deref())
-        || needs_speed_catalog(turn.output_speed_for_turn.as_deref())
-    {
-        read_codex_turn_catalog(connection, Some(&model))
-            .await
-            .map_err(CodexError::Driver)?
-    } else {
-        (Vec::new(), None)
-    };
-    let sent_output_speed = choose_speed(&catalog, &model, output_speed_request.clone());
-    let output_speed_for_turn = choose_speed(&catalog, &model, turn.output_speed_for_turn.clone());
+    let output_speed_for_turn = turn.output_speed_for_turn;
+    let (speed, programs) = prepare_turn_speed(
+        connection,
+        record,
+        turn.output_speed,
+        output_speed_for_turn.as_deref(),
+        access.is_some(),
+    )
+    .await?;
     let cyber_access_program =
         crate::daybreak::choose_program(access, record.daybreak_enabled, programs, &model)?;
     let environment_id = add_codex_session_environment(
@@ -598,7 +600,7 @@ pub(crate) async fn compose_run_turn(
         output_schema: turn.output_schema,
         // The collaboration mode carries the turn's effort.
         effort: None,
-        service_tier: compose_codex_service_tier(sent_output_speed.as_deref()),
+        service_tier: compose_codex_service_tier(speed.sent.as_deref()),
         // Codex applies it to this turn's copy of the settings alone, and reads `default` as
         // standard.
         service_tier_for_turn: output_speed_for_turn.clone(),
@@ -611,15 +613,13 @@ pub(crate) async fn compose_run_turn(
     Ok((
         params,
         CodexAcceptedRunTurn {
-            output_speed_request,
-            sent_output_speed,
+            speed,
             input: CodexTurnInput {
                 // An unanswered continuation may later adopt a turn Codex started itself.
                 opening_mode: None,
                 messages: turn.messages,
                 client_message_ids: turn.client_message_ids,
-                output_speed_for_turn: turn.output_speed_for_turn,
-                sent_output_speed_for_turn: output_speed_for_turn,
+                output_speed_for_turn,
                 model,
             },
         },
@@ -688,7 +688,12 @@ pub(crate) async fn settle_codex_turn_start(
             let (settled, input) = apply_run_turn_acceptance(record, run_id, &turn_id, run_turn);
             (settled, Some(input))
         }
-        None => (None, None),
+        None => (
+            accepted.review_speed.and_then(|speed| {
+                arm_codex_run_output_speed(record, turn_id.clone(), run_id, speed)
+            }),
+            None,
+        ),
     };
     if route_accepted_turn(&dependencies.run_routes, record, run_id, &turn_id, opening) {
         if let Some(mut input) = input {
@@ -726,13 +731,13 @@ pub(crate) fn apply_run_turn_acceptance(
     turn_id: &str,
     run_turn: CodexAcceptedRunTurn,
 ) -> (Option<CodexSettledOutputSpeed>, CodexTurnInput) {
-    record.output_speed_request = run_turn.output_speed_request;
-    let settled = arm_codex_run_output_speed(
-        record,
-        turn_id.to_owned(),
-        run_id,
-        run_turn.sent_output_speed.as_deref(),
-    );
+    record.output_speed_request = run_turn.speed.requested.clone();
+    // A thread settings notice cannot attest to a temporary tier.
+    let settled = if run_turn.input.output_speed_for_turn.is_some() {
+        None
+    } else {
+        arm_codex_run_output_speed(record, turn_id.to_owned(), run_id, run_turn.speed)
+    };
     for client_message_id in &run_turn.input.client_message_ids {
         record
             .turn_id_by_client_message_id

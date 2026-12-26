@@ -63,6 +63,7 @@ pub(crate) async fn list_session_options(
     let provider_options = try_join_all(providers.drivers().map(|(provider, driver)| async move {
         let models = driver
             .list_models(ListModelsParams {
+                independent_agent: None,
                 session_id: None,
                 provider_account_id: None,
             })

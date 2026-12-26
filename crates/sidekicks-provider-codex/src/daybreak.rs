@@ -148,7 +148,7 @@ pub(crate) async fn command(
                 .unwrap_or_default(),
         )
     };
-    let (_, programs) = read_codex_turn_catalog(&connection, model.as_deref())
+    let (_, programs) = read_codex_turn_catalog(connection.as_ref(), None, model.as_deref())
         .await
         .map_err(CodexError::Driver)?;
     let action = match programs {

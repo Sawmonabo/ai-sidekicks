@@ -106,17 +106,14 @@ impl RunEngine {
             output_speed,
             running_statements,
         } = request;
-        // A carried speed is read against its provider's standard before anything is written, so
-        // a provider no driver answers refuses the start whole.
+        // Resolve the driver before writing, including for an explicit reset.
         let carried_output_speed = match output_speed {
-            Some(speed) => {
-                let standard = self
-                    .providers
+            Some(speed) => Some((
+                speed,
+                self.providers
                     .descriptor(&provider)
-                    .map_err(RunEngineError::Provider)?
-                    .standard_output_speed;
-                (speed.as_str() != standard).then_some(speed)
-            }
+                    .map_err(RunEngineError::Provider)?,
+            )),
             None => None,
         };
         // Marked before the write, so no reader sees the run `starting` and not being started.

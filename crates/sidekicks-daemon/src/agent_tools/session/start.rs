@@ -375,6 +375,7 @@ impl SessionToolExecutor {
             .lookup(&provider)
             .map_err(tool_error)?
             .list_models(ListModelsParams {
+                independent_agent: None,
                 session_id: None,
                 provider_account_id: None,
             })

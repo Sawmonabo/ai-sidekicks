@@ -115,7 +115,7 @@ pub(crate) async fn compact_claude_context(
         CLAUDE_COMPACTION_COMMAND_NAME,
     )
     .guard(start, live, None, |_| {});
-    let write_error = match live.channel.write_user_frame(frame).await {
+    let write_error = match start.write_follow_up(live, frame).await {
         ClaudeWriteAttempt::Failed {
             delivery: ClaudeWriteDelivery::Unsent,
             cause,

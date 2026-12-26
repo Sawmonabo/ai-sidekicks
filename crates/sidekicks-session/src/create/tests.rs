@@ -222,7 +222,7 @@ impl Fixture {
                     effort_levels_incomplete: false,
                     effort_levels: None,
                     output_speed_levels: None,
-                    fast: false,
+                    unlisted_output_speed: None,
                     larger_window: false,
                     is_default: true,
                     context_window: None,

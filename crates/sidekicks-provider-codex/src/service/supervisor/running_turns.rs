@@ -139,7 +139,7 @@ struct AdoptingThread {
 #[derive(Default)]
 pub(super) struct CodexRunningTurns {
     // Only the built-in OpenAI provider uses the service's handed key without auth overrides.
-    openai_dial: HashMap<String, u64>,
+    provider_dials: HashMap<String, (u64, String)>,
     // A loaded conversation may have sent a request before the daemon reconnected.
     adopting: HashMap<String, AdoptingThread>,
     // A routed turn that has yet to reach a hook can already be running on adoption.
@@ -218,14 +218,27 @@ impl CodexRunningTurns {
         thread: &str,
         provider: Option<&Value>,
     ) {
-        if provider.and_then(Value::as_str) == Some(OPENAI_PROVIDER_ID) {
-            self.openai_dial.insert(thread.to_owned(), dial);
-        } else if self.openai_dial.remove(thread).is_some() {
+        let id = provider.and_then(Value::as_str).filter(|id| !id.is_empty());
+        let previous = match id {
+            Some(id) => self
+                .provider_dials
+                .insert(thread.to_owned(), (dial, id.to_owned())),
+            None => self.provider_dials.remove(thread),
+        };
+        if service.uses_handed_login()
+            && id != Some(OPENAI_PROVIDER_ID)
+            && previous.is_some_and(|(_, id)| id == OPENAI_PROVIDER_ID)
+        {
             service
                 .dependencies
                 .switching
                 .observe_key_request(service, KeyRequest::Lost(thread));
         }
+    }
+
+    fn model_provider(&self, service: &CodexService, thread: &str) -> Option<&str> {
+        let (dial, provider) = self.provider_dials.get(thread)?;
+        service.is_routed_dial(*dial).then_some(provider.as_str())
     }
 
     /// Keep first-request evidence ordered with the turn's admission, retries and release.
@@ -250,8 +263,11 @@ impl CodexRunningTurns {
                 );
                 return;
             }
+            _ if !service.uses_handed_login() => return,
             THREAD_CLOSED_METHOD => KeyRequest::Lost(thread),
-            ERROR_METHOD | TURN_COMPLETED_METHOD if self.openai_dial.get(thread) == Some(&dial) => {
+            ERROR_METHOD | TURN_COMPLETED_METHOD
+                if self.model_provider(service, thread) == Some(OPENAI_PROVIDER_ID) =>
+            {
                 KeyRequest::Turn {
                     thread,
                     method,
@@ -324,13 +340,13 @@ impl CodexRunningTurns {
     /// Releases a conversation on unload and all routed conversations on process exit.
     pub(super) fn end(&mut self, thread_id: Option<&str>) {
         if let Some(thread_id) = thread_id {
-            self.openai_dial.remove(thread_id);
+            self.provider_dials.remove(thread_id);
             self.adopting.remove(thread_id);
             self.unobserved.remove(thread_id);
             self.attempts
                 .retain(|attempt, _| attempt.thread_id != thread_id);
         } else {
-            self.openai_dial.clear();
+            self.provider_dials.clear();
             self.adopting.clear();
             self.unobserved.clear();
             self.attempts.clear();
@@ -352,11 +368,17 @@ impl CodexRunningTurns {
 }
 
 impl CodexService {
+    /// The latest provider on the current dial, if the thread has named one.
+    pub(crate) fn thread_model_provider(&self, thread: &str) -> Option<String> {
+        self.lock_routing()
+            .running_turns
+            .model_provider(self, thread)
+            .map(str::to_owned)
+    }
+
     /// Read the loaded provider before locking routing because the reply can include history.
     pub(super) fn thread_loaded(&self, dial: u64, reply: &RawValue) {
-        if self.uses_handed_login()
-            && let Some(load) = read_codex_object::<ThreadLoad>(reply.get())
-        {
+        if let Some(load) = read_codex_object::<ThreadLoad>(reply.get()) {
             let mut routing = self.lock_routing();
             if self.is_routed_dial(dial) {
                 routing.running_turns.provider(
@@ -479,10 +501,8 @@ impl CodexService {
                 if held.is_none() && switching.check_sign_in(self).is_ok() {
                     admission.active = true;
                     if attempt.has_turn_outcome()
-                        && turns
-                            .openai_dial
-                            .get(&attempt.thread_id)
-                            .is_some_and(|dial| self.is_routed_dial(*dial))
+                        && turns.model_provider(self, &attempt.thread_id)
+                            == Some(OPENAI_PROVIDER_ID)
                         && origin.is_some_and(CodexProxy::is_connected)
                     {
                         switching.observe_key_request(self, KeyRequest::Started(attempt));

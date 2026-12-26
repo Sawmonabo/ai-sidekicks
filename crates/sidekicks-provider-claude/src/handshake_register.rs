@@ -235,6 +235,17 @@ impl ClaudeHandshakeRegister {
                 declared: Value::String(declared.clone()),
                 reason: declaration.fast_mode_disabled_reason.clone(),
             })
+            .map(|mut state| {
+                if declared == "cooldown" || declared == DESCRIPTOR.standard_output_speed {
+                    let standard =
+                        sidekicks_contracts::agent::definition::binding::ProviderToken::new(
+                            DESCRIPTOR.standard_output_speed.to_owned(),
+                        )
+                        .expect("a built-in Claude level");
+                    state.effective = Some(DESCRIPTOR.output_speed_level(standard, None));
+                }
+                state
+            })
         });
         let mut sessions = lock(&self.sessions);
         let fast_mode = &mut sessions.entry(session_id).or_default().fast_mode;

@@ -193,12 +193,14 @@ interface SessionNoticeDistributionRestartFailed {
   error?: string;
 }
 
-// session.notice.posted of kind `fastOutputUnavailable`: the provider says fast output is not on
-// for a turn that asked for it. One flow row, its words held by Spec-021 §Session Composer.
-interface SessionNoticeFastOutputUnavailable {
+// One flow row per run when its requested and declared speeds differ.
+// The Fast to Standard case uses the wording in Spec-021 §Session Composer.
+interface SessionNoticeOutputSpeedUnavailable {
   sessionId: SessionId;
-  kind: "fastOutputUnavailable";
-  runId: RunId; // the run whose turn asked for fast output
+  kind: "outputSpeedUnavailable";
+  runId: RunId;
+  requested: ProviderOutputSpeedLevel;
+  declared: ProviderOutputSpeedLevel;
   reason?: string; // the provider's own words, absent when it sent none
 }
 

@@ -11,6 +11,8 @@
 //! review of the staged set and a hand-off seed each open a run of their own. A build instruction
 //! can enter a running Build turn if its driver supports that. A compaction runs between turns.
 //! Nothing is handed for after the turn ahead of an item waiting for its own turn.
+//! A message with an explicit speed always opens its own turn. Steers and resumes
+//! leave it and the items behind it in the queue until their turn comes.
 //!
 //! A handed message stays `queued` until the provider's record shows it took it, the run's end or
 //! a withdraw settles it. Until then no edit, removal or reorder moves it, except by a withdraw,
@@ -75,8 +77,8 @@ pub mod test_fixture;
 mod withdraw;
 
 pub(crate) use self::interrupt::InterruptHoldRelease;
-pub(crate) use self::lead_hand::LeadHand;
-use self::lead_hand::{after_turn_hands, is_after_turn_message, now_and_reviews_behind_turn};
+pub(crate) use self::lead_hand::{LeadHand, needs_speed_opening};
+use self::lead_hand::{after_turn_hands, now_and_reviews_behind_turn};
 pub(crate) use self::lead_hold::CompactionCall;
 pub(crate) use self::state::LeadHoldId;
 
@@ -230,8 +232,7 @@ impl QueueDelivery {
             let is_kept_for_next_turn = match driver.message_handing().hands_next_turn_at {
                 NextTurnHandMoment::AtTurnEnd => true,
                 NextTurnHandMoment::DuringTurn => {
-                    LeadHand::of(item.clone(), SteerRank::AfterTurn, is_after_turn_message)
-                        .is_none()
+                    LeadHand::of(item.clone(), SteerRank::AfterTurn).is_none()
                 }
             };
             let mut state = self.lock_state();

@@ -5,12 +5,16 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::provider::driver::output_speed::{
+    ProviderOutputSpeedLevel, ProviderOutputSpeedState,
+};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 
+use crate::driver::ProviderDescriptor;
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
@@ -76,7 +80,44 @@ pub fn read_declared_output_speed(
         report_rejected_state(provider, &session_id, "reason", lengths);
         return None;
     };
-    Some(ProviderOutputSpeedState { declared, reason })
+    Some(ProviderOutputSpeedState {
+        declared,
+        reason,
+        effective: None,
+        levels: Vec::new(),
+    })
+}
+
+impl ProviderDescriptor {
+    /// Preserve a catalog alias and a raw declaration such as cooldown while comparing the
+    /// actual output speeds. An unrecognized ID retains its own name and role.
+    pub fn speed_mismatch(
+        &self,
+        requested: ProviderToken,
+        state: &ProviderOutputSpeedState,
+    ) -> Option<(ProviderOutputSpeedLevel, ProviderOutputSpeedLevel)> {
+        let effective = state
+            .effective
+            .as_ref()
+            .map_or(&state.declared, |level| &level.id);
+        if *effective == requested {
+            return None;
+        }
+        let level = |id: ProviderToken| {
+            state
+                .levels
+                .iter()
+                .find(|level| level.id == id)
+                .cloned()
+                .unwrap_or_else(|| self.output_speed_level(id, None))
+        };
+        let mut declared = state
+            .effective
+            .clone()
+            .unwrap_or_else(|| level(state.declared.clone()));
+        declared.id = state.declared.clone();
+        Some((level(requested), declared))
+    }
 }
 
 fn report_rejected_state(

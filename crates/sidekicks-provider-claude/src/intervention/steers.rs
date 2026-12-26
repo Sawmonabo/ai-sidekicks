@@ -458,7 +458,7 @@ impl ClaudeSteerWriter {
             SteerRank::NextStep => None,
             SteerRank::AfterTurn => Some(ClaudeMessagePriority::Later),
         };
-        match live.channel.write_user_frame(frame).await {
+        match start.write_follow_up(live, frame).await {
             ClaudeWriteAttempt::Written => Ok(applied()),
             ClaudeWriteAttempt::Failed {
                 delivery: ClaudeWriteDelivery::Unsent,

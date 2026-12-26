@@ -63,6 +63,12 @@ impl ClaudeRunStart {
                 let live = self
                     .live_session(session_id)
                     .inspect_err(|_| self.routes.unbind_run(run_id))?;
+                if let Some(stream) = self.streams.get(session_id) {
+                    stream
+                        .prepare_speed_send(&live)
+                        .await
+                        .inspect_err(|_| self.routes.unbind_run(run_id))?;
+                }
                 let sent = self
                     .confirm_delivery(
                         &live,

@@ -10,7 +10,6 @@ use sidekicks_contracts::agent::provider_binding::{
 };
 use sidekicks_contracts::provider::declaration::{ProviderOptionSetting, ProviderOptionSettings};
 use sidekicks_contracts::provider::driver::capabilities::find_provider_model_row;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 
 use crate::driver::capabilities::DriverCapabilityFlag;
@@ -35,7 +34,7 @@ pub struct CheckedBindingSwitch {
 pub async fn check_binding_switch(
     providers: &ProviderRegistry,
     agent_id: AgentId,
-    session_id: SessionId,
+    catalog: ListModelsParams,
     current: &AgentProviderBinding,
     target: &AgentBindingSwitchTarget,
 ) -> Result<CheckedBindingSwitch, DriverError> {
@@ -73,25 +72,16 @@ pub async fn check_binding_switch(
     let mut effort = target.effort.clone().or_else(|| current.effort.clone());
     let mut context_window = None;
     let names_catalog_axis = target.model_id.is_some()
-        || target.output_speed.is_some()
+        || target
+            .output_speed
+            .as_ref()
+            .is_some_and(|speed| speed.as_str() != descriptor.standard_output_speed)
         || target.larger_window.is_some();
     // A provider move that names no model keeps the current one, so the target must list it.
     let keeps_model_across_move = is_provider_moved && target.model_id.is_none();
     if names_catalog_axis || keeps_model_across_move {
-        // Only the agent's own provider reads its catalog against the session and its account.
-        let (session_id, provider_account_id) = if is_provider_moved {
-            (None, None)
-        } else {
-            (Some(session_id), current.provider_account_id.clone())
-        };
-        let rows = driver
-            .list_models(ListModelsParams {
-                session_id,
-                provider_account_id,
-            })
-            .await?;
-        // A model the request names that the catalog does not list may still run; the provider's
-        // own check decides it, its window, its effort and its speed when the switch applies.
+        let rows = driver.list_models(catalog).await?;
+        // A model the request names can still run unlisted. A new speed needs its own evidence.
         let is_model_listed = rows.iter().any(|row| row.id.as_str() == model_id.as_str());
         if keeps_model_across_move {
             ProviderAxisInvalid::check_model_listed(agent_id, model_id.as_str(), is_model_listed)?;
@@ -119,21 +109,16 @@ pub async fn check_binding_switch(
                     Some(_) => Some(ProviderToken::new(AUTO_EFFORT.to_owned()).expect("auto fits")),
                 };
             }
-            if let Some(speed) = &target.output_speed {
-                // The row's own levels where the catalog lists them, else the driver's fixed set.
-                match row.output_speed_levels.as_deref() {
-                    Some(levels) => ProviderAxisInvalid::check_output_speed(
-                        agent_id,
-                        speed.as_str(),
-                        Some(levels),
-                    )?,
-                    None => ProviderAxisInvalid::check_output_speed(
-                        agent_id,
-                        speed.as_str(),
-                        descriptor.output_speed_levels,
-                    )?,
-                }
-            }
+        }
+        if let Some(speed) = &target.output_speed {
+            ProviderAxisInvalid::check_output_speed(
+                agent_id,
+                speed.as_str(),
+                &rows,
+                model_id.as_str(),
+                is_larger_window,
+                descriptor.standard_output_speed,
+            )?;
         }
     }
     let boundaries = &descriptor.switch_boundaries;
@@ -274,7 +259,7 @@ mod tests {
                     .collect(),
             ),
             output_speed_levels: None,
-            fast: false,
+            unlisted_output_speed: None,
             larger_window: false,
             is_default: false,
             context_window: None,
@@ -392,7 +377,11 @@ mod tests {
         #[case] catalog: Option<Vec<ProviderModel>>,
         #[case] expected: Result<AgentBindingSwitchBoundary, ExpectedRefusal>,
     ) {
-        let session_id = fixed_session_id();
+        let source = ListModelsParams {
+            session_id: Some(fixed_session_id()),
+            independent_agent: None,
+            provider_account_id: Some(account()),
+        };
         let catalog_reader = STAND_IN_PROVIDERS
             .iter()
             .position(|descriptor| target.provider_name == Some(descriptor.provider_id()))
@@ -402,17 +391,7 @@ mod tests {
             .map(|index| {
                 let mut driver = MockProviderDriver::new();
                 if let Some(rows) = catalog.clone().filter(|_| index == catalog_reader) {
-                    let read_against = if index == 0 {
-                        ListModelsParams {
-                            session_id: Some(session_id),
-                            provider_account_id: Some(account()),
-                        }
-                    } else {
-                        ListModelsParams {
-                            session_id: None,
-                            provider_account_id: None,
-                        }
-                    };
+                    let read_against = source.clone();
                     driver
                         .expect_list_models()
                         .withf(move |params| *params == read_against)
@@ -450,7 +429,7 @@ mod tests {
         };
 
         let agent_id = new_agent_id();
-        let answered = check_binding_switch(&providers, agent_id, session_id, &current, &target)
+        let answered = check_binding_switch(&providers, agent_id, source, &current, &target)
             .await
             .map(|checked| {
                 assert_eq!(checked.effort, target.effort);
@@ -524,7 +503,11 @@ mod tests {
         check_binding_switch(
             &providers,
             new_agent_id(),
-            fixed_session_id(),
+            ListModelsParams {
+                session_id: Some(fixed_session_id()),
+                independent_agent: None,
+                provider_account_id: Some(account()),
+            },
             &current,
             &target,
         )

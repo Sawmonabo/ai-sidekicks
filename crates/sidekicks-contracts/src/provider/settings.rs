@@ -387,8 +387,7 @@ pub struct ProviderSection {
     /// for dictation and `voice.call.start` for a call; empty where it offers none.
     #[garde(dive)]
     pub voice_kinds: UniqueList<VoiceKind, 0, { usize::MAX }>,
-    /// The output-speed levels every one of its models offers, present only where the provider
-    /// publishes none per model.
+    /// The driver's fixed speed vocabulary, where it has one. Each model reports availability.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

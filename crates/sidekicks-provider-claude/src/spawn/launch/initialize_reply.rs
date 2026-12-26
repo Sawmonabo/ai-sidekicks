@@ -52,6 +52,12 @@ struct ModelRow {
         deserialize_with = "read_lenient"
     )]
     supports_auto_mode: Option<bool>,
+    #[serde(
+        rename = "supportsFastMode",
+        default,
+        deserialize_with = "read_lenient"
+    )]
+    supports_fast_mode: Option<bool>,
     #[serde(flatten)]
     effort: ClaudeModelEffort,
 }
@@ -156,6 +162,7 @@ pub(crate) fn read_claude_initialize_declaration(
             value,
             resolved_model,
             display_name: filter_non_empty(row.display_name),
+            supports_fast_mode: row.supports_fast_mode == Some(true),
             effort_levels: row.effort.into_levels(Some).0,
         });
     }

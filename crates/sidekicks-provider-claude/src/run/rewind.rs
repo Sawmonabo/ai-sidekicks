@@ -416,6 +416,17 @@ impl ClaudeConversationCuts {
         held_lead: Option<ClaudeBoundRun>,
     ) {
         let session_id = live.session_id;
+        // In-place cuts and adopted cuts can retire the lead without a result frame.
+        if let Some(stream) = stream {
+            if let Some(lead) = held_lead
+                .clone()
+                .or_else(|| self.routes.lead_run_on(session_id))
+            {
+                stream.end_turn_speed(lead.run_id);
+            }
+            let _hold = crate::session::permissions::hold_claude_permission_sends(session_id).await;
+            let _ = stream.prepare_speed_send(live).await;
+        }
         if let (Some(stream), Some(lead)) = (stream, &held_lead) {
             // This end is the run's one end, so a failure kept for its turn too long for the
             // window is never delivered too.

@@ -135,8 +135,9 @@ interface ProviderDriver {
 // (Claude Code: the handshake of the turn the run starts, after any `apply_flag_settings` it sent;
 // Codex: the settings-changed notice the run's `turn/start` produced, or the turn's first item
 // where the turn left the tier alone; either: the turn's end where neither arrived). Nothing is
-// reported for a run whose turn was never written or a binding that never declared a state. The
-// run engine compares it with the level the run carried (Plan-002's `fastOutputUnavailable`).
+// reported for a run whose turn was never written, a binding that never declared a state,
+// or a Codex turn with a temporary tier. Its thread reports only the persistent tier.
+// The run engine compares the declaration with the request for `outputSpeedUnavailable`.
 type RunOutputSpeedSettledListener = (
   sessionId: SessionId,
   runId: RunId,
@@ -241,10 +242,8 @@ interface ListProviderCommandsParams {
   runId: RunId | null;
 }
 
-// The DRIVER-FACING params of `listModels`. The daemon names the session and its own bound account
-// for the session's own provider, and neither for every other provider, which reads its default
-// account. For a list no session asks for it names no session and each registered account of the
-// provider in turn, or no account for a provider that has none.
+// A session's provider uses its bound account. Other providers use their defaults.
+// A workflow preview can name one account without a session.
 interface ListModelsParams {
   sessionId: SessionId | null;
   providerAccountId: ProviderAccountId | null;
@@ -269,18 +268,16 @@ interface ProviderReadFailure {
   providerFailureDetail?: string;
 }
 
-// The request of `provider.model.list`: the session whose model control reads the catalog, or no
-// session for a page that has none, such as Settings › General's `Commit and pull request text`.
-interface ProviderModelListRequest {
-  sessionId?: SessionId;
-}
+// A workflow preview reads just the selected provider and account. A session always
+// supplies its own payer. A request naming both scopes is invalid.
+type ProviderModelListRequest = { sessionId?: SessionId } | { payer: ProviderCommandBinding };
 
-// `provider.model.list` answers one outcome per installed provider in the provider table's order,
+// Without a payer, `provider.model.list` answers one outcome per installed provider in
 // the order the Provider accounts page lists providers. With `sessionId` the session's own provider
 // comes first, read against the session's own bound account, and every other provider against its
 // default account. Without it, each provider is read once on its default account. Missing and
 // signed-out defaults report failures even if the installation offers a catalog while signed out.
-// A listed catalog carries the default account's own `isDefault` mark. Nothing is kept between
+// A listed catalog carries the selected account’s own `isDefault` mark. Nothing is kept between
 // reads, so each call reads again. A provider whose bare command name no search found is not
 // installed and has no entry. Each entry is its catalog or the failure its read answered, so one
 // provider's outage never hides another's models and a failure never reads as an empty catalog. The
@@ -445,9 +442,8 @@ interface CreateSessionParams {
   // `outputSpeed` flag, which Claude Code and Codex both declare. The person's request was
   // validated where it was made (`agent.config.update`, refusing an unlisted level with
   // `agent.providerAxisInvalid`); the driver refuses no carried level. It resolves it against the
-  // session model's `ProviderModel.outputSpeedLevels` where its provider publishes one (Codex),
-  // else the driver's declared `outputSpeedLevels` (Claude Code), and a level the model does not
-  // list runs at standard and is never recorded as applied. Each provider takes it its own way:
+  // selected model. Codex preserves a previously accepted Flex tier even if it is no longer
+  // advertised. A new selection must be eligible. Each provider takes it its own way.
   // Codex as a service tier on thread establishment and again on each turn; Claude Code through
   // `apply_flag_settings {fastMode}` sent after the spawn and again between turns when it changes,
   // from the next run, with no restart. It rides the create so the first turn already runs at it,
@@ -596,9 +592,9 @@ interface StartRunParams {
   // serviceTier, Claude Code applies it before the turn only when it differs from the level the
   // process holds
   outputSpeed?: string;
-  // a level for this run's turn alone, such as standard for `Use standard` after a flex-capacity
-  // failure; Codex sends it as turn/start.serviceTierForTurn ("default" for standard), and the next
-  // run carries the agent's own level again
+  // A draft or retry can specify a level for this turn alone. Codex uses
+  // turn/start.serviceTierForTurn ("default" for standard). Claude Code restores the prior
+  // process setting at turn end. A later turn of this run uses the agent's own level.
   outputSpeedForTurn?: string;
 }
 

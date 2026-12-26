@@ -62,10 +62,12 @@ interface AgentQueueItemCreateRequest {
   // `user.message.sent` row carrying `cloudTask` (`{taskId, providerAccountId, submission?}`), the one link
   // between the message and its task and the start's one record of the account the task runs
   // under, and the agent never receives that message.
-  // The output-speed level this send's turn alone runs at, the agent's own level unchanged: `Use
-  // standard` on a turn that failed for want of flex capacity resends the same words with the
-  // provider's standard level here, which Codex takes as `turn/start.serviceTierForTurn`, and the
-  // next turn runs on the agent's level again. Absent on every other send.
+  // A draft speed applies only to this send's turn. Omission uses the agent's own level.
+  // Codex also uses this field for Use standard after a flex-capacity failure. It sends the
+  // level as turn/start.serviceTierForTurn. Claude Code applies a process override and restores
+  // the prior setting when the turn ends. Later turns of the same run use the agent's level.
+  // An explicit speed needs a new opening. Neither a steer nor a resume can take the message
+  // or the items behind it before then.
   outputSpeedForTurn?: string;
 }
 interface AgentQueueItemCreateResponse {
@@ -289,8 +291,9 @@ interface AgentQueueItemReorderRequest {
 // client_idempotency_key)); an identical retry returns the saved result without re-dispatching, and
 // key reuse with a differing payload is rejected as `agent.intervention.idempotencyConflict`
 // (Spec-004 §Required Behavior). Priority delivery records the item, reason and first answer
-// in send_now_requests. A stale version expires there before item lookup. A current compaction
-// and requests to providers without priority delivery use the ordinary intervention row.
+// in send_now_requests. A stale version expires there before item lookup. A current compaction,
+// a message with a turn speed and requests to providers without priority delivery use the
+// ordinary intervention row.
 // Only an applied send with its mark still in force may retry a dropped hand.
 // `expectedRunVersion` is the stale-request guard, refusing OUTDATED intent;
 // `clientIdempotencyKey` is the duplicate-request guard, refusing a second application of the
@@ -308,11 +311,11 @@ type AgentRunInterveneRequest =
       // `Interrupt everything` sends), where a message with files, a review or a plan message
       // ends not delivered instead and a compaction is canceled.
       pending: "nextTurn" | "returnToDraft";
-      // `Send now` on a waiting message on a provider that reads no priority message (Codex), and
-      // on a waiting compaction on every provider, since none compacts inside a turn: the
-      // interrupt ends the turn and this item goes first, the rest following in order as the next
-      // turn's messages. Only with `pending: "nextTurn"`. On one that reads a priority message
-      // (Claude Code) `Send now` on a message is no interrupt: the daemon takes back every waiting
+      // `Send now` interrupts the turn for a compaction or a message with an explicit speed
+      // on every provider, and for ordinary messages on a provider without priority delivery
+      // (Codex). The chosen item goes first. The rest follow in order. Only with
+      // `pending: "nextTurn"`. For an ordinary message on a provider that reads priority
+      // messages (Claude Code), the daemon keeps the turn running, takes back every waiting
       // row, puts this one first marked sent now, and sends it with `priority: "now"`, the rest
       // after it, with no `Turn interrupted` row. While a permission ask or a question is open the
       // driver holds it until the card is answered; in any other state that takes no message it

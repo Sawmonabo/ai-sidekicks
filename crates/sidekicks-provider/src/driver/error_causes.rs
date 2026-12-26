@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::declaration::{ProviderOptionSettings, ProviderSessionOption};
+use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
@@ -290,23 +291,43 @@ impl ProviderAxisInvalid {
         Ok(())
     }
 
-    /// Checks a binding's output `speed` against `output_speed_levels`, the levels the provider
-    /// lists for it; `None` or an empty list offers no speed, so any speed is refused.
-    pub(crate) fn check_output_speed<Level: AsRef<str>>(
+    /// An explicit reset remains available after a model or account loses its tiers.
+    /// Fails when the driver has no current evidence for a new selection on this model.
+    pub fn check_output_speed(
         agent_id: AgentId,
         speed: &str,
-        output_speed_levels: Option<&[Level]>,
+        models: &[ProviderModel],
+        model_id: &str,
+        larger: bool,
+        standard: &str,
     ) -> Result<(), Self> {
-        if output_speed_levels
-            .is_some_and(|levels| levels.iter().any(|level| level.as_ref() == speed))
+        // A model whose larger window has its own ID can be selected before its token count arrives.
+        let model = find_provider_model_row(models, model_id, larger)
+            .or_else(|| find_provider_model_row(models, model_id, true));
+        if speed == standard
+            || model.is_some_and(|row| {
+                row.output_speed_levels
+                    .iter()
+                    .flatten()
+                    .any(|level| level.id.as_str() == speed)
+                    || row
+                        .unlisted_output_speed
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == speed)
+            })
         {
             return Ok(());
         }
-        Err(Self {
+        Err(Self::output_speed(agent_id, speed))
+    }
+
+    /// The chosen speed is unavailable on the model or account serving this agent.
+    pub fn output_speed(agent_id: AgentId, speed: &str) -> Self {
+        Self {
             agent_id,
             axis: ProviderAxis::OutputSpeed,
             value: json!(speed),
-        })
+        }
     }
 
     /// Checks a binding's larger `window`, in tokens, against the catalog: refused unless the

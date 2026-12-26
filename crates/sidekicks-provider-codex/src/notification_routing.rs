@@ -589,7 +589,16 @@ impl CodexSessionRouting {
             .as_ref()
             .map(|speed| speed.declared.as_str());
         let speed = input
-            .and_then(|input| input.sent_output_speed_for_turn.as_deref())
+            .and_then(|input| input.output_speed_for_turn.as_deref())
+            .or_else(|| {
+                let turn = turn_id.filter(|_| !is_helper)?;
+                record
+                    .delivery
+                    .turn_opening_by_turn_id
+                    .get(turn)?
+                    .output_speed_for_turn
+                    .as_deref()
+            })
             .or(thread_speed);
         let model = if is_helper {
             record.delivery.helper_models.get(thread_id)

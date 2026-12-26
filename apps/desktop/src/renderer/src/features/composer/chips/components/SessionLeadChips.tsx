@@ -180,11 +180,16 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
       modelId={controls.modelId}
       largerWindow={controls.largerWindow}
       effort={lead?.observedEffort ?? binding?.effort ?? controls.resolved?.effort ?? null}
-      speedLevels={controls.speedLevels}
       outputSpeed={
         held.extras.outputSpeedForTurn ??
+        lead?.observedOutputSpeed?.effective?.id ??
         lead?.observedOutputSpeed?.declared ??
         binding?.outputSpeed
+      }
+      outputSpeedName={
+        held.extras.outputSpeedForTurn === undefined
+          ? lead?.observedOutputSpeed?.effective?.name
+          : undefined
       }
       sessionMode={controls.resolved?.sessionMode}
       permissionLevel={controls.resolved?.permissionLevel}
@@ -198,7 +203,8 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
         const pin = target === provider ? binding?.providerAccountId : undefined;
         props.frameStore.navigate(providerAccountsRoute(target, pin));
       }}
-      onModel={(model) => {
+      onModel={(model, isCurrent) => {
+        if (!isCurrent) heldDraft.setOutputSpeedForTurn(undefined);
         // Only the service knows whether this model is still a draft preview.
         configure("change model", {
           ...model,
@@ -207,6 +213,11 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
       }}
       onEffort={(effort) => configure("change effort", { effort })}
       onSpeed={(level) => heldDraft.setOutputSpeedForTurn(level)}
+      onClearSpeed={
+        held.extras.outputSpeedForTurn === undefined
+          ? undefined
+          : () => heldDraft.setOutputSpeedForTurn(undefined)
+      }
       onMode={(mode) =>
         changes.write("change mode", () =>
           callDaemon(bridge, "session.mode.update", { sessionId, mode }),

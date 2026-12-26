@@ -52,7 +52,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::CodexDriver;
 use crate::DESCRIPTOR;
-use crate::capabilities::read_codex_service_model_catalog;
+use crate::capabilities::read_codex_model_choices;
 use crate::capability_probe::probe_codex_service_capabilities;
 use crate::compaction::{CodexCompactionMark, CodexCompactionTarget, dispatch_codex_compaction};
 use crate::mcp::read_codex_mcp_servers;
@@ -404,9 +404,9 @@ impl CodexDriver {
 
     /// The models of the account the params name, else of Codex's current account, each with its
     /// windows from the catalog dump; once they are read, the reviewer's models are marked in use
-    /// on the price list. They are read on the service the registry's read on an account's home
-    /// takes, a session named or not, so a read alone leaves no Codex process running. A catalog
-    /// read on a lasting service that asks for a restart starts a second service beside it on the
+    /// on the price list. A live conversation uses its own service, settings and model provider.
+    /// Without one, read on the account home. A home catalog read on a lasting service
+    /// that asks for a restart starts a second service beside it on the
     /// build the program resolves to now and reads once more there. Refused
     /// `provider.account.notRegistered` with no account named and none to run on; fails as the
     /// service's start or the catalog read fails.
@@ -419,10 +419,33 @@ impl CodexDriver {
             None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
         };
         let account = &provider_account_id;
-        let guest = match params.session_id {
-            Some(session) => self.registry.session_guest(session, account).await?,
-            None => self.registry.preferred_guest(Some(account)).await?,
+        // Keep the actual parts alive across the read. An independent conversation can
+        // be replaced on the same service, even with the same thread id.
+        let conversation = || {
+            let Some(agent) = params.independent_agent else {
+                let view = params
+                    .session_id
+                    .and_then(|session| self.sessions.views.conversation(session))
+                    .filter(|view| view.provider_account_id == *account);
+                return Ok((None, view));
+            };
+            let Some((session, parts)) = self.agents.live(agent) else {
+                return Ok((None, None));
+            };
+            if Some(session) != params.session_id || parts.independent_agent != Some(agent) {
+                return Err(crate::service::command::changed_command_home());
+            }
+            let view = parts.views.conversation(session);
+            if view
+                .as_ref()
+                .is_some_and(|view| view.provider_account_id != *account)
+            {
+                return Err(crate::service::command::changed_command_home());
+            }
+            Ok((Some(parts), view))
         };
+        let (owner, current) = conversation()?;
+        let live = current.as_ref();
         let read = |service: Arc<CodexService>| async move {
             service
                 .ensure_started(service.dependencies().startup_timeout)
@@ -430,7 +453,15 @@ impl CodexDriver {
             let connection = service.connection()?;
             let (login, models) =
                 CatalogLogin::read(&service, &connection, account, async |requests| {
-                    read_codex_service_model_catalog(requests).await
+                    let thread = live.map(|view| view.thread_id.clone());
+                    read_codex_model_choices(
+                        requests,
+                        &service,
+                        account,
+                        thread,
+                        live.map(|view| view.working_directory.as_path()),
+                    )
+                    .await
                 })
                 .await?;
             let selection = login.selection(&service, &connection);
@@ -458,12 +489,21 @@ impl CodexDriver {
                 result => result.map(ControlFlow::Continue),
             }
         };
-        let outcome = Box::pin(self.registry.read_on_account_home(
-            account,
-            guest.as_ref(),
-            |service| Box::pin(first(service)),
-        ))
-        .await?;
+        let outcome = if let Some(view) = live {
+            ControlFlow::Continue(read(Arc::clone(&view.service)).await?)
+        } else {
+            let guest = match params.session_id {
+                Some(session) => self.registry.session_guest(session, account).await?,
+                None => self.registry.preferred_guest(Some(account)).await?,
+            };
+            Box::pin(
+                self.registry
+                    .read_on_account_home(account, guest.as_ref(), |service| {
+                        Box::pin(first(service))
+                    }),
+            )
+            .await?
+        };
         let (models, windows, login) = match outcome {
             ControlFlow::Continue(catalog) => catalog,
             ControlFlow::Break(service) => {
@@ -478,6 +518,19 @@ impl CodexDriver {
         };
         self.pricing.mark_in_use(&CODEX_REVIEWER_MODELS).await;
         login.verify_credential()?;
+        let (after_owner, after) = conversation()?;
+        match (&owner, &after_owner) {
+            (None, None) => {}
+            (Some(before), Some(after)) if Arc::ptr_eq(before, after) => {}
+            _ => return Err(crate::service::command::changed_command_home().into()),
+        }
+        match (live, after) {
+            (None, None) => {}
+            (Some(before), Some(after))
+                if Arc::ptr_eq(&before.service, &after.service)
+                    && before.thread_id == after.thread_id => {}
+            _ => return Err(crate::service::command::changed_command_home().into()),
+        }
         Ok(join_codex_model_windows(models, &windows))
     }
 

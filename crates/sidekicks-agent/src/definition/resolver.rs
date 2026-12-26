@@ -11,10 +11,13 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepAgentResolutionRefusedDetails;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::select_current_account;
+use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     LeadBindingCheckParams, ListModelsParams,
 };
 use sidekicks_provider::driver::default_model::read_default_model;
+use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::SessionAccountPin;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -73,6 +76,7 @@ pub(super) async fn resolve_binding(
     // A step can run under a different provider or in a different folder from the session lead.
     let models = driver
         .list_models(ListModelsParams {
+            independent_agent: None,
             session_id: None,
             provider_account_id: Some(account.clone()),
         })
@@ -109,6 +113,25 @@ pub(super) async fn resolve_binding(
                 model_id: Some(model_id),
             },
         ));
+    }
+    // A new step choice uses the same payer and model read as its binding. A saved level
+    // left alone remains a carried choice, including Flex on a provider that no longer lists it.
+    if let Some(Some(speed)) = &request.output_speed {
+        providers
+            .check_capability(&provider_name, DriverCapabilityFlag::OutputSpeed)
+            .map_err(DriverError::from)?;
+        let descriptor = providers
+            .descriptor(&provider_name)
+            .map_err(DriverError::from)?;
+        ProviderAxisInvalid::check_output_speed(
+            agent_id,
+            speed.as_str(),
+            &models,
+            model_id.as_str(),
+            larger_window.is_some(),
+            descriptor.standard_output_speed,
+        )
+        .map_err(DriverError::from)?;
     }
     let options = request
         .options

@@ -167,8 +167,9 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         process_bytes: 61_000_000,
         conversation_bytes: Some(3_000_000),
     },
-    // Listed first on every model that publishes a tier, and requested by clearing the thread's.
+    // Clear the thread tier with null. A single turn uses this value verbatim.
     standard_output_speed: "default",
+    fast_output_speed: Some("priority"),
     // It lists its service tiers on each model of its catalog.
     output_speed_levels: None,
     // Each turn carries the model, effort, service tier and window it runs on.

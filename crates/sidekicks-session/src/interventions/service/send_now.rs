@@ -150,9 +150,8 @@ impl InterventionService {
 
     /// Hands the message `interrupt` puts first in the next turn ahead of what the run's provider
     /// holds, where the provider reads a priority message; `None` leaves the request to the
-    /// interrupt, as does a compaction, which no turn takes, and a provider no driver answers,
-    /// whose interrupt then records why. Refuses as the queue refuses the message, and fails as the
-    /// driver's read or the queue fails.
+    /// interrupt, as do a compaction, an explicit turn speed and a provider no driver answers.
+    /// Refuses as the queue refuses the message, and fails as the driver's read or the queue fails.
     pub(super) async fn send_now(
         &self,
         interrupt: &InterventionInterruptRequest,

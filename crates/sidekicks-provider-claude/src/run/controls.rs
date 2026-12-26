@@ -846,7 +846,7 @@ impl ClaudeRunControls {
         let message_uuid = frame.uuid.clone();
         let is_continue = frame.continuation.is_some();
         lock(&self.start.prompts).record_written(session_id, run_id, &message_uuid, is_steer);
-        let (delivery, cause) = match live.channel.write_user_frame(frame).await {
+        let (delivery, cause) = match self.start.write_follow_up(live, frame).await {
             ClaudeWriteAttempt::Written => return Ok(()),
             ClaudeWriteAttempt::Failed { delivery, cause } => (delivery, cause),
         };

@@ -3,7 +3,7 @@
 // built-in tools, its one speed list) is its section in the service's provider list, which the
 // provider store keeps current; this read holds only the models.
 
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { ProviderModelListRequest } from "@ai-sidekicks/contracts/provider/driver/methods";
 
 import type { Clock } from "#renderer/lib/clock.js";
 import {
@@ -16,24 +16,19 @@ import { type PlatformBridge } from "../platform/bridge.js";
 
 /**
  * The driver catalog of one session, whose own provider the service lists first, or with no
- * session each installed provider's models read once on its current account. Login failures
+ * session each installed provider on its current account or one workflow payer. Login failures
  * wait for the account registry to change. Other partial failures retry on the usual schedule.
  */
 export function createDriverCatalogRead(
   bridge: PlatformBridge,
   clock: Clock,
-  sessionId?: SessionId,
+  scope: ProviderModelListRequest,
 ): PushDrivenRead<DriverCatalogReading> {
   return new PushDrivenRead<DriverCatalogReading>({
     clock,
     origin: DRIVER_CATALOG_ORIGIN,
     read: async (signal: AbortSignal) => {
-      const modelsReply = await callDaemon(
-        bridge,
-        "provider.model.list",
-        sessionId === undefined ? {} : { sessionId },
-        { signal },
-      );
+      const modelsReply = await callDaemon(bridge, "provider.model.list", scope, { signal });
       return { models: unwrapDaemonReply(modelsReply) };
     },
     // The holder subscribes to account changes. Models have no separate notification stream.

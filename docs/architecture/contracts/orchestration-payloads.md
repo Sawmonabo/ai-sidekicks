@@ -308,11 +308,9 @@ interface AgentConfigUpdateRequest {
   // driver: a RUN boundary on Claude Code, which takes `apply_flag_settings {fastMode}` between
   // turns with no restart and no file written, and a TURN boundary on Codex, which takes the
   // service tier on each `turn/start`; either way it settles in place like the model and the effort.
-  // VALIDATED against the target model's `ProviderModel.outputSpeedLevels` where its provider
-  // publishes one per model, else the target driver's declared `outputSpeedLevels`, never against a
-  // list hardcoded here. An absent or empty
-  // vocabulary makes the axis unsettable and the mutation refuses `agent.providerAxisInvalid`
-  // (400) fail-closed, so no unvalidated value is ever forwarded to a provider.
+  // The target driver checks a new choice against the selected account and model.
+  // It accepts the standard reset and can allow a specific unlisted tier such as Flex.
+  // Other unsupported choices return `agent.providerAxisInvalid`.
   outputSpeed?: string;
   // Values of the session options the TARGET driver declares (`ProviderSessionOption`,
   // agent-definition-payloads.md §Plan-024), at most one per option id; an option left out keeps
@@ -621,7 +619,7 @@ interface AgentListEntry {
   // An agent runs on one binding at a time, so the projection is that binding's declaration. This
   // member is what makes the prohibited false success unrenderable: a provider that ACCEPTS the
   // setting and then declares the mode off for a run that asked for it lands one
-  // `fastOutputUnavailable` notice, drawn as the flow row whose words
+  // `outputSpeedUnavailable` notice, drawn as the flow row whose words
   // [Spec-021 §Session Composer](../../specs/021-desktop-app-and-renderer.md#session-composer--the-chrome-every-session-view-carries--plan-020-desktop-app-and-renderer)
   // holds, and the speed control reads `Standard` until the provider declares it on.
   // That disagreement is deliberately NOT a switch failure: the switch applied, the provider

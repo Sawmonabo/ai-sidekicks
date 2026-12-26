@@ -218,7 +218,7 @@ async fn read_lead(
             )
             .into());
         }
-        if !before.1 {
+        if before.1 != Some(ProviderAccountHealthState::Authenticated) {
             lead.modes
                 .retain(|level| *level != PermissionLevel::Reviewed);
             if lead.permission_level == PermissionLevel::Reviewed {
@@ -293,14 +293,14 @@ async fn read_lead(
     Ok(lead)
 }
 
-// A draft has no runtime binding. Read the selected login on either side of
-// the provider request, including when previewing another provider.
-async fn draft_credential(
+/// Verify the selected login on either side of a draft or workflow catalog request.
+/// Fails if the provider no longer owns this account or the chosen default moved.
+pub(super) async fn draft_credential(
     sources: &DriverMethodSources,
     account: &ProviderAccountId,
     provider: &ProviderId,
     follows_default: bool,
-) -> Result<(CredentialGeneration, bool), HandlerError> {
+) -> Result<(CredentialGeneration, Option<ProviderAccountHealthState>), HandlerError> {
     let id = account.clone();
     let provider = provider.clone();
     Ok(sources
@@ -320,11 +320,7 @@ async fn draft_credential(
                     RefusalCode::SessionChangeRefused,
                 )));
             }
-            Ok((
-                row.credential_generation,
-                row.health
-                    .is_some_and(|h| h.state == ProviderAccountHealthState::Authenticated),
-            ))
+            Ok((row.credential_generation, row.health.map(|h| h.state)))
         })
         .await?)
 }

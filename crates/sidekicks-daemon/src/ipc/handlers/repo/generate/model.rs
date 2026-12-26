@@ -115,6 +115,7 @@ impl Generate {
             })?;
         let models = driver
             .list_models(ListModelsParams {
+                independent_agent: None,
                 // The session chooses the installation even for another provider's account.
                 session_id: Some(session_id),
                 provider_account_id: Some(account.clone()),

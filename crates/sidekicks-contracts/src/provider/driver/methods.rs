@@ -12,7 +12,7 @@ use crate::method::methods;
 use crate::project::ProjectId;
 use crate::provider::account::record::ProviderAccountId;
 use crate::provider::driver::capabilities::{ProviderMode, ProviderModel};
-use crate::provider::driver::commands::ProviderCommandListResponse;
+use crate::provider::driver::commands::{ProviderCommandBinding, ProviderCommandListResponse};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::session::controls::methods::{PermissionLevel, SessionMode};
@@ -151,21 +151,28 @@ pub struct ProviderLeadReadResponse {
     pub additional_writable_folders: Vec<FilesystemPath>,
 }
 
-/// The request of `provider.model.list`: the session whose model control reads the catalog, or
-/// none for each installed provider's models read once on its current account, as a page with no
-/// session reads them; no account is named.
+/// A session uses its own account. A workflow can preview the account assigned to its
+/// agent. The two scopes are mutually exclusive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct ProviderModelListRequest {
-    /// The session; absent for the list no session asks for.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SessionId")]
-    pub session_id: Option<SessionId>,
+pub enum ProviderModelListRequest {
+    /// The session's catalog or the ordinary list of providers on their current accounts.
+    Catalog {
+        /// The session whose lead selects the account.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SessionId")]
+        session_id: Option<SessionId>,
+    },
+    /// Only the provider and account selected for this binding.
+    Binding {
+        /// The provider and its registered account.
+        payer: ProviderCommandBinding,
+    },
 }
 
 /// The request of `provider.mode.list`: the session whose level control reads the report.
@@ -256,8 +263,8 @@ pub enum ProviderModelReport {
     Failed(ProviderModelsFailed),
 }
 
-/// The reply of `provider.model.list`: one outcome per installed provider, in the provider table's
-/// order, with the session's own provider first where a session is named.
+/// The requested binding's catalog, or all installed providers in table order with the
+/// session's own provider first where a session is named.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -365,7 +372,7 @@ methods! {
             mutating: false,
             params: ProviderModelListRequest,
             result: ProviderModelListResponse,
-            refusals: [SessionNotFound, ProviderUnavailable, ProviderTimeout],
+            refusals: [SessionNotFound, SessionChangeRefused, ProviderNotFound,ProviderAccountNotFound, ProviderAccountNotAuthenticated, ProviderUnavailable, ProviderTimeout],
         },
         /// Lists each provider's modes for a session's level control.
         ProviderModeList = query "provider.mode.list" {

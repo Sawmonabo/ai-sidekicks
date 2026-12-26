@@ -22,10 +22,11 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::{current_account_guard, select_current_account};
+use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
-    LeadBindingCheckParams, LeadReadParams, LeadReading,
+    LeadBindingCheckParams, LeadReadParams, LeadReading, ListModelsParams,
 };
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -68,6 +69,45 @@ impl SessionCreation {
             name: None,
         };
         Ok((new_session, account))
+    }
+
+    /// Validate a new draft's explicit speed against its chosen account before writing the lead.
+    /// Fails if the capability, model or choice cannot be confirmed.
+    pub(super) async fn check_initial_speed(
+        &self,
+        agent: &AgentSubscribeEntry,
+        account: &ResolvedAccount,
+    ) -> Result<(), SessionCreateError> {
+        let binding = &agent.binding;
+        let Some(speed) = &binding.output_speed else {
+            return Ok(());
+        };
+        let provider = &binding.provider_name;
+        self.providers
+            .check_capability(provider, DriverCapabilityFlag::OutputSpeed)?;
+        let standard = self.providers.descriptor(provider)?.standard_output_speed;
+        if speed.as_str() == standard {
+            return Ok(());
+        }
+        let rows = self
+            .providers
+            .lookup(provider)?
+            .list_models(ListModelsParams {
+                independent_agent: None,
+                session_id: None,
+                provider_account_id: Some(account.provider_account_id.clone()),
+            })
+            .await?;
+        ProviderAxisInvalid::check_output_speed(
+            agent.agent_id,
+            speed.as_str(),
+            &rows,
+            binding.model_id.as_str(),
+            binding.larger_window.is_some(),
+            standard,
+        )
+        .map_err(DriverError::from)?;
+        Ok(())
     }
 
     /// Resolves the lead's provider, reporting a missing driver on its provider axis.

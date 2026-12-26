@@ -9,7 +9,9 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::methods::ProviderCommandListRequest;
+use sidekicks_contracts::provider::driver::methods::{
+    ProviderCommandListRequest, ProviderModelListRequest,
+};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -109,9 +111,14 @@ async fn only_the_sessions_own_provider_reads_its_account_and_model() {
         )
         .expect("the test creates the session's lead");
 
-    list_models(&fixture.sources, Some(fixture.session_id))
-        .await
-        .expect("the list answers");
+    list_models(
+        &fixture.sources,
+        ProviderModelListRequest::Catalog {
+            session_id: Some(fixture.session_id),
+        },
+    )
+    .await
+    .expect("the list answers");
 
     let mut reads = reads.lock().expect("the reads are not poisoned").clone();
     reads.sort_by_key(|(index, _)| *index);
@@ -121,6 +128,7 @@ async fn only_the_sessions_own_provider_reads_its_account_and_model() {
             (
                 0,
                 ListModelsParams {
+                    independent_agent: None,
                     session_id: Some(fixture.session_id),
                     provider_account_id: None,
                 }
@@ -128,6 +136,7 @@ async fn only_the_sessions_own_provider_reads_its_account_and_model() {
             (
                 1,
                 ListModelsParams {
+                    independent_agent: None,
                     session_id: Some(fixture.session_id),
                     provider_account_id: Some(account.clone()),
                 }

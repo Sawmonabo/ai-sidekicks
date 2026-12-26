@@ -17,7 +17,10 @@ export class DraftLeadSelection {
     this.#changes.subscribe(listener);
 
   /** The driver applies the chosen effort. Speed belongs to the previous model's levels. */
-  public chooseModel(model: LastLeadModel, outputSpeed: string | undefined): void {
+  public chooseModel(
+    model: NonNullable<Selection["model"]>,
+    outputSpeed: string | undefined,
+  ): void {
     const { outputSpeed: _previous, ...selection } = this.#selection;
     this.#selection = {
       ...selection,

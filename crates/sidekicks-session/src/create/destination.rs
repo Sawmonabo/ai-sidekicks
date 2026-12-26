@@ -256,6 +256,7 @@ impl SessionCreation {
             Some(listed) => listed,
             None => driver
                 .list_models(ListModelsParams {
+                    independent_agent: None,
                     session_id: Some(id),
                     provider_account_id: Some(payer.account_id.clone()),
                 })

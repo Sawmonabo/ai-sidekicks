@@ -8,6 +8,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
+use sidekicks_contracts::provider::driver::output_speed::{
+    OutputSpeedKind, ProviderOutputSpeedLevel,
+};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::capability::probe::{CapabilityProbeExchange, read_provider_capabilities};
@@ -24,13 +27,14 @@ use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 
 use super::DESCRIPTOR;
 use super::capability_probe::CAPABILITY_PROBE_RULES;
+use super::output_speed::{FLEX, ULTRAFAST};
 use super::tools::codex_tool_metadata;
-use super::transport::connection::{CodexAppServerConnection, CodexPageCursors, CodexRequests};
+use super::transport::connection::{CodexPageCursors, CodexRequests};
 use crate::app_server_protocol::{MODEL_LIST_METHOD, ModelListParams};
 
 /// The capability contract's version, which the writer compares to see a change; it moves
 /// whenever the shape of what this driver declares changes.
-const CODEX_CAPABILITY_CONTRACT_VERSION: &str = "3.1.0";
+const CODEX_CAPABILITY_CONTRACT_VERSION: &str = "4.0.0";
 
 /// The most pages a catalog read takes: Codex answers its whole catalog on one page when no page
 /// size is asked, so a service still sending cursors past this is faulty.
@@ -38,9 +42,6 @@ const CODEX_MODEL_CATALOG_MAX_PAGES: usize = 20;
 
 /// The most rows a catalog read keeps across its pages.
 const CODEX_MODEL_CATALOG_MAX_ROWS: usize = 1000;
-
-/// The request value Codex uses for fast output.
-const CODEX_FAST_TIER_ID: &str = "priority";
 
 /// One catalog model text: an id, a name, a tier id or an effort.
 type CatalogText = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
@@ -95,11 +96,47 @@ pub(crate) async fn read_codex_capabilities(
     .await
 }
 
-/// The models this service lists. Fails on a failed request or unreadable page.
+/// Resolve a carried choice from the loaded provider on this connection. A cold thread
+/// still uses the service defaults until Codex reports the provider it actually loaded.
 pub(crate) async fn read_codex_service_model_catalog<'a>(
     connection: impl Into<CodexRequests<'a>>,
+    loaded: Option<(&crate::service::supervisor::CodexService, &str)>,
 ) -> Result<Vec<ProviderModel>, DriverError> {
-    Ok(read_catalog(connection.into(), None).await?.models)
+    let connection = connection.into();
+    let provider = loaded.and_then(|(service, id)| service.thread_model_provider(id));
+    let thread_id = loaded
+        .filter(|_| provider.is_some())
+        .map(|(_, id)| id.to_owned());
+    let mut models = read_catalog(connection, None, provider.as_deref())
+        .await?
+        .models;
+    crate::output_speed::filter_enabled_tiers(connection, thread_id, &mut models).await;
+    Ok(models)
+}
+
+/// The picker reads settings on the same account and, when live here, the same conversation.
+/// A failed speed read leaves the model itself available.
+pub(crate) async fn read_codex_model_choices(
+    connection: CodexRequests<'_>,
+    service: &crate::service::supervisor::CodexService,
+    account: &sidekicks_contracts::provider::account::record::ProviderAccountId,
+    thread_id: Option<String>,
+    folder: Option<&std::path::Path>,
+) -> Result<Vec<ProviderModel>, DriverError> {
+    let provider = crate::output_speed::model_provider(
+        connection,
+        service,
+        account,
+        thread_id.as_deref(),
+        folder,
+    )
+    .await;
+    let mut models = read_catalog(connection, None, provider.as_deref())
+        .await?
+        .models;
+    crate::output_speed::allow_unlisted_flex(service, account, provider.as_deref(), &mut models);
+    crate::output_speed::filter_enabled_tiers(connection, thread_id, &mut models).await;
+    Ok(models)
 }
 
 /// The lead selection and the evidence obtained while resolving it.
@@ -126,7 +163,7 @@ pub(crate) async fn read_codex_lead_model(
             listed: None,
         });
     }
-    let catalog = read_catalog(connection, selected).await?;
+    let catalog = read_catalog(connection, selected, None).await?;
     let Some(model) = catalog.selected_model else {
         return Err(catalog.unreadable("the catalog names no default model"));
     };
@@ -138,21 +175,23 @@ pub(crate) async fn read_codex_lead_model(
 }
 
 /// Reads the selected model’s access programs and speed choices in one catalog traversal.
-pub(crate) async fn read_codex_turn_catalog(
-    connection: &CodexAppServerConnection,
+pub(crate) async fn read_codex_turn_catalog<'a>(
+    connection: impl Into<CodexRequests<'a>>,
+    provider: Option<&str>,
     model: Option<&str>,
 ) -> Result<(Vec<ProviderModel>, Option<crate::daybreak::Programs>), DriverError> {
     let selected = model.and_then(|name| CatalogText::new(name.to_owned()).ok());
     if model.is_some() && selected.is_none() {
         return Ok((Vec::new(), None));
     }
-    let read = read_catalog(connection.into(), selected).await?;
+    let read = read_catalog(connection.into(), selected, provider).await?;
     Ok((read.models, read.programs))
 }
 
 async fn read_catalog(
     connection: CodexRequests<'_>,
     selected_model: Option<CatalogText>,
+    provider: Option<&str>,
 ) -> Result<CodexModelCatalogReader, DriverError> {
     let mut reader = CodexModelCatalogReader {
         selected_model,
@@ -168,7 +207,7 @@ async fn read_catalog(
                     cursor,
                     include_hidden: None,
                     limit: None,
-                    model_provider: None,
+                    model_provider: provider.map(str::to_owned),
                 },
             )
             .await?;
@@ -271,16 +310,7 @@ impl CodexModelCatalogReader {
         if !self.seen_ids.insert(id.as_str().to_owned()) {
             return Err("skipping a duplicate model id");
         }
-        let (tier_ids, fast) = self.read_service_tiers(row, &id, place, diagnostics);
-        // Absent, not empty, when the model publishes no tier: it has no speed selection. The
-        // standard level leads so a person can ask for it back, never doubled.
-        let output_speed_levels = (!tier_ids.is_empty()).then(|| {
-            let standard = CatalogText::new(DESCRIPTOR.standard_output_speed.to_owned())
-                .expect("the standard output speed is non-blank and within the cap");
-            std::iter::once(standard.clone())
-                .chain(tier_ids.into_iter().filter(|tier_id| *tier_id != standard))
-                .collect()
-        });
+        let output_speed_levels = self.read_service_tiers(row, &id, place, diagnostics);
         let (effort_levels, effort_levels_incomplete) =
             self.read_effort_levels(row, &id, place, diagnostics);
         let is_default = row.get("isDefault") == Some(&Value::Bool(true));
@@ -300,8 +330,7 @@ impl CodexModelCatalogReader {
             effort_levels,
             effort_levels_incomplete,
             output_speed_levels,
-            // A tier list alone is not fast output: a model could list only a slower tier.
-            fast,
+            unlisted_output_speed: None,
             // A larger window is read from the catalog dump, which adds its own row for it.
             larger_window: false,
             is_default,
@@ -310,53 +339,74 @@ impl CodexModelCatalogReader {
         Ok(())
     }
 
-    // The row's tier ids, each `{ id, name, description }`, and whether one is the fast tier. An
-    // unreadable list reads as no tiers and an unreadable tier is left out, each reported.
+    // Keep the provider's order. The canonical ID wins over a display alias, and a legacy
+    // marker supplies Fast only in the absence of a modern tier list.
     fn read_service_tiers(
         &self,
         row: &Map<String, Value>,
         id: &CatalogText,
         place: RowPlace,
         diagnostics: &mut OnceReportedDiagnostics,
-    ) -> (Vec<CatalogText>, bool) {
-        let mut tier_ids = Vec::new();
-        let mut fast = match row.get("additionalSpeedTiers") {
-            Some(Value::Array(tiers)) => tiers.iter().any(|tier| tier.as_str() == Some("fast")),
-            None | Some(Value::Null) => false,
-            Some(_) => {
-                self.report_unreadable_member(diagnostics, "additionalSpeedTiers", id, place);
-                false
-            }
-        };
+    ) -> Option<Vec<ProviderOutputSpeedLevel>> {
         let tiers: &[Value] = match row.get("serviceTiers") {
             None | Some(Value::Null) => &[],
             Some(Value::Array(tiers)) => tiers,
             Some(_) => {
                 self.report_unreadable_member(diagnostics, "serviceTiers", id, place);
-                &[]
+                return None;
             }
         };
+        let fixed = |id: &str| {
+            DESCRIPTOR.output_speed_level(
+                CatalogText::new(id.to_owned()).expect("a built-in tier ID fits the contract"),
+                None,
+            )
+        };
+        let mut levels = vec![fixed(DESCRIPTOR.standard_output_speed)];
+        let mut seen = HashSet::new();
         for tier in tiers {
-            let Some(tier_id) = tier
-                .as_object()
-                .and_then(|tier| read_catalog_text(tier, "id"))
-            else {
+            let Some(tier) = tier.as_object() else {
                 self.report_unreadable_member(diagnostics, "serviceTiers[]", id, place);
                 continue;
             };
-            if tier_id.as_str() == CODEX_FAST_TIER_ID {
-                fast = true;
-            } else {
-                tier_ids.push(tier_id);
+            let Some(tier_id) = read_catalog_text(tier, "id") else {
+                self.report_unreadable_member(diagnostics, "serviceTiers[].id", id, place);
+                continue;
+            };
+            if tier_id.as_str() == DESCRIPTOR.standard_output_speed || !seen.insert(tier_id.clone())
+            {
+                continue;
             }
+            let name = read_catalog_text(tier, "name");
+            if name.is_none() {
+                self.report_unreadable_member(diagnostics, "serviceTiers[].name", id, place);
+            }
+            levels.push(DESCRIPTOR.output_speed_level(tier_id, name));
         }
-        if fast {
-            tier_ids.push(
-                CatalogText::new(CODEX_FAST_TIER_ID.to_owned())
-                    .expect("the fast tier id fits the catalog"),
-            );
+        if tiers.is_empty() {
+            match row.get("additionalSpeedTiers") {
+                Some(Value::Array(markers)) if markers.iter().any(|marker| marker == "fast") => {
+                    levels.push(fixed(
+                        DESCRIPTOR.fast_output_speed.expect("Codex defines Fast"),
+                    ));
+                }
+                Some(Value::Array(_) | Value::Null) | None => {}
+                Some(_) => {
+                    self.report_unreadable_member(diagnostics, "additionalSpeedTiers", id, place)
+                }
+            }
+        } else if !levels
+            .iter()
+            .any(|level| level.kind == OutputSpeedKind::Fast)
+            && let Some(fast) = levels.iter_mut().find(|level| {
+                level.kind == OutputSpeedKind::Other
+                    && !matches!(level.id.as_str(), FLEX | ULTRAFAST)
+                    && level.name.as_str().eq_ignore_ascii_case("fast")
+            })
+        {
+            fast.kind = OutputSpeedKind::Fast;
         }
-        (tier_ids, fast)
+        Some(levels)
     }
 
     // The row's reasoning efforts, each `{ reasoningEffort, description }`, kept as the open words

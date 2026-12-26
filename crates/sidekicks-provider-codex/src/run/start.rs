@@ -287,13 +287,10 @@ impl CodexRunStart {
             if let Some(binding) = opening {
                 let routes = &self.dependencies.run_routes;
                 routes.bind_run_delivery(run_id, binding);
-                if let CodexTurnKind::Message(turn) = &begin.turn {
-                    if let Some(level) = &turn.output_speed_for_turn {
-                        routes.keep_output_speed_for_turn(run_id, level.clone());
-                    }
-                    if let Some(schema) = &turn.output_schema {
-                        routes.keep_output_schema(run_id, schema.clone());
-                    }
+                if let CodexTurnKind::Message(turn) = &begin.turn
+                    && let Some(schema) = &turn.output_schema
+                {
+                    routes.keep_output_schema(run_id, schema.clone());
                 }
             }
             starts.insert(run_id, withdrawn.clone())

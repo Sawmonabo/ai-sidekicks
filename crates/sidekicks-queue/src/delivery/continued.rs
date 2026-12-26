@@ -38,7 +38,7 @@ use crate::delivery::run_end::{failed_delivery, not_delivered_ends};
 use crate::delivery::state::{
     HandReply, HandRoute, HandedMessage, PendingReceipt, is_kept_by_process,
 };
-use crate::delivery::{DeliveryError, QueueDelivery, reordered_of};
+use crate::delivery::{DeliveryError, QueueDelivery, needs_speed_opening, reordered_of};
 use crate::provider_session::held_run_continue::{KeptMessages, KeptWords};
 use crate::recorder::QueueRecordError;
 
@@ -97,7 +97,12 @@ impl QueueDelivery {
         let items = {
             let (mut waiting, mut state) = self.lead_waiting_under_lock(run_id).await?;
             waiting.retain(|item| item.body.as_message().is_some());
-            let lead_waiting = reordered_of(&waiting, reserved).unwrap_or(waiting);
+            let mut lead_waiting = reordered_of(&waiting, reserved).unwrap_or(waiting);
+            // Resuming the run can release its pause, but cannot set the speed of a message.
+            // Leave the first such message and everything behind it for admission.
+            if let Some(end) = lead_waiting.iter().position(needs_speed_opening) {
+                lead_waiting.truncate(end);
+            }
             let items = state.unhanded_of(lead_waiting, true);
             let route = HandRoute::Continue {
                 is_kept: false,

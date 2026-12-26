@@ -59,6 +59,10 @@ impl CodexRunStart {
                 model: params.model.as_ref().map(|model| model.as_str().to_owned()),
                 larger_window: params.larger_window,
                 effort: params.effort.clone(),
+                output_speed: params
+                    .output_speed
+                    .as_ref()
+                    .map(|level| level.as_str().to_owned()),
             },
             binding_id: opening.binding_id.clone(),
             withdrawn: CancellationToken::new(),

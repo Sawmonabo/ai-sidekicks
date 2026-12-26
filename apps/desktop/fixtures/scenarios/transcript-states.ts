@@ -720,7 +720,6 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
                     contextWindow: CONTEXT.windowTokens,
                     capabilities: [],
                     effortLevels: ["low", "medium", "high"],
-                    fast: false,
                     largerWindow: false,
                     isDefault: true,
                   },

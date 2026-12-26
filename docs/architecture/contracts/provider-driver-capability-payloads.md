@@ -41,7 +41,16 @@ interface ProviderSessionHandle {
 // §Plan-003.
 interface ProviderOutputSpeedState {
   declared: string;
+  // A state such as Claude’s cooldown represents Standard. Keep its original declaration.
+  effective?: ProviderOutputSpeedLevel;
   reason?: string;
+}
+
+// A named choice with the exact request ID, label and shortcut role.
+interface ProviderOutputSpeedLevel {
+  id: string;
+  name: string;
+  kind: "standard" | "fast" | "other";
 }
 
 // One model row, mirrored from the provider's own list in its order and words (Claude Code's
@@ -59,14 +68,9 @@ interface ProviderModel {
   // effort map gives it (`xhigh` reads `extra high`), or the value as sent where the map has none.
   // Absent = the model exposes no effort selection, and the composer draws no Effort row.
   effortLevels?: Array<{ value: string; word: string }>;
-  // Per-model output-speed vocabulary where the provider publishes one on its catalog read —
-  // Codex's service-tier ids, copied verbatim (Spec-004 §The output-speed axis); absent = the model
-  // exposes no speed selection. A provider that publishes no per-model set (Claude Code) has its
-  // set as a fixed fact of its driver, served on the provider read (`provider.list`).
-  outputSpeedLevels?: string[];
-  // When true, the last output speed is fast. Claude Code reports `supportsFastMode`.
-  // Codex reports the `priority` tier or the `fast` entry in additionalSpeedTiers.
-  fast: boolean;
+  // Choices available for this model, including the explicit reset. Use each ID as sent.
+  // Fast is identified by its role. Additional tiers keep the order the provider reports.
+  outputSpeedLevels?: ProviderOutputSpeedLevel[];
   // Whether this row is the model's larger window, offered beside its default row; the driver fills
   // it from the provider (Codex's catalog `max_context_window`, Claude Code's `[1m]` mark on the
   // model id). On Codex the row's `contextWindow` is the figure a pick of it records; a Claude
@@ -326,31 +330,9 @@ interface GetCapabilitiesResult {
   // `session.providerCommand.subscribe` (running-command-payloads.md §Running-Command Method
   // Registry).
   detectionSource?: Record<DriverCapabilityFlag, CapabilityDetectionSource>;
-  // The output-speed axis's VALUE VOCABULARY for a driver whose provider publishes no per-model
-  // set (Spec-004 §Provider Parameter Vocabularies + §The output-speed axis). WHERE the set is
-  // published decides where it lives: the Codex catalog read publishes a tier list on each model
-  // row, so that leg's set is `ProviderModel.outputSpeedLevels`, per model, and this member is
-  // absent for it; the Claude leg's provider reports the mode's state but publishes no list of
-  // modes, so its set is a FIXED FACT of the driver, declared once in its descriptor. Present iff
-  // `capabilities.flags.outputSpeed` is `true` and the driver declares a fixed set. A mutation
-  // validates against the model's own list where one is published, else this one; absent or
-  // empty on both, the axis is unsettable for that model and an `agent.config.update` carrying
-  // `outputSpeed` refuses fail-closed rather than forwarding an unvalidated value. A client reads
-  // the same fixed set on the provider read, `provider.list`, beside the rest of the provider's
-  // descriptor — its reader is a client control that must offer the choice set, the same reason
-  // `ProviderModel.effortLevels` travels to the client that renders the effort selector. The
-  // values themselves are the provider's own; this contract names none of them.
-  //
-  // PRESENT ON BOTH READ PATHS, and that is a consequence of being fixed rather than a second rule.
-  // Because the fixed vocabulary is a property of the DRIVER, not of a reading, the wrapper carries
-  // it identically whether it was built by a live `getCapabilities()` call or reconstructed by
-  // `DriverCapabilitiesWriter.hydrate()` — the hydrating path re-derives it from the same
-  // descriptor the live path reads, so nothing has to survive the durable cache. This is exactly
-  // why it does NOT follow `detectionSource` into absence-on-hydrate: that member is a fact about
-  // one reading and cannot be re-derived, while this one is a constant of the driver and always
-  // can. Consequently the durable capability cache gains NO column, and Plan-013's fail-closed
-  // refusal rule can never be triggered by the cache; the per-model set rides the live
-  // `provider.model.list` read.
+  // Fixed request vocabulary from the driver descriptor when the speed capability is enabled.
+  // The model list limits those values to supported models. A descriptor alone never makes
+  // Fast available on a model. Codex reports tiers per model and has no fixed list here.
   outputSpeedLevels?: string[];
   // Each provider's BUILT-IN TOOLS, in the provider's own spelling — Claude Code: `Read`, `Edit`,
   // `Write`, `Bash`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `Agent`; Codex: `exec_command`,

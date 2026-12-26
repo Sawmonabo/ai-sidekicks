@@ -4,7 +4,7 @@
 //! own subagents, continues an interrupted run on its next turn, resumes a paused run once its
 //! driver took the resume, numbers and ends each turn, counts a turn's steps against its step
 //! bound, stops a run at a limit, records the markers a provider reports on a live run, tells a
-//! session when a run's provider does not run it at the fast output level it carried, and re-arms
+//! session when its provider reports a different speed from the one requested, and re-arms
 //! and finalizes the live runs a restart's resume found again, moves a lead a failed continue
 //! left `running` back to `paused`, records an undo's confirmed cut as the run's rollback, holding
 //! back a turn opening that meets an undo's write in progress, and moves a child run under the run
@@ -607,25 +607,26 @@ impl RunEngine {
         Ok(recorded.map(|(_run, receipt)| receipt.id))
     }
 
-    /// Compares a run's settled output speed with the fast level it carried and, where the
-    /// provider runs it at another state, appends one `fastOutputUnavailable` notice naming the
-    /// run, with the provider's reason. Only the first report for a started run is compared; a
-    /// later one finds nothing. Fails when the notice is not appended.
+    /// Compare only the first declared speed with the requested level.
+    /// Fails if a mismatch notice cannot be appended.
     pub(crate) async fn record_settled_output_speed(
         &self,
         session_id: SessionId,
         run_id: RunId,
         state: &ProviderOutputSpeedState,
     ) -> Result<(), RunEngineError> {
-        let Some(carried) = lock(&self.live).carried_output_speeds.remove(&run_id) else {
+        let Some((carried, descriptor)) = lock(&self.live).carried_output_speeds.remove(&run_id)
+        else {
             return Ok(());
         };
-        if state.declared.as_str() == carried.as_str() {
+        let Some((requested, declared)) = descriptor.speed_mismatch(carried, state) else {
             return Ok(());
-        }
-        let notice = SessionNotice::FastOutputUnavailable {
+        };
+        let notice = SessionNotice::OutputSpeedUnavailable {
             session_id,
             run_id,
+            requested,
+            declared,
             reason: state.reason.clone().map(|reason| {
                 FreeFormText::new(reason.into_string())
                     .expect("an output-speed reason fits the longer failure detail cap")

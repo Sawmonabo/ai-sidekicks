@@ -648,9 +648,13 @@ pub(crate) struct ClaudeFlagSettings {
     /// Replaces the session's native overrides, an empty map to restore the provider's defaults.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) skill_overrides: Option<BTreeMap<String, &'static str>>,
-    /// Whether fast output is on.
+    /// Omit to keep the current override, send null to restore the provider's own setting.
+    #[expect(
+        clippy::option_option,
+        reason = "the wire distinguishes omission from null"
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) fast_mode: Option<bool>,
+    pub(crate) fast_mode: Option<Option<bool>>,
     /// The session's whole permissions document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) permissions: Option<ClaudePermissionsDocument>,

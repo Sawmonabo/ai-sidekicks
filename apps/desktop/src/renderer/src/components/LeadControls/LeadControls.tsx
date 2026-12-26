@@ -59,8 +59,15 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           const observed = options?.observed.find((entry) => entry.id === option.id);
           return observed?.isAvailable ? [{ option, observed }] : [];
         });
-  const standard = props.speedLevels?.[0];
-  const fast = props.speedLevels?.at(-1);
+  const speeds = model?.outputSpeedLevels;
+  const standard = speeds?.find(({ kind }) => kind === "standard");
+  const fast = speeds?.find(({ kind }) => kind === "fast");
+  const speed = props.outputSpeed ?? standard?.id;
+  const selectedSpeed = speeds?.find(({ id }) => id === speed);
+  const speedWord = selectedSpeed?.name ?? props.outputSpeedName ?? speed ?? "Standard";
+  const clearSpeed = selectedSpeed === undefined ? props.onClearSpeed : undefined;
+  const nextSpeed =
+    speed !== undefined && (selectedSpeed === undefined || speed === fast?.id) ? standard : fast;
   useBindComposerControls(
     disabled
       ? {}
@@ -127,20 +134,13 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           },
           fast: {
             press: (argument) => {
-              if (
-                onEffort === undefined ||
-                !model?.fast ||
-                standard === undefined ||
-                fast === undefined ||
-                fast === standard
-              )
+              if (onEffort === undefined || standard === undefined || fast === undefined)
                 return false;
               if (argument !== "" && argument !== "on" && argument !== "off") return false;
-              props.onSpeed(
-                argument === "on" || (argument === "" && props.outputSpeed !== fast)
-                  ? fast
-                  : standard,
-              );
+              const requested =
+                argument === "on" ? fast : argument === "off" ? standard : nextSpeed;
+              if (requested === undefined) return false;
+              props.onSpeed(requested.id);
               return true;
             },
           },
@@ -193,13 +193,29 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           ))}
         </ChoiceMenu>
       ) : null}
-      <SpeedChip
-        model={model}
-        levels={props.speedLevels}
-        chosenLevel={props.outputSpeed}
-        disabled={disabled || onEffort === undefined}
-        onChange={props.onSpeed}
-      />
+      {clearSpeed === undefined && speeds?.some(({ kind }) => kind === "other") ? (
+        <ChoiceMenu
+          name="Speed"
+          icon="bolt"
+          word={speedWord}
+          value={speed}
+          disabled={disabled || onEffort === undefined}
+        >
+          {speeds.map(({ id, name }) => (
+            <Choice key={id} value={id} word={name} choose={() => props.onSpeed(id)} />
+          ))}
+        </ChoiceMenu>
+      ) : (
+        <SpeedChip
+          model={model}
+          word={speedWord}
+          disabled={disabled || (onEffort === undefined && clearSpeed === undefined)}
+          onToggle={
+            clearSpeed ?? (nextSpeed === undefined ? undefined : () => props.onSpeed(nextSpeed.id))
+          }
+          reset={clearSpeed !== undefined}
+        />
+      )}
       {sessionMode === undefined ? null : (
         <ComposerChip
           name="Mode"
@@ -257,9 +273,11 @@ interface LeadControlsProps {
   readonly onModel: (model: Omit<LastLeadModel, "effort">, isCurrent: boolean) => void;
   readonly onEffort: ((level: string) => void) | undefined;
   readonly onSpeed: (speed: string) => void;
+  readonly onClearSpeed?: (() => void) | undefined;
   readonly onMode: (mode: SessionMode) => void;
   readonly onPermission: (level: PermissionLevel) => void;
   readonly outputSpeed: string | undefined;
+  readonly outputSpeedName?: string | undefined;
   readonly options?: {
     readonly observed: readonly ObservedProviderOption[];
     readonly choose: (setting: ProviderOptionSetting) => void;
@@ -272,7 +290,6 @@ interface LeadControlsProps {
   readonly modelId: string | undefined;
   readonly largerWindow: number | undefined;
   readonly effort: string | null;
-  readonly speedLevels: readonly string[] | undefined;
   readonly permissionLevel: PermissionLevel | undefined;
   readonly sessionMode: SessionMode | undefined;
   readonly resolved: ProviderLeadReadResponse | undefined;

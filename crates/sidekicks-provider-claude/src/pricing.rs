@@ -25,6 +25,7 @@ use sidekicks_contracts::event::usage::UsageCostSource;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
+use sidekicks_contracts::provider::driver::output_speed::OutputSpeedKind;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -439,9 +440,14 @@ impl RequestPricer for ClaudeRequestPricer {
 
     // A model listed as fast may run at `fast` besides the standard speed.
     fn prices_listed_model(&self, table: &PriceTable, model: &ProviderModel) -> bool {
-        table
-            .row(model.id.as_str())
-            .is_some_and(|row| !model.fast || row.speed(ClaudeSpeed::Fast.row_word()).is_some())
+        table.row(model.id.as_str()).is_some_and(|row| {
+            !model
+                .output_speed_levels
+                .iter()
+                .flatten()
+                .any(|level| level.kind == OutputSpeedKind::Fast)
+                || row.speed(ClaudeSpeed::Fast.row_word()).is_some()
+        })
     }
 
     fn price(

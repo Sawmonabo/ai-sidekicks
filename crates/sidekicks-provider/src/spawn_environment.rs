@@ -441,6 +441,7 @@ mod tests {
             conversation_bytes: None,
         },
         standard_output_speed: "standard",
+        fast_output_speed: None,
         output_speed_levels: None,
         switch_boundaries: ProviderSwitchBoundaries {
             model_id: AgentBindingSwitchBoundary::TurnBoundary,
