@@ -10,6 +10,7 @@ use sidekicks_platforms::{
     read_volume, real_path, volume_user_folder_name,
 };
 use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::session_storage_folder;
 
 use super::{
@@ -136,7 +137,7 @@ fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version()
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let path = scratch.path().join("large");
     let files = ShadowFiles {
-        data: &CaptureRoot::Native(scratch.path().to_owned()),
+        data: &CaptureRoot::Native(RemovalRoot::open(scratch.path()).expect("the root is held")),
         session: session_id(),
         volumes: &[],
     };
@@ -203,7 +204,7 @@ fn a_clone_is_removed_only_from_the_session_s_own_folders() {
     create_missing_private_folders(&volume_folder).expect("the session's volume folder is made");
     let volume_id = read_volume(&volume_folder).expect("the volume reads").id;
     let places = ShadowPlaces::open(
-        scratch.path(),
+        RemovalRoot::open(scratch.path()).expect("the root is held"),
         session_id(),
         vec![VolumeFolder {
             folder_id: VolumeFolderId::mint(),

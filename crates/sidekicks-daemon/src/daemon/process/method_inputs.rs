@@ -682,7 +682,7 @@ pub(crate) async fn register_method_inputs(
         close_data_folder,
         accept_stop,
     });
-    let files = session.checkpoint_files(&reads, data_folder, repo);
+    let files = session.checkpoint_files(&reads, repo);
     let groups = Arc::new(SessionGroupService::new(
         Arc::clone(&database.writer),
         list_feed,

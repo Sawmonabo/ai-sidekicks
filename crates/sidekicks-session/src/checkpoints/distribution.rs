@@ -345,13 +345,7 @@ pub async fn serve(
             let source = input.source.clone();
             let report = source
                 .read_checked(git, async {
-                    tokio::task::spawn_blocking(move || {
-                        data.verify()?;
-                        let report = input.read(&data)?;
-                        data.verify()?;
-                        Ok(report)
-                    })
-                    .await?
+                    tokio::task::spawn_blocking(move || input.read(&data)).await?
                 })
                 .await?;
             stream.reply(&report).await

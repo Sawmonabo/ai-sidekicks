@@ -1,7 +1,7 @@
 //! Build the run engine, its approval gates, session services and driver reporting ports once.
 //! Attachment followers and idle sleep begin after recovery has settled the runs.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::BoxFuture;
@@ -418,7 +418,7 @@ pub(crate) fn build_session_services(
         Arc::clone(&reads),
         Arc::clone(&read_damaged_from_sequence),
         Arc::clone(&writer),
-        data_folder.clone(),
+        storage.clone(),
         packing.folder_work().clone(),
     ));
     let sweep_packing = Arc::clone(&packing);
@@ -429,7 +429,7 @@ pub(crate) fn build_session_services(
         writer: Arc::clone(&writer),
         captures: command_captures,
         packing,
-        data_folder: data_folder.clone(),
+        data_folder: storage.clone(),
     }));
     let checkpoint_sweep = Arc::new(CheckpointSweep::new(CheckpointSweepDeps {
         reads: Arc::clone(&reads),
@@ -878,14 +878,12 @@ impl SessionServices {
     pub(crate) fn checkpoint_files(
         &self,
         reads: &Arc<DatabaseReadPool>,
-        data_folder: &Path,
         repo: &RepoServices,
     ) -> Arc<CheckpointFiles> {
         Arc::new(CheckpointFiles {
             reads: Arc::clone(reads),
             windows: Arc::clone(&self.command_windows),
             turn_capture: Arc::clone(&self.turn_capture),
-            data_folder: data_folder.to_path_buf(),
             checkout_lock: Arc::clone(&repo.checkout_lock),
             folder_work: repo.packing.folder_work().clone(),
         })

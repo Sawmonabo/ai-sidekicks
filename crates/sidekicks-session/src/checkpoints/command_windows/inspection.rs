@@ -109,8 +109,17 @@ impl WindowRecorder {
 }
 
 impl Inspection {
-    /// Use the checkout's own path rules even for names that resemble separators elsewhere.
+    /// Inspect only while the data folder still matches the original selection.
+    /// Fail on a displaced root, unreadable checkout or changed guest mount.
     pub(in crate::checkpoints) fn read(self, data: &CaptureRoot) -> io::Result<Report> {
+        data.verify()?;
+        let report = self.read_files(data)?;
+        data.verify()?;
+        Ok(report)
+    }
+
+    // Use the checkout's own path rules even for names that resemble separators elsewhere.
+    fn read_files(self, data: &CaptureRoot) -> io::Result<Report> {
         let files = ShadowFiles {
             data,
             session: self.session,

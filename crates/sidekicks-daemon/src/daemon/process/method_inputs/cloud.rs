@@ -11,6 +11,7 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_terminal::CommandLine;
@@ -38,7 +39,7 @@ pub(super) struct CloudStart {
     scheduler: Arc<Scheduler>,
     stop: CancellationToken,
     git: GitRunner,
-    data_folder: PathBuf,
+    data_folder: RemovalRoot,
     checkout_lock: Arc<KeyedLock<PathBuf>>,
 }
 
@@ -57,7 +58,7 @@ impl CloudStart {
             scheduler: Arc::clone(&start.scheduler),
             stop: start.work_stop.clone(),
             git: start.git.clone(),
-            data_folder: start.data_folder.path().to_path_buf(),
+            data_folder: start.data_folder.clone(),
             checkout_lock: Arc::clone(&start.repo.checkout_lock),
         })
     }

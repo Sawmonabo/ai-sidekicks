@@ -37,6 +37,7 @@ use sidekicks_session::checkpoints::store::{
 use sidekicks_session::run::checkout::RunCheckout;
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::log_service::EventAppendError;
@@ -69,7 +70,7 @@ pub(crate) struct BringBack {
     /// Keep blocking copy and publication calls under the daemon stop.
     pub(crate) folder_work: OwnerFolderWork,
     /// Parent of each session's checkpoint copies.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// Makes a clean checkout for a returned conversation.
     pub(crate) creator: Arc<WorktreeCreator>,
     /// Retires an unclaimed checkout after a failure.
@@ -320,7 +321,7 @@ impl CloudMethods {
                         .bring_back
                         .folder_work
                         .run_blocking(move || {
-                            let copies = CopyStore::open(&data, session).map_err(apply_failed)?;
+                            let copies = CopyStore::open(data, session).map_err(apply_failed)?;
                             let (hash, line_count) = copies
                                 .keep_copy_from(bytes.as_ref())
                                 .map_err(apply_failed)?;
@@ -350,7 +351,7 @@ impl CloudMethods {
             self.bring_back
                 .folder_work
                 .run_blocking(move || {
-                    let copies = CopyStore::open(&data, session).map_err(apply_failed)?;
+                    let copies = CopyStore::open(data, session).map_err(apply_failed)?;
                     let kept = paths
                         .into_iter()
                         .map(|path| {

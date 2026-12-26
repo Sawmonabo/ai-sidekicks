@@ -88,8 +88,6 @@ pub struct CheckpointFiles {
     pub windows: Arc<CommandWindows>,
     /// The start's coverage pass.
     pub turn_capture: Arc<TurnCapture>,
-    /// The root of the sessions' own storage.
-    pub data_folder: PathBuf,
     /// Shared with checkout setup and turn captures.
     pub checkout_lock: Arc<KeyedLock<PathBuf>>,
     /// Tracks blocking work through shutdown.
@@ -356,7 +354,7 @@ impl CheckpointFiles {
         }
         plan.restore_here(
             git,
-            CaptureRoot::Native(self.data_folder.clone()),
+            CaptureRoot::Native(self.windows.storage().clone()),
             fork,
             &self.folder_work,
         )
@@ -568,9 +566,7 @@ impl FilePlan {
             return Ok(moved);
         }
         let require_original = || {
-            if let CaptureRoot::Mounted(folders) = data {
-                folders.open_mounted_folder(&folders.mounted_data)?;
-            }
+            data.verify_binding()?;
             for index in origins {
                 let checkout = self.sources.get(*index).ok_or(io::ErrorKind::InvalidData)?;
                 checkout.source.require_original()?;

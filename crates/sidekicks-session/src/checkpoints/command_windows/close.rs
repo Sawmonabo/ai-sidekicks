@@ -68,7 +68,7 @@ impl super::CommandWindows {
     /// A stopped recorder can have cut a worker before its blocking call returned.
     pub async fn drain_for_purge(&self, session_id: SessionId) -> io::Result<CaptureDrain> {
         let recorder = &self.recorder;
-        let drain = CaptureHold::drain_session(&recorder.data_folder, session_id).await?;
+        let drain = CaptureHold::drain_session(recorder.data_folder.path(), session_id).await?;
         recorder.writer.flush().await;
         if recorder.cut.is_cancelled() || recorder.packing.folder_work().is_cut() {
             return Err(io::Error::other("the command recorder is stopping"));
@@ -177,7 +177,7 @@ impl WindowRecorder {
                 );
                 return;
             };
-            let hold = CaptureHold::session_owner(&self.data_folder, window.session_id);
+            let hold = CaptureHold::session_owner(self.data_folder.path(), window.session_id);
             (window, hold)
         };
         let closing = super::WindowTransition {
@@ -585,7 +585,7 @@ impl WindowRecorder {
                     .folder_work()
                     .run_blocking(move || {
                         let _copies = opening;
-                        CopyStore::open(&data, session_id)
+                        CopyStore::open(data, session_id)
                     })
                     .await
                 {
@@ -716,6 +716,14 @@ impl WindowRecorder {
                 .map_err(WindowFailure::ShadowPlaces)?;
             } else {
                 let places = self.shadow_places(&hold).await?;
+                // The cached places may predate a change of data folder. Keep the rows
+                // for a retry if their original store is already unavailable.
+                let data = self.data_folder.clone();
+                self.packing
+                    .folder_work()
+                    .run_blocking(move || data.verify())
+                    .await?
+                    .map_err(WindowFailure::ShadowPlaces)?;
                 self.writer.write(deletes).await?;
                 self.packing
                     .folder_work()

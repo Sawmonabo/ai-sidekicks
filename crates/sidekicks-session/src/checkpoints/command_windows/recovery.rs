@@ -45,8 +45,12 @@ impl CommandWindows {
         copies: Option<CopyHold>,
     ) -> Result<FilePlan, PutBackError> {
         let recorder = &self.recorder;
-        let hold =
-            CaptureHold::session(&recorder.pool, &recorder.data_folder, point.session_id).await?;
+        let hold = CaptureHold::session(
+            &recorder.pool,
+            recorder.data_folder.path(),
+            point.session_id,
+        )
+        .await?;
         let windows = Arc::clone(self);
         let snapshots = Arc::clone(snapshots);
         let point = point.clone();

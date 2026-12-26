@@ -26,6 +26,7 @@ use sidekicks_provider::port::command_capture::{
 };
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -94,7 +95,7 @@ pub struct CommandWindowsDeps {
     /// Packs each capture's borrowed objects into its capture folder.
     pub packing: Arc<CapturePacking>,
     /// The daemon's data folder, which holds each session's storage folder.
-    pub data_folder: PathBuf,
+    pub data_folder: RemovalRoot,
 }
 
 /// Why the windows a stop left open could not be settled.
@@ -127,7 +128,7 @@ struct WindowRecorder {
     writer: Arc<DatabaseWriter>,
     captures: Arc<CommandCaptureService>,
     packing: Arc<CapturePacking>,
-    data_folder: PathBuf,
+    data_folder: RemovalRoot,
     /// Held per session from a read of its current shadows through the write that changes them,
     /// and around the reclaim of its unused ones.
     shadow_lock: KeyedLock<SessionId>,
@@ -254,6 +255,11 @@ impl CommandWindows {
                 cut: CancellationToken::new(),
             }),
         }
+    }
+
+    /// The original storage selection shared by command captures and their restoration.
+    pub(super) fn storage(&self) -> &RemovalRoot {
+        &self.recorder.data_folder
     }
 
     /// Waits for the after-captures the undo stopped, including a close already writing its rows.
@@ -434,7 +440,7 @@ impl CommandCapture for CommandWindows {
 
 impl WindowRecorder {
     async fn admit(&self, session_id: SessionId) -> Result<Arc<CaptureHold>, WindowFailure> {
-        CaptureHold::session(&self.pool, &self.data_folder, session_id)
+        CaptureHold::session(&self.pool, self.data_folder.path(), session_id)
             .await
             .map_err(WindowFailure::Admission)
     }
@@ -445,7 +451,7 @@ impl WindowRecorder {
         &self,
         session_id: SessionId,
     ) -> Result<Arc<CaptureHold>, WindowFailure> {
-        let hold = CaptureHold::session_owner(&self.data_folder, session_id)
+        let hold = CaptureHold::session_owner(self.data_folder.path(), session_id)
             .map_err(WindowFailure::Admission)?;
         match hold.session_present(&self.pool, session_id).await {
             Ok(true) => Ok(hold),
@@ -463,7 +469,7 @@ impl WindowRecorder {
 
     fn capture_input(&self, session_id: SessionId, checkout: &RunCheckout) -> CheckoutCaptureInput {
         checkout.capture(
-            session_storage_folder(&self.data_folder, &session_id),
+            session_storage_folder(self.data_folder.path(), &session_id),
             Timestamp::now(),
         )
     }
@@ -748,7 +754,7 @@ impl WindowRecorder {
         let places = self
             .packing
             .folder_work()
-            .run_blocking(move || ShadowPlaces::open(&data, session_id, folders))
+            .run_blocking(move || ShadowPlaces::open(data, session_id, folders))
             .await?
             .map_err(WindowFailure::ShadowPlaces)?;
         let places = Arc::new(Mutex::new(places));

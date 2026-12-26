@@ -3,7 +3,7 @@
 
 use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -13,6 +13,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::edit_checkpoint::{
     AdmittedEdit, EditCapture, EditCheckpoint, EditCheckpointRequest, EditReceipt,
 };
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_store::database::stored_column::returned_integer;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -80,7 +81,7 @@ pub struct EditCheckpoints {
     /// The writer each version is recorded through.
     writer: Arc<DatabaseWriter>,
     /// The daemon's data folder, which holds each session's storage folder.
-    data_folder: PathBuf,
+    data_folder: RemovalRoot,
     /// The file work the stop waits for, which each copy runs as.
     folder_work: OwnerFolderWork,
 }
@@ -94,7 +95,7 @@ impl EditCheckpoints {
         reads: Arc<DatabaseReadPool>,
         read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
         writer: Arc<DatabaseWriter>,
-        data_folder: PathBuf,
+        data_folder: RemovalRoot,
         folder_work: OwnerFolderWork,
     ) -> Self {
         Self {
@@ -269,7 +270,7 @@ impl EditCheckpoints {
                 .run_blocking(move || {
                     let _capture = capture;
                     let copies =
-                        CopyStore::open(&data, session_id).map_err(EditCopyError::Folder)?;
+                        CopyStore::open(data, session_id).map_err(EditCopyError::Folder)?;
                     let (parent, copied) = copies.keep_file_copy(&source, &path)?;
                     Ok::<_, EditCopyError>((parent, copied, guard))
                 })
@@ -292,7 +293,7 @@ impl EditCheckpoint for EditCheckpoints {
     fn admit(&self, request: EditCheckpointRequest) -> BoxFuture<'_, Option<AdmittedEdit<'_>>> {
         Box::pin(async move {
             let session_id = request.session_id;
-            let hold = CaptureHold::session(&self.reads, &self.data_folder, session_id)
+            let hold = CaptureHold::session(&self.reads, self.data_folder.path(), session_id)
                 .await
                 .inspect_err(|error| {
                     tracing::warn!(
@@ -445,7 +446,7 @@ mod tests {
                 reads,
                 Arc::new(|_| None),
                 Arc::clone(&fixture.log.writer),
-                fixture.data_folder.clone(),
+                fixture.windows.storage().clone(),
                 OwnerFolderWork::default(),
             );
             Self { fixture, service }

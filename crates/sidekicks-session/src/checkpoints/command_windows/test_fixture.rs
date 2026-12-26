@@ -17,6 +17,7 @@ use sidekicks_provider::port::command_capture::{
     CommandCapture as _, CommandWindowEnd, CommandWindowId as PortWindowId, CommandWindowStart,
 };
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -149,6 +150,7 @@ impl Fixture {
         insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
         let floor_reports = Arc::new(GitFloorReports::default());
         let data_folder = root.path().join("data");
+        std::fs::create_dir_all(&data_folder).expect("the data folder is made");
         let packing = Arc::new(CapturePacking::new(git.clone(), Arc::clone(&floor_reports)));
         let captures = Arc::new(CommandCaptureService::new(
             git.clone(),
@@ -169,7 +171,7 @@ impl Fixture {
             writer: Arc::clone(&log.writer),
             captures: Arc::clone(&captures),
             packing: Arc::clone(&packing),
-            data_folder: data_folder.clone(),
+            data_folder: RemovalRoot::open(&data_folder).expect("the data folder is held"),
         }));
         Self {
             database,

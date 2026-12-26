@@ -247,6 +247,7 @@ pub(crate) async fn test_purge(
     );
     let floor = Arc::new(GitFloorReports::default());
     let packing = Arc::new(CapturePacking::new(test_git_runner(), Arc::clone(&floor)));
+    let storage = super::RemovalRoot::open(home.path()).expect("the test holds its data folder");
     let command_windows = Arc::new(CommandWindows::new(CommandWindowsDeps {
         appender,
         file_writes: Default::default(),
@@ -259,7 +260,7 @@ pub(crate) async fn test_purge(
             floor,
         )),
         packing: Arc::clone(&packing),
-        data_folder: home.path().to_path_buf(),
+        data_folder: storage.clone(),
     }));
     let purge = SessionPurge::new(SessionPurgeDeps {
         messages: std::sync::Weak::new(),
@@ -273,7 +274,7 @@ pub(crate) async fn test_purge(
         mcp_client: Arc::clone(&mcp_client),
         conversations,
         managed_workspaces,
-        data_folder: super::RemovalRoot::open(home.path()).expect("the test holds its data folder"),
+        data_folder: storage,
         packing,
         command_windows,
         project_rules,

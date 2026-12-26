@@ -337,16 +337,22 @@ impl WindowRecorder {
             .map_err(WindowFailure::ShadowPlaces);
         }
         let places = self.shadow_places(hold).await?;
+        let data = self.data_folder.clone();
         let source = update.source.clone();
         source
             .read_checked(self.packing.git(), async {
                 self.packing
                     .folder_work()
                     .run_blocking(move || {
-                        update.take(&mut lock(&places), |folder| {
+                        // Cached places can reuse or retire a shadow without opening a clone.
+                        let mut places = lock(&places);
+                        data.verify()?;
+                        let rows = update.take(&mut places, |folder| {
                             Ok(tokio::runtime::Handle::current()
                                 .block_on(register_volume(&writer, session, folder)))
-                        })
+                        })?;
+                        data.verify()?;
+                        Ok(rows)
                     })
                     .await?
             })

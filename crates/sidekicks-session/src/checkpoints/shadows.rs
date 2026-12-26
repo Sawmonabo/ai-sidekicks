@@ -23,6 +23,7 @@ use sidekicks_platforms::{
 use sidekicks_std::file::clone_open_file::{CloneOpenFileError, clone_open_file_in};
 use sidekicks_std::file::time_precision::{COARSEST_TIME_PRECISION, measure_time_precision};
 use sidekicks_std::missing_entry::is_gone;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 
@@ -38,11 +39,10 @@ use crate::checkpoints::volume_folders::{
 /// The folder under the captures folder that holds the clones on the owner's volume.
 const LARGE_SEGMENT: &str = "large";
 
-/// The data root selected for checkpoint work on this disk. Guest workers
-/// retain the same mount handles as the connection that admitted the work.
-#[derive(Clone, Debug)]
+/// The data root held since daemon startup or the guest connection's mount selection.
+#[derive(Clone)]
 pub(super) enum CaptureRoot {
-    Native(PathBuf),
+    Native(RemovalRoot),
     Mounted(GuestFolders),
 }
 
@@ -50,33 +50,48 @@ impl CaptureRoot {
     /// The base path used to derive the session's folder names.
     pub(super) fn path(&self) -> &Path {
         match self {
-            Self::Native(data) => data,
+            Self::Native(data) => data.path(),
             Self::Mounted(folders) => &folders.mounted_data,
         }
     }
 
-    /// Confirm the guest runtime and store at the boundaries of a disk operation.
+    /// Confirm the original store and any guest runtime at the boundaries of a disk operation.
     pub(super) fn verify(&self) -> io::Result<()> {
         match self {
-            Self::Native(_) => Ok(()),
+            Self::Native(data) => data.verify(),
             Self::Mounted(folders) => folders.verify(),
+        }
+    }
+
+    /// Recheck the original root before a file mutation. A guest can verify
+    /// the mount by its held identity between full runtime checks.
+    pub(super) fn verify_binding(&self) -> io::Result<()> {
+        match self {
+            Self::Native(data) => data.verify(),
+            Self::Mounted(folders) => folders.open_mounted_folder(&folders.mounted_data).map(drop),
         }
     }
 
     /// Open through the original root, refusing links, changed mounts or a
     /// folder that no longer belongs to the mounted Windows store.
     pub(super) fn open_folder(&self, path: &Path) -> io::Result<HeldFolder> {
-        match self {
-            Self::Native(data) => HeldFolder::open_stored(data, path),
-            Self::Mounted(folders) => folders.open_mounted_folder(path),
-        }
+        let held = match self {
+            Self::Native(data) => {
+                data.verify()?;
+                let held = HeldFolder::open_stored(data.path(), path)?;
+                data.verify()?;
+                held
+            }
+            Self::Mounted(folders) => folders.open_mounted_folder(path)?,
+        };
+        held.require_named_entry(path)?;
+        Ok(held)
     }
 }
 
 /// Where one session's shadows are cloned: the owner's `captures/large` folder, and the session's
 /// own folders on other volumes with each clone folder's time precision once probed. Made once per
 /// session and kept for its life, so a folder is found or made and probed once.
-#[derive(Debug)]
 pub struct ShadowPlaces {
     /// The session whose shadows these are.
     session_id: SessionId,
@@ -104,20 +119,17 @@ pub enum ShadowComparison {
 impl ShadowPlaces {
     /// The places of `session_id`'s shadows under `data_folder`, knowing the session's folders on
     /// other volumes that its rows hold. Makes `captures/large` there, readable by its owner alone.
-    /// Fails with the make's error.
+    /// Fails if the root changed, a registration belongs to another session or creation failed.
     pub fn open(
-        data_folder: &Path,
+        data_folder: RemovalRoot,
         session_id: SessionId,
         volume_folders: Vec<VolumeFolder>,
     ) -> io::Result<Self> {
-        Self::open_at(
-            CaptureRoot::Native(data_folder.to_owned()),
-            session_id,
-            volume_folders,
-        )
+        Self::open_at(CaptureRoot::Native(data_folder), session_id, volume_folders)
     }
 
     /// Bind the selected store before creating or reading any local ancestor.
+    /// Refuse a displaced root, unsafe folder or another session's registration.
     pub(super) fn open_at(
         data: CaptureRoot,
         session_id: SessionId,
@@ -423,6 +435,7 @@ impl ShadowPlaces {
             return Err(ErrorKind::InvalidInput.into());
         }
         let selected = if let Some(volume) = volume_id {
+            self.data.verify_binding()?;
             let row = self
                 .session_folders
                 .get(volume)
@@ -440,11 +453,15 @@ impl ShadowPlaces {
         } else {
             return Err(ErrorKind::InvalidInput.into());
         };
-        match selected
-            .and_then(|held| remove_kept_file(&held, parent, Path::new(name), |_| Ok(true)))
-        {
+        match selected.and_then(|held| {
+            remove_kept_file(&held, parent, Path::new(name), |_| {
+                self.data.verify_binding()?;
+                Ok(true)
+            })
+        }) {
             Ok(()) => Ok(()),
-            Err(error) if is_gone(&error) => Ok(()),
+            // A missing clone is harmless, but a displaced root also reports NotFound.
+            Err(error) if is_gone(&error) => self.data.verify_binding(),
             Err(error) => Err(error),
         }
     }

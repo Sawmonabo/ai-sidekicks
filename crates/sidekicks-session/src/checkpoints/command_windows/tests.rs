@@ -142,7 +142,7 @@ async fn a_large_file_a_command_changes_keeps_its_shadow_and_takes_a_fresh_one()
     let restored = plan
         .restore_here(
             fixture.packing.git(),
-            CaptureRoot::Native(fixture.data_folder.clone()),
+            CaptureRoot::Native(fixture.windows.storage().clone()),
             None,
             &sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork::default(),
         )

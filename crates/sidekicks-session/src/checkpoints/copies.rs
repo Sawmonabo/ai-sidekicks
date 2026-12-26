@@ -23,6 +23,7 @@ use sidekicks_std::file::clone_open_file::clone_bytes;
 use sidekicks_std::file::hashing_copy::copy_with_sha256;
 use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_workspace::git::is_checkout_path;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
@@ -88,7 +89,7 @@ const KEEPING: &str = "keeping a checkpoint copy";
 
 /// An owner's folder of checkpoint copies. Every call blocks on the file system, so the caller
 /// runs it off the async workers.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CopyStore {
     /// The trusted root on this disk, including a guest's mounted data root.
     data: CaptureRoot,
@@ -137,8 +138,8 @@ pub enum FileCopyError {
 impl CopyStore {
     /// Hold this session's copies directory below the trusted data root, creating
     /// missing private folders. Fail on links, mount crossings or displacement.
-    pub fn open(data: &Path, session: SessionId) -> io::Result<Self> {
-        Self::open_at(CaptureRoot::Native(data.to_owned()), session)
+    pub fn open(data: RemovalRoot, session: SessionId) -> io::Result<Self> {
+        Self::open_at(CaptureRoot::Native(data), session)
     }
 
     /// Check the store selected by the worker before creating any folder.
@@ -154,8 +155,7 @@ impl CopyStore {
     }
 
     fn require_folder(&self) -> io::Result<()> {
-        let selected = self.data.open_folder(&self.folder)?;
-        selected.require_named_entry(&self.folder)?;
+        let _selected = self.data.open_folder(&self.folder)?;
         self.held.require_named_entry(&self.folder)
     }
 
