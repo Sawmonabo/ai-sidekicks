@@ -24,17 +24,20 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::machine::settings::{
-    BranchNamePattern, MACHINE_SETTINGS_FILE_PATH_SEGMENTS, MachineSettings, MachineSettingsChange,
-    MachineSettingsReading, ProjectBranchPatternRefusedDetails, ProviderCommandPathValues,
-    ProviderKnobValues, ProviderSettingValues, SettingsFileRepair, SettingsFileRepairCause,
-    SettingsFileRepairSource, parse_machine_settings_file,
+    BackupSettingsChange, BranchNamePattern, MACHINE_SETTINGS_FILE_PATH_SEGMENTS, MachineSettings,
+    MachineSettingsChange, MachineSettingsReading, ProjectBranchPatternRefusedDetails,
+    ProviderCommandPathValues, ProviderKnobValues, ProviderSettingValues, SettingsFileRepair,
+    SettingsFileRepairCause, SettingsFileRepairSource, parse_machine_settings_file,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::stream::latest_value::{LatestValueOutlet, LatestValueOutlets};
-use sidekicks_platforms::create_private_folder;
+use sidekicks_platforms::{PathRules, create_private_folder, entry_identity};
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_file_atomically};
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use tokio::sync::watch;
@@ -56,7 +59,7 @@ pub(crate) enum MachineSettingsFileError {
     /// The file's folder could not be made private.
     #[error("the machine settings file's folder could not be made")]
     Folder(#[source] io::Error),
-    /// The requested destination could overwrite the service's own files.
+    /// The chosen folder cannot safely receive backups.
     #[error("the backup folder cannot be used: {0}")]
     BackupFolder(#[source] io::Error),
     /// The file could not be written.
@@ -163,8 +166,25 @@ impl MachineSettingsFile {
         Ok(self.read_from_disk(&mut repair).await?.reading)
     }
 
+    /// Inspect an atomic settings snapshot for a cancelable listing, even without a service
+    /// holding the data lock. A missing file selects defaults. Only the writer may repair damage.
+    pub(crate) async fn read_without_repair(
+        &self,
+    ) -> Result<MachineSettings, MachineSettingsFileError> {
+        read_within_ceiling(&self.file_path, |path| {
+            let file = FileSnapshot::read(path, MAX_MESSAGE_BYTES, |_| Ok(())).none_if_missing()?;
+            match file {
+                None => Ok(MachineSettings::default()),
+                Some(file) => parse_settings_file(&file.bytes)
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidData)),
+            }
+        })
+        .await
+        .map_err(MachineSettingsFileError::Read)
+    }
+
     /// Writes `change` over the file as it stands, clears the repair and tells every listener.
-    /// Fails with [`MachineSettingsFileError::BranchNamePattern`] for a refused pattern, with
+    /// Fails on a refused backup folder or branch pattern, with
     /// [`MachineSettingsFileError::Folder`] or [`MachineSettingsFileError::Write`] when the change
     /// cannot be written, or when a broken file a repair could not keep cannot be kept now, and as
     /// [`Self::read`] does.
@@ -172,18 +192,22 @@ impl MachineSettingsFile {
         &self,
         change: MachineSettingsChange,
     ) -> Result<MachineSettings, MachineSettingsFileError> {
-        if let MachineSettingsChange::Backup(backup) = &change
-            && let Some(destination) = &backup.folder
+        if let MachineSettingsChange::Backup(BackupSettingsChange::Folder(Some(destination))) =
+            &change
         {
             let data = self
                 .file_path
                 .parent()
                 .expect("the settings have a data folder")
                 .to_owned();
-            sidekicks_std::file::bounded_read::read_within_ceiling(
-                Path::new(destination.as_str()),
-                move |folder| crate::data_acts::erase::storage::check_backup_folder(&data, folder),
-            )
+            read_within_ceiling(Path::new(destination.as_str()), move |folder| {
+                if !PathRules::NATIVE.is_absolute(&folder.to_string_lossy())
+                    || !entry_identity(folder)?.is_folder
+                {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                crate::data_acts::erase::storage::check_backup_folder(&data, folder)
+            })
             .await
             .map_err(MachineSettingsFileError::BackupFolder)?;
         }
@@ -551,8 +575,7 @@ fn reading_of(
     }
 }
 
-// The settings with the change's one member replaced by its whole value. No change reaches a
-// provider member, which only `update_provider` writes.
+// Apply the change to the latest file under its lock. Only `update_provider` writes provider rows.
 fn apply_change(
     mut settings: MachineSettings,
     change: MachineSettingsChange,
@@ -584,7 +607,10 @@ fn apply_change(
         }
         MachineSettingsChange::ScreenReaderMode(value) => settings.screen_reader_mode = value,
         MachineSettingsChange::EnvironmentRows(value) => settings.environment_rows = value,
-        MachineSettingsChange::Backup(value) => settings.backup = value,
+        MachineSettingsChange::Backup(change) => match change {
+            BackupSettingsChange::Automatic(value) => settings.backup.automatic = value,
+            BackupSettingsChange::Folder(folder) => settings.backup.folder = folder,
+        },
         MachineSettingsChange::BranchNamePattern(value) => {
             settings.branch_name_pattern = BranchNamePattern::new(value)
                 .map_err(MachineSettingsFileError::BranchNamePattern)?;

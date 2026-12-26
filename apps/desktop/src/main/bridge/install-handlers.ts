@@ -168,6 +168,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       ? dialog.showSaveDialog({ defaultPath })
       : dialog.showSaveDialog(owner, { defaultPath });
   }
+  const backupReads = new WeakMap<IpcMainInvokeEvent["sender"], Map<string, AbortController>>();
   function backupFolder(event: IpcMainInvokeEvent, ref: unknown): string | undefined {
     return ref === undefined ? undefined : filePathRefs.requirePath(event.sender, ref, "folder");
   }
@@ -230,8 +231,33 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       answerServiceCall(() => supervisor.endService("daemon.stop")),
     [BRIDGE_CHANNELS.requestDaemonRestart]: () =>
       answerServiceCall(() => supervisor.endService("daemon.restart")),
-    [BRIDGE_CHANNELS.readBackups]: (event, folder) =>
-      answerServiceCall(() => supervisor.readBackups(backupFolder(event, folder))),
+    [BRIDGE_CHANNELS.readBackups]: (event, request) =>
+      answerServiceCall(async () => {
+        if (!isPlainObject(request)) throw new TypeError("Missing backup request");
+        const requestId = request["requestId"];
+        const { sender } = event;
+        const reads = backupReads.get(sender) ?? new Map<string, AbortController>();
+        if (typeof requestId !== "string" || requestId.length !== 36 || reads.has(requestId)) {
+          throw new TypeError("Invalid backup request");
+        }
+        const folder = backupFolder(event, request["folder"]);
+        const controller = new AbortController();
+        const cancel = (): void => controller.abort();
+        reads.set(requestId, controller);
+        backupReads.set(sender, reads);
+        sender.once("destroyed", cancel);
+        sender.once("did-navigate", cancel);
+        try {
+          return await supervisor.readBackups(folder, controller.signal);
+        } finally {
+          sender.removeListener("destroyed", cancel);
+          sender.removeListener("did-navigate", cancel);
+          reads.delete(requestId);
+        }
+      }),
+    [BRIDGE_CHANNELS.cancelBackupRead]: ({ sender }, requestId) => {
+      if (typeof requestId === "string") backupReads.get(sender)?.get(requestId)?.abort();
+    },
     [BRIDGE_CHANNELS.requestRestore]: (event, request) =>
       answerServiceCall(async () => {
         if (!isPlainObject(request) || !validateBackupId(request["backupId"])) {

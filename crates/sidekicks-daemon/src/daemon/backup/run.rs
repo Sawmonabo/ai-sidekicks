@@ -15,14 +15,15 @@ use std::time::{Duration, SystemTime};
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OpenFlags};
 use sidekicks_contracts::daemon::backup::{
-    BACKUP_DATABASE_FILE_NAME, BACKUP_DEFAULT_FOLDER_NAME, BACKUP_LABEL_MAX_LEN,
-    BACKUP_MANIFEST_FILE_NAME, BackupId, BackupLastRun, BackupManifest, BackupManifestError,
-    DaemonBackupCompletedPayload, DaemonBackupFailedPayload, read_backup_manifest,
+    BACKUP_DATABASE_FILE_NAME, BACKUP_DEFAULT_FOLDER_NAME, BACKUP_LABEL_MAX_LEN, BackupId,
+    BackupLastRun, BackupManifest, BackupManifestError, DaemonBackupCompletedPayload,
+    DaemonBackupFailedPayload, read_backup_manifest,
 };
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, EventOccurredAt};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::machine::settings::BackupSettings;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
@@ -37,7 +38,7 @@ use sidekicks_platforms::{
 use sidekicks_recovery::database_file::check::SOUND_ROW;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush};
-use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_std::file::manifest::manifest_reader;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::{
     BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, run_blocking,
@@ -51,6 +52,7 @@ use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::database::wal_truncation::WriteAheadLogTruncation;
 use sidekicks_store::database::writer::backup::BackupCopy;
 use sidekicks_store::database::writer::jobs::StoreWorkUnit;
@@ -91,7 +93,7 @@ pub(super) const BACKUP_FILE_MODE: u32 = 0o600;
 
 static LAST_RUN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "SELECT type, occurred_at, payload FROM session_events
+        "SELECT type, occurred_at, payload, id FROM session_events
          WHERE session_id = ?1 AND type IN ('{}', '{}')
          ORDER BY sequence DESC LIMIT 1",
         SessionEventType::DaemonBackupCompleted.as_str(),
@@ -223,7 +225,7 @@ pub(crate) enum BackupLastRunError {
 struct WrittenBackup {
     backup_id: BackupId,
     published: Arc<Publication>,
-    total_bytes: u64,
+    total_bytes: SafeInt<0>,
     copied_through: u64,
 }
 
@@ -232,6 +234,14 @@ struct WrittenBackup {
 struct LastCopy {
     through: u64,
     published: Arc<Publication>,
+}
+
+/// Only the implicit default may be created when missing.
+pub(super) struct BackupFolderSelection {
+    /// The selected native folder.
+    pub(super) path: PathBuf,
+    /// Whether the settings leave the destination unset.
+    pub(super) is_default: bool,
 }
 
 /// The service's backups: the runs, the request that joins a queued one, and the daily schedule.
@@ -255,8 +265,8 @@ impl Backups {
 
     /// The backups folder `Back up to` names, or the default one in the data folder. Fails when
     /// the settings file does not read.
-    pub(crate) async fn folder(&self) -> Result<PathBuf, MachineSettingsFileError> {
-        backup_folder(&self.deps.settings, &self.deps.home_folder).await
+    pub(super) async fn folder(&self) -> Result<BackupFolderSelection, MachineSettingsFileError> {
+        configured_folder(&self.deps.settings, &self.deps.home_folder).await
     }
 
     /// The service's data folder.
@@ -314,13 +324,12 @@ impl Backups {
                 self.deps.truncation.request();
                 copied = Some((
                     written.copied_through,
-                    written.total_bytes,
+                    written.total_bytes.get(),
                     written.published,
                 ));
                 SessionEvent::DaemonBackupCompleted(DaemonBackupCompletedPayload {
                     backup_id: written.backup_id,
-                    total_bytes: SafeInt::new(written.total_bytes)
-                        .expect("a backup's size is a safe integer"),
+                    total_bytes: written.total_bytes,
                 })
             }
             Err(failure) => {
@@ -405,14 +414,16 @@ impl Backups {
     // expires old copies. Keep the folder locked through pruning or cleanup.
     async fn write_backup(
         &self,
-        folder: &Path,
+        selection: &BackupFolderSelection,
         stop: &CancellationToken,
         joined: &Arc<JoinedRequests>,
         trigger: BackupTrigger,
     ) -> Result<Option<WrittenBackup>, BackupRunError> {
-        let locked_folder = folder.to_path_buf();
+        let folder = &selection.path;
+        let locked_folder = folder.clone();
+        let is_default = selection.is_default;
         let data = self.data_folder();
-        let destination = run_blocking(move || Destination::open(&data, locked_folder))
+        let destination = run_blocking(move || Destination::open(&data, locked_folder, is_default))
             .await
             .map_err(BackupRunError::Interrupted)??;
         if stop.is_cancelled() {
@@ -487,7 +498,8 @@ impl Backups {
             run_blocking(move || check_and_place(checking, &home, &staged, held))
                 .await
                 .map_err(BackupRunError::Interrupted)??;
-        let total_bytes = checked.size();
+        let total_bytes = SafeInt::new(checked.size())
+            .ok_or_else(|| at(&active.folder)(io::ErrorKind::FileTooLarge.into()))?;
         let roots = (self.deps.read_mirror_roots)(Arc::clone(&sources))
             .await
             .map_err(BackupRunError::MirrorRoots)?;
@@ -560,7 +572,7 @@ impl Backups {
             taken_at: WireInstant::now(),
             app_version: facts.app_version.clone(),
             service_version: facts.service_version.clone(),
-            total_bytes: SafeInt::new(total_bytes).expect("a backup's size is a safe integer"),
+            total_bytes,
             computer_name,
             distribution_parts,
         };
@@ -622,16 +634,28 @@ pub(crate) async fn backup_folder(
     settings: &MachineSettingsFile,
     home_folder: &Path,
 ) -> Result<PathBuf, MachineSettingsFileError> {
-    let settings = settings.read().await?.settings.backup;
-    Ok(backup_folder_of(&settings, home_folder))
+    Ok(backup_folder_of(&settings.read().await?.settings.backup, home_folder).path)
 }
 
-// The backups folder `Back up to` names in `backup`, or the default one under `home_folder`.
-fn backup_folder_of(backup: &BackupSettings, home_folder: &Path) -> PathBuf {
-    backup.folder.as_ref().map_or_else(
-        || default_backup_folder(home_folder),
-        |folder| PathBuf::from(folder.as_str()),
-    )
+/// Read the configured destination, retaining whether its absence is normal on first use.
+pub(super) async fn configured_folder(
+    settings: &MachineSettingsFile,
+    home_folder: &Path,
+) -> Result<BackupFolderSelection, MachineSettingsFileError> {
+    Ok(backup_folder_of(
+        &settings.read_without_repair().await?.backup,
+        home_folder,
+    ))
+}
+
+fn backup_folder_of(backup: &BackupSettings, home_folder: &Path) -> BackupFolderSelection {
+    BackupFolderSelection {
+        path: backup.folder.as_ref().map_or_else(
+            || default_backup_folder(home_folder),
+            |folder| PathBuf::from(folder.as_str()),
+        ),
+        is_default: backup.folder.is_none(),
+    }
 }
 
 /// The backups folder used when `Back up to` names none: the default one in the data folder under
@@ -643,9 +667,12 @@ pub(crate) fn default_backup_folder(home_folder: &Path) -> PathBuf {
 /// The backups in `folder` whose manifest reads, with when each was taken, read on the calling
 /// thread; a folder without one is no backup and is passed over. Fails when the folder or a
 /// manifest's file does not read.
-pub(crate) fn read_backups(folder: &Path) -> io::Result<Vec<(PathBuf, BackupManifest)>> {
+pub(super) fn read_backups(
+    folder: &Path,
+    stop: Option<&CancellationToken>,
+) -> io::Result<Vec<(PathBuf, BackupManifest)>> {
     let mut backups = Vec::new();
-    visit_backups(folder, |path, manifest| {
+    visit_backups(folder, BackupScan::Browse(stop), |path, manifest| {
         if let Some(manifest) = manifest {
             backups.push((path, manifest));
         }
@@ -654,29 +681,63 @@ pub(crate) fn read_backups(folder: &Path) -> io::Result<Vec<(PathBuf, BackupMani
     Ok(backups)
 }
 
+// Browsing accepts imported copies without a marker. Retention must scan only our own
+// generations, independently of how much can be sent to the window.
+enum BackupScan<'a> {
+    Browse(Option<&'a CancellationToken>),
+    Retention,
+}
+
+/// Bound both a walk for measurement and a scan of the destination's immediate children.
+pub(super) const FOLDER_ENTRY_LIMIT: usize = 1_000_000;
+
 fn visit_backups(
     folder: &Path,
+    scan: BackupScan<'_>,
     mut visit: impl FnMut(PathBuf, Option<BackupManifest>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let Some(entries) = fs::read_dir(folder).none_if_missing()? else {
-        return Ok(());
+    const GENERATION_LIMIT: usize = 4096;
+    let mut generations = 0;
+    let mut remaining = match scan {
+        BackupScan::Browse(_) => MAX_MESSAGE_BYTES,
+        BackupScan::Retention => 64 * 1024 * 1024,
     };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if !entry.file_type()?.is_dir() || !entry_identity(&path)?.is_folder {
-            continue;
-        }
-        if fs::symlink_metadata(path.join(BACKUP_MANIFEST_FILE_NAME))
-            .none_if_missing()?
-            .is_some_and(|entry| !entry.is_file())
+    for (index, entry) in fs::read_dir(folder)?.enumerate() {
+        if let BackupScan::Browse(Some(stop)) = scan
+            && stop.is_cancelled()
         {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if index >= FOLDER_ENTRY_LIMIT {
+            return Err(io::Error::other("too many entries in the backup folder"));
+        }
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
             continue;
         }
-        match read_backup_manifest(&path) {
+        let path = entry.path();
+        match scan {
+            BackupScan::Retention if !publication::is_backup_folder(&path)? => continue,
+            BackupScan::Browse(_) if !entry_identity(&path)?.is_folder => continue,
+            _ => {}
+        }
+        let manifest = read_backup_manifest(&path, manifest_reader(Some(&mut remaining)));
+        // Only retention considers a marked folder whose manifest was never published.
+        if matches!(manifest, Ok(None)) && matches!(scan, BackupScan::Browse(_)) {
+            continue;
+        }
+        generations += 1;
+        if generations > GENERATION_LIMIT {
+            return Err(io::Error::other("too many backup generations"));
+        }
+        match manifest {
             Ok(manifest) => visit(path, manifest)?,
             Err(BackupManifestError::Read(failure)) => return Err(failure),
-            Err(error @ (BackupManifestError::Parse(_) | BackupManifestError::Check(_))) => {
+            Err(
+                error @ (BackupManifestError::InvalidFile(_)
+                | BackupManifestError::Parse(_)
+                | BackupManifestError::Check(_)),
+            ) => {
                 tracing::warn!(
                     backup = %entry.path().display(),
                     error = &error as &(dyn Error + 'static),
@@ -759,24 +820,33 @@ fn read_last_run(connection: &Connection) -> Result<Option<BackupLastRun>, Backu
         return Ok(None);
     };
     let event_type: String = row.get(0)?;
-    let finished_at =
-        sidekicks_store::database::stored_column::text_column(row, 1, WireInstant::try_from)?;
+    let finished_at = text_column(row, 1, WireInstant::try_from)?;
+    let event_id = text_column(row, 3, FreeFormText::new)?;
     if event_type == SessionEventType::DaemonBackupCompleted.as_str() {
-        return Ok(Some(BackupLastRun::Completed { finished_at }));
+        let payload: DaemonBackupCompletedPayload =
+            text_column(row, 2, |text| serde_json::from_str(&text))?;
+        return Ok(Some(BackupLastRun::Completed {
+            event_id,
+            finished_at,
+            backup_id: payload.backup_id,
+            total_bytes: payload.total_bytes,
+            message: None,
+        }));
     }
     let payload: DaemonBackupFailedPayload =
-        sidekicks_store::database::stored_column::text_column(row, 2, |text| {
-            serde_json::from_str(&text)
-        })?;
+        text_column(row, 2, |text| serde_json::from_str(&text))?;
     Ok(Some(BackupLastRun::Failed {
+        event_id,
         finished_at,
         message: payload.message,
+        backup_id: None,
+        total_bytes: None,
     }))
 }
 
 // When `last_run` ended, on the wall clock.
 fn last_finished_at(last_run: &BackupLastRun) -> Option<SystemTime> {
-    let (BackupLastRun::Completed { finished_at } | BackupLastRun::Failed { finished_at, .. }) =
+    let (BackupLastRun::Completed { finished_at, .. } | BackupLastRun::Failed { finished_at, .. }) =
         last_run;
     finished_at.timestamp().map(SystemTime::from)
 }

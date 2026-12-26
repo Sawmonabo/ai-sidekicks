@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ERROR_MESSAGE_MAX_LEN;
+use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -20,6 +21,7 @@ use crate::method_descriptor::EmptyPayload;
 use crate::place::DistroName;
 use crate::release_manifest::ReleaseVersion;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::wire::Never;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::{ListKey, UniqueList};
@@ -27,6 +29,9 @@ use crate::wire::text::{FreeFormText, branded_free_form_text};
 
 /// The manifest's file name, beside each backup's database copy.
 pub const BACKUP_MANIFEST_FILE_NAME: &str = "manifest.json";
+
+/// A manifest holds only labels, versions, an instant, a size and distribution names.
+pub const BACKUP_MANIFEST_MAX_BYTES: usize = 1024 * 1024;
 
 /// The database copy's file name inside each backup's folder, beside its manifest; a backup's
 /// writer, its restore and the daemon's repair of a damaged store all read it there.
@@ -92,6 +97,9 @@ pub enum BackupManifestError {
     /// The file system refused the read.
     #[error("the backup's manifest could not be read")]
     Read(#[source] io::Error),
+    /// An oversized file, a link, a directory or a special file is not a manifest.
+    #[error("the backup's manifest must be a regular file within its size limit")]
+    InvalidFile(#[source] io::Error),
     /// The manifest is not JSON, or not a manifest.
     #[error("the backup's manifest does not parse")]
     Parse(#[source] serde_json::Error),
@@ -100,19 +108,31 @@ pub enum BackupManifestError {
     Check(#[source] garde::Report),
 }
 
-/// The manifest of the backup in the folder `backup_path`, `None` when it has none, read and
-/// checked on the calling thread: the restore's and the command line's one reader. Fails when the
-/// file system refuses the read or the manifest does not parse or check.
+/// Read and check one manifest using the caller's bounded regular-file reader.
+/// A missing manifest is absent. An invalid candidate can be passed over during a scan,
+/// but an incomplete scan (including exhaustion of a shared budget) must fail.
 pub fn read_backup_manifest(
     backup_path: &Path,
+    read: impl FnOnce(&Path, usize) -> io::Result<Option<Vec<u8>>>,
 ) -> Result<Option<BackupManifest>, BackupManifestError> {
-    let manifest_bytes = match std::fs::read(backup_path.join(BACKUP_MANIFEST_FILE_NAME)) {
-        Ok(manifest_bytes) => manifest_bytes,
-        Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(failure) => return Err(BackupManifestError::Read(failure)),
+    let path = backup_path.join(BACKUP_MANIFEST_FILE_NAME);
+    let bytes = match read(&path, BACKUP_MANIFEST_MAX_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::FileTooLarge
+                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::IsADirectory
+            ) =>
+        {
+            return Err(BackupManifestError::InvalidFile(error));
+        }
+        Err(error) => return Err(BackupManifestError::Read(error)),
     };
     let manifest: BackupManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(BackupManifestError::Parse)?;
+        serde_json::from_slice(&bytes).map_err(BackupManifestError::Parse)?;
     manifest.validate().map_err(BackupManifestError::Check)?;
     Ok(Some(manifest))
 }
@@ -145,53 +165,126 @@ pub struct OfflineBackupListing {
     pub backups: Vec<BackupListEntry>,
 }
 
-/// How the last backup run ended: `completed`, or `failed` with the service's own words for the
-/// cause. A failed run keeps the backups already there.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(
-    tag = "outcome",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-#[garde(allow_unvalidated)]
-pub enum BackupLastRun {
+// A run's event id distinguishes repeat outcomes even when the wall clock
+// repeats a millisecond. Only a completed run selects a backup in the list.
+macro_rules! backup_run {
+    ($($(#[doc = $doc:literal])+ $arm:ident { $($fields:tt)* },)+) => {
+        /// How the last run ended. A failed run keeps the backups already there.
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+        #[serde(
+            tag = "outcome",
+            rename_all = "camelCase",
+            rename_all_fields = "camelCase",
+            deny_unknown_fields
+        )]
+        #[garde(allow_unvalidated)]
+        pub enum BackupLastRun {$(
+            $(#[doc = $doc])+
+            $arm {
+                /// The recorded event for this particular run.
+                event_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+                /// When it ended.
+                #[garde(dive)]
+                finished_at: WireInstant,
+                $($fields)*
+            },
+        )+}
+    };
+}
+
+backup_run! {
     /// The run wrote a backup.
     Completed {
-        /// When it finished.
-        #[garde(dive)]
-        finished_at: WireInstant,
+        /// The generation written by this run, even after a clock change.
+        backup_id: BackupId,
+        /// Its recorded size, even if the selected folder has changed.
+        total_bytes: SafeInt<0>,
+        /// Only a failed run has a reason.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        message: Option<Never>,
     },
     /// The run did not finish.
     Failed {
-        /// When it stopped.
-        #[garde(dive)]
-        finished_at: WireInstant,
         /// The cause, in the service's own words.
         message: FreeFormText<ERROR_MESSAGE_MAX_LEN>,
+        /// No size was recorded.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        total_bytes: Option<Never>,
+        /// A failed run selects no generation.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        backup_id: Option<Never>,
     },
 }
 
-/// Where the backups stand: the folder and whether it sits on the service's own disk, the
-/// folder's total size, the last run (`null` before the first) and every backup in the folder.
+/// The selected folder and everything available to restore there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct DaemonBackupReadResponse {
+pub struct BackupFolder {
     /// The folder.
     pub folder: FilesystemPath,
     /// Whether the folder sits on the service's own disk.
     pub folder_on_service_disk: bool,
     /// The folder's total size in bytes.
     pub total_bytes: SafeInt<0>,
+    /// Every backup in the folder, newest first.
+    #[garde(dive)]
+    pub backups: Vec<BackupListEntry>,
+}
+
+/// Whether the selected folder can be listed now, independent of how a previous run ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub enum BackupLocation {
+    /// The folder is readable, including when it has no backups.
+    Available {
+        /// The measured contents.
+        #[garde(dive)]
+        listing: BackupFolder,
+    },
+    /// The folder setting or the listing could not be read.
+    Unavailable {
+        /// No list is safe to use.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        listing: Option<Never>,
+    },
+}
+
+/// The current folder and the last recorded run. A folder read failure leaves
+/// the run's outcome available, including a failure to read the settings file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct DaemonBackupReadResponse {
+    /// Whether a backup can be selected from the configured folder.
+    #[garde(dive)]
+    pub location: BackupLocation,
     /// The last run, or `null` before the first.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<BackupLastRun>")]
     #[garde(dive)]
     pub last_run: Option<BackupLastRun>,
-    /// Every backup in the folder.
-    #[garde(dive)]
-    pub backups: Vec<BackupListEntry>,
 }
 
 /// `daemon.backup.completed`: a run wrote a backup.
@@ -273,7 +366,7 @@ methods! {
             emission: EmptyPayload,
             refusals: [],
         },
-        /// Starts a backup run now.
+        /// Accepts a request for a new or queued run. The response acknowledges scheduling only.
         DaemonBackupStart = mutation "daemon.backup.start" {
             mutating: true,
             params: EmptyPayload,
@@ -294,6 +387,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<BackupListEntry>(),
         Definition::sent::<OfflineBackupListing>(),
         Definition::read::<BackupLastRun>(),
+        Definition::read::<BackupFolder>(),
+        Definition::read::<BackupLocation>(),
         Definition::read::<DaemonBackupReadResponse>(),
         Definition::read::<DaemonBackupCompletedPayload>(),
         Definition::read::<DaemonBackupFailedPayload>(),

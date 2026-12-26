@@ -10,6 +10,7 @@ import type { FilePathRef } from "#shared/preload-api.js";
 
 /** Hands the token for a chosen folder to a settings write or to the offline backup reader. */
 export function BackupFolderPicker(props: {
+  readonly id?: string;
   readonly disabled: boolean;
   readonly onPick: (folder: FilePathRef) => void;
   readonly describedBy?: string | undefined;
@@ -36,6 +37,7 @@ export function BackupFolderPicker(props: {
     <>
       <Button
         className="meridian-settings-page__action meridian-action-button"
+        id={props.id}
         aria-describedby={props.describedBy}
         disabled={props.disabled || isPicking}
         focusableWhenDisabled

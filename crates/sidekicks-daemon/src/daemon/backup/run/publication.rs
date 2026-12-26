@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::daemon::backup::{
-    BACKUP_DATABASE_FILE_NAME, BACKUP_HOME_FILE_NAME, BACKUP_MANIFEST_FILE_NAME, BackupManifest,
-    read_backup_manifest,
+    BACKUP_DATABASE_FILE_NAME, BACKUP_HOME_FILE_NAME, BACKUP_MANIFEST_FILE_NAME,
+    BACKUP_MANIFEST_MAX_BYTES, BackupManifest, read_backup_manifest,
 };
 use sidekicks_platforms::{
     DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, LeftoverSweep, RegularFileOpen,
@@ -23,11 +23,14 @@ use sidekicks_recovery::database_file::newest_backup::{BackupOrder, standalone_d
 use sidekicks_recovery::database_file::{
     ROLLBACK_JOURNAL_SUFFIX, SHARED_MEMORY_SUFFIX, WRITE_AHEAD_LOG_SUFFIX,
 };
+use sidekicks_std::file::manifest::manifest_reader;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::database::sibling_path;
 
-use super::{BACKUP_FILE_MODE, BACKUP_LOCK_FILE_NAME, BackupRunError, at, visit_backups};
+use super::{
+    BACKUP_FILE_MODE, BACKUP_LOCK_FILE_NAME, BackupRunError, BackupScan, at, visit_backups,
+};
 use crate::daemon::backup::generations::{BackupGeneration, backups_to_prune};
 
 // An empty file made before the copy, so even a crash leaves evidence for the next cleanup.
@@ -86,8 +89,12 @@ struct Candidate {
 impl Destination {
     /// Takes the configured folder's lock. Fails if the location is not
     /// safe for backups or another writer already holds it.
-    pub(super) fn open(data: &Path, folder: PathBuf) -> Result<Arc<Self>, BackupRunError> {
-        let lock = take_folder_lock(data, &folder)?;
+    pub(super) fn open(
+        data: &Path,
+        folder: PathBuf,
+        is_default: bool,
+    ) -> Result<Arc<Self>, BackupRunError> {
+        let lock = take_folder_lock(data, &folder, is_default)?;
         let identity = real_path(&folder)
             .and_then(|path| DirectoryIdentity::read(&path))
             .map_err(at(&folder))?;
@@ -238,6 +245,9 @@ impl CheckedCopy {
         self.verify()?;
         let folder = &self.active.folder;
         let bytes = serde_json::to_vec(manifest).map_err(io::Error::other)?;
+        if bytes.len() > BACKUP_MANIFEST_MAX_BYTES {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         let staged = write_record(folder, STAGED_MANIFEST, &bytes)?;
         self.verify()?;
         if published_file(folder, STAGED_MANIFEST)? != staged {
@@ -278,7 +288,7 @@ impl CheckedCopy {
         self.active.verify()?;
         published.verify(&self.active.destination)?;
         if published.manifest.identity != installed
-            || read_backup_manifest(folder)
+            || read_backup_manifest(folder, manifest_reader(None))
                 .map_err(io::Error::other)?
                 .as_ref()
                 != Some(manifest)
@@ -431,38 +441,42 @@ pub(super) async fn prune(
         let mut generations = Vec::new();
         let mut candidates = BTreeMap::new();
         let mut pruned = Vec::new();
-        visit_backups(&destination.folder, |folder, manifest| {
-            if !is_backup_folder(&folder)? {
-                return Ok(());
-            }
-            let Some(candidate) = Candidate::read(&folder)? else {
-                return Ok(());
-            };
-            if manifest != read_backup_manifest(&folder).map_err(io::Error::other)? {
-                return Err(io::Error::other("the backup changed during the scan"));
-            }
-            if let Some(manifest) = manifest {
-                if folder.file_name().and_then(|name| name.to_str())
-                    != Some(manifest.backup_id.as_str())
-                    || !candidate
-                        .files
-                        .contains_key(OsStr::new(BACKUP_HOME_FILE_NAME))
-                    || !standalone_database(&folder.join(BACKUP_DATABASE_FILE_NAME))?
-                {
+        visit_backups(
+            &destination.folder,
+            BackupScan::Retention,
+            |folder, manifest| {
+                let Some(candidate) = Candidate::read(&folder)? else {
                     return Ok(());
+                };
+                if manifest
+                    != read_backup_manifest(&folder, manifest_reader(None))
+                        .map_err(io::Error::other)?
+                {
+                    return Err(io::Error::other("the backup changed during the scan"));
                 }
-                if let Some(order) = BackupOrder::of(&manifest) {
-                    generations.push(BackupGeneration {
-                        folder: folder.clone(),
-                        order,
-                    });
+                if let Some(manifest) = manifest {
+                    if folder.file_name().and_then(|name| name.to_str())
+                        != Some(manifest.backup_id.as_str())
+                        || !candidate
+                            .files
+                            .contains_key(OsStr::new(BACKUP_HOME_FILE_NAME))
+                        || !standalone_database(&folder.join(BACKUP_DATABASE_FILE_NAME))?
+                    {
+                        return Ok(());
+                    }
+                    if let Some(order) = BackupOrder::of(&manifest) {
+                        generations.push(BackupGeneration {
+                            folder: folder.clone(),
+                            order,
+                        });
+                    }
+                } else {
+                    pruned.push(folder.clone());
                 }
-            } else {
-                pruned.push(folder.clone());
-            }
-            candidates.insert(folder, candidate);
-            Ok(())
-        })?;
+                candidates.insert(folder, candidate);
+                Ok(())
+            },
+        )?;
         let latest = generations
             .iter()
             .find(|item| item.folder == published.folder)
@@ -497,7 +511,8 @@ pub(super) fn create_backup_folder(folder: &Path) -> io::Result<HeldFolder> {
     Ok(held)
 }
 
-fn is_backup_folder(folder: &Path) -> io::Result<bool> {
+/// Only a marked generation may count toward retention or be cleaned up.
+pub(super) fn is_backup_folder(folder: &Path) -> io::Result<bool> {
     Ok(folder
         .file_name()
         .and_then(|name| name.to_str())
@@ -508,14 +523,17 @@ fn is_backup_folder(folder: &Path) -> io::Result<bool> {
             .is_some_and(|marker| marker.is_file() && marker.len() == 0))
 }
 
-// Takes the backups folder's lock, making each missing folder on its way owner-only first and
-// leaving one that exists as it is; the lock goes when the file drops.
-fn take_folder_lock(data: &Path, folder: &Path) -> Result<File, BackupRunError> {
+// Never create a replacement for a selected drive that went away.
+fn take_folder_lock(data: &Path, folder: &Path, is_default: bool) -> Result<File, BackupRunError> {
     let check =
         || crate::data_acts::erase::storage::check_backup_folder(data, folder).map_err(at(folder));
     check()?;
-    create_missing_private_folders(folder).map_err(at(folder))?;
-    check()?;
+    if is_default {
+        create_missing_private_folders(folder).map_err(at(folder))?;
+        check()?;
+    }
+    let held = HeldFolder::open(folder).map_err(at(folder))?;
+    held.require_named_entry(folder).map_err(at(folder))?;
     let lock_path = folder.join(BACKUP_LOCK_FILE_NAME);
     if fs::symlink_metadata(&lock_path)
         .none_if_missing()
@@ -533,6 +551,7 @@ fn take_folder_lock(data: &Path, folder: &Path) -> Result<File, BackupRunError> 
         .truncate(false)
         .open(&lock_path)
         .map_err(at(&lock_path))?;
+    held.require_named_entry(folder).map_err(at(folder))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(BackupRunError::FolderHeld {

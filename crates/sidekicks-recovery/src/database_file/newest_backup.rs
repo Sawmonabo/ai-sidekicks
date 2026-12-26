@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use sidekicks_contracts::daemon::backup::{
     BACKUP_DATABASE_FILE_NAME, BackupManifest, BackupManifestError, read_backup_manifest,
 };
+use sidekicks_std::file::manifest::manifest_reader;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::database::sibling_path;
 use tracing::warn;
@@ -97,10 +98,14 @@ pub(crate) fn find_newest_backup_database(backup_folder: &Path) -> io::Result<Op
 
 // Omit unreadable dates from the candidates for repair.
 fn read_order(backup_path: &Path) -> io::Result<Option<BackupOrder>> {
-    let manifest = match read_backup_manifest(backup_path) {
+    let manifest = match read_backup_manifest(backup_path, manifest_reader(None)) {
         Ok(manifest) => manifest,
         Err(BackupManifestError::Read(failure)) => return Err(failure),
-        Err(error @ (BackupManifestError::Parse(_) | BackupManifestError::Check(_))) => {
+        Err(
+            error @ (BackupManifestError::InvalidFile(_)
+            | BackupManifestError::Parse(_)
+            | BackupManifestError::Check(_)),
+        ) => {
             warn!(
                 backup = %backup_path.display(),
                 error = &error as &(dyn Error + 'static),

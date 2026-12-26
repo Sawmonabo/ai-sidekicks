@@ -1,6 +1,8 @@
 import { useState } from "react";
 import type { DaemonBackupReadResponse } from "@ai-sidekicks/contracts/daemon/backup";
 
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -18,33 +20,42 @@ export function useBackups(
 ): BackupReading {
   const clock = useClock();
   const [attempt, setAttempt] = useState(0);
-  const [feedFailure, setFeedFailure] = useState<Refusal>();
-  const { state, read } = useWindowTriggeredRead(
-    bridge.transportReconnect,
+  const key = isConnected ? JSON.stringify([folder, attempt]) : undefined;
+  const { value: feedFailure, publish } = useSubjectScopedState<BackupReading["feedFailure"]>(
     bridge,
-    isConnected ? JSON.stringify([folder, attempt]) : undefined,
-    () =>
-      isConnected
-        ? new PushDrivenRead<DaemonBackupReadResponse>({
-            clock,
-            origin: "backups",
-            read: async (signal) =>
-              unwrapDaemonReply(await callDaemon(bridge, "daemon.backup.read", {}, { signal })),
-            subscribe: (refresh) =>
-              openReopeningSubscription({
-                signal: bridge.transportReconnect,
-                subject: BACKUP_NOTICE_STREAM,
-                open: (deliver, onEnded) =>
-                  bridge.daemon.subscribe(BACKUP_NOTICE_STREAM, {}, deliver, onEnded),
-                onFrame: () => {
-                  setFeedFailure(undefined);
-                  refresh();
-                },
-                onReopenRefusal: setFeedFailure,
-                clock,
-              }),
-          })
-        : undefined,
+    key,
+    () => undefined,
+  );
+  const [retries] = useState(() => new ReadRetries(clock));
+  const { state, read } = useWindowTriggeredRead(bridge.transportReconnect, bridge, key, () =>
+    isConnected
+      ? new PushDrivenRead<DaemonBackupReadResponse>({
+          clock,
+          origin: "backups",
+          shouldRetryFailedReads: true,
+          isPartlyFailed: (value) => value.location.status === "unavailable",
+          read: async (signal) =>
+            unwrapDaemonReply(await callDaemon(bridge, "daemon.backup.read", {}, { signal })),
+          subscribe: (refresh) =>
+            openReopeningSubscription({
+              signal: bridge.transportReconnect,
+              subject: BACKUP_NOTICE_STREAM,
+              open: (deliver, onEnded) =>
+                bridge.daemon.subscribe(BACKUP_NOTICE_STREAM, {}, deliver, onEnded),
+              onFrame: () => {
+                publish(undefined);
+                refresh();
+              },
+              firstOpenFailure: "refuseAndRetry",
+              retries,
+              onReopenRefusal: (refusal) =>
+                publish(
+                  refusal === undefined ? undefined : { refusal, standing: retries.standing },
+                ),
+              clock,
+            }),
+        })
+      : undefined,
   );
   return {
     state,
@@ -56,7 +67,12 @@ export function useBackups(
 
 interface BackupReading {
   readonly state: PushDrivenReadState<DaemonBackupReadResponse>;
-  readonly feedFailure: Refusal | undefined;
+  readonly feedFailure:
+    | {
+        readonly refusal: Refusal;
+        readonly standing: RetryStanding | undefined;
+      }
+    | undefined;
   readonly readAgain: () => void;
   readonly reopen: () => void;
 }

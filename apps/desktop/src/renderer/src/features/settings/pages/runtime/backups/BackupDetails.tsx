@@ -8,13 +8,18 @@ import {
 } from "#renderer/lib/wire/figures.js";
 
 /** The time shared by a backup's row and its confirmation. */
-export function backupTime(backup: BackupListEntry, now: number, locale: string): string {
+export function backupTime(
+  backup: Pick<BackupListEntry, "takenAt">,
+  now: number,
+  locale: string,
+): string {
   return formatDayClock(backup.takenAt, now, locale, "today at ");
 }
 
 /** A backup's time and size, and the version for a restore choice. */
 export function BackupDetails(props: {
-  readonly backup: BackupListEntry;
+  readonly backup: Pick<BackupListEntry, "takenAt" | "totalBytes"> &
+    Partial<Pick<BackupListEntry, "appVersion">>;
   readonly now: number;
   readonly locale: string;
   readonly showVersion?: boolean;
@@ -29,7 +34,7 @@ export function BackupDetails(props: {
       />
       {" · "}
       <WireFigure value={size.text} hoverLabel={size.exactText} />
-      {props.showVersion ? (
+      {props.showVersion && backup.appVersion !== undefined ? (
         <>
           {" · version "}
           <WireFigure value={backup.appVersion} />

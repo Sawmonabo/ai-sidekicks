@@ -627,10 +627,21 @@ impl Default for MachineSettings {
     }
 }
 
-/// One change to the file: exactly one top-level member, with its whole value. A group such as
-/// `notifications` is written whole, so a change to one of its switches carries the group as the
-/// page last read it with that switch moved. A pattern's `{title}` rule is the service's coded
-/// refusal, not a parse failure.
+/// Change one backup control without restating the other window's choice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum BackupSettingsChange {
+    /// Whether backups run on their own.
+    Automatic(bool),
+    /// A chosen folder, or the default when cleared.
+    Folder(
+        #[serde(deserialize_with = "nullable")]
+        #[schemars(with = "NullableSchema<FilesystemPath>")]
+        Option<FilesystemPath>,
+    ),
+}
+
+/// Change one member. The backup controls change independently. Other groups are written whole.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase")]
 #[garde(allow_unvalidated)]
@@ -679,8 +690,8 @@ pub enum MachineSettingsChange {
     ScreenReaderMode(bool),
     /// `Every project`'s environment rows, whole.
     EnvironmentRows(#[garde(dive)] Vec<EnvironmentRow>),
-    /// The backup settings, whole.
-    Backup(BackupSettings),
+    /// One backup control.
+    Backup(BackupSettingsChange),
     /// `Every project`'s `Branch names`.
     BranchNamePattern(BranchNamePatternChange),
     /// `Clone new repositories into`.
@@ -788,6 +799,7 @@ methods! {
             params: MachineSettingsUpdateRequest,
             result: MachineSettingsUpdateResponse,
             refusals: [
+                DaemonBackupFolderRefused,
                 ProjectEnvironmentNameRefused,
                 ProjectBranchPatternRefused,
                 RepoMountDistributionNeedsWsl2,
@@ -838,6 +850,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<VoiceMode>(),
         Definition::read::<VoiceSettings>(),
         Definition::read::<BackupSettings>(),
+        Definition::read::<BackupSettingsChange>(),
         Definition::read::<BranchNamePattern>(),
         Definition::read::<LastLeadModel>(),
         Definition::read::<CommitTextModel>(),

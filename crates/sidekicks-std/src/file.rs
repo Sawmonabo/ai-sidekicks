@@ -18,6 +18,7 @@ pub mod bounded_read;
 pub mod clone_open_file;
 pub mod clone_or_copy;
 pub mod hashing_copy;
+pub mod manifest;
 pub mod publish_without_replacing;
 pub mod real_location;
 pub mod removal_after_failure;

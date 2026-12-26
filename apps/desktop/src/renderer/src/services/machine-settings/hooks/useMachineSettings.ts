@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 
 import type { MachineSettings } from "@ai-sidekicks/contracts/machine/settings";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { type KeyBoundValueAccess, useKeyBoundValue } from "#renderer/hooks/useKeyBoundValue.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -12,7 +11,9 @@ import type { MachineSettingsStore } from "../store.js";
 import {
   NOTHING_CHOSEN,
   effectiveSettings,
+  type MachineSettingsChanges,
   type MachineSettingsMember,
+  type MachineSettingsWriteRefusal,
   type MachineSettingsSnapshot,
 } from "../snapshot.js";
 import { machineSettingsHolder } from "../holder.js";
@@ -24,10 +25,10 @@ export interface MachineSettingsBinding {
   readonly settings: MachineSettings;
   readonly isPending: (member: MachineSettingsMember) => boolean;
   /** The refusal the member's last write was answered with, or `undefined` where none was. */
-  readonly refusalFor: (member: MachineSettingsMember) => Refusal | undefined;
+  readonly refusalFor: (member: MachineSettingsMember) => MachineSettingsWriteRefusal | undefined;
   readonly choose: <Member extends MachineSettingsMember>(
     member: Member,
-    value: MachineSettings[Member],
+    value: MachineSettingsChanges[Member],
   ) => void;
   /** Sends a member's refused change again, as its `Try again` asks. */
   readonly retry: (member: MachineSettingsMember) => void;

@@ -225,8 +225,9 @@ refusal_codes! {
     ConnectionVersionFloorExceeded = "connection.version.floorExceeded" (FailedPrecondition);
     /// A mutating call on a connection whose handshake settled as incompatible.
     ConnectionVersionMismatch = "connection.version.mismatch" (FailedPrecondition);
-    /// The daemon program's restore mode found no backup whose manifest reads in the folder it was
-    /// named, so it changed nothing; it answers on its standard output, not the socket.
+    /// The chosen backup destination is unavailable or overlaps managed storage.
+    DaemonBackupFolderRefused = "daemon.backup.folderRefused" (FailedPrecondition, 409);
+    /// Offline restore found no matching backup and changed nothing.
     DaemonBackupNotFound = "daemon.backup.notFound" (NotFound, 404);
     /// `daemon.data.erase` while an erase runs; nothing new starts, since the running one erases
     /// everything.

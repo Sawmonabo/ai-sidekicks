@@ -67,7 +67,8 @@ export function RestoreBackups(props: {
         ? new PushDrivenRead<OfflineBackupListing>({
             clock,
             origin: "backup-list",
-            read: () => bridge.daemon.readBackups(folder),
+            shouldRetryFailedReads: true,
+            read: (signal) => bridge.daemon.readBackups(folder, signal),
             subscribe: () => () => undefined,
           })
         : undefined,
@@ -153,8 +154,14 @@ export function RestoreBackups(props: {
           </div>
           {offline.state.kind === "failed" ? (
             <InlineRefusal
-              {...offline.state.refusal}
-              onTryAgain={() => offline.read?.refresh("user-request")}
+              code={offline.state.refusal.code}
+              detail="Couldn't load backups"
+              isQuiet
+              onTryAgain={
+                offline.state.retryStanding === "spent"
+                  ? () => offline.read?.refresh("user-request")
+                  : undefined
+              }
             />
           ) : offline.state.kind === "not-loaded" ? (
             <LoadingNotice clock={clock} placement="inline" title="Loading…" />

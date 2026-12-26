@@ -184,7 +184,7 @@ export function refusalWords(code: string, reason?: string): string | undefined 
  */
 export function refusalCause(code: string, reason: string | undefined, message: string): string {
   if (code === CONNECTION_UNAVAILABLE_CODE) {
-    return connectionWords(reason);
+    return connectionPreventedSend(code, reason) ? "Not connected" : codeWords(code);
   }
   return refusalWords(code, reason) ?? message;
 }
@@ -226,10 +226,9 @@ export function providerSentences(words: string): string {
     .join(" · ");
 }
 
-function connectionWords(reason: string | undefined): string {
-  return NEVER_CONNECTED_REASONS.has(reason ?? "")
-    ? "Not connected"
-    : codeWords(CONNECTION_UNAVAILABLE_CODE);
+/** Only a refusal that explicitly rules out sending can authorize a fresh mutation. */
+export function connectionPreventedSend(code: string, reason?: string): boolean {
+  return code === CONNECTION_UNAVAILABLE_CODE && NEVER_CONNECTED_REASONS.has(reason ?? "");
 }
 
 /** The reasons a call that never left gives: no link stood to send it on. */

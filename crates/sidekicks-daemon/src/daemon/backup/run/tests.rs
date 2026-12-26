@@ -13,6 +13,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::stream::feed::{CreditGate, Feed as _};
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_platforms::{WallClockTimer, check_private_run_folder};
+use sidekicks_std::file::manifest::manifest_reader;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::{JobCondition, Scheduler};
 use sidekicks_store::backup_mirror::MirrorRoot;
@@ -177,7 +178,7 @@ async fn a_failed_run_prunes_nothing_and_the_next_one_prunes_after_it_succeeds()
         fs::read(backups_folder.join("mirror/agent-memory")).expect("the kept file is mirrored"),
         b"learned"
     );
-    let manifest = read_backup_manifest(&written)
+    let manifest = read_backup_manifest(&written, manifest_reader(None))
         .expect("the manifest reads")
         .expect("the backup has a manifest");
     assert_eq!(manifest.computer_name.as_str(), "Studio Mac");
@@ -185,7 +186,7 @@ async fn a_failed_run_prunes_nothing_and_the_next_one_prunes_after_it_succeeds()
     check_private_run_folder(&backups_folder.join("mirror")).expect("the mirror is owner-only");
     assert!(matches!(
         backups.read_last_run().await.expect("the last run reads"),
-        Some(BackupLastRun::Completed { .. })
+        Some(BackupLastRun::Completed { backup_id, .. }) if backup_id == manifest.backup_id
     ));
 }
 

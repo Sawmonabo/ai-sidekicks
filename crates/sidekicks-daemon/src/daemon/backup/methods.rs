@@ -2,16 +2,19 @@
 //! queues a run at once whether `Back up automatically` is on or off and joins a run already
 //! queued, or running and not yet copying.
 
+use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::daemon::backup::{
-    BackupListEntry, DaemonBackupRead, DaemonBackupReadResponse, DaemonBackupStart,
-    DaemonBackupSubscribe,
+    BackupFolder, BackupListEntry, BackupLocation, DaemonBackupRead, DaemonBackupReadResponse,
+    DaemonBackupStart, DaemonBackupSubscribe, OfflineBackupListing,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -20,12 +23,21 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
-use sidekicks_platforms::{VolumeIdentity, read_volume_identity, real_path};
+use sidekicks_platforms::{HeldFolder, PathRules, entry_identity, read_volume_identity, real_path};
 use sidekicks_recovery::database_file::newest_backup::BackupOrder;
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::scheduler::Scheduler;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-use crate::daemon::backup::run::{BackupTrigger, Backups, read_backups};
+use crate::daemon::backup::run::{
+    BackupFolderSelection, BackupTrigger, Backups, FOLDER_ENTRY_LIMIT, read_backups,
+};
+
+// Leave room for another window or a newly selected drive even when an earlier read hangs.
+// Each worker holds its permit until it actually returns, including after a cancellation.
+static LISTINGS: Semaphore = Semaphore::const_new(4);
 
 /// What the backup methods read and run through.
 pub(crate) struct BackupMethodsDeps {
@@ -74,92 +86,142 @@ pub(crate) fn register_backup_methods(
     })
 }
 
-// The folder, whether it sits on the service's disk, its size, the last run and every backup in
-// it, newest first.
+// Read the recorded run even when the same fault that stopped the backup
+// prevents reading the folder setting or listing it now.
 async fn read_backup_standing(backups: &Backups) -> Result<DaemonBackupReadResponse, HandlerError> {
-    let folder = backups.folder().await?;
-    let internal = |failure: io::Error| HandlerError::Internal(Box::new(failure));
-    let measured_folder = folder.clone();
-    let data_folder = backups.data_folder();
-    let (listed, total_bytes, folder_on_service_disk) = tokio::task::spawn_blocking(move || {
-        Ok::<_, io::Error>((
-            list_backups(&measured_folder)?,
-            folder_bytes(&measured_folder)?,
-            is_on_same_volume(&measured_folder, &data_folder)?,
-        ))
-    })
-    .await
-    .map_err(|failure| HandlerError::Internal(Box::new(failure)))?
-    .map_err(internal)?;
     let last_run = backups
         .read_last_run()
         .await
         .map_err(|failure| HandlerError::Internal(Box::new(failure)))?;
-    Ok(DaemonBackupReadResponse {
-        folder: FilesystemPath::new(folder.to_string_lossy().into_owned())
-            .map_err(|failure| HandlerError::Internal(Box::new(failure)))?,
-        folder_on_service_disk,
-        total_bytes: SafeInt::new(total_bytes).expect("a folder's size is a safe integer"),
-        last_run,
-        backups: listed,
-    })
+    let location = match read_folder(backups).await {
+        Ok(listing) => BackupLocation::Available { listing },
+        Err(failure) => {
+            tracing::warn!(
+                error = &failure as &(dyn Error + 'static),
+                "the current backup folder could not be read"
+            );
+            BackupLocation::Unavailable { listing: None }
+        }
+    };
+    Ok(DaemonBackupReadResponse { location, last_run })
 }
 
-/// Lists backups newest first. Fails if the folder or a manifest cannot be read.
-pub(super) fn list_backups(folder: &Path) -> io::Result<Vec<BackupListEntry>> {
-    let mut listed = read_backups(folder)?;
-    listed.sort_by_cached_key(|(_, manifest)| std::cmp::Reverse(BackupOrder::of(manifest)));
-    Ok(listed
-        .into_iter()
-        .map(|(_, manifest)| BackupListEntry {
-            backup_id: manifest.backup_id,
-            taken_at: manifest.taken_at,
-            total_bytes: manifest.total_bytes,
-            app_version: manifest.app_version,
-            computer_name: manifest.computer_name,
-        })
-        .collect())
-}
-
-// The bytes of every file under `folder`, none when it is missing.
-fn folder_bytes(folder: &Path) -> io::Result<u64> {
-    let mut total = 0_u64;
-    for entry in WalkDir::new(folder) {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(failure)
-                if failure.depth() == 0
-                    && failure
-                        .io_error()
-                        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-            {
-                return Ok(0);
+async fn read_folder(backups: &Backups) -> Result<BackupFolder, HandlerError> {
+    let selection = backups.folder().await?;
+    let data = backups.data_folder();
+    list_backups(selection, move |listing, existing, stop| {
+        let (total_bytes, folder_on_service_disk) = match existing {
+            Some(folder) => {
+                let total = folder_bytes(folder, stop)?;
+                let identity = read_volume_identity(&real_path(folder)?)?;
+                (total, identity == read_volume_identity(&real_path(&data)?)?)
             }
-            Err(failure) => return Err(failure.into()),
+            // The implicit default sits directly under the service data folder.
+            None => (SafeInt::ZERO, true),
         };
+        Ok(BackupFolder {
+            folder: listing.folder,
+            folder_on_service_disk,
+            total_bytes,
+            backups: listing.backups,
+        })
+    })
+    .await
+    .map_err(|failure| HandlerError::Internal(Box::new(failure)))
+}
+
+/// Lists the selected folder newest first within one read deadline. The live read also measures
+/// the same folder before releasing it. A missing default is empty only when its parent is there.
+pub(super) async fn list_backups<T: Send + 'static>(
+    selection: BackupFolderSelection,
+    finish: impl FnOnce(OfflineBackupListing, Option<&Path>, &CancellationToken) -> io::Result<T>
+    + Send
+    + 'static,
+) -> io::Result<T> {
+    let room = LISTINGS.try_acquire().map_err(io::Error::other)?;
+    let stop = CancellationToken::new();
+    let _cancel = stop.clone().drop_guard();
+    read_within_ceiling(&selection.path, move |folder| {
+        let _room = room;
+        if stop.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let path = folder.to_string_lossy();
+        if !PathRules::NATIVE.is_absolute(&path) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut listing = OfflineBackupListing {
+            folder: FilesystemPath::new(path.into_owned()).map_err(io::Error::other)?,
+            backups: Vec::new(),
+        };
+        match entry_identity(folder) {
+            Ok(entry) if entry.is_folder => {}
+            Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+            Err(error) if selection.is_default && error.kind() == io::ErrorKind::NotFound => {
+                let parent = folder.parent().ok_or(io::ErrorKind::NotADirectory)?;
+                if !entry_identity(parent)?.is_folder {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                return finish(listing, None, &stop);
+            }
+            Err(error) => return Err(error),
+        }
+        let held = HeldFolder::open(folder)?;
+        held.require_named_entry(folder)?;
+        let mut listed = read_backups(folder, Some(&stop))?;
+        listed.sort_by_cached_key(|(_, manifest)| std::cmp::Reverse(BackupOrder::of(manifest)));
+        listing.backups = listed
+            .into_iter()
+            .map(|(_, manifest)| BackupListEntry {
+                backup_id: manifest.backup_id,
+                taken_at: manifest.taken_at,
+                total_bytes: manifest.total_bytes,
+                app_version: manifest.app_version,
+                computer_name: manifest.computer_name,
+            })
+            .collect();
+        // Reserve space for the recorded run, measured size and transport envelope.
+        if json_utf8_byte_length(&listing).map_err(io::Error::other)?
+            > MAX_MESSAGE_BYTES - 128 * 1024
+        {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let result = finish(listing, Some(folder), &stop)?;
+        held.require_named_entry(folder)?;
+        Ok(result)
+    })
+    .await
+}
+
+// Keep one open iterator per level. A smaller open-file limit would make WalkDir buffer
+// the rest of a wide directory in memory. Never return a partial count for an incomplete walk.
+fn folder_bytes(folder: &Path, stop: &CancellationToken) -> io::Result<SafeInt<0>> {
+    const DEPTH_LIMIT: usize = 128;
+    let mut total = SafeInt::ZERO;
+    let walk = WalkDir::new(folder)
+        .follow_root_links(false)
+        .max_open(DEPTH_LIMIT + 1);
+    for (index, entry) in walk.into_iter().enumerate() {
+        if stop.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let entry = entry?;
+        if index >= FOLDER_ENTRY_LIMIT || entry.depth() >= DEPTH_LIMIT {
+            return Err(io::Error::other(
+                "the backup folder is too large to measure",
+            ));
+        }
+        if entry.file_type().is_dir() && !entry_identity(entry.path())?.is_folder {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         if entry.file_type().is_file() {
-            total = total.saturating_add(entry.metadata().map_err(io::Error::from)?.len());
+            let size = entry.metadata().map_err(io::Error::from)?.len();
+            total = total
+                .get()
+                .checked_add(size)
+                .and_then(SafeInt::new)
+                .ok_or(io::ErrorKind::FileTooLarge)?;
         }
     }
     Ok(total)
-}
-
-// Whether `folder`, or the nearest folder above it that exists, sits on the disk holding
-// `data_folder`: the same volume, or the same network share where the volume has no id.
-fn is_on_same_volume(folder: &Path, data_folder: &Path) -> io::Result<bool> {
-    let identity_of = |path: &Path| -> io::Result<VolumeIdentity> {
-        let mut existing: PathBuf = path.to_path_buf();
-        loop {
-            match real_path(&existing).and_then(|real| read_volume_identity(&real)) {
-                Ok(identity) => return Ok(identity),
-                Err(failure) if failure.kind() == io::ErrorKind::NotFound => {
-                    if !existing.pop() {
-                        return Err(failure);
-                    }
-                }
-                Err(failure) => return Err(failure),
-            }
-        }
-    };
-    Ok(identity_of(folder)? == identity_of(data_folder)?)
 }

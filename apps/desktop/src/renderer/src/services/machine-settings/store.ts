@@ -17,7 +17,6 @@ import {
   NO_TRIGGERING_EVENT_KINDS,
   type ReadTriggerTarget,
 } from "#renderer/store/reads/triggers.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { normalizeWireRejection, type RejectionFallback } from "#renderer/lib/wire/rejection.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
@@ -25,7 +24,9 @@ import type { TransportReconnectSignal } from "#renderer/services/transport/reco
 import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
 import {
   NOTHING_CHOSEN,
+  type MachineSettingsChanges,
   type MachineSettingsMember,
+  type MachineSettingsWriteRefusal,
   type MachineSettingsSnapshot,
 } from "./snapshot.js";
 
@@ -177,7 +178,7 @@ export class MachineSettingsStore implements ReadTriggerTarget {
    */
   public async choose<Member extends MachineSettingsMember>(
     member: Member,
-    value: MachineSettings[Member],
+    value: MachineSettingsChanges[Member],
   ): Promise<void> {
     // A key known only as a type parameter widens the literal to an index signature, so the one
     // change arm `member` keys is named here.
@@ -194,6 +195,7 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   }
 
   async #write(member: MachineSettingsMember, change: MachineSettingsChange): Promise<void> {
+    if (this.#disposed || (member === "backup" && this.#writesInFlight.has(member))) return;
     const answer = this.#answers.supersedeAndClaim(this, ANSWER_KEY);
     this.#writesInFlight.set(member, (this.#writesInFlight.get(member) ?? 0) + 1);
     this.#refusedChanges.delete(member);
@@ -203,15 +205,19 @@ export class MachineSettingsStore implements ReadTriggerTarget {
       refusalByMember: this.#refusalsWith(member, undefined),
     });
     let written: MachineSettings | undefined;
-    let refusal: Refusal | undefined;
+    let refusal: MachineSettingsWriteRefusal | undefined;
     try {
       written = await this.#machineSettings.write(change);
     } catch (error) {
-      refusal = normalizeWireRejection(
+      const failure = normalizeWireRejection(
         MACHINE_SETTINGS_WRITE_ORIGIN,
         error,
         MACHINE_SETTINGS_WRITE_FAILED,
       );
+      refusal =
+        "backup" in change
+          ? { ...failure, backupField: "folder" in change.backup ? "folder" : "automatic" }
+          : failure;
     }
     this.#settleWrite(member);
     if (this.#disposed) {
@@ -263,8 +269,8 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   /** The refusals with `member`'s replaced, or dropped where `refusal` is `undefined`. */
   #refusalsWith(
     member: MachineSettingsMember,
-    refusal: Refusal | undefined,
-  ): ReadonlyMap<MachineSettingsMember, Refusal> {
+    refusal: MachineSettingsWriteRefusal | undefined,
+  ): ReadonlyMap<MachineSettingsMember, MachineSettingsWriteRefusal> {
     const refusals = new Map(this.#snapshot.refusalByMember);
     if (refusal === undefined) {
       refusals.delete(member);

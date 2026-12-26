@@ -27,6 +27,7 @@ use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_platforms::{PathRules, create_missing_private_folders, entry_identity, real_path};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::clone_or_copy::clone_or_copy;
+use sidekicks_std::file::manifest::manifest_reader;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::time_precision::probe_time_precision;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -530,7 +531,7 @@ fn check_backup<F: RestoreFiles>(
         &backup_folder.join(BACKUP_MANIFEST_FILE_NAME),
     )
     .map_err(|error| missing_manifest(Some(BackupManifestError::Read(error))))?;
-    let manifest = read_backup_manifest(backup_folder)
+    let manifest = read_backup_manifest(backup_folder, manifest_reader(None))
         .map_err(|failure| missing_manifest(Some(failure)))?
         .ok_or_else(|| missing_manifest(None))?;
     let kept = match backup_folder.parent() {

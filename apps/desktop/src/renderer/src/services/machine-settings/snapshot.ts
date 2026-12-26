@@ -17,7 +17,17 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
  * One member a settings write changes. The provider members are written through the provider's
  * own update, so they are no member here.
  */
-export type MachineSettingsMember = ChangeMemberOf<MachineSettingsChange>;
+export type MachineSettingsMember = keyof MachineSettingsChanges;
+
+/** The value each control sends. A backup change carries only the field being edited. */
+export type MachineSettingsChanges = {
+  [Change in MachineSettingsChange as keyof Change]: Change[keyof Change];
+};
+
+/** A refusal follows the control that sent the change even after the page reopens. */
+export interface MachineSettingsWriteRefusal extends Refusal {
+  readonly backupField?: keyof MachineSettings["backup"];
+}
 
 /** Everything a settings row needs, rebuilt on transition and held by identity. */
 export interface MachineSettingsSnapshot {
@@ -26,7 +36,7 @@ export interface MachineSettingsSnapshot {
   /** Every member whose write is in flight; a set, since two quick writes are independent. */
   readonly pendingMembers: ReadonlySet<MachineSettingsMember>;
   /** The refusal each member's last write was answered with, dropped when it is written again. */
-  readonly refusalByMember: ReadonlyMap<MachineSettingsMember, Refusal>;
+  readonly refusalByMember: ReadonlyMap<MachineSettingsMember, MachineSettingsWriteRefusal>;
   /** Why the feed could not be opened, until it opens again or delivers. */
   readonly readRefusal: Refusal | undefined;
   /**
@@ -35,9 +45,6 @@ export interface MachineSettingsSnapshot {
    */
   readonly readRetryStanding: RetryStanding | undefined;
 }
-
-/** The members of the change arms in `Change`, taken arm by arm. */
-type ChangeMemberOf<Change> = Change extends unknown ? keyof Change : never;
 
 /**
  * What a window reads before its store has been acquired or answered. The binding renders it

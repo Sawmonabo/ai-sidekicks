@@ -42,16 +42,12 @@ export function machineSettingsAnswers(
             cloneFolder: { path: filePathRefs.requirePath(event.sender, folder["path"], "folder") },
           };
         }
-        // Keep a saved path on a switch change. Every new path must come from the native picker.
+        // Only the folder change carries a token. The service merges it with the live switch.
         if (isPlainObject(change) && isPlainObject(change["backup"])) {
           const backup = change["backup"];
-          const { settings } = await client.call("machine.settings.read", {});
-          if (backup["folder"] !== settings.backup.folder) {
+          if ("folder" in backup && backup["folder"] !== null) {
             const folder = filePathRefs.requirePath(event.sender, backup["folder"], "folder");
-            change = {
-              ...change,
-              backup: { ...backup, automatic: settings.backup.automatic, folder },
-            };
+            change = { ...change, backup: { ...backup, folder } };
           }
         }
         const { settings } = await client.call("machine.settings.update", { change });

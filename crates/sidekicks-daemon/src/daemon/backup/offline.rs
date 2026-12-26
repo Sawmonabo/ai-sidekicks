@@ -6,17 +6,14 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sidekicks_contracts::daemon::backup::{
-    BackupId, DaemonBackupRestoredPayload, OfflineBackupListing,
-};
+use sidekicks_contracts::daemon::backup::{BackupId, DaemonBackupRestoredPayload};
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_recovery::database_file::restore::run_database_restore;
 
 use super::distribution;
 use super::methods::list_backups;
-use super::run::{backup_folder, read_backups};
+use super::run::{BackupFolderSelection, configured_folder, read_backups};
 use crate::daemon::machine_settings::file::{MachineSettingsFile, machine_settings_file_path};
 use crate::daemon::schema::schema_parts;
 use crate::data_acts::mode_outcome::{not_started, run_data_folder_mode, write_mode_outcome};
@@ -25,26 +22,21 @@ use crate::data_acts::mode_outcome::{not_started, run_data_folder_mode, write_mo
 pub(crate) fn run_backup_listing(folder: Option<&Path>, isolated_home: Option<&Path>) -> ExitCode {
     run_data_folder_mode("backup list", isolated_home, |folders| async move {
         let folder = if let Some(folder) = folder {
-            folder.to_path_buf()
+            BackupFolderSelection {
+                path: folder.to_path_buf(),
+                is_default: false,
+            }
         } else {
             let settings =
                 MachineSettingsFile::new(machine_settings_file_path(&folders.home_folder));
-            match backup_folder(&settings, &folders.home_folder).await {
+            match configured_folder(&settings, &folders.home_folder).await {
                 Ok(folder) => folder,
                 Err(error) => return not_started("The backup folder could not be read", &error),
             }
         };
-        let path = match FilesystemPath::new(folder.to_string_lossy().into_owned()) {
-            Ok(path) => path,
-            Err(error) => return not_started("The backup folder could not be named", &error),
-        };
-        match tokio::task::spawn_blocking(move || list_backups(&folder)).await {
-            Ok(Ok(backups)) => DaemonModeOutcome::Result(OfflineBackupListing {
-                folder: path,
-                backups,
-            }),
-            Ok(Err(error)) => not_started("The backups could not be listed", &error),
-            Err(error) => not_started("The backup listing stopped", &error),
+        match list_backups(folder, |listing, _, _| Ok(listing)).await {
+            Ok(listing) => DaemonModeOutcome::Result(listing),
+            Err(error) => not_started("The backups could not be listed", &error),
         }
     })
 }
@@ -81,7 +73,7 @@ fn resolve_backup(
     folder: &Path,
     id: &OsStr,
 ) -> Result<(PathBuf, BackupId), DaemonModeOutcome<DaemonBackupRestoredPayload>> {
-    let entries = read_backups(folder)
+    let entries = read_backups(folder, None)
         .map_err(|error| not_started("The backups could not be read", &error))?;
     let mut matching = entries
         .into_iter()

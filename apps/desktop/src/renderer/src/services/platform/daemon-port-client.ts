@@ -368,7 +368,21 @@ export function createDaemonPortWire(preload: DaemonPreload, page: DaemonPortWin
     requestStart: preload.requestStart,
     requestStop: preload.requestStop,
     requestRestart: preload.requestRestart,
-    readBackups: preload.readBackups,
+    readBackups: async (folder, signal) => {
+      if (isReadAbandoned(signal)) throw abandonedRead();
+      const requestId = crypto.randomUUID();
+      const cancel = (): void => {
+        void preload.cancelBackupRead(requestId).catch((error: unknown) => {
+          console.error("The offline backup listing could not be canceled", error);
+        });
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        return await preload.readBackups(requestId, folder);
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+      }
+    },
     requestRestore: preload.requestRestore,
     requestErase: preload.requestErase,
   };

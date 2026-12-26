@@ -18,6 +18,7 @@ import {
   type MainDiagnosticLog,
 } from "../diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
+import { DaemonRefusal, type ClientHelperProcess } from "./client/process.js";
 
 const LOG_SOURCE = "main/services/daemon";
 
@@ -31,6 +32,19 @@ export interface QuitFlushOptions {
   readonly log: Pick<MainDiagnosticLog, "write" | "drain" | "lastWriteFailure">;
   /** Told once when the log stopped writing; main passes `console.error`. */
   readonly reportUnwrittenLog: DiagnosticLogFailureReporter;
+}
+
+/** Wait for the running service to answer `daemon.flush`. A refusal settles it.
+ * Reject if the connection itself fails.
+ */
+export async function flushService(helper: Pick<ClientHelperProcess, "call">): Promise<void> {
+  try {
+    await helper.call("daemon.flush", {});
+  } catch (failure) {
+    if (!(failure instanceof DaemonRefusal)) {
+      throw failure;
+    }
+  }
 }
 
 /**

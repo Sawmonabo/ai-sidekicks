@@ -64,8 +64,11 @@ export function createDaemonPreload(
     requestRestart: async () => {
       settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.requestDaemonRestart));
     },
-    readBackups: async (folder) =>
-      settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.readBackups, folder))
+    cancelBackupRead: async (requestId) => {
+      await ipc.invoke(BRIDGE_CHANNELS.cancelBackupRead, requestId);
+    },
+    readBackups: async (requestId, folder) =>
+      settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.readBackups, { requestId, folder }))
         .value as OfflineBackupListing,
     requestRestore: async (backupId, folder) =>
       settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.requestRestore, { backupId, folder }))

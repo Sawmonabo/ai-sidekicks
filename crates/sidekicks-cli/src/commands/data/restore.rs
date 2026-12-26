@@ -12,6 +12,7 @@ use sidekicks_contracts::daemon::backup::{
     BACKUP_MISSING_DISTRIBUTION_MESSAGE, BackupManifest, DATABASE_RESTORE_MODE,
     DaemonBackupRestoredPayload, read_backup_manifest,
 };
+use sidekicks_std::file::manifest::manifest_reader;
 use tokio_util::sync::CancellationToken;
 
 use crate::command_context::CommandContext;
@@ -91,7 +92,7 @@ fn read_manifest(backup: &Path) -> anyhow::Result<BackupManifest> {
         backup: backup.to_path_buf(),
         source,
     };
-    read_backup_manifest(backup)
+    read_backup_manifest(backup, manifest_reader(None))
         .map_err(|failure| unreadable(Some(failure)))?
         .ok_or_else(|| unreadable(None).into())
 }

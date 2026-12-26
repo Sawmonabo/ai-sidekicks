@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::machine::settings::{
     BranchNamePattern, MachineSettingsChange, MachineSettingsRead, MachineSettingsReading,
@@ -152,8 +153,21 @@ pub(crate) fn machine_pattern_refusal(projects: Arc<ProjectService>) -> FindBran
 }
 
 impl From<MachineSettingsFileError> for HandlerError {
-    /// A file the daemon cannot read or write is a fault in the daemon.
+    /// Report a rejected folder at the picker and keep operating system details in the log.
     fn from(error: MachineSettingsFileError) -> Self {
+        if let MachineSettingsFileError::BackupFolder(source) = error {
+            let reason = if source.kind() == std::io::ErrorKind::InvalidInput {
+                "Choose a folder outside service storage"
+            } else {
+                "Folder unavailable"
+            };
+            return DomainError::new(
+                format!("Couldn't set backup folder · {reason}"),
+                RefusalCode::DaemonBackupFolderRefused,
+            )
+            .with_source(source)
+            .into();
+        }
         Self::Internal(Box::new(error))
     }
 }

@@ -446,8 +446,6 @@ interface ServiceControls {
   requestStart(): Promise<void>;
   requestStop(): Promise<void>;
   requestRestart(): Promise<void>;
-  /** Read the configured backups or a picked folder without opening the store. */
-  readBackups(folder?: FilePathRef): Promise<OfflineBackupListing>;
   /**
    * Replace the store and restart the service. An offline choice names a picked folder or null
    * for the configured one. It never stops a service that started in the meantime.
@@ -473,6 +471,8 @@ export type StartedDataExport =
  * helper that exited among them, with an `Error`.
  */
 export interface DaemonWire extends ServiceControls {
+  /** List backups without opening the store. The signal stays in the renderer. */
+  readBackups(folder?: FilePathRef, signal?: AbortSignal): Promise<OfflineBackupListing>;
   /** A read's signal stays in the renderer. Only its request id travels on cancellation. */
   call<M extends RegisteredDaemonMethod>(
     method: M,
@@ -566,6 +566,9 @@ export interface UnsentShellWrite {
  * client helper, main's status topic and the supervisor's controls.
  */
 export interface DaemonPreload extends ServiceControls {
+  /** The page may release a listing by its request id when it stops browsing. */
+  readBackups(requestId: string, folder?: FilePathRef): Promise<OfflineBackupListing>;
+  cancelBackupRead(requestId: string): Promise<void>;
   /**
    * Ask for a new channel to the client helper. The page's end arrives as a window message whose
    * data is `DAEMON_PORT_MESSAGE`, carrying the port; main hands the other end to the helper, or
@@ -821,6 +824,7 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
       requestStop: () => stubThrow("daemon.requestStop"),
       requestRestart: () => stubThrow("daemon.requestRestart"),
       readBackups: () => stubThrow("daemon.readBackups"),
+      cancelBackupRead: () => stubThrow("daemon.cancelBackupRead"),
       requestRestore: () => stubThrow("daemon.requestRestore"),
       requestErase: () => stubThrow("daemon.requestErase"),
     },

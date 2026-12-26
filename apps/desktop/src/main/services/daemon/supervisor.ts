@@ -49,6 +49,7 @@ import {
   waitForStartedService,
 } from "./link/handshake.js";
 import { NOT_CONNECTED_MESSAGE, unlinkedState, type DaemonLink } from "./link/status.js";
+import { flushService } from "./quit-flush.js";
 import type { OfflineBackups } from "./service/backups.js";
 import { describeExit, type StartedService } from "./service/start.js";
 
@@ -160,12 +161,17 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   /** Read the configured backups even when the service cannot open its store. */
-  public async readBackups(folder?: string): Promise<OfflineBackupListing> {
-    if (folder === undefined && this.#current !== undefined) {
-      const { folder: configured, backups } = await this.#helper.call("daemon.backup.read", {});
+  public async readBackups(folder?: string, signal?: AbortSignal): Promise<OfflineBackupListing> {
+    if (this.#current !== undefined) {
+      if (signal !== undefined || folder !== undefined) {
+        throw new Error("The background service is running again.");
+      }
+      const { location } = await this.#helper.call("daemon.backup.read", {});
+      if (location.status === "unavailable") throw new Error("Couldn't read the backup folder");
+      const { folder: configured, backups } = location.listing;
       return { folder: configured, backups };
     }
-    return this.#options.backups.list(folder);
+    return this.#options.backups.list(folder, signal);
   }
 
   /** Restore a listed backup. Restart after replacement or a failed restore of a live store. */
@@ -883,20 +889,6 @@ export class DaemonSupervisor implements ClientHelperListener {
   // narrowing an await crossed does not stick.
   #isLettingGo(): boolean {
     return this.#phase === "quitting" || this.#phase === "disposed";
-  }
-}
-
-/**
- * Send `daemon.flush` and settle once it is answered; a refusal is an answer. Rejects when the
- * link fails under it.
- */
-async function flushService(helper: DaemonSupervisorOptions["helper"]): Promise<void> {
-  try {
-    await helper.call("daemon.flush", {});
-  } catch (failure) {
-    if (!(failure instanceof DaemonRefusal)) {
-      throw failure;
-    }
   }
 }
 
