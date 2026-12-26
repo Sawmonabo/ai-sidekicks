@@ -97,7 +97,7 @@ impl ClaudeRunControls {
 
     /// Stops a helper for good from the console: it is marked stopped first, so each tool use from
     /// the next on is denied, then Claude Code's `stop_task` goes to its task. Answers
-    /// `AlreadyEnded` with no live session or when Claude Code refuses the stop, and `Stopped` once
+    /// `AlreadyEnded` with no live session or a task already gone, and `Stopped` once
     /// it took it or a cut write stopped the process; fails as the request otherwise fails, a
     /// passed deadline included, the mark and any pause kept.
     pub(crate) async fn stop_child_run(
@@ -164,7 +164,8 @@ impl ClaudeRunControls {
             Err(ClaudeSessionError::InputUnwritable(_)) if !owns_task() => {
                 Ok(HelperStopOutcome::AlreadyEnded)
             }
-            // A refusal names a task Claude Code no longer holds.
+            // Only a supported stop can tell us the task is gone.
+            Err(error) if error.unsupported_control().is_some() => Err(error.into()),
             Err(ClaudeSessionError::ControlRequestRefused { .. }) => {
                 Ok(HelperStopOutcome::AlreadyEnded)
             }

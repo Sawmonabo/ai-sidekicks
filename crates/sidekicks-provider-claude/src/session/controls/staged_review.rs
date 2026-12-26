@@ -36,7 +36,7 @@ use sidekicks_workspace::git::worktree::staged_changes::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::review::{CLAUDE_REVIEW_SKILL_NAME, review_text};
+use super::review::CLAUDE_REVIEW_SKILL_NAME;
 use super::{ClaudeOneTurnReach, ClaudeSessionControls, one_turn_legs};
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::handshake_register::commands::ClaudeCommands;
@@ -450,7 +450,7 @@ impl ClaudeSessionControls {
                 }),
                 callback_tools: Arc::clone(&live.callback_tool_binding),
             },
-            review_text(SessionReviewTarget::Staged).text,
+            format!("/{CLAUDE_REVIEW_SKILL_NAME} the uncommitted changes in the working tree"),
             stop.clone(),
         );
         let turn = async move {

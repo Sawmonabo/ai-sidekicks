@@ -2,7 +2,8 @@
 //! turn with its staged files, which Claude Code reads at its next step, and an interrupt is Claude
 //! Code's `interrupt`.
 //!
-//! A typed refusal of the interrupt means Claude Code answered: `Degraded`, with no fallback. An
+//! A supported interrupt can answer with a refusal, recorded as `Degraded`. A missing control
+//! fails the request and leaves the provider responsible for ending the turn. An
 //! interrupt past its deadline stops the original process only if the turn still runs alone.
 //! A write cut partway stops the process. Any other failure propagates. The run's turn end is held
 //! first and a choice Claude Code holds the run on is settled: a refusal is answered `cancelled` in
@@ -469,48 +470,49 @@ impl ClaudeInterventions {
                 return Err(DriverError::Internal(Box::new(elapsed)));
             }
         };
-        let is_answered = match &outcome {
-            Ok(_)
-            | Err(ClaudeSessionError::ControlRequestRefused {
-                subtype: ClaudeControlSubtype::Interrupt,
-                ..
-            }) => true,
-            Err(_) => false,
-        };
-        if is_answered {
-            self.clear_interrupted_pause(session_id, &target);
-        }
-        if let Some(stream) = &stream {
-            if is_answered {
-                stream.interrupt_daemon_end(run_id).await;
-                // The turn Claude Code answered with still open ends first by its own `result`,
-                // so that end, a turn too long for the window cut and failed included, is the
-                // run's one end, which the run engine's end of the interrupt then finds.
-                if matches!(outcome, Ok(ClaudeInterruptOutcome::Answered(_)))
-                    && !stream.is_end_held_for_cut(run_id)
-                {
-                    stream
-                        .when_open_turn_ended(
-                            run_id,
-                            answer_by.saturating_duration_since(Instant::now()),
-                        )
-                        .await;
+        let outcome = match outcome {
+            Ok(outcome) => Some(outcome),
+            Err(
+                error @ ClaudeSessionError::ControlRequestRefused {
+                    subtype: ClaudeControlSubtype::Interrupt,
+                    ..
+                },
+            ) if error.unsupported_control().is_none() => None,
+            Err(error) => {
+                if let Some(stream) = &stream {
+                    stream.release_daemon_end(run_id);
                 }
-                // A turn too long for the window is cut instead, its failure the run's one end.
-                drop(timeout_at(answer_by, stream.when_too_long_run_ended(run_id)).await);
-            } else {
-                stream.release_daemon_end(run_id);
+                return Err(error.into());
             }
+        };
+        self.clear_interrupted_pause(session_id, &target);
+        if let Some(stream) = &stream {
+            stream.interrupt_daemon_end(run_id).await;
+            // The turn Claude Code answered with still open ends first by its own `result`,
+            // so that end, a turn too long for the window cut and failed included, is the
+            // run's one end, which the run engine's end of the interrupt then finds.
+            if matches!(outcome, Some(ClaudeInterruptOutcome::Answered(_)))
+                && !stream.is_end_held_for_cut(run_id)
+            {
+                stream
+                    .when_open_turn_ended(
+                        run_id,
+                        answer_by.saturating_duration_since(Instant::now()),
+                    )
+                    .await;
+            }
+            // A turn too long for the window is cut instead, its failure the run's one end.
+            drop(timeout_at(answer_by, stream.when_too_long_run_ended(run_id)).await);
         }
-        let is_stopped = matches!(outcome, Ok(ClaudeInterruptOutcome::Stopped));
+        let is_stopped = matches!(outcome, Some(ClaudeInterruptOutcome::Stopped));
         if is_running
-            && outcome.is_ok()
+            && outcome.is_some()
             && let Some(hook) = hook
         {
             hook.notify(is_stopped);
         }
         let response = match outcome {
-            Ok(ClaudeInterruptOutcome::Answered(receipt)) => {
+            Some(ClaudeInterruptOutcome::Answered(receipt)) => {
                 let mut response = applied();
                 response.canceled = self.take_canceled(session_id, receipt);
                 if takes_messages_back && !can_cancel_queued {
@@ -522,15 +524,11 @@ impl ClaudeInterventions {
                 }
                 response
             }
-            Ok(ClaudeInterruptOutcome::Stopped) => applied(),
-            Err(ClaudeSessionError::ControlRequestRefused {
-                subtype: ClaudeControlSubtype::Interrupt,
-                ..
-            }) => ApplyInterventionResponse {
+            Some(ClaudeInterruptOutcome::Stopped) => applied(),
+            None => ApplyInterventionResponse {
                 status: InterventionResultStatus::Degraded,
                 ..applied()
             },
-            Err(error) => return Err(error.into()),
         };
         Ok(self
             .finish_held(&live, run_id, takes_messages_back, is_stopped, response)
@@ -560,10 +558,8 @@ impl ClaudeInterventions {
     }
 
     // Interrupts a helper's run alone: the helper is held at its next tool call, as a pause holds
-    // it, and its foreground commands are stopped together; the lead's turn goes on. Claude Code's
-    // refusal of a stop names a task it no longer holds, so that command no longer runs, and a stop
-    // whose write was cut stops the process, whose end ends its commands; any other failed stop
-    // answers `Degraded`, since not every command could be stopped.
+    // it, and its foreground commands are stopped together. A missing stop control proves
+    // nothing about a command's end. A stopped process ends every command.
     pub(crate) async fn interrupt_helper(
         &self,
         run_id: RunId,
@@ -629,8 +625,16 @@ impl ClaudeInterventions {
             Some(stop_helper_command(&live, task_id, current))
         });
         let stopped = futures::future::join_all(stops).await;
-        let is_closing = stopped.contains(&HelperCommandStop::ProcessStopped);
-        if is_closing || !stopped.contains(&HelperCommandStop::Failed) {
+        let is_closing = stopped
+            .iter()
+            .any(|stop| matches!(stop, Ok(HelperCommandStop::ProcessStopped)));
+        let mut failed = false;
+        if !is_closing {
+            for stop in stopped {
+                failed |= stop? == HelperCommandStop::Failed;
+            }
+        }
+        if !failed {
             if let Some(hook) = hook
                 && report.set(()).is_ok()
             {
@@ -697,7 +701,7 @@ async fn stop_helper_command(
     live: &LiveClaudeSession,
     task_id: String,
     current: ClaudeControlGuard,
-) -> HelperCommandStop {
+) -> Result<HelperCommandStop, ClaudeSessionError> {
     let stopped = live
         .channel
         .send_control_request_if(
@@ -708,7 +712,10 @@ async fn stop_helper_command(
             None,
         )
         .await;
-    match stopped {
+    Ok(match stopped {
+        Err(error) if error.unsupported_control() == Some(ClaudeControlSubtype::StopTask) => {
+            return Err(error);
+        }
         Ok(_) | Err(ClaudeSessionError::ControlRequestRefused { .. }) => HelperCommandStop::Ended,
         Err(ClaudeSessionError::InputUnwritable(_)) if !current() => HelperCommandStop::Ended,
         Err(error) if stop_on_cut_write(&*live.channel, &error).await => {
@@ -723,7 +730,7 @@ async fn stop_helper_command(
             );
             HelperCommandStop::Failed
         }
-    }
+    })
 }
 
 // A native foreground wait can precede delivery of the helper's child route.

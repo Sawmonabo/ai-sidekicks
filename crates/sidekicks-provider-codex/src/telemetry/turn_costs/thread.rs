@@ -14,7 +14,6 @@ use super::{
 };
 use crate::app_server_protocol::{ACCOUNT_USAGE_READ_METHOD, GetAccountTokenUsageParams};
 use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
-use crate::session::errors::CodexError;
 use crate::transport::connection::{read_codex_object, unreadable_reply};
 
 #[derive(Deserialize)]
@@ -93,11 +92,7 @@ impl Worker {
                 support.insert(scope, true);
                 reply.thread_usage
             }
-            Err(CodexError::ProviderRequest {
-                code: -32601,
-                method,
-                ..
-            }) if method == ACCOUNT_USAGE_READ_METHOD => {
+            Err(error) if error.unsupported_method() == Some(ACCOUNT_USAGE_READ_METHOD) => {
                 support.insert(scope, false);
                 return self.use_list(key).await;
             }

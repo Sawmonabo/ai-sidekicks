@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{
@@ -22,6 +21,7 @@ use super::slots::no_live_session_refusal;
 use crate::account::memory::{
     CodexMemorySettings, CodexMemoryStore, read_effective_config, resolve_codex_memory_store,
 };
+use crate::app_server_protocol::EXPERIMENTAL_FEATURE_LIST_METHOD;
 use crate::config_read::{
     FeatureRequirements, read_codex_config, read_codex_requirements, read_feature_switch,
 };
@@ -100,17 +100,14 @@ impl MemoryHome {
     }
 }
 
-fn unsupported(error: &CodexError) -> bool {
-    matches!(error, CodexError::ProviderRequest { code, .. }
-        if *code == i64::from(JsonRpcErrorCode::MethodNotFound.code()))
-}
-
 async fn feature_switch(
     connection: &CodexAppServerConnection,
     thread_id: Option<String>,
 ) -> Result<Option<bool>, CodexError> {
     match read_feature_switch(connection, thread_id, CODEX_MEMORIES_FEATURE).await {
-        Err(error) if unsupported(&error) => Ok(None),
+        Err(error) if error.unsupported_method() == Some(EXPERIMENTAL_FEATURE_LIST_METHOD) => {
+            Ok(None)
+        }
         result => result,
     }
 }

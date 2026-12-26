@@ -18,7 +18,8 @@ use super::catalog::{BATCH_SIZE, Fields, FileStream, stream_patches};
 use super::{DiffError, FilePatch, one_id, pinned_read};
 use crate::git::process::{GitCall, GitRunner, GitStorage, background_read};
 use crate::git::worktree::reads::{
-    read_branch_figures, read_current_branch, read_remote_default_branch,
+    BRANCH_REF_PREFIX, REMOTE_REF_PREFIX, UpstreamDistanceRead, read_branch_figures,
+    read_current_branch, read_ref_heads, read_remote_default_ref,
 };
 
 /// A ref and its pinned commit.
@@ -194,6 +195,20 @@ async fn commit(
     .await
 }
 
+// The picker can show an empty comparison. A review requires a distinct base and
+// must not substitute a different branch if the checkout switched to its base.
+#[derive(Clone, Copy)]
+enum Comparison {
+    Picker,
+    Review,
+}
+
+/// A bound root or a worktree opened on an existing branch records that branch as
+/// both ends. Compare the original names here, before consulting the current HEAD.
+pub fn recorded_base(base: String, head: &str) -> Option<String> {
+    (local_name(&base) != local_name(head)).then_some(base)
+}
+
 /// Reads the session's branch and resolves its chosen or recorded base. A repository without a
 /// recorded base prefers the remote's default, then main or master, then the newest other branch.
 pub async fn local_branches(
@@ -202,34 +217,83 @@ pub async fn local_branches(
     root: &Path,
     base: Option<String>,
 ) -> Result<BranchPair, DiffError> {
+    local_pair(git, place, root, base, Comparison::Picker).await
+}
+
+/// Pin a review's base tip only after confirming Git can compare the two histories.
+/// Fails on a missing or unusable base, including unrelated or shallow histories.
+pub async fn review_base(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    base: Option<String>,
+) -> Result<GitObjectId, DiffError> {
+    let pair = local_pair(git, place, root, base, Comparison::Review).await?;
+    merge_base(
+        git,
+        place,
+        root,
+        pair.base.commit.as_str(),
+        pair.head.commit.as_str(),
+    )
+    .await?;
+    Ok(pair.base.commit)
+}
+
+fn local_name(reference: &str) -> &str {
+    reference
+        .strip_prefix(BRANCH_REF_PREFIX)
+        .unwrap_or(reference)
+}
+
+async fn local_pair(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    base: Option<String>,
+    comparison: Comparison,
+) -> Result<BranchPair, DiffError> {
     let branch = read_current_branch(git, place, root).await?;
     let name = branch.as_deref().unwrap_or("HEAD");
     let preferred = match base {
-        Some(base) => Some(base),
-        None => read_remote_default_branch(git, place, root).await?,
+        Some(base) if matches!(comparison, Comparison::Review) && local_name(&base) == name => {
+            return Err(DiffError::OutsideBranch);
+        }
+        Some(base) => Some((base, None)),
+        None => read_remote_default_ref(git, place, root)
+            .await?
+            .map(|(branch, reference)| (branch, Some(reference))),
     };
-    let base = if let Some(base) = preferred.filter(|base| base != name) {
-        base
-    } else {
-        let mut branches = read_branch_figures(git, place, root).await?;
-        branches.retain(|candidate| candidate.name != name);
-        branches.sort_by_key(|candidate| {
-            (
-                match candidate.name.as_str() {
-                    "main" => 0,
-                    "master" => 1,
-                    _ => 2,
-                },
-                std::cmp::Reverse(candidate.newest_commit_seconds),
-            )
-        });
-        branches
-            .into_iter()
-            .next()
-            .map_or_else(|| name.to_owned(), |candidate| candidate.name)
-    };
+    let (base, reference) =
+        if let Some((base, remote)) = preferred.filter(|(base, _)| local_name(base) != name) {
+            let reference = base_reference(git, place, root, &base, remote, comparison).await?;
+            (base, reference)
+        } else {
+            let mut branches = read_branch_figures(git, place, root).await?;
+            branches.retain(|candidate| candidate.name != name);
+            branches.sort_by_key(|candidate| {
+                (
+                    match candidate.name.as_str() {
+                        "main" => 0,
+                        "master" => 1,
+                        _ => 2,
+                    },
+                    std::cmp::Reverse(candidate.newest_commit_seconds),
+                )
+            });
+            match branches.into_iter().next() {
+                Some(candidate) => {
+                    let reference = format!("{BRANCH_REF_PREFIX}{}", candidate.name);
+                    (candidate.name, reference)
+                }
+                None if matches!(comparison, Comparison::Review) => {
+                    return Err(DiffError::OutsideBranch);
+                }
+                None => (name.to_owned(), "HEAD".to_owned()),
+            }
+        };
     let head = commit(git, place, root, "HEAD").await?;
-    let base_id = commit(git, place, root, &base).await?;
+    let base_id = commit(git, place, root, &reference).await?;
     Ok(BranchPair {
         request_url: None,
         base: ComparisonEnd {
@@ -241,6 +305,51 @@ pub async fn local_branches(
             commit: head,
         },
     })
+}
+
+// Short branch names must beat same-named tags. A remote default can supply
+// the recorded branch when that branch has no local copy.
+async fn base_reference(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    base: &str,
+    default: Option<String>,
+    comparison: Comparison,
+) -> Result<String, DiffError> {
+    if default.is_none()
+        && (base.starts_with("refs/") || GitObjectId::new(base.to_owned()).is_some())
+    {
+        return Ok(base.to_owned());
+    }
+    let local = format!("{BRANCH_REF_PREFIX}{base}");
+    let remote = format!("{REMOTE_REF_PREFIX}{base}");
+    let heads = read_ref_heads(
+        git,
+        place,
+        root,
+        &[&local, &remote],
+        UpstreamDistanceRead::Skipped,
+    )
+    .await?;
+    if heads.contains_key(&local) {
+        return Ok(local);
+    }
+    if let Some(default) = default {
+        return Ok(default);
+    }
+    if heads.contains_key(&remote) {
+        return Ok(remote);
+    }
+    if let Some((branch, reference)) = read_remote_default_ref(git, place, root).await?
+        && branch == base
+    {
+        return Ok(reference);
+    }
+    match comparison {
+        Comparison::Picker => Ok(base.to_owned()),
+        Comparison::Review => Err(DiffError::OutsideBranch),
+    }
 }
 
 const LOG_FIELDS: &str = "--format=%H%x00%h%x00%ct%x00%(trailers:key=Agent-Run,valueonly)%x00%s";

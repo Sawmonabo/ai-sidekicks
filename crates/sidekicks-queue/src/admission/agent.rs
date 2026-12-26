@@ -26,6 +26,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     ObservedBinding, RunOpening, StartRunParams,
 };
+use sidekicks_provider::driver::error_causes::RecoveryOrigin;
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_session::agent_tree::store::AgentTreeNode;
@@ -51,7 +52,7 @@ use sidekicks_workspace::working_folder::read_working_folder;
 use tokio::sync::oneshot;
 
 use super::opening::{DriverOpening, read_step_bound};
-use super::{Placed, QueueAdmission, TIMED_OUT_DETAIL, opening_words};
+use super::{Placed, QueueAdmission, opening_words};
 use crate::agent_switch::prepare_delivery;
 use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
@@ -545,14 +546,7 @@ impl QueueAdmission {
                 }
                 let waiting = self.read_waiting(run_id).await?;
                 return self
-                    .end_waiting_undelivered(
-                        &hold,
-                        run_id,
-                        waiting,
-                        None,
-                        QueueItemNotDeliveredReason::TimedOut {},
-                        TIMED_OUT_DETAIL.clone(),
-                    )
+                    .end_waiting_undelivered(&hold, run_id, waiting, None, None)
                     .await;
             }
             Placed::Admitted => {}
@@ -647,7 +641,12 @@ impl AgentStart {
             execution_posture,
             start_driver: Box::new(move || {
                 let turn = Arc::clone(&turn);
-                async move { turn.open().await }.boxed()
+                let origin = if is_continue {
+                    RecoveryOrigin::Continue
+                } else {
+                    RecoveryOrigin::RunStart
+                };
+                async move { turn.open(origin).await }.boxed()
             }),
             interrupt_driver: Box::new(move || {
                 let driver = Arc::clone(&driver);
@@ -685,7 +684,7 @@ impl AgentStart {
         Ok(())
     }
 
-    async fn open(&self) -> Result<ExecutionPosture, PortError> {
+    async fn open(&self, origin: RecoveryOrigin) -> Result<ExecutionPosture, PortError> {
         let deps = &self.admission.deps;
         let prepared = &self.prepared;
         let binding_id = deps
@@ -696,6 +695,7 @@ impl AgentStart {
                 &self.agent,
                 prepared,
                 self.working_folder.clone(),
+                origin,
             )
             .await?;
         // Bind the new run before releasing the old one so the provider always has an owner.

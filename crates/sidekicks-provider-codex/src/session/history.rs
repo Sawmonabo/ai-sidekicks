@@ -278,7 +278,7 @@ pub(crate) async fn find_codex_turn(
                 });
             }
             Ok(false) => {}
-            Err(error) if is_items_list_unserved(&error) => {
+            Err(error) if error.unsupported_method() == Some(THREAD_ITEMS_LIST_METHOD) => {
                 let opened =
                     find_opening_turn(connection, thread_id, &candidates[index..], &sought).await?;
                 return Ok(match opened {
@@ -469,16 +469,6 @@ fn sent_second_of(message_id: &str) -> Option<i64> {
         .get_timestamp()?
         .to_unix();
     i64::try_from(seconds).ok()
-}
-
-// Whether `error` is Codex's method-not-found answer to `thread/items/list`, which it gives for a
-// thread with legacy history.
-fn is_items_list_unserved(error: &CodexError) -> bool {
-    matches!(
-        error,
-        CodexError::ProviderRequest { code, .. }
-            if *code == i64::from(JsonRpcErrorCode::MethodNotFound.code())
-    )
 }
 
 // The turn among `candidates` whose first user message, as Codex's summary of each turn shows it,

@@ -18,6 +18,8 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
@@ -184,6 +186,14 @@ impl SessionSpawnContextResolver for FolderContexts {
     ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn std::error::Error + Send + Sync>>> {
         let run_folder = self.work.clone();
         async move { Ok(Some(run_folder)) }.boxed()
+    }
+
+    fn resolve_review_base(
+        &self,
+        _session_id: SessionId,
+        _run_id: RunId,
+    ) -> BoxFuture<'_, Result<GitObjectId, Box<dyn std::error::Error + Send + Sync>>> {
+        async { Ok(GitObjectId::new("a".repeat(40)).expect("the scripted base commit")) }.boxed()
     }
 }
 

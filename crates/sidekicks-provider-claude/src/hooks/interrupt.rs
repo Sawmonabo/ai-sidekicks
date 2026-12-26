@@ -17,7 +17,6 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::capability_probe::UNSUPPORTED_SUBTYPE_PREFIX;
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::run::routes::ClaudeRunRoute;
 use crate::run::start::ClaudeRunStart;
@@ -26,7 +25,7 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::slots::ClaudeInterruptSlot;
 use crate::session::state::LiveClaudeSession;
-use crate::session::transport::control::ClaudeControlRequest;
+use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::inbound::ClaudeControlAnswer;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -259,8 +258,8 @@ impl ClaudeInterrupt {
 
 fn read_event(answer: &Result<ClaudeControlAnswer, ClaudeSessionError>) -> Option<InterruptEvent> {
     match answer {
-        Err(ClaudeSessionError::ControlRequestRefused { provider_error, .. })
-            if provider_error.starts_with(UNSUPPORTED_SUBTYPE_PREFIX) =>
+        Err(error)
+            if error.unsupported_control() == Some(ClaudeControlSubtype::GetHooksListing) =>
         {
             Some(InterruptEvent::Absent)
         }
@@ -316,7 +315,11 @@ pub(crate) async fn read_catalog(
                 .dispatch(InboundDelivery::SessionNotice { session_id, notice })
                 .await
         {
-            tracing::warn!(%session_id, error = &error as &(dyn std::error::Error + 'static), "could not post the hook catalog warning");
+            tracing::warn!(
+                %session_id,
+                error = &error as &(dyn std::error::Error + 'static),
+                "could not post the hook catalog warning"
+            );
         }
     }
     answer

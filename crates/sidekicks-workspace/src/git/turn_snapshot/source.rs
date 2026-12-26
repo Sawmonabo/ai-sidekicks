@@ -503,6 +503,30 @@ impl CheckoutSource {
         ))
     }
 
+    /// The enclosing worktree's recorded base and head, only while its registration
+    /// still matches the admitted checkout. Fails if the owner cannot be read.
+    pub fn read_owner_branches(
+        &self,
+        reader: &rusqlite::Connection,
+        mount: RepoMountId,
+        place: Option<&Place>,
+    ) -> rusqlite::Result<Option<(String, String)>> {
+        let Repository::Project {
+            worktree_id: Some(tree),
+            identity,
+            ..
+        } = &self.repository
+        else {
+            return Ok(None);
+        };
+        let Some(owner) = read_checkout_owners(reader, mount, Some(*tree))?.pop() else {
+            return Ok(None);
+        };
+        Ok((same_location(place, &owner.checkout, &self.checkout_root)
+            && identity.linked() == Some(&owner.registration))
+        .then_some((owner.base_branch, owner.head_branch)))
+    }
+
     /// Whether the snapshot store is this checkout's only Git repository.
     pub fn is_plain(&self) -> bool {
         matches!(self.repository, Repository::Project { common: None, .. })

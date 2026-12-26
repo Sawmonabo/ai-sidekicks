@@ -76,16 +76,6 @@ impl ClaudeInterventions {
                 .await?;
             return Ok(applied());
         }
-        let (content, attachments, review) = match payload.item {
-            RunOpeningItem::Message {
-                content,
-                attachments,
-                skills: _,
-            } => (content.as_str().to_owned(), attachments, None),
-            RunOpeningItem::Review { target } => {
-                (review_text(target).text, Vec::new(), Some(target))
-            }
-        };
         let (session_id, compaction_written) = match route {
             Some(ClaudeRunRoute::Lead { session_id, .. }) => (session_id, None),
             Some(ClaudeRunRoute::Child(_) | ClaudeRunRoute::Apart) => {
@@ -100,14 +90,35 @@ impl ClaudeInterventions {
             .slots
             .live_session(session_id)
             .ok_or_else(|| no_live_run(run_id))?;
-        ClaudeCommandCheck::read(&content, review.is_some()).check(&live)?;
         let order = self.steer_order_for(session_id);
-        let (place, attachment_blocks) = futures::join!(
-            Arc::clone(&order).lock_owned(),
-            compose_claude_attachment_blocks(&*start.attachments, &session_id, &attachments)
-        );
-        let attachment_blocks =
-            attachment_blocks.map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let place = Arc::clone(&order).lock_owned();
+        let (place, content, attachment_blocks, review) = match payload.item {
+            RunOpeningItem::Message {
+                content,
+                attachments,
+                skills: _,
+            } => {
+                ClaudeCommandCheck::read(content.as_str(), false).check(&live)?;
+                let (place, blocks) = futures::join!(
+                    place,
+                    compose_claude_attachment_blocks(
+                        &*start.attachments,
+                        &session_id,
+                        &attachments
+                    )
+                );
+                let blocks = blocks.map_err(|error| DriverError::Internal(Box::new(error)))?;
+                (place, content.as_str().to_owned(), blocks, None)
+            }
+            RunOpeningItem::Review { target } => {
+                ClaudeCommandCheck::Builtin(CLAUDE_REVIEW_SKILL_NAME).check(&live)?;
+                let place = place.await;
+                let text = review_text(start, session_id, run_id, target)
+                    .await?
+                    .ok_or(SteerTurnEndedError { run_id })?;
+                (place, text.text, Vec::new(), Some(target))
+            }
+        };
         // A held steer answers the queue before its frame goes out. Reserve
         // its id here so even a failed release can settle that exact hand.
         let steer = ClaudeSteer {

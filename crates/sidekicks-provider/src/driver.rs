@@ -25,6 +25,8 @@ use sidekicks_contracts::provider::driver::output_speed::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::{ProviderPlanWord, ProviderVersion};
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
@@ -481,6 +483,14 @@ pub trait SessionSpawnContextResolver: Send + Sync {
         &self,
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>>;
+
+    /// The base commit for a branch review in the run's admitted checkout. Fails if the
+    /// session no longer owns that checkout or Git cannot resolve the base there.
+    fn resolve_review_base(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> BoxFuture<'_, Result<GitObjectId, Box<dyn Error + Send + Sync>>>;
 }
 
 /// Reads the accounts a provider runs on: an account's folders before any session runs on it, its

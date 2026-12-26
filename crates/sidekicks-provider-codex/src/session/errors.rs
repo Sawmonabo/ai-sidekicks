@@ -30,14 +30,15 @@ use sidekicks_provider::port::run_host::DaemonTurnHeld;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{ACCOUNT_LOGIN_START_METHOD, THREAD_FORK_METHOD};
+use crate::capability_probe::rejects_method;
 use crate::config_read::CodexConfigFileError;
 use crate::server_requests::CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON;
 
 /// The fork's boundary member, the turn the fork keeps up to.
 const REWIND_BOUNDARY_FIELD: &str = "lastTurnId";
 
-/// The refusal phrases that name a field rather than a method: a missing parameter and an
-/// undeclared one. `unknown variant` is left out because it names a method.
+/// A missing or undeclared field names a parameter. An unknown variant can name a method
+/// or a value within a parameter.
 const FIELD_LEVEL_REFUSAL_PHRASES: &[&str] = &["missing field", "unknown field"];
 
 /// The error code the service answers a request with when its inbound queue is full: the request
@@ -234,11 +235,14 @@ pub(crate) enum CodexUnansweredCause {
     },
 }
 
-/// Codex's own words for `error`: its answer's message where Codex answered the request with an
-/// error, else the words its chain carries; `None` where Codex said nothing.
+/// Codex's own words from its reply or the error chain. An unknown method's diagnostic
+/// can contain the entire method catalog and belongs only in the service.
 pub(crate) fn read_codex_failure_words(
     error: &CodexError,
 ) -> Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
+    if error.unsupported_method().is_some() {
+        return None;
+    }
     if let CodexError::ProviderRequest { message, .. } = error {
         return read_provider_words(message);
     }
@@ -292,6 +296,22 @@ impl CodexError {
             Ok(binding) => Self::from_daemon_turn_binding(*binding),
             Err(error) => Self::Driver(DriverError::Internal(error)),
         }
+    }
+
+    /// The exact operation Codex cannot serve on this request, if it said so.
+    pub(crate) fn unsupported_method(&self) -> Option<&str> {
+        if let Self::ProviderRequest {
+            method,
+            code,
+            message,
+            ..
+        } = self
+            && !self.is_service_draining()
+            && rejects_method(*code, message, method)
+        {
+            return Some(method);
+        }
+        None
     }
 
     /// Whether this is Codex's refusal to resume a conversation another runtime still writes.
@@ -348,8 +368,11 @@ impl CodexError {
     /// A metadata update can lose the active rollout before or after writing its index.
     pub(crate) fn is_missing_metadata_target(&self, thread_id: &str) -> bool {
         self.is_missing_thread(thread_id)
-            || matches!(self, Self::ProviderRequest { code: CODEX_INVALID_REQUEST_CODE, message, .. }
-            if message == &format!("no rollout found for thread id {thread_id}"))
+            || matches!(
+                self,
+                Self::ProviderRequest { code: CODEX_INVALID_REQUEST_CODE, message, .. }
+                    if message == &format!("no rollout found for thread id {thread_id}")
+            )
     }
 
     /// The exact thread/read refusal after looking in both the active and archived stores.
@@ -369,7 +392,9 @@ impl CodexError {
             self,
             Self::ProviderRequest { code: CODEX_INVALID_REQUEST_CODE, message, .. }
                 if message.strip_prefix(CODEX_TURN_NOT_FOUND_MESSAGE) == Some(turn_id)
-                    || message == &format!("beforeTurnId '{turn_id}' was not found in the source thread")
+                    || message == &format!(
+                        "beforeTurnId '{turn_id}' was not found in the source thread"
+                    )
         )
     }
 
@@ -464,10 +489,12 @@ impl CodexError {
         self.provider_refusal_words().is_some()
     }
 
-    /// Codex's own refusal of a request, the service neither overloaded nor draining, as the
-    /// refusal `code` in `message` with Codex's words bounded as its failure detail; any other
-    /// error is returned unchanged.
+    /// Only a supported operation can reject the requested value. Preserve a missing method
+    /// or a temporary service failure as its own error.
     pub(crate) fn refused_as(self, code: RefusalCode, message: &str) -> Self {
+        if self.unsupported_method().is_some() {
+            return self;
+        }
         let Some(words) = self.provider_refusal_words().map(str::to_owned) else {
             return self;
         };
@@ -517,15 +544,9 @@ impl std::fmt::Display for CodexUnansweredCause {
 }
 
 impl From<CodexError> for DriverError {
-    /// A transport failure, an over-large request, and the service's overloaded (`-32001`) and
-    /// draining answers refuse `provider.unavailable`; a written request with no answer is
-    /// `Unanswered`, `provider.timeout` past its deadline and `provider.unavailable` on a closed
-    /// connection or invalid reply. Only the overloaded and draining answers carry Codex's words as
-    /// `providerFailureDetail`; a failure already in the driver's shape is passed on as it is; a
-    /// refused fork boundary answers `provider.capability.unsupported` on the rollback flag with
-    /// Codex's refusal as `providerFailureDetail` where it gave words, and a session closed under
-    /// a wait `session.alreadyClosed`; the rest are internal failures, any other answer of Codex's
-    /// carrying its words as [`ProviderFailureWords`].
+    /// An unavailable method refuses only that operation. Overload and draining leave the
+    /// service temporarily unavailable. Keep requests with uncertain delivery unanswered
+    /// so callers cannot mistake them for a refusal and repeat the work.
     fn from(error: CodexError) -> Self {
         if let CodexError::Driver(error) = error {
             return error;
@@ -658,8 +679,17 @@ impl From<CodexError> for DriverError {
                         .with_source(error),
                 )
             }
-            CodexError::ProviderRequest { message: words, .. } => {
-                let words = words.clone();
+            CodexError::ProviderRequest { message, .. } => {
+                if error.unsupported_method().is_some() {
+                    return Self::from(provider_failure_refusal(
+                        &DESCRIPTOR.provider_id(),
+                        PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
+                        RefusalCode::ProviderCapabilityUnsupported,
+                        None,
+                        error,
+                    ));
+                }
+                let words = message.clone();
                 Self::Internal(ProviderFailureWords::over(&words, error))
             }
             CodexError::SessionAlreadyLive { .. }

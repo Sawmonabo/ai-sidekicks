@@ -49,7 +49,8 @@ pub(crate) const RECORD_LOCK_FILE_NAME: &str = "locked";
 /// What git writes in a record's lock while it makes the record, its own line end included.
 pub(crate) const INITIALIZING_LOCK: &[u8] = b"initializing\n";
 
-const REMOTE_REF_PREFIX: &[u8] = b"refs/remotes/";
+/// The prefix of every remote-tracking branch's full ref name.
+pub(crate) const REMOTE_REF_PREFIX: &str = "refs/remotes/";
 const REMOTE_HEAD_SUFFIX: &[u8] = b"/HEAD";
 // The name git's own `clone` gives its remote, preferred when several remotes name a default.
 const CLONE_REMOTE_NAME: &[u8] = b"origin";
@@ -533,6 +534,17 @@ pub(crate) async fn read_remote_default_branch(
     place: Option<&Place>,
     repository_root: &Path,
 ) -> Result<Option<String>, GitError> {
+    Ok(read_remote_default_ref(git, place, repository_root)
+        .await?
+        .map(|(branch, _)| branch))
+}
+
+/// The default branch and its full remote-tracking ref, if any. Fails on a Git read error.
+pub(crate) async fn read_remote_default_ref(
+    git: &GitRunner,
+    place: Option<&Place>,
+    repository_root: &Path,
+) -> Result<Option<(String, String)>, GitError> {
     let output = git
         .run(
             place,
@@ -541,38 +553,26 @@ pub(crate) async fn read_remote_default_branch(
                 &[
                     "for-each-ref",
                     "--format=%(refname)%00%(symref)",
-                    "refs/remotes/",
+                    REMOTE_REF_PREFIX,
                 ],
             )),
         )
         .await?;
-    let mut defaults = Vec::new();
-    for line in output_lines(&output.stdout) {
+    let defaults = output_lines(&output.stdout).filter_map(|line| {
         let mut fields = line.splitn(2, |byte| *byte == 0);
-        let (Some(ref_name), Some(target)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let Some(remote) = ref_name
-            .strip_prefix(REMOTE_REF_PREFIX)
-            .and_then(|name| name.strip_suffix(REMOTE_HEAD_SUFFIX))
-        else {
-            continue;
-        };
+        let (ref_name, target) = (fields.next()?, fields.next()?);
+        let remote = ref_name
+            .strip_prefix(REMOTE_REF_PREFIX.as_bytes())?
+            .strip_suffix(REMOTE_HEAD_SUFFIX)?;
         // The HEAD names a branch of its own remote: `refs/remotes/<remote>/<branch>`.
         let remote_prefix = &ref_name[..ref_name.len() - b"HEAD".len()];
-        let Some(branch) = target
-            .strip_prefix(remote_prefix)
-            .filter(|branch| !branch.is_empty())
-        else {
-            continue;
-        };
-        defaults.push((remote, branch));
-    }
+        let branch = target.strip_prefix(remote_prefix)?;
+        (!branch.is_empty()).then_some((remote, branch, target))
+    });
+    let text = |name: &[u8]| String::from_utf8_lossy(name).into_owned();
     Ok(defaults
-        .iter()
-        .find(|(remote, _)| *remote == CLONE_REMOTE_NAME)
-        .or(defaults.first())
-        .map(|(_, branch)| String::from_utf8_lossy(branch).into_owned()))
+        .min_by_key(|(remote, _, _)| *remote != CLONE_REMOTE_NAME)
+        .map(|(_, branch, target)| (text(branch), text(target))))
 }
 
 /// The branch `folder` has checked out, or `None` while its HEAD is detached or names no branch.

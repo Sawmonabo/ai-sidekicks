@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 use sidekicks_contracts::jsonrpc::message::JsonRpcId;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
+use sidekicks_provider::driver::error_causes::incompatible_handshake;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::port::raw_provider_messages::{
     RawProviderMessages, record_raw_provider_message,
@@ -293,7 +294,14 @@ pub(crate) async fn open_codex_connection(
     let deadline = Instant::now() + handshake_timeout;
     let reply = connection
         .request_within(INITIALIZE_METHOD, &initialize, handshake_timeout)
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.unsupported_method() == Some(INITIALIZE_METHOD) {
+                CodexError::Driver(incompatible_handshake(&DESCRIPTOR, error))
+            } else {
+                error
+            }
+        })?;
     let report = crate::version::read_reported_version(&reply, client_name)?;
     let text = json!({
         "jsonrpc": JSON_RPC_VERSION,

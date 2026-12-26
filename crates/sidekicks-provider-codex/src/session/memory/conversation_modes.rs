@@ -19,7 +19,7 @@ use sidekicks_provider::driver::session_inspector::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{MemoryHome, feature_switch, policy, unsupported};
+use super::{MemoryHome, feature_switch, policy};
 use crate::app_server_protocol::{
     THREAD_MEMORY_MODE_SET_METHOD, ThreadMemoryMode, ThreadMemoryModeSetParams,
 };
@@ -102,7 +102,9 @@ impl Target {
             Ok(_) => Ok(Outcome::Unconfirmed(unreadable_reply(
                 THREAD_MEMORY_MODE_SET_METHOD,
             ))),
-            Err(error) if unsupported(&error) => Ok(Outcome::Unsupported),
+            Err(error) if error.unsupported_method() == Some(THREAD_MEMORY_MODE_SET_METHOD) => {
+                Ok(Outcome::Unsupported)
+            }
             Err(error @ CodexError::Unanswered { .. }) => Ok(Outcome::Unconfirmed(error)),
             Err(error @ CodexError::ProviderRequest { code, .. })
                 if code == i64::from(JsonRpcErrorCode::InternalError.code())

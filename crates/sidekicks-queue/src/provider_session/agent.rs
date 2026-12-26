@@ -17,7 +17,7 @@ use sidekicks_provider::driver::agent_run::{
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
-use sidekicks_provider::driver::error_causes::RecoveryTarget;
+use sidekicks_provider::driver::error_causes::{RecoveryOrigin, RecoveryTarget};
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
 };
@@ -156,6 +156,7 @@ impl ProviderSessions {
         agent: &AgentSubscribeEntry,
         opening: &SessionProviderOpening,
         working_folder: PathBuf,
+        origin: RecoveryOrigin,
     ) -> Result<RuntimeBindingId, PortError> {
         let mut session = opening.create_params.clone();
         let session_id = session.session_id;
@@ -228,8 +229,13 @@ impl ProviderSessions {
                 cursors.forget_binding(&binding_id);
                 drop(transition);
                 drop(account_hold);
-                self.post_open_action(session_id, &error, RecoveryTarget::Independent(&agent.name))
-                    .await;
+                self.post_open_action(
+                    session_id,
+                    &error,
+                    RecoveryTarget::Independent(&agent.name),
+                    origin,
+                )
+                .await;
                 return Err(error.into());
             }
         };

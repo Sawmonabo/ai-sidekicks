@@ -7,6 +7,8 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::test_registry::TestProviderAccounts;
@@ -91,5 +93,13 @@ impl SessionSpawnContextResolver for OneFolder {
     ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn std::error::Error + Send + Sync>>> {
         let run_folder = self.0.clone();
         async move { Ok(Some(run_folder)) }.boxed()
+    }
+
+    fn resolve_review_base(
+        &self,
+        _session_id: SessionId,
+        _run_id: RunId,
+    ) -> BoxFuture<'_, Result<GitObjectId, Box<dyn std::error::Error + Send + Sync>>> {
+        async { Err("the test folder has no repository".into()) }.boxed()
     }
 }

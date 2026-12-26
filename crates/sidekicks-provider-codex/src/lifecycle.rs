@@ -627,6 +627,7 @@ impl CodexDriver {
         let rate_limits = self.rate_limits.clone();
         let run_start = Arc::new(CodexRunStart::new(CodexRunStartDependencies {
             tasks: self.tasks.clone(),
+            spawn_contexts: Arc::clone(&self.spawn_contexts),
             readings: independent_agent
                 .is_none()
                 .then(|| Arc::clone(&ports.session_message_readings)),

@@ -12,7 +12,9 @@ use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::error_causes::{RecoveryTarget, read_provider_failure_words};
+use sidekicks_provider::driver::error_causes::{
+    RecoveryOrigin, RecoveryTarget, read_provider_failure_words,
+};
 use sidekicks_provider::driver::session_control::{KeptRunTurns, KeptTurnsEnding};
 use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_session::interventions::store::InterruptedRequest;
@@ -229,12 +231,15 @@ impl StartupRecovery {
                     error = &refused as &(dyn Error + 'static),
                     "the driver failed to resume a session's conversation after the restart"
                 );
-                if let Some(notice) = refused.recovery_notice(session_id, RecoveryTarget::Lead)
-                    && let Err(error) = self
-                        .deps
-                        .provider_sessions
-                        .append_notice(session_id, notice, Vec::new(), None)
-                        .await
+                if let Some(notice) = refused.recovery_notice(
+                    session_id,
+                    RecoveryTarget::Lead,
+                    RecoveryOrigin::Automatic,
+                ) && let Err(error) = self
+                    .deps
+                    .provider_sessions
+                    .append_notice(session_id, notice, Vec::new(), None)
+                    .await
                 {
                     tracing::warn!(%session_id, %error, "the resume refusal could not be posted");
                 }

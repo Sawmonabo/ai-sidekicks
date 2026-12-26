@@ -7,7 +7,7 @@ use std::sync::Arc;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::SessionNoticePostedPayload;
-use sidekicks_provider::driver::error_causes::RecoveryTarget;
+use sidekicks_provider::driver::error_causes::{RecoveryOrigin, RecoveryTarget};
 use sidekicks_provider::port::tool_server_route::ToolServerOpening;
 use sidekicks_provider::run::delivery::InboundDelivery;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
@@ -207,8 +207,11 @@ impl CodexSessionEstablishment {
                                 RecoveryTarget::Independent(&agent.name)
                             });
                         if let CodexError::Driver(driver) = &error
-                            && let Some(notice) =
-                                driver.recovery_notice(task.record.session_id, target)
+                            && let Some(notice) = driver.recovery_notice(
+                                task.record.session_id,
+                                target,
+                                RecoveryOrigin::Automatic,
+                            )
                         {
                             let notice = InboundDelivery::SessionNotice {
                                 session_id: task.record.session_id,

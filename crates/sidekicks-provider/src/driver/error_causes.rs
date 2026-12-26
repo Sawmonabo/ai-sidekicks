@@ -9,12 +9,14 @@ use std::io;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::{AgentId, ToolName};
+use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::declaration::{ProviderOptionSettings, ProviderSessionOption};
 use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::failure_cause::RunFailureCause;
+use sidekicks_contracts::run::failure_cause::{DaemonFailureOrigin, RunFailureCause};
 use sidekicks_contracts::run::queue::refusals::ProviderProcessEndedDetails;
 use sidekicks_contracts::session::controls::events::{ProviderWarningSource, SessionNotice};
 use sidekicks_contracts::session::controls::methods::SideQuestionId;
@@ -22,8 +24,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
-
-use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_std::error_description::describe_error;
 
 use crate::driver::ProviderDescriptor;
@@ -195,7 +195,18 @@ pub fn provider_failure_refusal(
         .with_source(source)
 }
 
-/// The conversation an automatic recovery notice should direct the person to.
+/// Where an opening's failure can be reported.
+#[derive(Clone, Copy)]
+pub enum RecoveryOrigin {
+    /// The new run records a setup failure alongside its opening message.
+    RunStart,
+    /// A failed continuation leaves the old run at its previous wait or interruption.
+    Continue,
+    /// No one requested this restart or reconnection.
+    Automatic,
+}
+
+/// The conversation a recovery notice should direct the person to.
 pub enum RecoveryTarget<'a> {
     /// The session's current conversation.
     Lead,
@@ -203,6 +214,64 @@ pub enum RecoveryTarget<'a> {
     Independent(&'a ToolName),
     /// A destination whose hand-over could not open its previous conversation.
     SwitchDestination,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the run could not start")]
+struct SetupRefusal {
+    code: RefusalCode,
+    message: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+    #[source]
+    source: Box<dyn Error + Send + Sync>,
+}
+
+impl SetupRefusal {
+    fn find<'error>(error: &'error (dyn Error + 'static)) -> Option<&'error Self> {
+        std::iter::successors(Some(error), |&cause| cause.source())
+            .find_map(|cause| cause.downcast_ref::<Self>())
+    }
+}
+
+/// Keep a local setup explanation through transparent error wrappers. The underlying
+/// diagnostic stays in the service, even when it contains provider or repository data.
+pub(crate) fn setup_refusal(
+    message: &str,
+    code: RefusalCode,
+    source: Box<dyn Error + Send + Sync>,
+) -> DomainError {
+    DomainError::new(message, code).with_source(SetupRefusal {
+        code,
+        message: read_provider_words(message).expect("a setup explanation is nonblank"),
+        source,
+    })
+}
+
+/// The driver's own explanation of a failed setup, if it supplied one for this action.
+pub fn driver_setup_failure(error: &(dyn Error + 'static)) -> Option<RunFailureCause> {
+    let refusal = SetupRefusal::find(error)?;
+    Some(RunFailureCause::SetupFailed {
+        origin: DaemonFailureOrigin::Value,
+        code: Some(
+            FreeFormText::new(refusal.code.as_str().to_owned())
+                .expect("a refusal code fits the wire handle"),
+        ),
+        message: refusal.message.clone(),
+    })
+}
+
+/// The provider explicitly rejected the handshake itself. A failed connection, an unreadable
+/// reply or an unavailable optional operation cannot establish this.
+pub fn incompatible_handshake(
+    provider: &ProviderDescriptor,
+    error: impl Error + Send + Sync + 'static,
+) -> DriverError {
+    let message = format!(
+        "Update {APP_DISPLAY_NAME} to use this version of {}",
+        provider.name
+    );
+    let refusal = setup_refusal(&message, RefusalCode::ProviderUnavailable, Box::new(error))
+        .with_detail(json!({ "providerId": provider.provider_id().as_str() }));
+    with_fallback_action(refusal, &message).into()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -245,23 +314,30 @@ impl DriverError {
         }
     }
 
-    /// Automatic recovery has no caller to display the local action to.
+    /// Only a continuation needs a notice for a setup refusal. A new run records its own
+    /// failure and automatic recovery keeps history accessible without update prompts.
     pub fn recovery_notice(
         &self,
         session_id: SessionId,
         target: RecoveryTarget<'_>,
+        origin: RecoveryOrigin,
     ) -> Option<SessionNotice> {
         let action = self.recovery_action()?;
+        if !matches!(origin, RecoveryOrigin::Continue) && SetupRefusal::find(self).is_some() {
+            return None;
+        }
         let goal = self
             .source()
             .and_then(|cause| cause.downcast_ref::<ActiveGoal>());
         let text = match (target, goal) {
             (RecoveryTarget::SwitchDestination, Some(goal)) => read_provider_words(&format!(
-                "Pause the goal in the original {} conversation with /goal pause before switching back.",
+                "Pause the goal in the original {} conversation with /goal pause before \
+                 switching back.",
                 goal.provider
             )),
             (RecoveryTarget::Independent(name), Some(_)) => read_provider_words(&format!(
-                "Use /goal pause in the conversation with {}. Use /goal resume there once it opens.",
+                "Use /goal pause in the conversation with {}. Use /goal resume there once it \
+                 opens.",
                 name.as_str()
             )),
             (RecoveryTarget::Independent(name), None) => {
@@ -286,7 +362,11 @@ pub fn actionable_refusal(
     code: RefusalCode,
     error: impl Error + Send + Sync + 'static,
 ) -> DomainError {
-    let mut refusal = provider_failure_refusal(provider, explanation, code, None, error);
+    let refusal = provider_failure_refusal(provider, explanation, code, None, error);
+    with_fallback_action(refusal, explanation)
+}
+
+fn with_fallback_action(mut refusal: DomainError, explanation: &str) -> DomainError {
     refusal
         .detail
         .get_or_insert_with(Default::default)
@@ -386,7 +466,7 @@ impl ProviderAxisInvalid {
         larger: bool,
         standard: &str,
     ) -> Result<(), Self> {
-        // A model whose larger window has its own ID can be selected before its token count arrives.
+        // A larger window with its own model ID can be selected before its token count arrives.
         let model = find_provider_model_row(models, model_id, larger)
             .or_else(|| find_provider_model_row(models, model_id, true));
         if speed == standard

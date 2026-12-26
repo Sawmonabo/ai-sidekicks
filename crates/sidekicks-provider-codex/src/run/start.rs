@@ -17,6 +17,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
@@ -71,6 +72,8 @@ pub(crate) struct CodexRunStartDependencies {
     pub(crate) engine: Arc<dyn RunHost>,
     /// Binds a message's staged files.
     pub(crate) attachments: Arc<dyn AttachmentResolver>,
+    /// Resolves a review's base in the run's checkout.
+    pub(crate) spawn_contexts: Arc<PortRegistration<Arc<dyn SessionSpawnContextResolver>>>,
     /// The run engine's dispatch, which records a review's start.
     pub(crate) dispatch: Arc<dyn InboundDispatch>,
 }

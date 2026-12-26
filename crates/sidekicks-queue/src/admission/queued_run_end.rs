@@ -16,6 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::error_causes::driver_setup_failure;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::draft_store::returned_messages_statement;
 use sidekicks_session::interventions::interrupt_queue::QueuedChildStop;
@@ -175,15 +176,16 @@ impl QueueAdmission {
             drop(pending);
             None
         };
-        let (reason, detail) = match &error {
-            Some(error) => start_failure(error),
-            None => (
-                QueueItemNotDeliveredReason::TimedOut {},
-                TIMED_OUT_DETAIL.clone(),
-            ),
-        };
-        self.end_waiting_undelivered(&hold, run_id, messages, returned, reason, detail)
-            .await?;
+        self.end_waiting_undelivered(
+            &hold,
+            run_id,
+            messages,
+            returned,
+            error
+                .as_ref()
+                .map(|error| error as &(dyn Error + Send + Sync + 'static)),
+        )
+        .await?;
         error.map_or(Ok(()), Err)
     }
 
@@ -252,8 +254,7 @@ impl QueueAdmission {
         self.release(run_id);
         let hold = self.deps.session_lock.hold_checked(session_id).await?;
         let waiting = self.read_waiting(run_id).await?;
-        let (reason, detail) = start_failure(error);
-        self.end_waiting_undelivered(&hold, run_id, waiting, None, reason, detail)
+        self.end_waiting_undelivered(&hold, run_id, waiting, None, Some(error))
             .await
     }
 
@@ -372,9 +373,9 @@ impl QueueAdmission {
         run_id: RunId,
         waiting: Vec<QueueItemRecord>,
         returned: Option<QueueItemId>,
-        reason: QueueItemNotDeliveredReason,
-        detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        error: Option<&(dyn Error + Send + Sync + 'static)>,
     ) -> Result<(), QueueError> {
+        let (reason, cause) = start_failure(error);
         let mut statements = Vec::new();
         let outcomes = waiting
             .into_iter()
@@ -398,11 +399,7 @@ impl QueueAdmission {
             .collect();
         let failed = RunStateEntry::Failed {
             intended_close: None,
-            failure_cause: Some(RunFailureCause::SetupFailed {
-                origin: DaemonFailureOrigin::Value,
-                code: None,
-                message: detail,
-            }),
+            failure_cause: Some(cause),
             provider_failure_detail: None,
             process_exit: None,
         };
@@ -521,13 +518,26 @@ fn emptied_run(run_id: RunId) -> RunStateChange {
 }
 
 fn start_failure(
-    error: &(dyn Error + Send + Sync + 'static),
-) -> (
-    QueueItemNotDeliveredReason,
-    FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
-) {
-    (
-        failed_delivery_reason(QueueItemDeliveryFailureCause::StartFailed, Some(error)),
-        bound_failure_detail(&describe_error(error), START_FAILED_FALLBACK.clone()),
-    )
+    error: Option<&(dyn Error + Send + Sync + 'static)>,
+) -> (QueueItemNotDeliveredReason, RunFailureCause) {
+    let setup = |message| RunFailureCause::SetupFailed {
+        origin: DaemonFailureOrigin::Value,
+        code: None,
+        message,
+    };
+    match error {
+        Some(error) => (
+            failed_delivery_reason(QueueItemDeliveryFailureCause::StartFailed, Some(error)),
+            driver_setup_failure(error).unwrap_or_else(|| {
+                setup(bound_failure_detail(
+                    &describe_error(error),
+                    START_FAILED_FALLBACK.clone(),
+                ))
+            }),
+        ),
+        None => (
+            QueueItemNotDeliveredReason::TimedOut {},
+            setup(TIMED_OUT_DETAIL.clone()),
+        ),
+    }
 }

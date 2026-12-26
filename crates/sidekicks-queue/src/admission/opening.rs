@@ -27,6 +27,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     RunOpening, RunOpeningItem, StartRunParams,
 };
+use sidekicks_provider::driver::error_causes::RecoveryOrigin;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
     DaemonTurnProcess, InterruptRunRequest,
@@ -591,9 +592,14 @@ impl QueueAdmission {
             Some(_) => OpeningTarget::HandOver(target),
             None => OpeningTarget::Admitted(target),
         });
+        let origin = if target.is_some() {
+            RecoveryOrigin::RunStart
+        } else {
+            RecoveryOrigin::Continue
+        };
         self.deps
             .provider_sessions
-            .open_queued(session_id, run_id, target)
+            .open_queued(session_id, run_id, target, origin)
             .await?;
         self.settle_session(session_id, driver.as_ref()).await?;
         let (binding_id, committed) = self

@@ -26,7 +26,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{
     bound_failure_detail, is_session_turn_in_flight,
 };
-use sidekicks_provider::driver::error_causes::read_provider_failure_words;
+use sidekicks_provider::driver::error_causes::{driver_setup_failure, read_provider_failure_words};
 use sidekicks_provider::driver::run_control::DriverRunRefusal;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -711,8 +711,7 @@ impl RunEngine {
         }
     }
 
-    // Ends a run whose start failed `failed`: refused as the daemon's own refusal where its driver
-    // refused the start, else a provider failure carrying the provider's own words, if any.
+    // Keep setup guidance on the failed run. Only the provider's own words belong in its detail.
     async fn end_failed_start(
         &self,
         run_id: RunId,
@@ -721,20 +720,7 @@ impl RunEngine {
     ) -> Result<(), RunEngineError> {
         let (failure_category, failure_cause, provider_failure_detail) =
             match driver_run_refusal(start_error) {
-                Some(refusal) => (
-                    RunFailureCategory::Refused,
-                    Some(RunFailureCause::Refused {
-                        origin: RunRefusedOrigin::Daemon,
-                        model: refusal.model.clone(),
-                        sentence: Some(bound_failure_detail(
-                            &refusal.sentence,
-                            DRIVER_START_FAILURE_FALLBACK.clone(),
-                        )),
-                        explanation: None,
-                        safety_category: None,
-                    }),
-                    None,
-                ),
+                Some((category, cause)) => (category, Some(cause), None),
                 // Only the provider's own words; the daemon's stay in the start's failure.
                 None => (
                     RunFailureCategory::ProviderFailure,
@@ -810,17 +796,35 @@ fn failure_words(error: &RunEngineError) -> String {
 }
 
 // The refusal a driver's failed start carries, wherever in the failure's causes it sits.
-fn driver_run_refusal(start_error: &RunEngineError) -> Option<&DriverRunRefusal> {
+fn driver_run_refusal(
+    start_error: &RunEngineError,
+) -> Option<(RunFailureCategory, RunFailureCause)> {
     let RunEngineError::Driver { source, .. } = start_error else {
         return None;
     };
     if source.is::<AfterDelivery>() {
         return None;
     }
-    std::iter::successors(Some(&**source as &(dyn Error + 'static)), |&cause| {
+    if let Some(cause) = driver_setup_failure(source.as_ref()) {
+        return Some((RunFailureCategory::SetupFailure, cause));
+    }
+    let refusal = std::iter::successors(Some(&**source as &(dyn Error + 'static)), |&cause| {
         cause.source()
     })
-    .find_map(|cause| cause.downcast_ref::<DriverRunRefusal>())
+    .find_map(|cause| cause.downcast_ref::<DriverRunRefusal>())?;
+    Some((
+        RunFailureCategory::Refused,
+        RunFailureCause::Refused {
+            origin: RunRefusedOrigin::Daemon,
+            model: refusal.model.clone(),
+            sentence: Some(bound_failure_detail(
+                &refusal.sentence,
+                DRIVER_START_FAILURE_FALLBACK.clone(),
+            )),
+            explanation: None,
+            safety_category: None,
+        },
+    ))
 }
 
 // The words a setup failure's cause records, bounded as the cause holds them.

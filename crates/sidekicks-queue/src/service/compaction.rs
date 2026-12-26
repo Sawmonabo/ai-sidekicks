@@ -38,6 +38,7 @@ use sidekicks_provider::driver::contract::error::{
 use sidekicks_provider::driver::contract::params_and_results::{
     CompactContextParams, SessionProcessState,
 };
+use sidekicks_provider::driver::error_causes::RecoveryOrigin;
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::idle_sleep::{IdleSleepError, SessionIdleSleep};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemRecord};
@@ -287,7 +288,14 @@ impl RunQueue {
         };
         let (lead, call) = self.hold_lead_for_compaction(&hold).await;
         drop(hold);
-        let answered = self.compact_opened(session_id, run_id, lead.hold_id).await;
+        let origin = if continue_version.is_some() {
+            RecoveryOrigin::Continue
+        } else {
+            RecoveryOrigin::RunStart
+        };
+        let answered = self
+            .compact_opened(session_id, run_id, lead.hold_id, origin)
+            .await;
         drop(call);
         let queue_hold = self.session_lock.hold_session(session_id).await;
         let (answered, turn_changed) = match answered {
@@ -430,6 +438,7 @@ impl RunQueue {
         session_id: SessionId,
         run_id: RunId,
         hold_id: LeadHoldId,
+        origin: RecoveryOrigin,
     ) -> Result<(Result<CompactionAnswer, QueueError>, BoxFuture<'static, ()>), QueueError> {
         let never = || futures::future::pending().boxed();
         let driver = match self.read_compaction_driver(session_id).await {
@@ -442,7 +451,7 @@ impl RunQueue {
             Err(error) => return Ok((Err(error), never())),
         }
         self.provider_sessions
-            .open_queued(session_id, run_id, None)
+            .open_queued(session_id, run_id, None, origin)
             .await?;
         // Both marks are taken before the ask, so a change while it runs still wakes the wait.
         let turn_changed = driver.when_turn_changes(session_id);

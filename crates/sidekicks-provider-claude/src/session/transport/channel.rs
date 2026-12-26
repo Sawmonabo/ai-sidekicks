@@ -11,7 +11,9 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_platforms::PinnedProcess;
 
 use crate::session::errors::ClaudeSessionError;
-use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
+use crate::session::transport::control::{
+    ClaudeControlRequest, ClaudeControlSubtype, ClaudeThinkingDisplay,
+};
 use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestId};
 use crate::session::transport::user_message::{ClaudeUserFrame, ClaudeWriteAttempt};
 
@@ -75,7 +77,28 @@ pub(crate) trait ClaudeProcessChannel: Send + Sync {
     fn close(&self) -> BoxFuture<'_, ()>;
 }
 
-/// Asks Claude Code to move to `model`. A refusal names the model and the agent it was for.
+/// Request summaries without setting a thinking budget. Only a missing display control
+/// can be skipped. Other failures still need the caller's normal recovery.
+pub(crate) async fn request_thinking_summaries(
+    channel: &dyn ClaudeProcessChannel,
+) -> Result<(), ClaudeSessionError> {
+    match channel
+        .send_control_request(ClaudeControlRequest::SetMaxThinkingTokens {
+            thinking_display: ClaudeThinkingDisplay::Summarized,
+        })
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.unsupported_control() == Some(ClaudeControlSubtype::SetMaxThinkingTokens) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Ask Claude Code to move to `model`. Only a supported control can reject the model itself.
 pub(crate) async fn set_claude_model(
     channel: &dyn ClaudeProcessChannel,
     agent_id: AgentId,
@@ -88,6 +111,7 @@ pub(crate) async fn set_claude_model(
         .await
     {
         Ok(_) => Ok(()),
+        Err(error) if error.unsupported_control().is_some() => Err(error),
         Err(ClaudeSessionError::ControlRequestRefused {
             subtype: ClaudeControlSubtype::SetModel,
             provider_error,

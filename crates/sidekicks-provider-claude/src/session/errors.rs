@@ -12,19 +12,20 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::error::{
-    DriverError, read_provider_words, session_turn_in_flight_refusal,
+    DriverError, PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE, session_turn_in_flight_refusal,
 };
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::error_causes::{
     ProviderAxis, ProviderAxisInvalid, ProviderFailureWords, RequestUnanswered,
-    provider_failure_refusal,
+    incompatible_handshake, provider_failure_refusal,
 };
-use sidekicks_provider::driver::registry::provider_capability_refused;
+use sidekicks_provider::driver::registry::provider_capability_unsupported;
 use sidekicks_std::error_description::describe_error;
 
 use crate::DESCRIPTOR;
+use crate::capability_probe::rejects_subtype;
 use crate::session::transport::control::ClaudeControlSubtype;
 
 /// Why the driver cannot carry out a session or run operation.
@@ -194,15 +195,27 @@ impl ClaudeSessionUnavailableReason {
 }
 
 impl ClaudeSessionError {
-    /// The refusal `code` that Claude Code's own refusal of a control request answers as, with
-    /// `message` and Claude Code's words as `providerFailureDetail`; any other failure comes back
-    /// as it is.
+    /// The control this process explicitly said it does not support.
+    pub(crate) fn unsupported_control(&self) -> Option<ClaudeControlSubtype> {
+        if let Self::ControlRequestRefused {
+            subtype,
+            provider_error,
+        } = self
+            && rejects_subtype(provider_error, subtype.as_str())
+        {
+            return Some(*subtype);
+        }
+        None
+    }
+
+    /// A supported control can reject a selection. Preserve a missing control as its own error.
     pub(crate) fn into_refusal_as(
         self,
         code: RefusalCode,
         message: &str,
     ) -> Result<DomainError, Self> {
         match self {
+            error if error.unsupported_control().is_some() => Err(error),
             Self::ControlRequestRefused {
                 ref provider_error, ..
             } => {
@@ -240,17 +253,9 @@ impl ClaudeSessionError {
 }
 
 impl From<ClaudeSessionError> for DriverError {
-    /// A session's turn held by another turn answers the provider-neutral turn-in-flight refusal,
-    /// which the run engine reads to give way; any other unavailable session and an unwritable
-    /// input answer `provider.unavailable`, with no words of Claude Code's own; a request with no
-    /// answer is `Unanswered`, `provider.timeout` past its deadline and `provider.unavailable`
-    /// otherwise; a refused `cancel_async_message`, `mcp_set_servers` or `rewind_conversation`
-    /// means the build lacks it, answered `provider.capability.unsupported` on the steer,
-    /// tool-server or rollback flag with Claude Code's words. A refused background request keeps
-    /// its provider reason under `provider.unavailable`. A model refused at the start answers
-    /// `agent.providerAxisInvalid` naming the agent and the model; every other refusal and a held
-    /// slot are internal failures, a refusal carrying Claude Code's words as
-    /// [`ProviderFailureWords`].
+    /// An unknown initialization request requires an app update. An unknown optional control
+    /// refuses only its operation. A supported control can still refuse a particular request
+    /// without losing its capability. Keep uncertain delivery separate from a refusal.
     fn from(error: ClaudeSessionError) -> Self {
         let provider = DESCRIPTOR.provider_id();
         match &error {
@@ -293,24 +298,41 @@ impl From<ClaudeSessionError> for DriverError {
                 subtype,
                 provider_error,
             } => {
-                let words = provider_error.clone();
-                if *subtype == ClaudeControlSubtype::BackgroundTasks {
-                    Self::from(provider_failure_refusal(
-                        &provider,
-                        "Claude Code refused the move to the background",
-                        RefusalCode::ProviderUnavailable,
-                        Some(&words),
-                        error,
-                    ))
-                } else if let Some(flag) = missing_capability(*subtype) {
-                    let detail = read_provider_words(&words);
-                    Self::from(
-                        provider_capability_refused(&provider, flag, detail.as_ref())
-                            .with_source(ProviderFailureWords::over(&words, error)),
-                    )
-                } else {
-                    Self::Internal(ProviderFailureWords::over(&words, error))
+                match error.unsupported_control() {
+                    Some(ClaudeControlSubtype::Initialize) => {
+                        return incompatible_handshake(&DESCRIPTOR, error);
+                    }
+                    Some(control) => {
+                        if let Some(flag) = control_capability(control) {
+                            return Self::from(
+                                provider_capability_unsupported(&provider, flag).with_source(error),
+                            );
+                        }
+                        return Self::from(provider_failure_refusal(
+                            &provider,
+                            PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
+                            RefusalCode::ProviderCapabilityUnsupported,
+                            None,
+                            error,
+                        ));
+                    }
+                    None => {}
                 }
+                let words = provider_error.clone();
+                let message = if *subtype == ClaudeControlSubtype::BackgroundTasks {
+                    "Claude Code refused the move to the background"
+                } else if control_capability(*subtype).is_some() {
+                    "Claude Code refused this request"
+                } else {
+                    return Self::Internal(ProviderFailureWords::over(&words, error));
+                };
+                Self::from(provider_failure_refusal(
+                    &provider,
+                    message,
+                    RefusalCode::ProviderUnavailable,
+                    Some(&words),
+                    error,
+                ))
             }
             ClaudeSessionError::ModelNotOffered {
                 agent_id, model, ..
@@ -347,14 +369,13 @@ pub(crate) fn is_unavailable_for(
     })
 }
 
-// The capability a refused request shows the build lacks: a request the daemon composes cannot be
-// malformed, so a refusal of one of these means the build does not take it. `set_model`'s refusal
-// is the model check's own, never a missing capability.
-fn missing_capability(subtype: ClaudeControlSubtype) -> Option<DriverCapabilityFlag> {
+// Only these controls have a corresponding capability flag for their refusal.
+fn control_capability(subtype: ClaudeControlSubtype) -> Option<DriverCapabilityFlag> {
     match subtype {
         ClaudeControlSubtype::CancelAsyncMessage => Some(DriverCapabilityFlag::Steer),
         ClaudeControlSubtype::McpSetServers => Some(DriverCapabilityFlag::Mcp),
         ClaudeControlSubtype::RewindConversation => Some(DriverCapabilityFlag::Rollback),
+        ClaudeControlSubtype::SetModel => Some(DriverCapabilityFlag::ModelMutation),
         ClaudeControlSubtype::Initialize
         | ClaudeControlSubtype::Interrupt
         | ClaudeControlSubtype::ApplyFlagSettings
@@ -371,7 +392,6 @@ fn missing_capability(subtype: ClaudeControlSubtype) -> Option<DriverCapabilityF
         | ClaudeControlSubtype::ReloadPlugins
         | ClaudeControlSubtype::GetContextUsage
         | ClaudeControlSubtype::StopTask
-        | ClaudeControlSubtype::SetModel
         | ClaudeControlSubtype::GetBinaryVersion
         | ClaudeControlSubtype::GetUsage
         | ClaudeControlSubtype::McpMessage

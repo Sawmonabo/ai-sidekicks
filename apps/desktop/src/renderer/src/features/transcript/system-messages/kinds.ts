@@ -480,8 +480,16 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     wireType: "agent.run.failed",
     tone: "caution",
     read: (row, context) => {
-      const { processExit, provider } = row.payload as unknown as AgentRunFailedPayload;
+      const { processExit, provider, failureCause } =
+        row.payload as unknown as AgentRunFailedPayload;
       if (processExit === undefined || provider === undefined) {
+        if (
+          failureCause?.cause === "setupFailed" &&
+          (failureCause.code === "provider.unavailable" ||
+            failureCause.code === "git.action.unavailable")
+        ) {
+          return { label: failureCause.message };
+        }
         return undefined;
       }
       return {

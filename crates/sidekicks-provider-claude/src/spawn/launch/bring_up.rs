@@ -43,10 +43,11 @@ use crate::session::process::{
     ClaudeTurnHolds,
 };
 use crate::session::rules::ClaudeRulesError;
-use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::channel::{
+    ClaudeProcessChannel, request_thinking_summaries, set_claude_model,
+};
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSettingsReply,
-    ClaudeThinkingDisplay,
 };
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
@@ -476,7 +477,7 @@ pub(crate) async fn confirm_requested_model(
     if let Some((agent, model)) = request
         && initialize.offered_model(model).is_none()
     {
-        crate::session::transport::channel::set_claude_model(channel, agent, model).await?;
+        set_claude_model(channel, agent, model).await?;
     }
     Ok(())
 }
@@ -520,11 +521,7 @@ async fn configure(
             settings: compose_start_permissions(&settings_readback)?,
         })
         .await?;
-    process
-        .send_control_request(ClaudeControlRequest::SetMaxThinkingTokens {
-            thinking_display: ClaudeThinkingDisplay::Summarized,
-        })
-        .await?;
+    request_thinking_summaries(process).await?;
     Ok((initialize, settings_readback))
 }
 

@@ -6,16 +6,18 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
+use sidekicks_provider::driver::ports::resolve_review_range;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 
 use super::{ClaudeReviewProgress, ClaudeSessionControls};
 use crate::run::routes::ClaudeBoundRun;
-use crate::run::start::claude_session_unavailable;
+use crate::run::start::{ClaudeRunStart, claude_session_unavailable};
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::state::LiveClaudeSession;
 
@@ -37,7 +39,8 @@ impl ClaudeSessionControls {
         let session_id = opening.session_id;
         let live = self.run_start.live_session(session_id)?;
         require_review_skill(&live)?;
-        if target == SessionReviewTarget::Staged {
+        let Some(text) = review_text(&self.run_start, session_id, params.run_id, target).await?
+        else {
             // Only staged review bypasses start_run. Its writer still checks the lead's prompt.
             let original = live.process_identity;
             let live = self.run_start.prepare_opening_model(live, params).await?;
@@ -59,8 +62,7 @@ impl ClaudeSessionControls {
             return self
                 .start_queued_staged_review(&live, run, admission, params.delivery.clone())
                 .await;
-        }
-        let text = review_text(target);
+        };
         self.run_review(
             session_id,
             target,
@@ -145,18 +147,25 @@ pub(crate) fn require_review_skill(live: &LiveClaudeSession) -> Result<(), Drive
     .into())
 }
 
-/// The review command for `target`, typed as a person's words: with no words the skill reads the
-/// branch's commits ahead of its upstream and every uncommitted change; the working tree alone is
-/// named in words.
-pub(crate) fn review_text(target: SessionReviewTarget) -> OutboundText {
-    let text = match target {
-        SessionReviewTarget::Branch => format!("/{CLAUDE_REVIEW_SKILL_NAME}"),
-        SessionReviewTarget::WorkingTree | SessionReviewTarget::Staged => {
-            format!("/{CLAUDE_REVIEW_SKILL_NAME} the uncommitted changes in the working tree")
+/// The skill command for the session's own process. A staged review needs a separate
+/// worktree and has no such command. A missing branch base fails before delivery.
+pub(crate) async fn review_text(
+    start: &ClaudeRunStart,
+    session_id: SessionId,
+    run_id: RunId,
+    target: SessionReviewTarget,
+) -> Result<Option<OutboundText>, DriverError> {
+    let argument = match target {
+        SessionReviewTarget::Branch => {
+            resolve_review_range(&start.restarts.ports.spawn_contexts, session_id, run_id).await?
         }
+        SessionReviewTarget::WorkingTree => "only the uncommitted changes in the working tree, \
+                                             including staged, unstaged and untracked changes"
+            .to_owned(),
+        SessionReviewTarget::Staged => return Ok(None),
     };
-    OutboundText {
-        text,
+    Ok(Some(OutboundText {
+        text: format!("/{CLAUDE_REVIEW_SKILL_NAME} {argument}"),
         origin: OutboundTextOrigin::HumanText,
-    }
+    }))
 }

@@ -114,6 +114,9 @@ impl ClaudeSessionEstablishment {
                             send.acknowledge();
                             true
                         }
+                        Err(error) if error.unsupported_control().is_some() => {
+                            return Err(error.into());
+                        }
                         Ok(false) | Err(ClaudeSessionError::ControlRequestRefused { .. }) => false,
                         Err(error) => return Err(error.into()),
                     }

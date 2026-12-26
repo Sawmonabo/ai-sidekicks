@@ -114,6 +114,7 @@ impl LiveClaudeSession {
         }
         match applied {
             Ok(true) => {}
+            Err(error) if error.unsupported_control().is_some() => return Err(error.into()),
             Ok(false) | Err(ClaudeSessionError::ControlRequestRefused { .. }) if auto => {
                 return Err(permission_level_not_offered(PermissionLevel::Reviewed).into());
             }

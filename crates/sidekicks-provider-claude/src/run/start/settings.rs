@@ -15,9 +15,9 @@ use crate::session::controls::claude_full_model_id;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::state::{ClaudeLiveSettings, LiveClaudeSession, PendingSettings};
-use crate::session::transport::channel::set_claude_model;
+use crate::session::transport::channel::{request_thinking_summaries, set_claude_model};
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeFlagSettings, ClaudeSettingsReply, ClaudeThinkingDisplay,
+    ClaudeControlRequest, ClaudeFlagSettings, ClaudeSettingsReply,
 };
 use crate::session::ultracode::{read_claude_ultracode, requested_claude_ultracode};
 use crate::spawn::legs::assert_claude_session_realization;
@@ -104,11 +104,7 @@ impl ClaudeRunStart {
                     .map_err(DriverError::Internal)?;
                 self.refuse_unless_live(live, params.run_id)?;
             }
-            channel
-                .send_control_request(ClaudeControlRequest::SetMaxThinkingTokens {
-                    thinking_display: ClaudeThinkingDisplay::Summarized,
-                })
-                .await?;
+            request_thinking_summaries(channel).await?;
             self.refuse_unless_live(live, params.run_id)?;
             lock(&live.settings).pending_settings = Some(Arc::new(PendingSettings::Read));
         }

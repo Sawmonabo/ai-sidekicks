@@ -1,5 +1,5 @@
 //! Refusals after the queue has accepted a message or a held lead's answers.
-//! A local next step is a notice, never the provider's words in a delivery failure.
+//! A setup failure belongs to its run. A continuation has only its refusal notice.
 //! The original failure still settles the run and the waiting items.
 
 use std::error::Error;
@@ -9,7 +9,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::{ProviderWarningSource, SessionNotice};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::error_causes::RecoveryTarget;
+use sidekicks_provider::driver::error_causes::{RecoveryOrigin, RecoveryTarget};
 
 use super::errors::ProviderSessionError;
 use super::{OpeningTarget, ProviderSessions};
@@ -22,6 +22,7 @@ impl ProviderSessions {
         session_id: SessionId,
         run_id: RunId,
         opening: Option<OpeningTarget<'_>>,
+        origin: RecoveryOrigin,
     ) -> Result<(), ProviderSessionError> {
         let result = self.open(session_id, run_id, opening).await;
         if let Err(failed) = &result
@@ -31,7 +32,8 @@ impl ProviderSessions {
                 Some(OpeningTarget::HandOver(_)) => RecoveryTarget::SwitchDestination,
                 Some(OpeningTarget::Admitted(_)) | None => RecoveryTarget::Lead,
             };
-            self.post_open_action(session_id, driver, target).await;
+            self.post_open_action(session_id, driver, target, origin)
+                .await;
         }
         result
     }
@@ -42,8 +44,9 @@ impl ProviderSessions {
         session_id: SessionId,
         driver: &DriverError,
         target: RecoveryTarget<'_>,
+        origin: RecoveryOrigin,
     ) {
-        if let Some(notice) = driver.recovery_notice(session_id, target) {
+        if let Some(notice) = driver.recovery_notice(session_id, target, origin) {
             self.post_refusal(session_id, notice).await;
         }
     }
@@ -74,8 +77,13 @@ impl ProviderSessions {
                 .await
             }
             Some(ProviderSessionError::Driver(driver)) => {
-                self.post_open_action(session_id, driver, RecoveryTarget::Lead)
-                    .await;
+                self.post_open_action(
+                    session_id,
+                    driver,
+                    RecoveryTarget::Lead,
+                    RecoveryOrigin::Continue,
+                )
+                .await;
             }
             _ => {}
         }

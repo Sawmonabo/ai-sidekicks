@@ -12,6 +12,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_agent::tools::group::{AgentTool, AgentToolGroup};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
@@ -280,6 +282,14 @@ impl SessionSpawnContextResolver for SweptSpawnContexts {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>> {
         self.port.resolve_run_folder(session_id)
+    }
+
+    fn resolve_review_base(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> BoxFuture<'_, Result<GitObjectId, Box<dyn Error + Send + Sync>>> {
+        self.port.resolve_review_base(session_id, run_id)
     }
 }
 

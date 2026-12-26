@@ -156,48 +156,42 @@ fn classify_reply(reply: &Value, probe_name: &str) -> ProbeAnswer {
     let Some(code) = error.get("code").filter(|code| code.is_number()) else {
         return ProbeAnswer::Unrecognized;
     };
-    let code = code.as_i64();
-    // A build that answers method-not-found for a name it lacks is read as refusing it.
-    if code == Some(i64::from(JsonRpcErrorCode::MethodNotFound.code())) {
-        return ProbeAnswer::UnknownName;
-    }
-    // Invalid-request also answers a known method whose empty payload does not read, so the code
-    // alone decides nothing.
-    if code != Some(i64::from(JsonRpcErrorCode::InvalidRequest.code())) {
-        return ProbeAnswer::Accepted;
-    }
-    let refuses_probe = error
+    let message = error
         .get("message")
         .and_then(Value::as_str)
-        .and_then(read_unknown_variant)
-        .is_some_and(|(refused, accepted_list)| {
-            refused == probe_name && !quoted_names(accepted_list).any(|name| name == probe_name)
-        });
-    if refuses_probe {
+        .unwrap_or_default();
+    if code
+        .as_i64()
+        .is_some_and(|code| rejects_method(code, message, probe_name))
+    {
         ProbeAnswer::UnknownName
     } else {
         ProbeAnswer::Accepted
     }
 }
 
-// The refused name and the text of the accepted list in the first unknown-variant refusal
-// `message` holds.
-fn read_unknown_variant(message: &str) -> Option<(&str, &str)> {
-    message
-        .match_indices(UNKNOWN_VARIANT_OPENING)
-        .find_map(|(start, opening)| {
-            let (refused, rest) = message[start + opening.len()..].split_once('`')?;
-            let accepted_list = rest.strip_prefix(ACCEPTED_LIST_OPENING)?;
-            (!accepted_list.is_empty()).then_some((refused, accepted_list))
+/// Whether the service rejected this method. An invalid request can also name a rejected
+/// value inside a known method.
+pub(crate) fn rejects_method(code: i64, message: &str, method: &str) -> bool {
+    if code == i64::from(JsonRpcErrorCode::MethodNotFound.code()) {
+        return true;
+    }
+    if code != i64::from(JsonRpcErrorCode::InvalidRequest.code()) {
+        return false;
+    }
+    let Some((refusal, accepted)) = message.split_once(ACCEPTED_LIST_OPENING) else {
+        return false;
+    };
+    let refused = refusal
+        .strip_prefix("Invalid request: ")
+        .unwrap_or(refusal)
+        .strip_prefix(UNKNOWN_VARIANT_OPENING)
+        .and_then(|name| name.strip_suffix('`'));
+    refused == Some(method)
+        && accepted.split(", ").all(|entry| {
+            entry
+                .strip_prefix('`')
+                .and_then(|name| name.strip_suffix('`'))
+                .is_some_and(|name| !name.is_empty() && !name.contains('`') && name != method)
         })
-}
-
-// Every name between a pair of backticks in `text`.
-fn quoted_names(text: &str) -> impl Iterator<Item = &str> {
-    let mut pieces = text.split('`').skip(1);
-    std::iter::from_fn(move || {
-        let name = pieces.next()?;
-        pieces.next()?;
-        Some(name)
-    })
 }

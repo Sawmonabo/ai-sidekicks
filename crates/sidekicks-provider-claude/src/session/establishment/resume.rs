@@ -52,6 +52,7 @@ use crate::session::state::{ClaudeUsageEstablishment, LiveClaudeSession};
 use crate::session::ultracode::requested_claude_ultracode;
 use crate::settings_rows::session_rows;
 use crate::spawn::arguments::ClaudeConversationStart;
+use crate::spawn::launch::ClaudeLaunchError;
 
 /// The turn a resumed process continues: the run in progress on the binding the resume answers,
 /// at its newest open turn.
@@ -179,9 +180,8 @@ impl ClaudeSessionEstablishment {
     /// settings `params` asks for, on the binding the resume that brought it up answered, else on
     /// the minted one. A fresh process continuing the lead `params`' held continue names carries
     /// the person's answers as the words it continues with. Every failure answers the `Failed`
-    /// arm, nothing left running, but a service the daemon has not registered yet, which refuses
-    /// `provider.unavailable` with its words and leaves the session needing no recovery. A fresh
-    /// process starts the conversation as `conversation` says.
+    /// arm except local refusals that must reach the caller intact. A fresh process starts
+    /// the conversation as `conversation` says.
     pub(crate) async fn resume(
         &self,
         mut params: ResumeSessionParams,
@@ -216,7 +216,14 @@ impl ClaudeSessionEstablishment {
                 } else if matches!(
                     error,
                     ClaudeEstablishmentError::Port(PortRegistrationError::NotRegistered(_))
+                ) || matches!(
+                    &error,
+                    ClaudeEstablishmentError::Launch(ClaudeLaunchError::Session(failed))
+                        | ClaudeEstablishmentError::Session(failed)
+                        if failed.unsupported_control().is_some()
                 ) {
+                    // A resumed turn can take input before initialization answers. Preserve
+                    // the unconfirmed receipt above whenever the input crossed the pipe.
                     return Err(error.into());
                 }
                 ClaudeResumeAnswer {

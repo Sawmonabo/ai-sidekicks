@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::message_handing::NextTurnHandMoment;
@@ -126,6 +127,16 @@ impl QueueDelivery {
         }
         let items: Vec<_> = after_turn_hands(lead_waiting, &state)
             .into_iter()
+            // The queued run has no admitted checkout yet. Keep the branch review and
+            // everything behind it in order for the run's own start after compaction.
+            .take_while(|hand| {
+                !matches!(
+                    hand.item.body,
+                    QueueItemBody::Review {
+                        target: SessionReviewTarget::Branch
+                    }
+                )
+            })
             .filter(|hand| state.hand_of(&hand.item.id).is_none())
             .collect();
         if items.is_empty() {

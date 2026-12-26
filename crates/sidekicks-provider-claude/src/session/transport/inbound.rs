@@ -229,8 +229,7 @@ pub(crate) enum ClaudeControlOutcome {
     Success(ClaudeControlAnswer),
     /// The response names our request but does not report a recognized outcome.
     Malformed,
-    /// Claude Code refused it; a consumer classifies the refusal by the request's subtype and
-    /// never by these words.
+    /// A refusal. The registry can name a missing control in its reply to that exact request.
     Refused {
         /// Claude Code's words.
         error: String,

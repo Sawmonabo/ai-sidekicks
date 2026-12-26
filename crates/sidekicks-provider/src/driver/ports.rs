@@ -10,6 +10,7 @@ use std::sync::{Arc, Weak};
 use futures::future::BoxFuture;
 use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageSighting};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -32,6 +33,7 @@ use crate::callback_tools::tasks::BackgroundCalls;
 use crate::command::running_set::RunningCommandSets;
 use crate::driver::contract::account::WindowTurnSpend;
 use crate::driver::contract::error::DriverError;
+use crate::driver::error_causes::setup_refusal;
 use crate::driver::mcp_server::private::PrivateMcpServers;
 use crate::driver::run_control::{DaemonTurnBindingResolver, RunToolBoundary};
 use crate::driver::session_control::DriverResumeResult;
@@ -669,4 +671,27 @@ pub async fn require_run_folder(
     resolve_run_folder(spawn_contexts, session_id)
         .await?
         .ok_or_else(|| DriverError::Internal(Box::new(NoRunFolder { session_id })))
+}
+
+/// Pin the base without sending a repository-controlled name to the provider. HEAD must
+/// include commits made before the review's turn runs. Fails if the base cannot be verified.
+pub async fn resolve_review_range(
+    spawn_contexts: &PortRegistration<Arc<dyn SessionSpawnContextResolver>>,
+    session_id: SessionId,
+    run_id: RunId,
+) -> Result<String, DriverError> {
+    let base = spawn_contexts
+        .require_port()
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .resolve_review_base(session_id, run_id)
+        .await
+        .map_err(|source| {
+            setup_refusal(
+                "Couldn’t find a base for this branch. Check that the base branch and its shared \
+                 history are available in this checkout, then try again.",
+                RefusalCode::GitActionUnavailable,
+                source,
+            )
+        })?;
+    Ok(format!("{}...HEAD", base.as_str()))
 }

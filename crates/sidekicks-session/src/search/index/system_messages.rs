@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::transcript::search as words;
 use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_std::number::LocalNumberFormat;
@@ -65,7 +66,17 @@ pub(super) fn message_text(
             )
         }
         SessionEventType::AgentRunFailed => {
-            let exit = event.get("processExit")?;
+            let Some(exit) = event.get("processExit") else {
+                let cause = &event["failureCause"];
+                let code = cause["code"].as_str()?;
+                if cause["cause"] == "setupFailed"
+                    && (code == RefusalCode::ProviderUnavailable.as_str()
+                        || code == RefusalCode::GitActionUnavailable.as_str())
+                {
+                    return cause["message"].as_str().map(str::to_owned);
+                }
+                return None;
+            };
             with_detail(
                 &format!(
                     "{}\n{}",

@@ -7,13 +7,14 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, WorkspaceState};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::stored_column::{place_column, text_column};
+use sidekicks_workspace::git::diff::branch::recorded_base;
 use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
@@ -21,9 +22,8 @@ use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_f
 
 use super::read::read_helper_lead;
 
-/// The statements [`read_run_checkout`] prepares on a pooled connection: the run's checkout, place,
-/// mount and lineage.
-pub const RUN_CHECKOUT_STATEMENT_CAPACITY: usize = 1;
+/// The run's checkout, place, mount and lineage, and its branch context for a review.
+pub const RUN_CHECKOUT_STATEMENT_CAPACITY: usize = 2;
 
 // The run's checkout and the place, mount and lineage of the repository it was mounted from, by its
 // execution context, whatever the mount's state.
@@ -34,6 +34,19 @@ const SELECT_RUN_CHECKOUT_SQL: &str = "SELECT context.execution_root, context.ch
   JOIN workspaces AS workspace ON workspace.id = context.workspace_id
   JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
  WHERE context.run_id = @run_id";
+
+// A bound folder can be inside a worktree on another mount of the same repository.
+const SELECT_REVIEW_BASE_SQL: &str = "SELECT branch.base_branch, branch.head_branch,
+       context.bound_worktree_id IS NOT NULL
+  FROM run_execution_contexts AS context
+  JOIN branch_contexts AS branch ON branch.id = context.branch_context_id
+   AND branch.workspace_id = context.workspace_id AND branch.worktree_id IS context.worktree_id
+  JOIN workspaces AS workspace ON workspace.id = context.workspace_id
+   AND workspace.session_id = context.session_id AND workspace.workflow_run_id IS NULL
+  JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+ WHERE context.run_id = @run_id AND context.session_id = @session_id
+   AND context.released_at IS NULL AND context.git_common_dir IS NOT NULL
+   AND workspace.state = @ready AND mount.state = @attached";
 
 /// Where a run works and the place git runs for.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -100,6 +113,55 @@ pub fn read_run_checkout(
             })
         })
         .optional()
+}
+
+/// Read the admitted Git checkout and its recorded base in one snapshot. Returns none
+/// outside a live project run and fails on a database or stored checkout error.
+pub(crate) fn read_review_checkout(
+    reader: &Connection,
+    session_id: SessionId,
+    run_id: RunId,
+) -> rusqlite::Result<Option<(RunCheckout, Option<String>)>> {
+    let snapshot = reader.unchecked_transaction()?;
+    let context = snapshot
+        .prepare_cached(SELECT_REVIEW_BASE_SQL)?
+        .query_row(
+            named_params! {
+                "@run_id": run_id.text().as_str(),
+                "@session_id": session_id.text().as_str(),
+                "@ready": <&'static str>::from(WorkspaceState::Ready),
+                "@attached": <&'static str>::from(RepoMountState::Attached),
+            },
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((base, head, bound_tree)) = context else {
+        return Ok(None);
+    };
+    let Some(checkout) = read_run_checkout(&snapshot, run_id.into())? else {
+        return Ok(None);
+    };
+    let (base, head) = if bound_tree {
+        let Some(branches) = checkout.source.read_owner_branches(
+            &snapshot,
+            checkout.repo_mount_id,
+            checkout.place.as_ref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        branches
+    } else {
+        (base, head)
+    };
+    snapshot.commit()?;
+    Ok(Some((checkout, recorded_base(base, &head))))
 }
 
 /// The execution context or, for a chat without one, its managed checkout. Commands from

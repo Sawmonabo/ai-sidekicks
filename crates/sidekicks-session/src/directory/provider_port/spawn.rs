@@ -8,6 +8,8 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::driver::agent_run::AgentWorkspace;
@@ -16,6 +18,7 @@ use sidekicks_provider::driver::{
     ProviderAccountFolders, SessionSpawnContext, SessionSpawnContextResolver,
 };
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_workspace::git::diff::branch::review_base;
 use sidekicks_workspace::working_folder::read_working_folder;
 use sidekicks_workspace::wsl::distribution_place;
 
@@ -23,6 +26,7 @@ use super::{RunFolder, SessionDirectoryProviderPort, SessionDirectoryProviderPor
 use crate::console_state::{
     read_session_advisor_model, read_session_auto_memory, read_session_max_steps_per_turn,
 };
+use crate::run::checkout::read_review_checkout;
 
 impl SessionDirectoryProviderPort {
     // The folders of `provider_account_id`'s account.
@@ -174,6 +178,30 @@ impl SessionSpawnContextResolver for SessionDirectoryProviderPort {
         async move {
             let read = self.read_run_folder(session_id, None).await?;
             Ok::<_, Box<dyn Error + Send + Sync>>(read.map(|folder| folder.path))
+        }
+        .boxed()
+    }
+
+    fn resolve_review_base(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> BoxFuture<'_, Result<GitObjectId, Box<dyn Error + Send + Sync>>> {
+        async move {
+            let (checkout, base) = self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    read_review_checkout(reader, session_id, run_id)?
+                        .ok_or(SessionDirectoryProviderPortError::NoWorkingFolder { session_id })
+                })
+                .await?;
+            let git = &self.deps.git;
+            let place = checkout.place.as_ref();
+            checkout.source.verify_bound(git, place).await?;
+            let commit = review_base(git, place, &checkout.source.checkout_root, base).await?;
+            checkout.source.verify_bound(git, place).await?;
+            Ok(commit)
         }
         .boxed()
     }

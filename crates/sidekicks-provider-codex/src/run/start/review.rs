@@ -5,11 +5,13 @@
 
 use std::sync::Arc;
 
+use serde::Deserialize;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
+use sidekicks_provider::driver::ports::resolve_review_range;
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::run::delivery::InboundDelivery;
@@ -23,7 +25,16 @@ use crate::run::start::record::{CodexTurnBegin, CodexTurnKind, CodexTurnStartOut
 use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart, wait_out_stopped_turns};
 use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::session::errors::CodexError;
+use crate::session::establishment::continuation::receipt::unconfirmed;
 use crate::session::inbound::CodexSessionInboundSender;
+use crate::transport::connection::read_codex_object;
+
+// An inline review must acknowledge the thread that took the request.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewReceipt {
+    review_thread_id: String,
+}
 
 impl CodexRunStart {
     /// Starts Codex's own review of `target` as the turn of the run the queue admitted in
@@ -83,6 +94,36 @@ impl CodexRunStart {
         let session_id = inbound.session_id();
         let run_id = begin.run_id;
         let withdrawn = begin.withdrawn.clone();
+        // Resolve before adopting the binding so a failed read leaves no starting turn.
+        let review = match target {
+            SessionReviewTarget::WorkingTree => ReviewTarget::UncommittedChanges,
+            SessionReviewTarget::Staged => ReviewTarget::Custom {
+                instructions: "Review only the changes staged for commit, as `git diff --cached` \
+                               shows them. Leave out unstaged and untracked changes."
+                    .to_owned(),
+            },
+            SessionReviewTarget::Branch => {
+                let contexts = &self.dependencies.spawn_contexts;
+                let range = tokio::select! {
+                    biased;
+                    () = withdrawn.cancelled() => return Err(CodexError::TurnWithdrawn { run_id }),
+                    () = inbound.closed() => return Err(CodexError::SessionClosed { session_id }),
+                    result = tokio::time::timeout_at(
+                        deadline.at(), resolve_review_range(contexts, session_id, run_id)
+                    ) => result.map_err(|error| CodexError::PortFailed {
+                        port: contexts.port_name(),
+                        cause: Box::new(error),
+                    })?.map_err(CodexError::Driver)?,
+                };
+                // Codex's baseBranch diff includes tracked working changes.
+                ReviewTarget::Custom {
+                    instructions: format!(
+                        "Review only the committed changes on this branch, as `git diff {range}` \
+                         shows them. Leave out staged, unstaged and untracked changes."
+                    ),
+                }
+            }
+        };
         let send = self.begin_turn(hold, inbound, begin, deadline).await?;
         let reply = send
             .connection
@@ -90,42 +131,25 @@ impl CodexRunStart {
                 REVIEW_START_METHOD,
                 &ReviewStartParams {
                     delivery: None,
-                    target: compose_review_target(target),
+                    target: review,
                     thread_id: send.thread_id.clone(),
                 },
                 deadline.remaining(),
                 run_id,
                 &withdrawn,
             )
-            .await;
-        if reply.is_ok() {
-            record_review_started(&*self.dependencies.dispatch, session_id, target).await;
-        }
-        self.settle_turn(
-            inbound,
-            run_id,
-            send.accepted,
-            CodexTurnStartOutcome::of_request(reply, REVIEW_START_METHOD),
-        )
-        .await
-    }
-}
-
-// What each review target asks Codex for. Codex names no staged set and the daemon holds no base
-// branch for the session, so both are asked in words with the git command that reads them.
-fn compose_review_target(target: SessionReviewTarget) -> ReviewTarget {
-    match target {
-        SessionReviewTarget::WorkingTree => ReviewTarget::UncommittedChanges,
-        SessionReviewTarget::Staged => ReviewTarget::Custom {
-            instructions: "Review the changes staged for commit, as `git diff --cached` shows \
-                           them."
-                .to_owned(),
-        },
-        SessionReviewTarget::Branch => ReviewTarget::Custom {
-            instructions: "Review the commits on the current branch that its upstream does not \
-                           have, as `git diff @{upstream}...HEAD` shows them."
-                .to_owned(),
-        },
+            .await
+            .and_then(|reply| {
+                read_codex_object::<ReviewReceipt>(reply.get())
+                    .filter(|receipt| receipt.review_thread_id == send.thread_id)
+                    .map(|_| reply)
+                    .ok_or_else(|| unconfirmed(REVIEW_START_METHOD))
+            });
+        let outcome = CodexTurnStartOutcome::of_request(reply, REVIEW_START_METHOD);
+        self.settle_turn(inbound, run_id, send.accepted, outcome)
+            .await?;
+        record_review_started(&*self.dependencies.dispatch, session_id, target).await;
+        Ok(())
     }
 }
 
