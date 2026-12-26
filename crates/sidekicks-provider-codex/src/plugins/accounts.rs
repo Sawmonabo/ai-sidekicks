@@ -1,6 +1,7 @@
-//! A managed account follows the terminal's plugin choices and hook approvals. File copies
-//! are confined to the account. Codex installs the selected versions and reconciles remote apps.
+//! Shared Codex preferences and plugin selections on managed accounts. Stage changes
+//! in the selected folder before launch. A running service edits its own user layer.
 
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::Path;
@@ -13,10 +14,12 @@ use sidekicks_platforms::{ConditionalWrite, HeldFolder};
 use sidekicks_provider::driver::plugin::inventory::{child, metadata};
 use sidekicks_provider::driver::plugin::plugin_failure;
 use sidekicks_provider::driver::session_pack::MARKETPLACE_PREFIX;
+use sidekicks_provider::installation::UpdateSource;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::atomic_write::write_and_flush_while;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use tokio_util::sync::CancellationToken;
-use toml_edit::{DocumentMut, Item, Table, ser::ValueSerializer};
+use toml_edit::{DocumentMut, Item, Table, TableLike, ser::ValueSerializer};
 
 use super::{INSTALL_RECORD, MARKETPLACES, request};
 use crate::app_server_protocol::{
@@ -24,17 +27,24 @@ use crate::app_server_protocol::{
     PLUGIN_RECONCILE_METHOD,
 };
 use crate::config_read::{
-    CODEX_CONFIG_FILE_NAME, CodexConfigLayerSource, read_account_config, read_codex_config,
-    read_codex_config_file,
+    CODEX_CONFIG_FILE_NAME, CodexConfigLayerSource, FeatureRequirements, read_account_config,
+    read_codex_config, read_codex_config_file, read_codex_requirements, read_feature_switches,
+    replace_user_settings, unreadable_config_reply,
 };
 use crate::privacy::LaunchSettings;
 use crate::service::home::CodexHomeKind;
 use crate::service::process::LaunchFolders;
+use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, CodexRequests};
+use crate::transport::connection::{CodexRequests, unreadable_reply};
 
-/// Only a local account copy may follow personal plugin choices.
+mod policy;
+mod preferences;
+
+pub(crate) use preferences::Preferences;
+
+/// Only a local account copy may follow personal choices.
 pub(crate) fn managed(service: &CodexService, personal: &Path) -> bool {
     let home = service.home();
     // The mounted account home belongs to Windows. A guest sign-in or renewal may use its
@@ -45,6 +55,26 @@ pub(crate) fn managed(service: &CodexService, personal: &Path) -> bool {
             home.kind,
             CodexHomeKind::Account(_) | CodexHomeKind::ApiKeyAccount(_) | CodexHomeKind::Switching
         )
+}
+
+/// A save belongs only to live copies on the same installation.
+pub(super) fn running(
+    registry: &CodexServiceRegistry,
+    guest: Option<&GuestHome>,
+) -> Vec<Arc<CodexService>> {
+    registry
+        .services()
+        .into_iter()
+        .filter(|service| {
+            service.is_serving()
+                && match (service.dependencies().guest.as_deref(), guest) {
+                    (Some(home), Some(selection)) => home.shares_storage(selection),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && managed(service, &service.launch_personal_home())
+        })
+        .collect()
 }
 
 /// Marketplaces whose plugins stay with the account that selected them.
@@ -133,7 +163,9 @@ pub(crate) fn shared_settings(home: &Path, config: toml::Table) -> Result<Value,
     }
     let mut shared = json!({});
     follow(&mut shared, &settings);
-    Ok(pinned_settings(&home.join(MARKETPLACES), shared))
+    let root = home.join(MARKETPLACES);
+    UpdateSource::require_native_path(&root).map_err(|_| invalid_plugin_input())?;
+    policy::select(pinned_settings(&root, shared))
 }
 
 fn invalid_plugin_input() -> CodexError {
@@ -165,9 +197,16 @@ fn pinned_settings(root: &Path, mut settings: Value) -> Value {
 }
 
 /// Marketplace revisions count as changes, even where the original branch name stays the same.
-pub(super) async fn revision(home: &Path) -> Result<Option<u64>, CodexError> {
+pub(crate) async fn revision(home: &Path) -> Result<Option<u64>, CodexError> {
+    read_within_ceiling(
+        &home.join(CODEX_CONFIG_FILE_NAME),
+        UpdateSource::require_native_path,
+    )
+    .await
+    .map_err(|_| invalid_plugin_input())?;
     let settings = config(home).await?;
     let settings = read_within_ceiling(&home.join(MARKETPLACES), move |root| {
+        UpdateSource::require_native_path(root)?;
         Ok(pinned_settings(root, settings))
     })
     .await
@@ -226,6 +265,41 @@ fn follow(current: &mut Value, personal: &Value) {
     }
 }
 
+// Both publication paths take the same user-layer delta. Null is Codex's delete operation.
+// Account-specific plugin rows and the rest of the hooks table never belong to a replacement.
+fn changes(
+    before: &Value,
+    input: &LaunchSettings,
+    with_plugins: bool,
+) -> (BTreeMap<String, Value>, bool) {
+    let mut changes = input.preferences.changes(before);
+    let Some(plugins) = input.plugins.as_ref().filter(|_| with_plugins) else {
+        return (changes, false);
+    };
+    let mut after = json!({});
+    for key in ["plugins", "marketplaces", "hooks"] {
+        if let Some(current) = before.get(key) {
+            after[key] = current.clone();
+        }
+    }
+    follow(&mut after, plugins);
+    policy::retain_account_state(before, &mut after);
+    let mut plugin_change = false;
+    for (key, path) in [
+        ("plugins", "/plugins"),
+        ("marketplaces", "/marketplaces"),
+        ("hooks.state", "/hooks/state"),
+    ] {
+        if let Some(value) = after.pointer(path)
+            && before.pointer(path) != Some(value)
+        {
+            changes.insert(key.to_owned(), value.clone());
+            plugin_change = true;
+        }
+    }
+    (changes, plugin_change)
+}
+
 /// Codex follows config links when editing a plugin. Even a retained account
 /// must have an absent file or a regular file with only this name.
 pub(crate) fn has_account_config(parent: &HeldFolder, home: &Path) -> io::Result<bool> {
@@ -256,13 +330,13 @@ pub(crate) async fn has_native_config(service: &CodexService) -> Result<bool, Co
     .map_err(|error| CodexError::Driver(crate::lifecycle::internal(error)))
 }
 
-/// Pins marketplaces on the disk of the original service selection. A guest
+/// Prepares shared choices on the disk of the original service selection. A guest
 /// publication uses only the running channel that supplied its settings.
 pub(crate) async fn prepare(
     service: &Arc<CodexService>,
     settings: &LaunchSettings,
 ) -> Result<(), CodexError> {
-    if settings.plugins.is_none() {
+    if !settings.preferences.is_selected() && settings.plugins.is_none() {
         return Ok(());
     }
     let personal_home = service.launch_personal_home();
@@ -284,7 +358,7 @@ pub(crate) async fn prepare(
     let parent = read_within_ceiling(home, move |folder| open_selected(folder, &selected))
         .await
         .map_err(|error| CodexError::Transport {
-            detail: "Couldn't open this account's plugin folder.".to_owned(),
+            detail: "Couldn't open this account's Codex folder.".to_owned(),
             cause: Some(Box::new(error)),
         })?;
     let owner = Arc::clone(service);
@@ -294,6 +368,7 @@ pub(crate) async fn prepare(
         settings,
         &service.dependencies().data_folder,
         &personal_home,
+        service.dependencies().personal_home.native_home(),
         move |_, _| {
             check.folders.verify_entry()?;
             if check.is_withdrawn() || owner.personal_home_changed() {
@@ -313,10 +388,10 @@ pub(crate) async fn prepare_on_disk(
     input: &LaunchSettings,
     data: &Path,
     personal_home: &Path,
+    user_home: Option<&Path>,
     verify: impl Fn(&HeldFolder, &Path) -> io::Result<()> + Send + 'static,
 ) -> Result<(), CodexError> {
     let path = home.join(CODEX_CONFIG_FILE_NAME);
-    let personal = input.plugins.as_ref().ok_or_else(invalid_plugin_input)?;
     let (parent, file) = read_account_config(&path, parent)
         .await
         .map_err(CodexError::ConfigUnreadable)?;
@@ -324,17 +399,23 @@ pub(crate) async fn prepare_on_disk(
         Some(file) => (file.table, Some(file.snapshot)),
         None => (toml::Table::new(), None),
     };
-    let mut account = plugin_config(settings)?;
-    let before = account.clone();
-    follow(&mut account, personal);
-    if before == account {
-        return Ok(());
-    }
     // A parser error can include the person's configuration.
     let invalid = || CodexError::Transport {
-        detail: "Couldn't prepare this account's plugin settings.".to_owned(),
+        detail: "Couldn't prepare this account's Codex settings.".to_owned(),
         cause: None,
     };
+    let selected: toml::Table = settings
+        .into_iter()
+        .filter(|(name, _)| {
+            matches!(name.as_str(), "plugins" | "marketplaces" | "hooks")
+                || input.preferences.includes_section(name)
+        })
+        .collect();
+    let before = serde_json::to_value(selected).map_err(|_| invalid())?;
+    let (edits, _) = changes(&before, input, !input.restrictions.no_plugins);
+    if edits.is_empty() {
+        return Ok(());
+    }
     let text = match &original {
         Some(file) => std::str::from_utf8(&file.bytes).map_err(|_| invalid())?,
         None => "",
@@ -342,33 +423,40 @@ pub(crate) async fn prepare_on_disk(
     let mut document = text
         .parse::<DocumentMut>()
         .map_err(|_invalid_toml| invalid())?;
-    for section in ["plugins", "marketplaces"] {
-        if before[section] != account[section] {
-            let value = account[section]
+    for (path, value) in edits {
+        let mut table: &mut dyn TableLike = document.as_table_mut();
+        let mut name = path.as_str();
+        while let Some((section, rest)) = name.split_once('.') {
+            if !table.contains_key(section) {
+                // TableLike::insert also handles a parent written inline.
+                table.insert(section, Item::Table(Table::new()));
+            }
+            table = table
+                .get_mut(section)
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(invalid)?;
+            name = rest;
+        }
+        if value.is_null() {
+            table.remove(name);
+        } else {
+            let value = value
                 .serialize(ValueSerializer::new())
-                .map_err(|_invalid_toml| invalid())?;
-            document.insert(section, Item::Value(value));
+                .map_err(|_| invalid())?;
+            table.insert(name, Item::Value(value));
         }
     }
-    if before["hooks"]["state"] != account["hooks"]["state"] {
-        let hooks = document
-            .entry("hooks")
-            .or_insert_with(|| Item::Table(Table::new()))
-            .as_table_like_mut()
-            .ok_or_else(invalid)?;
-        let state = account["hooks"]["state"]
-            .serialize(ValueSerializer::new())
-            .map_err(|_invalid_toml| invalid())?;
-        hooks.insert("state", Item::Value(state));
-    }
     let current_source = input
-        .publication_check(data, personal_home)
+        .publication_check(data, personal_home, user_home)
         .await
         .map_err(|error| CodexError::Driver(crate::lifecycle::internal(error)))?;
     let home = home.to_owned();
     let cancelled = CancellationToken::new();
     let _withdraw = cancelled.clone().drop_guard();
     let rendered = document.to_string();
+    if rendered.len() > sidekicks_platforms::wsl::MAX_FRAME_BYTES {
+        return Err(invalid());
+    }
     tokio::task::spawn_blocking(move || {
         let publication = match &original {
             Some(file) => ConditionalWrite::Replace(file.file()),
@@ -402,60 +490,66 @@ pub(crate) async fn prepare_on_disk(
     .map_err(io::Error::other)
     .and_then(|written| written)
     .map_err(|error| CodexError::Transport {
-        detail: "Couldn't save this account's plugin settings.".to_owned(),
+        detail: "Couldn't save this account's Codex settings.".to_owned(),
         cause: Some(Box::new(error)),
     })
 }
 
 // Read the account layer and version from this very service, including in a
 // distribution. No host filesystem access is needed to decide whether to edit it.
-async fn update(connection: CodexRequests<'_>, personal: &Value) -> Result<bool, CodexError> {
-    let layer = read_codex_config::<Value>(connection, None, true)
+async fn update(
+    connection: CodexRequests<'_>,
+    settings: &LaunchSettings,
+    with_plugins: bool,
+    reconcile: bool,
+) -> Result<bool, CodexError> {
+    let layer = read_codex_config::<serde::de::IgnoredAny>(connection, None, true)
         .await?
         .layers
         .unwrap_or_default()
         .into_iter()
         .find(|layer| layer.name.kind == CodexConfigLayerSource::USER_KIND);
-    let (before, version) = layer.map_or_else(
-        || (json!({}), None),
-        |layer| (layer.config, Some(layer.version)),
-    );
-    let mut after = before.clone();
-    follow(&mut after, personal);
-    let edits: Vec<_> = [
-        ("plugins", "/plugins"),
-        ("marketplaces", "/marketplaces"),
-        ("hooks.state", "/hooks/state"),
-    ]
-    .into_iter()
-    .filter(|(_, key)| before.pointer(key) != after.pointer(key))
-    .map(|(key, path)| json!({"keyPath":key,"value":after.pointer(path),"mergeStrategy":"replace"}))
-    .collect();
-    if edits.is_empty()
-        && [personal, &before].iter().all(|settings| {
-            settings["plugins"].as_object().is_none_or(|plugins| {
-                plugins.keys().all(|name| {
-                    name.rsplit_once('@')
-                        .is_some_and(|(_, market)| market.starts_with(MARKETPLACE_PREFIX))
-                })
-            }) && settings["marketplaces"]
-                .as_object()
-                .is_none_or(Map::is_empty)
-        })
+    let before = layer.as_ref().map_or(&Value::Null, |layer| &layer.config);
+    let (mut changes, plugin_change) = changes(before, settings, with_plugins);
+    if changes.keys().any(|path| path.starts_with("features."))
+        && let Some(pins) = read_codex_requirements::<FeatureRequirements>(connection).await?
     {
-        return Ok(false);
+        settings.preferences.respect_pins(&mut changes, &pins);
     }
-    if !edits.is_empty() {
-        connection
-            .request(
-                CONFIG_BATCH_WRITE_METHOD,
-                &json!({
-                    "edits":edits,"expectedVersion":version,"reloadUserConfig":true
-                }),
-            )
-            .await?;
+    if !changes.is_empty() {
+        let user = layer
+            .as_ref()
+            .filter(|layer| layer.disabled_reason.is_none() && !layer.version.is_empty())
+            .ok_or_else(unreadable_config_reply)?;
+        // New sessions load the edited layer themselves. Reloading all running
+        // threads here would also cancel unrelated MCP authorizations.
+        replace_user_settings(connection, changes, Some(user.version.clone()), Some(false))
+            .await
+            .map_err(|mut error| {
+                error.remove_private_detail(false);
+                error
+            })?
+            .ok_or_else(|| unreadable_reply(CONFIG_BATCH_WRITE_METHOD))?;
     }
-    Ok(true)
+    Ok(plugin_change
+        || (reconcile
+            && with_plugins
+            && settings
+                .plugins
+                .as_ref()
+                .is_some_and(|personal| has_installations(personal) || has_installations(before))))
+}
+
+// Project packs have their own installer and reconciliation schedule.
+fn has_installations(settings: &Value) -> bool {
+    settings["plugins"].as_object().is_some_and(|plugins| {
+        plugins.keys().any(|name| {
+            name.rsplit_once('@')
+                .is_none_or(|(_, market)| !market.starts_with(MARKETPLACE_PREFIX))
+        })
+    }) || settings["marketplaces"]
+        .as_object()
+        .is_some_and(|markets| !markets.is_empty())
 }
 
 async fn upgrade(connection: CodexRequests<'_>) -> Result<(), CodexError> {
@@ -483,28 +577,45 @@ async fn upgrade(connection: CodexRequests<'_>) -> Result<(), CodexError> {
     }
 }
 
-/// Loads the installed plugins before the first thread and after terminal changes. Codex
-/// fetches its own remote installations. Only local markets need the forced list.
+/// Update the account's shared choices before a thread and on personal edits.
+/// Return whether this service can use the project pack. Even an explicit
+/// personal opt-in cannot override the account's current managed requirements.
 pub(crate) async fn refresh(
     service: &CodexService,
-    connection: &CodexAppServerConnection,
+    connection: CodexRequests<'_>,
     settings: &LaunchSettings,
-) -> Result<(), CodexError> {
-    let Some(personal) = &settings.plugins else {
-        return Ok(());
-    };
-    // An empty local pair has no layer to update or plugin list to reconcile.
+    reconcile: bool,
+    has_pack: bool,
+) -> Result<bool, CodexError> {
+    let with_plugins = !service.effective_restrictions(settings)?.no_plugins;
     // Missing and unreadable are distinct. Never inspect a guest via a host name.
-    if personal.as_object().is_some_and(Map::is_empty)
-        && service.dependencies().guest.is_none()
-        && !has_native_config(service).await?
-    {
-        return service.check_personal_connection(connection);
+    let selected =
+        settings.preferences.is_selected() || (with_plugins && settings.plugins.is_some());
+    let refresh = selected
+        && (settings.preferences.has_values()
+            || (with_plugins
+                && settings
+                    .plugins
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .is_some_and(|rows| !rows.is_empty()))
+            || service.dependencies().guest.is_some()
+            || has_native_config(service).await?)
+        && update(connection, settings, with_plugins, reconcile).await?;
+    if !with_plugins {
+        return Ok(false);
     }
-    let guards = [service.plugin_withdrawal()];
-    let connection = CodexRequests::for_plugins(connection, service, settings, &guards);
-    if !update(connection, personal).await? {
-        return Ok(());
+    if !refresh && !has_pack {
+        return Ok(true);
+    }
+    // Query the effective account after the edit. Codex can run a plugin's
+    // login from plugin/install without consulting this switch itself.
+    let [allowed] = read_feature_switches(connection, None, ["plugins"]).await?;
+    if allowed != Some(true) {
+        return Ok(false);
+    }
+    if !refresh {
+        return Ok(true);
     }
     let reconciliation: Value = request(connection, PLUGIN_RECONCILE_METHOD, json!({})).await?;
     upgrade(connection).await?;
@@ -527,5 +638,5 @@ pub(crate) async fn refresh(
     if let Some(message) = listed["marketplaceLoadErrors"][0]["message"].as_str() {
         return Err(CodexError::Driver(plugin_failure(message)));
     }
-    Ok(())
+    Ok(true)
 }

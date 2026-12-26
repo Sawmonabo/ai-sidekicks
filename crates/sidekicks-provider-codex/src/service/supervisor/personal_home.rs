@@ -4,13 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
+use tokio_util::sync::CancellationToken;
 
 use super::CodexService;
 use super::runner::RunnerInput;
 use super::transition::event::SupervisorEvent;
 use crate::privacy::{LaunchRestrictions, LaunchSettings};
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
+use crate::service::registry::personal_folder;
 use crate::service::registry::personal_folder::check_personal_folder;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
@@ -26,12 +29,35 @@ pub(super) struct PersonalSettings {
     login: LoginPrivacy,
 }
 
-#[derive(Default, PartialEq)]
 enum LoginPrivacy {
-    #[default]
-    Ready,
+    Ready(CancellationToken),
     Checking,
     Refused,
+}
+
+impl Default for LoginPrivacy {
+    fn default() -> Self {
+        Self::Ready(CancellationToken::new())
+    }
+}
+
+impl LoginPrivacy {
+    fn admission(&self) -> Result<&CancellationToken, CodexError> {
+        match self {
+            Self::Ready(token) => Ok(token),
+            Self::Checking | Self::Refused => Err(unconfirmed()),
+        }
+    }
+}
+
+impl Drop for LoginPrivacy {
+    fn drop(&mut self) {
+        // Even a failed sign-in may reload managed requirements. Never
+        // reuse an earlier decision after this launch becomes ready again.
+        if let Self::Ready(token) = self {
+            token.cancel();
+        }
+    }
 }
 
 /// Keeps new work off this launch until a login is definitively refused
@@ -45,7 +71,7 @@ pub(crate) struct LoginCheck {
 impl Drop for LoginCheck {
     fn drop(&mut self) {
         if !self.confirmed {
-            self.service.refuse_settings(self.launch);
+            self.service.refuse_settings(self.launch, None);
         }
     }
 }
@@ -76,8 +102,18 @@ impl CodexService {
     }
 
     /// Select once under the start lock, before reading a record or composing switches.
-    pub(super) async fn select_personal_home(&self) -> Result<(), CodexError> {
-        let folder = if self.kind() == CodexServiceKind::Transient
+    pub(super) async fn select_personal_home(
+        &self,
+        guest: Option<&GuestHome>,
+    ) -> Result<(), CodexError> {
+        let folder = if self.kind() == CodexServiceKind::Account
+            && let Some(original) = &self.dependencies.guest
+        {
+            let guest = guest
+                .filter(|guest| original.shares_storage(guest))
+                .ok_or_else(unconfirmed)?;
+            guest.host_path(&personal_folder(guest))
+        } else if self.kind() == CodexServiceKind::Transient
             && self.home.kind == CodexHomeKind::PersonalFolder
         {
             self.check_personal_home()?;
@@ -124,10 +160,15 @@ impl CodexService {
     /// Refuse new requests while the process is enforcing its new login's policy.
     /// Reads, interrupts and settlement of the actual payer remain available.
     pub(crate) fn check_login_settings(&self) -> Result<(), CodexError> {
-        if lock(&self.launch_personal_home).login != LoginPrivacy::Ready {
-            return Err(unconfirmed());
-        }
-        Ok(())
+        lock(&self.launch_personal_home)
+            .login
+            .admission()
+            .map(|_| ())
+    }
+
+    /// Keep one authorization through a sequence of guarded settings requests.
+    pub(super) fn settings_admission(&self) -> Result<CancellationToken, CodexError> {
+        lock(&self.launch_personal_home).login.admission().cloned()
     }
 
     /// Reserve the launch before dispatching an interactive challenge. Its private
@@ -135,7 +176,8 @@ impl CodexService {
     pub(crate) fn begin_login_check(self: &Arc<Self>) -> Result<LoginCheck, CodexError> {
         let launch = self.current_launch().ok_or_else(unconfirmed)?;
         let mut settings = lock(&self.launch_personal_home);
-        if settings.launch != Some(launch) || settings.login != LoginPrivacy::Ready {
+        settings.login.admission()?;
+        if settings.launch != Some(launch) {
             return Err(unconfirmed());
         }
         settings.login = LoginPrivacy::Checking;
@@ -160,15 +202,18 @@ impl CodexService {
                 .is_ok_and(|live| std::ptr::eq(live.as_ref(), connection))
         {
             // Another callback cannot confirm a different login on this connection.
-            self.refuse_settings(launch);
+            self.refuse_settings(launch, None);
         }
     }
 
     /// Keep a negative effective reading tied to its own launch. The supervisor
     /// will retry the planned restart if this connection is currently redialing.
-    pub(super) fn refuse_settings(&self, launch: u64) {
+    pub(super) fn refuse_settings(&self, launch: u64, admission: Option<&CancellationToken>) {
         let mut settings = lock(&self.launch_personal_home);
-        if settings.launch == Some(launch) && settings.login != LoginPrivacy::Refused {
+        if settings.launch == Some(launch)
+            && admission.is_none_or(|token| !token.is_cancelled())
+            && !matches!(settings.login, LoginPrivacy::Refused)
+        {
             settings.login = LoginPrivacy::Refused;
             drop(settings);
             self.request_change_on(launch, false);
@@ -183,13 +228,46 @@ impl CodexService {
 
     /// A replacement may have waited through another login refresh before promotion.
     pub(crate) fn personal_home_changed(&self) -> bool {
-        let selected = self.selected_personal_home();
+        // The distribution compares the current login to this launch on
+        // every settings read. The registry's original login may be older.
+        let selected = (self.dependencies.guest.is_none()
+            || self.kind() != CodexServiceKind::Account)
+            .then(|| self.selected_personal_home());
         let launch = lock(&self.launch_personal_home);
-        launch.login == LoginPrivacy::Refused
+        matches!(launch.login, LoginPrivacy::Refused)
             || launch
                 .folder
                 .as_ref()
-                .is_some_and(|folder| folder.as_os_str() != selected.as_os_str())
+                .zip(selected)
+                .is_some_and(|(folder, selected)| folder.as_os_str() != selected.as_os_str())
+    }
+
+    /// Reject a changed source and propagate guest errors. Only a positive
+    /// report that the folder changed retires the original launch.
+    pub(crate) async fn read_selected_guest<T>(
+        &self,
+        personal: &Path,
+        request: impl Future<Output = Result<Option<T>, CodexError>>,
+    ) -> Result<T, CodexError> {
+        let launch = if self.kind() == CodexServiceKind::Account {
+            let settings = lock(&self.launch_personal_home);
+            if settings
+                .folder
+                .as_deref()
+                .is_some_and(|path| path != personal)
+            {
+                return Err(unconfirmed());
+            }
+            settings.launch
+        } else {
+            None
+        };
+        request.await?.ok_or_else(|| {
+            if let Some(launch) = launch {
+                self.refuse_settings(launch, None);
+            }
+            unconfirmed()
+        })
     }
 
     /// Refuse new work on the previous launch. A later acquisition retries a failed move.
@@ -226,7 +304,8 @@ impl CodexService {
 }
 
 impl LoginCheck {
-    /// Confirm a successful login or a callback whose outcome was lost.
+    /// Confirm the effective policy after a matching completion. Codex can reload
+    /// authorization even when it ultimately reports failure.
     pub(crate) async fn confirm(self, expected: Option<&CodexAppServerConnection>) {
         let service = self.service.as_ref();
         let confirm = async {
@@ -270,8 +349,9 @@ impl LoginCheck {
     /// An unresolved callback instead leaves its original launch unavailable.
     pub(crate) fn release(mut self) {
         let mut selected = lock(&self.service.launch_personal_home);
-        if selected.launch == Some(self.launch) && selected.login == LoginPrivacy::Checking {
-            selected.login = LoginPrivacy::Ready;
+        if selected.launch == Some(self.launch) && matches!(selected.login, LoginPrivacy::Checking)
+        {
+            selected.login = LoginPrivacy::default();
         }
         self.confirmed = true;
     }

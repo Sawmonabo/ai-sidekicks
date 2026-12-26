@@ -145,9 +145,16 @@ impl CodexProgramResolver for CodexGuestProgram {
                     ));
                 }
             }
-            self.guest
+            // A reused service keeps its account, original roots and wake
+            // policy. Only this launch takes the login that supplied its env.
+            let mut selected = self
+                .guest
                 .with_current_command(&self.command_search, &DESCRIPTOR)
-                .await?
+                .await?;
+            let login = Arc::make_mut(&mut selected);
+            login.user_home = updated.user_home;
+            login.environment = updated.environment;
+            selected
                 .resolve_build(&self.spawner, &DESCRIPTOR, &environment)
                 .await
         }

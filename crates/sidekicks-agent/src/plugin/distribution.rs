@@ -23,7 +23,7 @@ pub(crate) struct Installations {
     roots: Vec<PluginRoot>,
 }
 
-type Sources = Vec<(ProviderId, Arc<GuestHome>)>;
+pub(crate) type Sources = Vec<(ProviderId, Arc<GuestHome>)>;
 
 impl SkillLibrary {
     /// Resolves the terminal's folders without preparing any sign-in or starting a distribution.
@@ -104,6 +104,9 @@ impl Installations {
         id: &ProviderId,
         home: Arc<GuestHome>,
     ) -> Result<bool, HandlerError> {
+        if let Some(refresh) = provider.watched_settings(Some(Arc::clone(&home))) {
+            refresh.await;
+        }
         let revision = provider.revision(Some(Arc::clone(&home))).await?;
         if revision == self.revisions.get(id).copied() {
             return Ok(false);

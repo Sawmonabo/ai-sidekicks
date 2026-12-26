@@ -19,7 +19,7 @@ use sidekicks_provider::driver::native_helpers::PackAgent;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::driver::session_pack::{
-    MARKETPLACE_PREFIX, SessionPackSource, SkillGrant, SkillPack,
+    MARKETPLACE_PREFIX, SessionPackSource, SkillGrant, SkillPack, SkillPreparation,
 };
 use sidekicks_store::data_folder::session_packs_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -187,16 +187,19 @@ impl SessionPackSource for PackLibrary {
         self.changed.send_replace(());
     }
 
-    fn skills(
+    fn select_skills(
         &self,
         session_id: SessionId,
         provider: ProviderId,
-    ) -> BoxFuture<'_, Result<Arc<SkillPack>, DriverError>> {
+    ) -> BoxFuture<'_, Result<SkillPreparation<'_>, DriverError>> {
         Box::pin(async move {
             let scope = self.scope(session_id, provider).await?;
-            self.prepare(scope)
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))
+            let prepare: SkillPreparation<'_> = Box::pin(async move {
+                self.prepare(scope)
+                    .await
+                    .map_err(|error| DriverError::Internal(Box::new(error)))
+            });
+            Ok(prepare)
         })
     }
 }

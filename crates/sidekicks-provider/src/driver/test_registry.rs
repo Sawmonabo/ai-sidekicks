@@ -63,7 +63,7 @@ use crate::driver::ports::{
 };
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::session_control::{SessionToolServer, SubagentDefinition};
-use crate::driver::session_pack::{SessionPackSource, SessionPacks, SkillPack};
+use crate::driver::session_pack::{SessionPackSource, SessionPacks, SkillPack, SkillPreparation};
 use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_registration};
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, DriverServices, ProviderAccountFolders,
@@ -290,12 +290,13 @@ pub fn register_test_pack(port: &SessionPacks, pack: SkillPack) {
 struct TestPack(Arc<SkillPack>);
 
 impl SessionPackSource for TestPack {
-    fn skills(
+    fn select_skills(
         &self,
         _session_id: SessionId,
         _provider: ProviderId,
-    ) -> BoxFuture<'_, Result<Arc<SkillPack>, DriverError>> {
-        std::future::ready(Ok(Arc::clone(&self.0))).boxed()
+    ) -> BoxFuture<'_, Result<SkillPreparation<'_>, DriverError>> {
+        let prepare: SkillPreparation<'_> = std::future::ready(Ok(Arc::clone(&self.0))).boxed();
+        std::future::ready(Ok(prepare)).boxed()
     }
 
     fn agents(

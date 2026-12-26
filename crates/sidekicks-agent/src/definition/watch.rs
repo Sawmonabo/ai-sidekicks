@@ -8,11 +8,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_platforms::is_native_command_path;
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_workspace::file_watch::{
     FileWatch, FileWatchError, FileWatchNotice, WalkFilter, WatchedRoot,
 };
 use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
 
 // How many notices wait for one registry before the owner waits for it to read.
 const REGISTRY_NOTICE_CAPACITY: usize = 64;
@@ -61,6 +64,7 @@ pub(crate) enum RegistryWatchError {
 /// own roots.
 #[derive(Default)]
 pub(crate) struct RegistryFileWatch {
+    native_only: bool,
     registrations: Vec<Registration>,
     watch: Option<FileWatch>,
 }
@@ -134,6 +138,36 @@ fn watched_roots<'a>(registrations: impl Iterator<Item = &'a Registration>) -> V
 }
 
 impl RegistryFileWatch {
+    /// Route a registry's own roots until the returned task is dropped. A
+    /// failed optional root does not disarm the remaining readable ones.
+    pub(crate) async fn route_roots(
+        mut roots: Vec<RegistryRoot>,
+        native_only: bool,
+    ) -> Result<(AbortOnDropHandle<()>, mpsc::Receiver<RegistryNotice>), RegistryWatchError> {
+        let mut watch = RegistryFileWatch {
+            native_only,
+            ..Self::default()
+        };
+        let changes = loop {
+            match watch.register(roots.clone()).await {
+                Ok(changes) => break changes,
+                Err(RegistryWatchError::Root { root, failure }) if roots.len() > 1 => {
+                    tracing::error!(
+                        error = &failure as &dyn std::error::Error,
+                        path = %root.display(),
+                        "Cannot watch this registry root"
+                    );
+                    roots.retain(|entry| entry.path != root);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let routing = AbortOnDropHandle::new(tokio::spawn(async move {
+            while watch.route_next_notice().await {}
+        }));
+        Ok((routing, changes))
+    }
+
     /// Registers `roots`, creating each missing one that asks for it, and starts the watch again
     /// over every registered root; the registries already there are told `Incomplete`, since a
     /// change between the two watches is not seen. Fails with [`RegistryWatchError`] when a root
@@ -142,10 +176,7 @@ impl RegistryFileWatch {
         &mut self,
         roots: Vec<RegistryRoot>,
     ) -> Result<mpsc::Receiver<RegistryNotice>, RegistryWatchError> {
-        let mut watched = Vec::with_capacity(roots.len());
-        for root in roots {
-            watched.push(prepare_root(root).await?);
-        }
+        let watched = prepare_roots(roots, self.native_only).await?;
         let (notices, receiver) = mpsc::channel(REGISTRY_NOTICE_CAPACITY);
         let registration = Registration { watched, notices };
         let roots = watched_roots(self.registrations.iter().chain([&registration]));
@@ -191,9 +222,12 @@ impl RegistryFileWatch {
     // settings files whose parent may now need watching through its own parent.
     async fn rearm(&mut self) -> Result<(), RegistryWatchError> {
         for registration in &mut self.registrations {
-            for entry in &mut registration.watched {
-                *entry = prepare_root(entry.requested.clone()).await?;
-            }
+            let requested = registration
+                .watched
+                .iter()
+                .map(|entry| entry.requested.clone())
+                .collect();
+            registration.watched = prepare_roots(requested, self.native_only).await?;
         }
         let (watch, _feed) = <FileWatch>::start(watched_roots(self.registrations.iter())).await?;
         self.watch = Some(watch);
@@ -234,6 +268,30 @@ impl RegistryFileWatch {
         self.registrations
             .retain(|_| is_open.next().unwrap_or(false));
     }
+}
+
+// Existing provider paths belong to the disk serving this watch. A native
+// login may name a distribution directly or through a link. Skip it before
+// probing the path, including after replacement of an already watched root.
+async fn prepare_roots(
+    roots: Vec<RegistryRoot>,
+    native_only: bool,
+) -> Result<Vec<WatchedPath>, RegistryWatchError> {
+    let mut watched = Vec::with_capacity(roots.len());
+    for root in roots {
+        if native_only
+            && !read_within_ceiling(&root.path, |path| Ok(is_native_command_path(path)))
+                .await
+                .map_err(|failure| RegistryWatchError::Root {
+                    root: root.path.clone(),
+                    failure,
+                })?
+        {
+            continue;
+        }
+        watched.push(prepare_root(root).await?);
+    }
+    Ok(watched)
 }
 
 async fn prepare_root(root: RegistryRoot) -> Result<WatchedPath, RegistryWatchError> {

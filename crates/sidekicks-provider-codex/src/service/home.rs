@@ -113,6 +113,14 @@ pub(crate) enum PersonalHome {
 }
 
 impl PersonalHome {
+    /// The native base for a tilde path. Selected guest settings resolve on their own disk.
+    pub(crate) fn native_home(&self) -> Option<&Path> {
+        match self {
+            Self::Native(homes) => Some(&homes.home_folder),
+            Self::Selected(_) => None,
+        }
+    }
+
     /// The person's current Codex folder as seen by the daemon.
     pub(crate) fn current(&self) -> PathBuf {
         match self {

@@ -546,7 +546,33 @@ impl ProviderPlugins for CodexDriver {
         &self,
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<Option<u64>, DriverError>> {
-        async move { Ok(accounts::revision(&self.plugin_home(guest.as_deref())).await?) }.boxed()
+        async move {
+            match guest {
+                Some(guest) => Ok(self.guest_plugin_revision(&guest).await?),
+                None => Ok(accounts::revision(&self.registry.personal_home()).await?),
+            }
+        }
+        .boxed()
+    }
+
+    fn watch_login(&self) -> Option<sidekicks_platforms::LoginEnvironment> {
+        self.registry.personal_login()
+    }
+
+    fn watched_settings(&self, guest: Option<Arc<GuestHome>>) -> Option<BoxFuture<'_, ()>> {
+        Some(
+            async move {
+                for service in accounts::running(&self.registry, guest.as_deref()) {
+                    if let Err(error) = service.refresh_personal_settings(false).await {
+                        tracing::warn!(
+                            error = &error as &dyn std::error::Error,
+                            "Could not update a running Codex account's settings"
+                        );
+                    }
+                }
+            }
+            .boxed(),
+        )
     }
 
     fn browser_guest(&self) -> BoxFuture<'_, Result<Option<Arc<GuestHome>>, DriverError>> {
@@ -803,6 +829,7 @@ impl ProviderPlugins for CodexDriver {
             let active = accounts::has_plugins(&self.plugin_home(guest.as_deref())).await?;
             let place = guest.as_ref().map(|guest| Place::Wsl(guest.place.clone()));
             let mut first_failure = None;
+            let mut refreshed = BTreeSet::new();
             for account in &accounts {
                 let refresh = async {
                     let folder = guest.as_ref().map_or_else(
@@ -810,6 +837,7 @@ impl ProviderPlugins for CodexDriver {
                         |guest| home_path(&guest.host_path(&guest.data), &account.account_id),
                     );
                     if active || accounts::has_plugins(&folder).await? {
+                        refreshed.insert(account.account_id.clone());
                         let account_guest = self
                             .registry
                             .account_guest(place.as_ref(), Some(&account.account_id))
@@ -819,7 +847,9 @@ impl ProviderPlugins for CodexDriver {
                             .read_on_account_home(
                                 &account.account_id,
                                 account_guest.as_ref(),
-                                |service| async move { service.refresh_plugins().await },
+                                |service| async move {
+                                    service.refresh_personal_settings(true).await
+                                },
                             )
                             .await?;
                     }
@@ -827,25 +857,28 @@ impl ProviderPlugins for CodexDriver {
                 }
                 .await;
                 if let Err(error) = refresh {
-                    tracing::warn!(%error,"Couldn't refresh Codex plugins for an account");
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "Couldn't refresh Codex plugins for an account"
+                    );
                     first_failure.get_or_insert(error);
                 }
             }
-            for service in self.registry.services().into_iter().filter(|service| {
-                service.is_serving()
-                    && service
-                        .dependencies()
-                        .guest
-                        .as_ref()
-                        .map(|guest| &guest.place)
-                        == guest.as_ref().map(|guest| &guest.place)
-                    && matches!(
-                        service.home().kind,
-                        crate::service::home::CodexHomeKind::Switching
-                    )
-            }) {
-                if let Err(error) = service.refresh_plugins().await {
-                    tracing::warn!(%error,"Couldn't refresh Codex plugins on the current account");
+            // The full account path above already updated any live copy it held.
+            // A removal may leave both files empty, but other settings still apply.
+            for service in accounts::running(&self.registry, guest.as_deref()) {
+                if service
+                    .home()
+                    .provider_account_id()
+                    .is_some_and(|id| refreshed.contains(id))
+                {
+                    continue;
+                }
+                if let Err(error) = service.refresh_personal_settings(true).await {
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "Couldn't refresh Codex plugins on a running account"
+                    );
                     first_failure.get_or_insert(error);
                 }
             }

@@ -193,6 +193,11 @@ impl CodexServiceRegistry {
         self.homes.terminal_reach_home().codex_home
     }
 
+    /// The same login changes that can redirect a running account's next launch.
+    pub(crate) fn personal_login(&self) -> Option<sidekicks_platforms::LoginEnvironment> {
+        self.dependencies.personal_home.login()
+    }
+
     /// Every service the registry holds, the replaced ones left out.
     pub(crate) fn services(&self) -> Vec<Arc<CodexService>> {
         self.lock().by_home.values().cloned().collect()

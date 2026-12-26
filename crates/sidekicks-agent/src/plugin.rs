@@ -2,6 +2,7 @@
 //! of its installation, so a half-configured plugin never enters either library.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -31,7 +32,6 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 
 use crate::definition::watch::{RegistryFileWatch, RegistryNotice, RegistryRoot};
 
@@ -78,10 +78,8 @@ impl PluginLibrary {
             let Some(provider) = driver.plugins() else {
                 continue;
             };
-            let paths = provider.watch_paths(None);
-            let mut watcher = RegistryFileWatch::default();
-            let mut changes = watcher
-                .register(
+            let watch = |paths: &[PathBuf]| {
+                RegistryFileWatch::route_roots(
                     paths
                         .iter()
                         .map(|path| RegistryRoot {
@@ -89,9 +87,15 @@ impl PluginLibrary {
                             is_created_when_missing: false,
                         })
                         .collect(),
+                    true,
                 )
+            };
+            let mut login = provider.watch_login();
+            let mut paths = provider.watch_paths(None);
+            let mut routing = watch(&paths)
                 .await
                 .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+            let driver = Arc::downgrade(driver);
             let mut notices = account_updates.resubscribe();
             let mut known: HashMap<_, _> = library
                 .accounts
@@ -105,9 +109,6 @@ impl PluginLibrary {
             let id = id.clone();
             let stop = stop.clone();
             tokio::spawn(async move {
-                let _routing = AbortOnDropHandle::new(tokio::spawn(async move {
-                    while watcher.route_next_notice().await {}
-                }));
                 stop.run_until_cancelled(async move {
                     let mut force = false;
                     loop {
@@ -125,7 +126,37 @@ impl PluginLibrary {
                         }
                         force = loop {
                             tokio::select! {
-                                notice = changes.recv() => match notice {
+                                changed = async {
+                                    match &mut login {
+                                        Some(login) => login.changed().await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => {
+                                    if !changed {
+                                        login = None;
+                                        continue;
+                                    }
+                                    let Some(driver) = driver.upgrade() else { return };
+                                    let Some(provider) = driver.plugins() else { return };
+                                    let next = provider.watch_paths(None);
+                                    if next == paths {
+                                        continue;
+                                    }
+                                    // Arm before reading the new home. Its files may
+                                    // have the same revisions at different locations.
+                                    match watch(&next).await {
+                                        Ok(replacement) => {
+                                            routing = replacement;
+                                            paths = next;
+                                        }
+                                        Err(error) => tracing::error!(
+                                            error = &error as &dyn std::error::Error,
+                                            "Cannot watch the new plugin installation"
+                                        ),
+                                    }
+                                    break true;
+                                }
+                                notice = routing.1.recv() => match notice {
                                     None => return,
                                     Some(RegistryNotice::Failed(error)) => {
                                         tracing::error!(
@@ -192,15 +223,19 @@ impl PluginLibrary {
         let _hold = self.operations.acquire(id.clone()).await;
         let driver = self.providers.lookup(id)?;
         let provider = plugins(&driver)?;
-        let revision = provider.revision(None).await?;
-        if (!force || revision.is_none())
-            && revision == self.revisions.lock().await.get(id).copied()
+        let reading = provider.revision(None).await;
+        let previous = self.revisions.lock().await.get(id).copied();
+        if let Ok(revision) = &reading
+            && ((force && revision.is_some()) || *revision != previous)
         {
-            return Ok(());
+            self.publish(id, provider, PluginInventory::Watched(None), true, None)
+                .await?;
+        } else if let Some(refresh) = provider.watched_settings(None) {
+            // A missing or malformed file can change restrictions even when
+            // it cannot establish a new plugin selection.
+            refresh.await;
         }
-        self.publish(id, provider, PluginInventory::Watched(None), true, None)
-            .await?;
-        Ok(())
+        reading.map(|_| ()).map_err(Into::into)
     }
 
     async fn publish(

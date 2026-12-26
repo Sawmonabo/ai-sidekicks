@@ -18,9 +18,9 @@ use super::refusal::internal;
 use super::roots::{AccountHomes, Locations, Root};
 use super::visibility::account_file;
 use super::{Refresh, SkillLibrary};
-use crate::definition::watch::{RegistryNotice, RegistryRoot};
+use crate::definition::watch::{RegistryFileWatch, RegistryNotice, RegistryRoot};
 use crate::plugin::PluginRoot;
-use crate::plugin::distribution::Installations;
+use crate::plugin::distribution::{Installations, Sources};
 use crate::wsl;
 
 pub(super) struct Guest {
@@ -32,7 +32,7 @@ pub(super) struct Guest {
     request: Watch,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Watch {
     projects: Vec<PathBuf>,
     accounts: AccountHomes,
@@ -111,7 +111,7 @@ impl SkillLibrary {
         paths: &[PathBuf],
     ) -> Result<bool, HandlerError> {
         let _roots = self.roots.lock().await;
-        let mut plugins = {
+        {
             let guests = self.guests.lock().await;
             let Some(guest) = guests.get(place) else {
                 return Ok(false);
@@ -119,9 +119,22 @@ impl SkillLibrary {
             if !paths.is_empty() && !plugin_event(&guest.request.plugins, paths) {
                 return Ok(false);
             }
+        }
+        let (sources, folders) = self.guest_plugins(place).await?;
+        let mut plugins = {
+            let guests = self.guests.lock().await;
+            let Some(guest) = guests.get(place) else {
+                return Ok(false);
+            };
+            if guest.request.plugins != folders {
+                let mut request = guest.request.clone();
+                drop(guests);
+                request.plugins = folders;
+                self.arm_guest(place, request, sources).await?;
+                return Ok(true);
+            }
             guest.plugins.clone()
         };
-        let (sources, _) = self.guest_plugins(place).await?;
         if !self.read_installations(sources, &mut plugins).await {
             return Ok(false);
         }
@@ -185,6 +198,36 @@ impl SkillLibrary {
         {
             return Ok(());
         }
+        self.arm_guest(place, request, sources).await?;
+        let result = async {
+            self.reload(roots, Some(place), Refresh::Files(Vec::new()))
+                .await?;
+            if refresh_agents
+                && let Some(agents) = self.agents.get().and_then(std::sync::Weak::upgrade)
+            {
+                agents.refresh(Some(place), &[]).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let mut guests = self.guests.lock().await;
+            guests.remove(place);
+            let active = guests.keys().cloned().collect::<Vec<_>>();
+            drop(guests);
+            self.retain_guests(roots, &active);
+        }
+        result
+    }
+
+    // Arm before reading. Equal inventory hashes in a different login folder
+    // identify different files, so only reuse revisions for the same roots.
+    async fn arm_guest(
+        &self,
+        place: &WslPlace,
+        request: Watch,
+        sources: Sources,
+    ) -> Result<(), HandlerError> {
         let Some(mut stream) = wsl::observe(&self.spawner, place, &request)
             .await
             .map_err(internal)?
@@ -216,6 +259,7 @@ impl SkillLibrary {
             .lock()
             .await
             .get(place)
+            .filter(|guest| guest.request.plugins == request.plugins)
             .map(|guest| guest.plugins.clone())
             .unwrap_or_default();
         self.read_installations(sources, &mut plugins).await;
@@ -230,25 +274,7 @@ impl SkillLibrary {
                 plugins,
             },
         );
-        let result = async {
-            self.reload(roots, Some(place), Refresh::Files(Vec::new()))
-                .await?;
-            if refresh_agents
-                && let Some(agents) = self.agents.get().and_then(std::sync::Weak::upgrade)
-            {
-                agents.refresh(Some(place), &[]).await?;
-            }
-            Ok(())
-        }
-        .await;
-        if result.is_err() {
-            let mut guests = self.guests.lock().await;
-            guests.remove(place);
-            let active = guests.keys().cloned().collect::<Vec<_>>();
-            drop(guests);
-            self.retain_guests(roots, &active);
-        }
-        result
+        Ok(())
     }
 
     fn retain_guests(&self, roots: &mut Vec<Root>, active: &[WslPlace]) {
@@ -319,7 +345,9 @@ pub(super) async fn start(
             }
         }
     }
-    SkillLibrary::watch_files(roots).await
+    RegistryFileWatch::route_roots(roots, false)
+        .await
+        .map_err(internal)
 }
 
 pub(crate) async fn serve(
@@ -333,6 +361,7 @@ pub(crate) async fn serve(
         accounts,
         plugins,
     } = serde_json::from_value(arguments)?;
+    let mut login = sidekicks_platforms::wsl::guest_environment(spawner)?.clone();
     let folders = sidekicks_platforms::wsl::guest_folders(spawner)?;
     let locations = Locations::new(providers, &folders.login);
     let (_router, mut changes) = start(
@@ -349,7 +378,14 @@ pub(crate) async fn serve(
     stream
         .reply(&(&folders.login, &folders.data, &folders.mounted_data))
         .await?;
-    while let Some(notice) = changes.recv().await {
+    loop {
+        let notice = tokio::select! {
+            notice = changes.recv() => match notice {
+                Some(notice) => notice,
+                None => return Ok(()),
+            },
+            true = login.changed() => RegistryNotice::Incomplete,
+        };
         let paths = match notice {
             RegistryNotice::Changed(paths)
                 if plugin_event(&plugins, &paths)
@@ -366,5 +402,4 @@ pub(crate) async fn serve(
         };
         stream.reply(&paths).await?;
     }
-    Ok(())
 }

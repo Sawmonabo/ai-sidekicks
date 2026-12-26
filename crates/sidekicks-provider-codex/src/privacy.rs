@@ -12,11 +12,11 @@ use sidekicks_std::file::bounded_read::read_within_ceiling;
 
 use crate::config_read::{
     CODEX_CONFIG_FILE_NAME, CodexConfigFileError, read_codex_config, read_config_on_worker,
-    read_feature_switch,
+    read_feature_switches,
 };
-use crate::plugins::accounts;
+use crate::plugins::accounts::{self, Preferences};
 use crate::session::errors::CodexError;
-use crate::transport::connection::CodexAppServerConnection;
+use crate::transport::connection::CodexRequests;
 
 /// The negative switches fixed for a process's lifetime, including through a rejoin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +24,7 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(crate) struct LaunchRestrictions {
     no_analytics: bool,
     no_feedback: bool,
-    /// Leave the account copy untouched and keep its plugins off until a readable launch.
+    /// Keep the plugin installer and background plugin refreshes off for this process.
     pub(crate) no_plugins: bool,
 }
 
@@ -34,6 +34,8 @@ pub(crate) struct LaunchRestrictions {
 pub(crate) struct LaunchSettings {
     /// Restrictions to install before initialize and confirm before admission.
     pub(crate) restrictions: LaunchRestrictions,
+    /// Only the person's transferable choices, interpreted on the selected disk.
+    pub(crate) preferences: Preferences,
     /// Only the shared plugin, marketplace and hook approval entries, if available.
     pub(crate) plugins: Option<Value>,
     /// A guest writes only on the directory it identified before the first read.
@@ -46,14 +48,16 @@ impl LaunchSettings {
     pub(crate) async fn on_disk(
         data: &Path,
         personal: &Path,
-        with_plugins: bool,
+        managed: bool,
+        user_home: Option<&Path>,
     ) -> io::Result<Self> {
         let path = personal.join(CODEX_CONFIG_FILE_NAME);
         let reading = match UpdateSource::is_managed_native_profile(data, &path).await {
             Ok(true) => return Err(io::ErrorKind::PermissionDenied.into()),
             Ok(false) => {
+                let user_home = user_home.map(Path::to_owned);
                 read_within_ceiling(personal, move |home| {
-                    Ok(Self::read_on_worker(home, with_plugins))
+                    Ok(Self::read_on_worker(home, managed, user_home.as_deref()))
                 })
                 .await
             }
@@ -70,8 +74,9 @@ impl LaunchSettings {
                     restrictions: LaunchRestrictions {
                         no_analytics: true,
                         no_feedback: true,
-                        no_plugins: with_plugins,
+                        no_plugins: managed,
                     },
+                    preferences: Preferences::default(),
                     plugins: None,
                     destination: None,
                 })
@@ -84,24 +89,33 @@ impl LaunchSettings {
         &self,
         data: &Path,
         personal: &Path,
+        user_home: Option<&Path>,
     ) -> io::Result<impl FnOnce() -> bool + Send + 'static + use<>> {
         let path = personal.join(CODEX_CONFIG_FILE_NAME);
         let selected = read_within_ceiling(&path, UpdateSource::profile_location).await?;
         if UpdateSource::is_managed_native_profile(data, &selected).await? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let user_home = user_home.map(Path::to_owned);
         let expected = self.clone();
         let personal = personal.to_owned();
         Ok(move || {
             UpdateSource::profile_location(&path).is_ok_and(|actual| actual == selected)
-                && Self::read_on_worker(&personal, true).is_ok_and(|current| {
-                    current.restrictions == expected.restrictions
-                        && current.plugins == expected.plugins
-                })
+                && Self::read_on_worker(&personal, true, user_home.as_deref()).is_ok_and(
+                    |current| {
+                        current.restrictions == expected.restrictions
+                            && current.preferences == expected.preferences
+                            && current.plugins == expected.plugins
+                    },
+                )
         })
     }
 
-    fn read_on_worker(personal: &Path, with_plugins: bool) -> Result<Self, CodexConfigFileError> {
+    fn read_on_worker(
+        personal: &Path,
+        managed: bool,
+        user_home: Option<&Path>,
+    ) -> Result<Self, CodexConfigFileError> {
         let path = personal.join(CODEX_CONFIG_FILE_NAME);
         let config = read_config_on_worker(&path)?
             .map(|file| file.table)
@@ -109,9 +123,21 @@ impl LaunchSettings {
         let mut restrictions = LaunchRestrictions {
             no_analytics: disabled(&config, &path, "analytics"),
             no_feedback: disabled(&config, &path, "feedback"),
-            no_plugins: false,
+            no_plugins: managed
+                && config.get("features").is_some_and(|features| {
+                    features.as_table().is_none_or(|table| {
+                        table
+                            .get("plugins")
+                            .is_some_and(|flag| flag.as_bool() != Some(true))
+                    })
+                }),
         };
-        let plugins = if with_plugins {
+        let preferences = if managed {
+            Preferences::read(&config, personal, user_home)
+        } else {
+            Preferences::default()
+        };
+        let plugins = if managed {
             match accounts::shared_settings(personal, config) {
                 Ok(settings) => Some(settings),
                 Err(error) => {
@@ -128,6 +154,7 @@ impl LaunchSettings {
         };
         Ok(Self {
             restrictions,
+            preferences,
             plugins,
             destination: None,
         })
@@ -186,6 +213,7 @@ impl LaunchRestrictions {
         [
             (self.no_analytics, "analytics.enabled=false"),
             (self.no_feedback, "feedback.enabled=false"),
+            (self.no_plugins, "features.plugins=false"),
         ]
         .into_iter()
         .filter(|(disabled, _)| *disabled)
@@ -194,10 +222,11 @@ impl LaunchRestrictions {
 
     /// Query only the authorized target. Its effective config includes exact
     /// requirements and exposes feedback alongside analytics as a flattened key.
-    pub(crate) async fn confirm(
+    pub(crate) async fn confirm<'a>(
         self,
-        connection: &CodexAppServerConnection,
+        connection: impl Into<CodexRequests<'a>>,
     ) -> Result<(), CodexError> {
+        let connection = connection.into();
         if self.no_analytics || self.no_feedback {
             let config = read_codex_config::<EffectivePrivacy>(connection, None, false)
                 .await?
@@ -211,7 +240,8 @@ impl LaunchRestrictions {
                 });
             }
         }
-        if self.no_plugins && read_feature_switch(connection, None, "plugins").await? != Some(false)
+        if self.no_plugins
+            && read_feature_switches(connection, None, ["plugins"]).await? != [Some(false)]
         {
             return Err(CodexError::Transport {
                 detail: "Codex could not confirm that plugins are off.".to_owned(),

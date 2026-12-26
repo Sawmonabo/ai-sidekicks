@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, broadcast, watch as snapshots};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::definition::watch::{RegistryFileWatch, RegistryNotice, RegistryWatchError};
+use crate::definition::watch::RegistryNotice;
 use crate::plugin::PluginLibrary;
 use refusal::{internal, missing};
 use roots::{AccountHomes, Locations, Root};
@@ -366,36 +366,6 @@ impl SkillLibrary {
             &[],
         )
         .await
-    }
-
-    async fn watch_files(
-        mut roots: Vec<crate::definition::watch::RegistryRoot>,
-    ) -> Result<
-        (
-            AbortOnDropHandle<()>,
-            tokio::sync::mpsc::Receiver<RegistryNotice>,
-        ),
-        HandlerError,
-    > {
-        let mut watch = RegistryFileWatch::default();
-        let changes = loop {
-            match watch.register(roots.clone()).await {
-                Ok(changes) => break changes,
-                Err(RegistryWatchError::Root { root, failure }) if roots.len() > 1 => {
-                    tracing::error!(
-                        error = &failure as &(dyn Error + 'static),
-                        path = %root.display(),
-                        "Cannot watch this registry root"
-                    );
-                    roots.retain(|entry| entry.path != root);
-                }
-                Err(error) => return Err(internal(error)),
-            }
-        };
-        let routing = AbortOnDropHandle::new(tokio::spawn(async move {
-            while watch.route_next_notice().await {}
-        }));
-        Ok((routing, changes))
     }
 
     /// The last whole list, including any folders reported missing.

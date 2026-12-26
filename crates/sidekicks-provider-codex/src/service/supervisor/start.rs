@@ -231,7 +231,9 @@ pub(super) async fn start_codex_service(
     let credential =
         CatalogCredential::fixed(&service).filter(|credential| credential.ready(&service));
     let prepare = async {
-        service.select_personal_home().await?;
+        if service.dependencies().guest.is_none() {
+            service.select_personal_home(None).await?;
+        }
         service.hook_identities.clear().await;
         let executable = service
             .dependencies()
@@ -239,6 +241,11 @@ pub(super) async fn start_codex_service(
             .resolve(service.home())
             .await
             .map_err(|error| start_failed("The Codex command could not be resolved.", error))?;
+        if service.dependencies().guest.is_some() {
+            service
+                .select_personal_home(executable.guest.as_deref())
+                .await?;
+        }
         let settings =
             LaunchSettings::for_launch(&service, &service.launch_personal_home()).await?;
         if settings.destination.is_some() {
@@ -623,12 +630,6 @@ async fn compose_launch(
     crate::plugins::accounts::prepare(service, settings).await?;
     let mut config_overrides = switches.config_overrides;
     config_overrides.extend(additional_config_overrides);
-    if service.uses_skill_packs() {
-        config_overrides.push(format!(
-            "features.plugins={}",
-            !settings.restrictions.no_plugins
-        ));
-    }
     config_overrides.extend(settings.restrictions.config_overrides());
     let arguments = compose_codex_service_arguments(&CodexServiceCommandLineInput {
         kind: service.kind(),

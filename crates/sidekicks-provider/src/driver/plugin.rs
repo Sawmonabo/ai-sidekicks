@@ -108,6 +108,17 @@ pub trait ProviderPlugins: Send + Sync {
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<Option<u64>, DriverError>>;
 
+    /// Follow changes to a native login that selects the watched paths.
+    fn watch_login(&self) -> Option<sidekicks_platforms::LoginEnvironment> {
+        None
+    }
+
+    /// Apply settings that share these files when no inventory refresh will
+    /// deliver them. This path can only update already running services.
+    fn watched_settings(&self, _guest: Option<Arc<GuestHome>>) -> Option<BoxFuture<'_, ()>> {
+        None
+    }
+
     /// The distribution serving this browser when the native installation is unavailable.
     fn browser_guest(&self) -> BoxFuture<'_, Result<Option<Arc<GuestHome>>, DriverError>> {
         Box::pin(async { Ok(None) })
@@ -188,6 +199,40 @@ pub fn plugin_failure(detail: &str) -> DriverError {
     refusal.into()
 }
 
+fn repository_url(url: &Url) -> bool {
+    url.host_str().is_some() && matches!(url.scheme(), "http" | "https" | "ssh" | "git" | "git+ssh")
+}
+
+/// A managed installation needs the original address. Reject a private URL
+/// instead of substituting the redacted spelling intended for display.
+pub fn transferable_plugin_source(address: &str) -> bool {
+    if Path::new(address).is_absolute() {
+        return true;
+    }
+    let clean = |text: &str| sidekicks_ipc::redaction::scrub_credentials(text) == text;
+    if address.contains("://") {
+        let Ok(mut url) = Url::parse(address) else {
+            return false;
+        };
+        if !repository_url(&url) || url.password().is_some() || url.query().is_some() {
+            return false;
+        }
+        if matches!(url.scheme(), "ssh" | "git+ssh")
+            && url.username() == "git"
+            && url.set_username("").is_err()
+        {
+            return false;
+        }
+        return url.username().is_empty() && clean(url.as_str());
+    }
+    // Git's SCP spelling may name its standard transport user.
+    !address.contains('?')
+        && clean(address)
+        && address
+            .split_once(':')
+            .is_none_or(|(host, _)| !host.contains('@') || host.starts_with("git@"))
+}
+
 /// The visible source of a plugin. Strip any Git credentials and signed query before display.
 pub fn plugin_source(
     marketplace: &str,
@@ -203,9 +248,7 @@ pub fn plugin_source(
         return Ok(source);
     };
     let address = if let Ok(mut url) = Url::parse(address) {
-        if url.host_str().is_none()
-            || !matches!(url.scheme(), "http" | "https" | "ssh" | "git" | "git+ssh")
-        {
+        if !repository_url(&url) {
             return Ok(source);
         }
         if url.set_username("").is_err() || url.set_password(None).is_err() {
@@ -286,11 +329,7 @@ pub fn marketplace_source(source: PluginMarketplaceSource) -> Result<String, Dri
     if address.contains("://") {
         return Url::parse(&address)
             .ok()
-            .filter(|url| {
-                matches!(url.scheme(), "https" | "http" | "git" | "ssh" | "git+ssh")
-                    && url.host_str().is_some()
-                    && !url.path().trim_matches('/').is_empty()
-            })
+            .filter(|url| repository_url(url) && !url.path().trim_matches('/').is_empty())
             .map(|_| address)
             .ok_or_else(invalid);
     }

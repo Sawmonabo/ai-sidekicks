@@ -240,9 +240,11 @@ async fn only_managed_launches_carry_the_person_s_privacy_choices_last() {
     assert_eq!(launched.len(), 3);
     for (kind, arguments) in launched {
         let mut expected = vec!["-c", "service.own=1"];
-        if kind == CodexServiceKind::Account {
-            expected.extend(["-c", "features.plugins=true"]);
-        }
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument == "features.plugins=true")
+        );
         if kind != CodexServiceKind::Terminal {
             expected.extend([
                 "-c",

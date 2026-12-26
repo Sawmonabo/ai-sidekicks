@@ -15,7 +15,7 @@ use crate::driver::native_helpers::PackAgent;
 use crate::driver::session_control::SubagentDefinition;
 
 /// A listed skill and the name the target provider uses in its own inventory.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SkillGrant {
     /// The original folder and name, unchanged across providers.
     pub source: QueuedSkillPick,
@@ -79,6 +79,10 @@ pub const MARKETPLACE_PREFIX: &str = "sidekicks-pack-";
 /// The daemon registers the pack library once the providers and the skill list are both live.
 pub type SessionPacks = Arc<PortRegistration<Arc<dyn SessionPackSource>>>;
 
+/// Build the current pack for an already activated session scope. A driver
+/// can serialize this part with installation without locking during activation.
+pub type SkillPreparation<'a> = BoxFuture<'a, Result<Arc<SkillPack>, DriverError>>;
+
 /// Reads a session's authorized skill set and prepares any provider plugin folders.
 pub trait SessionPackSource: Send + Sync {
     /// A session's active definitions, re-read when a driver reloads its helpers.
@@ -103,10 +107,18 @@ pub trait SessionPackSource: Send + Sync {
     /// Signals that a provider observed a change to its own skill inventory.
     fn skills_changed(&self);
 
-    /// Reuses the project and place's pack, rebuilding only after its sources change.
-    fn skills(
+    /// Select the session's project and activate its place before reading the pack.
+    fn select_skills(
         &self,
         session_id: SessionId,
         provider: ProviderId,
-    ) -> BoxFuture<'_, Result<Arc<SkillPack>, DriverError>>;
+    ) -> BoxFuture<'_, Result<SkillPreparation<'_>, DriverError>>;
+
+    /// Reuses the project and place's pack, rebuilding only after its sources change.
+    fn skills(&self, session_id: SessionId, provider: ProviderId) -> SkillPreparation<'_> {
+        Box::pin(async move {
+            let prepare = self.select_skills(session_id, provider).await?;
+            prepare.await
+        })
+    }
 }
