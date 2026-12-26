@@ -1,5 +1,4 @@
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 
 import "./SettingsSearchField.css";
 
@@ -21,7 +20,7 @@ export function SettingsSearchField(props: SettingsSearchFieldProps): React.JSX.
   const { label, results } = props;
   return (
     <label className="meridian-settings__search">
-      <Glyph name="search" size={GLYPH_SIZE_CHROME} />
+      <Glyph name="search" />
       <input
         type="search"
         spellCheck={false}

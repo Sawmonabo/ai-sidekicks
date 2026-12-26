@@ -3,7 +3,6 @@
 
 import "./Refusal.css";
 
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { formatWireString } from "#renderer/lib/wire/figures.js";
 import { type RefusalProps } from "./props.js";
@@ -36,7 +35,7 @@ export function RefusalBanner(props: RefusalBannerProps): React.JSX.Element {
       role="group"
       data-refusal-code={props.code}
     >
-      <Glyph name="alert" size={GLYPH_SIZE_CHROME} />
+      <Glyph name="alert" />
       <div className="meridian-refusal__body">
         <RefusalWords code={props.code} reason={props.reason} detail={props.detail} />
         <span className="meridian-refusal__message">
@@ -53,7 +52,7 @@ export function RefusalBanner(props: RefusalBannerProps): React.JSX.Element {
           onClick={props.onDismiss}
           aria-label="Dismiss this notice"
         >
-          <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="close" />
         </button>
       ) : null}
     </div>

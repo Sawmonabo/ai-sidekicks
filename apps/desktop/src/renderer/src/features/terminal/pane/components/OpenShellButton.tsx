@@ -2,7 +2,6 @@
 // the last tab is closed, where it takes the focus when this pane closed that tab.
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 
 /** What pressing the `+` does, and whether it takes the focus as it appears. */
 export interface OpenShellButtonProps {
@@ -21,7 +20,7 @@ export function OpenShellButton(props: OpenShellButtonProps): React.JSX.Element 
       autoFocus={props.isFocusedOnMount}
       onClick={props.onOpen}
     >
-      <Glyph name="plus" size={GLYPH_SIZE_ROW} />
+      <Glyph name="plus" />
     </button>
   );
 }

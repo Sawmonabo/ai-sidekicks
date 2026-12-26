@@ -7,7 +7,6 @@ import { Menu } from "@base-ui/react/menu";
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 
 /** One row behind the arrow: its words, and what pressing it answers. */
@@ -67,7 +66,7 @@ export function ScopedAnswer(props: ScopedAnswerProps): React.JSX.Element {
             // Disabled yet focusable, so the keyboard still reaches the arrow's name.
             render={<Button focusableWhenDisabled />}
           >
-            <Glyph name="chevron-down" size={GLYPH_SIZE_ROW} />
+            <Glyph name="chevron-down" />
           </Menu.Trigger>
         </HoverLabel>
         <OverlayMenuPopup
@@ -82,7 +81,7 @@ export function ScopedAnswer(props: ScopedAnswerProps): React.JSX.Element {
               onClick={row.onPress}
             >
               {row.label}
-              {row.isFacePress ? <Glyph name="check" size={GLYPH_SIZE_ROW} /> : null}
+              {row.isFacePress ? <Glyph name="check" /> : null}
             </Menu.Item>
           ))}
         </OverlayMenuPopup>

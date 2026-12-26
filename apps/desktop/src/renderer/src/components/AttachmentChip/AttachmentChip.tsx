@@ -1,6 +1,5 @@
 import type { Clock } from "#renderer/lib/clock.js";
 import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "../LoadingNotice/LoadingNotice.js";
@@ -25,7 +24,6 @@ export function AttachmentChip(props: {
     <>
       <Glyph
         name={props.review ? "diff" : props.markCount !== undefined ? "comment" : "artifact"}
-        size={GLYPH_SIZE_ROW}
       />
       {props.review ? props.name : <WireFigure value={props.name} truncate />}
       {size === undefined ? null : props.copying === undefined ? (
@@ -52,7 +50,7 @@ export function AttachmentChip(props: {
       {props.remove === undefined ? null : (
         <HoverLabel text={`Remove ${props.name}`} textRole="name">
           <button type="button" className="meridian-attachment-chip__remove" onClick={props.remove}>
-            <Glyph name="close" size={GLYPH_SIZE_ROW} />
+            <Glyph name="close" />
           </button>
         </HoverLabel>
       )}

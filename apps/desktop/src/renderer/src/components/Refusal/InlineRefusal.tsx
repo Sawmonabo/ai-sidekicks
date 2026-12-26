@@ -12,7 +12,6 @@
 
 import "./Refusal.css";
 
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { TryAgainButton } from "../TryAgainButton/TryAgainButton.js";
@@ -75,7 +74,7 @@ export function InlineRefusal(props: InlineRefusalProps): React.JSX.Element {
       className={`meridian-refusal ${shapeClassName}${lookClassName}`}
       data-refusal-code={props.code}
     >
-      {isStrip ? null : <Glyph name="alert" size={GLYPH_SIZE_CHROME} />}
+      {isStrip ? null : <Glyph name="alert" />}
       <HoverLabel text={words} textRole="visible-text">
         <span className="meridian-refusal__message">{words}</span>
       </HoverLabel>

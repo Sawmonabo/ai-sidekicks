@@ -29,6 +29,7 @@ import {
 import { APPEARANCE_THEMES, THEME_PALETTES, type AppearanceTheme } from "#shared/theme/registry.js";
 import { formatOklch } from "#shared/color.js";
 import { tokenVariableName } from "#shared/token-variable.js";
+import { GLYPH_DEFAULT_SIZE, GLYPH_SIZE_NAVIGATION } from "./glyphs.js";
 import {
   CHROME_SETTLE_EASING,
   MOTION_DURATIONS_MS,
@@ -92,7 +93,8 @@ export function generateMeridianCss(): string {
     " * test whose failure mode is a forgotten regeneration command.",
     " *",
     " * Sources of truth: `styles/palette.ts` for the color ramps and the",
-    " * spacing and radius scales, `styles/motion.ts` for the motion scale and",
+    " * spacing and radius scales, `styles/glyphs.ts` for the icon sizes,",
+    " * `styles/motion.ts` for the motion scale and",
     " * its easing, and `styles/typography.ts` for the type scale, the letter",
     " * spacing, the line height, the wire figure's size, and the font stacks.",
     " *",
@@ -293,6 +295,8 @@ function invariantBlock(): string {
   lines.push(declaration("glass-blur", `${GLASS_BLUR_PX}px`));
   lines.push(declaration("shadow-float", FLOAT_SHADOW));
   lines.push(declaration("leading-edge", `${LEADING_EDGE_WIDTH_PX}px`));
+  lines.push(declaration("glyph-size", `${GLYPH_DEFAULT_SIZE}px`));
+  lines.push(declaration("rail-glyph-size", `${GLYPH_SIZE_NAVIGATION}px`));
   lines.push(declaration("touch-size", `${TOUCH_TARGET_REM}rem`));
   lines.push(
     declaration(

@@ -39,7 +39,6 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import type { PaletteRunControl } from "../run/controls/gating.js";
 import type { ProviderWarning } from "../provider-notices.js";
 import { RunningCommandList } from "./RunningCommandList.js";
@@ -243,7 +242,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         {warnings.length === 0 ? null : (
           <Popover.Root open={open === "warnings"} onOpenChange={changeList("warnings")}>
             <Popover.Trigger className="meridian-clickable-word meridian-composer-warning-count">
-              <Glyph name="alert" size={GLYPH_SIZE_ROW} />
+              <Glyph name="alert" />
               {formatCount(warnings.length, locale)}{" "}
               {warnings.length === 1 ? "warning" : "warnings"}
             </Popover.Trigger>

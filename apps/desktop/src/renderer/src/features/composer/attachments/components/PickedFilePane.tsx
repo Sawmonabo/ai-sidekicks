@@ -9,7 +9,6 @@ import { PAGE_BYTES, readFileWindow } from "#renderer/services/artifacts/payload
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { CONVERSATION_FLOOR_REM, REVIEW_PANE_WIDTH_REM } from "#renderer/styles/palette.js";
 import { readPick } from "../preview.js";
 import type { PendingCopy } from "../staging.js";
@@ -101,7 +100,7 @@ export function PickedFilePane({
           className="meridian-clickable-word"
           onClick={close}
         >
-          <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="close" />
         </button>
       </header>
       {reply?.status === "refused" ? (

@@ -13,7 +13,7 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { formatPercent } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { RunProgressControl } from "../components/RunControl.js";
@@ -293,7 +293,7 @@ export function WorkflowEditor(props: {
               startRun("manual");
             }}
           >
-            <Glyph name="play" size={GLYPH_SIZE_ROW} />
+            <Glyph name="play" />
             Run now
           </ActionButton>
         )}
@@ -509,7 +509,7 @@ function ToolbarAction(props: {
         focusableWhenDisabled
         onClick={props.act}
       >
-        <Glyph name={props.glyph} size={GLYPH_SIZE_CHROME} />
+        <Glyph name={props.glyph} />
       </ActionButton>
     </HoverLabel>
   );

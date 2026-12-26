@@ -1,6 +1,5 @@
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 
 /** A draft and the session it opens name their working folder the same way. */
 export function WorkspaceChip(props: {
@@ -9,7 +8,7 @@ export function WorkspaceChip(props: {
   const { projectName } = props;
   return (
     <span className="meridian-composer-chip meridian-composer-strip__workspace">
-      <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
+      <Glyph name="workspace" />
       {projectName === undefined ? (
         "Session workspace"
       ) : (

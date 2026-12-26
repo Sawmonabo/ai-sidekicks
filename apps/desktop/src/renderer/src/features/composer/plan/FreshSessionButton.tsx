@@ -23,7 +23,6 @@ import { createLeadRead } from "#renderer/services/provider-models/lead.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { failedRead } from "#renderer/store/providers/lead.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useComposerLead } from "../chips/hooks/useComposerLead.js";
 
 interface FreshSessionButtonProps {
@@ -247,7 +246,7 @@ function DestinationChoice({
             onClick={() => choose({ providerName: provider, level: choice, fallbackFor: level })}
           >
             {LEVEL_WORDS[choice]}
-            {choice === nearest && <Glyph name="check" size={GLYPH_SIZE_ROW} />}
+            {choice === nearest && <Glyph name="check" />}
           </Menu.Item>
         ))}
       </>

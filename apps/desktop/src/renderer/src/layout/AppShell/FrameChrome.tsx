@@ -15,7 +15,6 @@ import { usePaneEdgeDrag } from "#renderer/components/PaneEdge/hooks/usePaneEdge
 import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
 import type { SessionsTrackWidth } from "./hooks/useSessionsTrackWidth.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { RefusalBanner } from "#renderer/components/Refusal/RefusalBanner.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { type WindowBanner } from "#renderer/store/window/store.js";
@@ -162,7 +161,7 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
                 aria-label="Back to sessions"
                 onClick={props.rail.sessionsList.onToggle}
               >
-                <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} /> Sessions
+                <Glyph name="chevron-left" /> Sessions
               </button>
             ) : null}
             {props.banners.length === 0 ? null : (

@@ -24,7 +24,6 @@ import { useProviderName } from "#renderer/store/providers/hooks/useProviderName
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { ApprovalLocation } from "#renderer/store/session/approval.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { linkMemberKeyOf, memberKeyOf, type ChildRunTreeRow } from "../child-run-tree.js";
 import { hueTokenNameOf, type ChildMarkLookup } from "#renderer/store/agents/marks.js";
 import "./ChildRunList.css";
@@ -198,10 +197,7 @@ function ChildRunRow(props: {
             aria-expanded={props.preview === undefined}
             onClick={props.onToggle}
           >
-            <Glyph
-              name={props.preview === undefined ? "chevron-down" : "chevron-right"}
-              size={GLYPH_SIZE_ROW}
-            />
+            <Glyph name={props.preview === undefined ? "chevron-down" : "chevron-right"} />
           </button>
         </HoverLabel>
       )}
@@ -229,7 +225,7 @@ function ChildRunRow(props: {
           {state === "completed" ? (
             <HoverLabel text="Completed" textRole="name">
               <span role="img">
-                <Glyph name="check" size={GLYPH_SIZE_ROW} />
+                <Glyph name="check" />
               </span>
             </HoverLabel>
           ) : isSettled || inBackground || isWaiting ? null : (

@@ -1,4 +1,3 @@
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 
 /**
@@ -17,7 +16,7 @@ export function DiffToggle(props: {
       aria-pressed={props.pressed}
       onClick={props.onToggle}
     >
-      <Glyph name="inspector" size={GLYPH_SIZE_ROW} />
+      <Glyph name="inspector" />
       {props.label}
     </button>
   );

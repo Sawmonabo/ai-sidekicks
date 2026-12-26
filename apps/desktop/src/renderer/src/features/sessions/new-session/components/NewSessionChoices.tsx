@@ -14,7 +14,6 @@ import { NEW_SESSION_COMMAND } from "#renderer/registries/commands/groups.js";
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
 import { useOpenFolder } from "#renderer/services/daemon/hooks/useOpenFolder.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { CloneRepositoryForm } from "../../clone/components/CloneRepositoryForm.js";
 import type { NewSessionControlProps } from "../control-contract.js";
 import "./NewSessionChoices.css";
@@ -122,7 +121,7 @@ export function NewSessionChoices(
           destinations.openDraft(undefined);
         }}
       >
-        <Glyph name="comment" size={GLYPH_SIZE_CHROME} />
+        <Glyph name="comment" />
         Just chat
         {isStart ? null : <span className="meridian-new-session__row-detail">no repo</span>}
       </button>
@@ -141,7 +140,7 @@ export function NewSessionChoices(
                 destinations.openDraft(projectDestinationOf(project));
               }}
             >
-              <Glyph name="repo" size={GLYPH_SIZE_CHROME} />
+              <Glyph name="repo" />
               <span className="meridian-new-session__row-title">
                 <WireFigure value={project.name} truncate />
                 {typeof project.place === "object" ? (
@@ -163,7 +162,7 @@ export function NewSessionChoices(
         aria-disabled={isHeld}
         onClick={isHeld ? undefined : folder.openFolder}
       >
-        <Glyph name="workspace" size={GLYPH_SIZE_CHROME} />
+        <Glyph name="workspace" />
         Open folder…
       </button>
       {folder.isBusy ? <LoadingNotice clock={clock} title="Opening folder…" /> : null}
@@ -199,7 +198,7 @@ export function NewSessionChoices(
           setCloning(true);
         }}
       >
-        <Glyph name="worktree" size={GLYPH_SIZE_CHROME} />
+        <Glyph name="worktree" />
         Clone repository…
       </button>
       {isCloning ? (

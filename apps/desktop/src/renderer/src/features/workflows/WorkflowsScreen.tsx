@@ -4,7 +4,6 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
 import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -315,7 +314,7 @@ function WorkflowsDestination(props: {
             props.route.kind === "workflows" && props.route.tab === "builder" ? "page" : undefined
           }
         >
-          <Glyph name="workflow" size={GLYPH_SIZE_ROW} />
+          <Glyph name="workflow" />
           Builder
         </RouteLink>
         <RouteLink
@@ -326,7 +325,7 @@ function WorkflowsDestination(props: {
             props.route.kind === "workflows" && props.route.tab === undefined ? "page" : undefined
           }
         >
-          <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
+          <Glyph name="workspace" />
           Workflows
           {props.definitionCount !== undefined && (
             <span className="meridian-workflows-tabs__count">
@@ -340,7 +339,7 @@ function WorkflowsDestination(props: {
           route={{ kind: "workflows", tab: "runs" }}
           aria-current={isOnRunsTab ? "page" : undefined}
         >
-          <Glyph name="clock" size={GLYPH_SIZE_ROW} />
+          <Glyph name="clock" />
           Runs
           {props.runCount === undefined ? null : (
             <span className="meridian-workflows-tabs__count">

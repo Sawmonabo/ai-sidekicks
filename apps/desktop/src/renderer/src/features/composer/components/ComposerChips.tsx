@@ -6,7 +6,6 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayFinalFocusContext } from "#renderer/components/OverlayPopups/final-focus.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { draftLineIn, isCaretFreeFor } from "../draft-line/caret.js";
 import { useChipOverflow } from "../hooks/useChipOverflow.js";
 
@@ -31,7 +30,7 @@ export function ComposerChips(props: { readonly children: ReactNode }): React.JS
             <>
               <HoverLabel text="Composer controls" textRole="name">
                 <Popover.Trigger className="meridian-composer-chip">
-                  <Glyph name="more" size={GLYPH_SIZE_CHROME} />
+                  <Glyph name="more" />
                 </Popover.Trigger>
               </HoverLabel>
               <OverlayPopoverPopup

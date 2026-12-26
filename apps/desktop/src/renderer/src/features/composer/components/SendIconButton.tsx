@@ -4,7 +4,6 @@
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 
 import "./SendIconButton.css";
 
@@ -39,10 +38,7 @@ export function SendIconButton(props: SendIconButtonProps): React.JSX.Element {
         data-empty={props.isEmpty ? "" : undefined}
         onClick={props.onPress}
       >
-        <Glyph
-          name="arrow-up"
-          size={props.size === "regular" ? GLYPH_SIZE_CHROME : GLYPH_SIZE_ROW}
-        />
+        <Glyph name="arrow-up" />
       </button>
     </HoverLabel>
   );

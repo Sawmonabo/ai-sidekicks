@@ -5,7 +5,6 @@ import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { toolMark } from "../../rows/kind.js";
 import { type RunGroup } from "../groups.js";
 import { runGroupHeadingOf } from "../heading.js";
@@ -28,7 +27,7 @@ export function RunGroupHeader(props: RunGroupHeaderProps): React.JSX.Element {
         aria-expanded={props.isOpen}
         onClick={() => props.onToggle(props.runGroup.key)}
       >
-        <Glyph name={props.isOpen ? "chevron-down" : "chevron-right"} size={GLYPH_SIZE_ROW} />
+        <Glyph name={props.isOpen ? "chevron-down" : "chevron-right"} />
         <span className="meridian-transcript-run-counts">
           {heading.tools.map(({ word, count }, index) => (
             <Fragment key={word}>
@@ -46,7 +45,7 @@ export function RunGroupHeader(props: RunGroupHeaderProps): React.JSX.Element {
             <>
               {" · "}
               <span className="meridian-transcript-run-failed">
-                <Glyph name="alert" size={GLYPH_SIZE_ROW} />
+                <Glyph name="alert" />
                 {heading.failed}
               </span>
             </>

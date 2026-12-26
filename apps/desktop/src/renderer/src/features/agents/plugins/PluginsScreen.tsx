@@ -9,7 +9,6 @@ import { RouteLink, type RouteNavigation } from "#renderer/components/RouteLink/
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { ProviderCatalog } from "./ProviderCatalog.js";
 import { AddMarketplace } from "./marketplaces/AddMarketplace.js";
 
@@ -45,10 +44,10 @@ export function PluginsScreen(props: { readonly navigation: RouteNavigation }): 
           navigation={props.navigation}
           route={{ kind: "sidekicks" }}
         >
-          <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} /> All sidekicks
+          <Glyph name="chevron-left" /> All sidekicks
         </RouteLink>
         <label className="meridian-plugins__search">
-          <Glyph name="search" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="search" />
           <input
             type="search"
             aria-label="Search plugins"
@@ -76,7 +75,7 @@ export function PluginsScreen(props: { readonly navigation: RouteNavigation }): 
             setAdding(true);
           }}
         >
-          <Glyph name="plus" size={GLYPH_SIZE_CHROME} /> Add a marketplace
+          <Glyph name="plus" /> Add a marketplace
         </button>
       </div>
       <div className="meridian-plugins__scroll" ref={scrollbar}>

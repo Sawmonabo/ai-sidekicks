@@ -10,7 +10,6 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
@@ -253,7 +252,7 @@ export function AgentLibrary(props: {
               }}
             >
               <span className="meridian-agent-import">
-                <Glyph name="arrow-up" size={GLYPH_SIZE_CHROME} />
+                <Glyph name="arrow-up" />
               </span>
               Import
             </button>
@@ -267,7 +266,7 @@ export function AgentLibrary(props: {
                   setSelection(new Set());
                 }}
               >
-                <Glyph name="arrow-up" size={GLYPH_SIZE_CHROME} />
+                <Glyph name="arrow-up" />
                 Export
               </button>
             )}

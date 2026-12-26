@@ -1,7 +1,7 @@
 import { useContext, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
-import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { ComposerChipOverflow } from "./context.js";
 
@@ -16,9 +16,9 @@ export function ComposerChip(props: {
   const overflow = useContext(ComposerChipOverflow);
   const face = (
     <>
-      <Glyph name={props.icon} size={GLYPH_SIZE_ROW} />
+      <Glyph name={props.icon} />
       {props.value}
-      {props.hasMenu ? <Glyph name="chevron-down" size={GLYPH_SIZE_ROW} /> : null}
+      {props.hasMenu ? <Glyph name="chevron-down" /> : null}
     </>
   );
   if (overflow === null) return props.children(face);

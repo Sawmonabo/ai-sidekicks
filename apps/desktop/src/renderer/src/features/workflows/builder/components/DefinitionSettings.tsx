@@ -11,7 +11,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
-import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { scheduledFire } from "../../definitions/rows.js";
@@ -129,7 +129,7 @@ export function DefinitionSettings(props: {
           if (document.trigger !== undefined) editing.select([document.trigger.id]);
         }}
       >
-        <Glyph name="clock" size={GLYPH_SIZE_ROW} />
+        <Glyph name="clock" />
         {saved !== undefined && summary === undefined
           ? "Schedule"
           : schedule?.nextFireAt === undefined
@@ -217,7 +217,7 @@ function SettingPicker<Value extends string>(props: {
           aria-label={fullName}
           disabled={props.disabled}
         >
-          <Glyph name={props.glyph} size={GLYPH_SIZE_ROW} />
+          <Glyph name={props.glyph} />
           {visible}
         </Menu.Trigger>
       </HoverLabel>
@@ -236,7 +236,7 @@ function SettingPicker<Value extends string>(props: {
               {label}
               {detail === undefined ? null : ` · ${detail}`}
               <Menu.RadioItemIndicator>
-                <Glyph name="check" size={GLYPH_SIZE_ROW} />
+                <Glyph name="check" />
               </Menu.RadioItemIndicator>
             </Menu.RadioItem>
           ))}

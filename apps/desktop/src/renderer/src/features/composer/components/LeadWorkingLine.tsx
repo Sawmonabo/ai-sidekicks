@@ -1,7 +1,6 @@
 import { useContext, useMemo, useSyncExternalStore } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/ReleaseNotesButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -293,7 +292,7 @@ export function LeadWorkingLine(
             aria-label="Dismiss this notice"
             onClick={everything.dismiss}
           >
-            <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+            <Glyph name="close" />
           </button>
         </div>
       )}

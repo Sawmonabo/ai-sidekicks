@@ -8,7 +8,6 @@ import type {
 import type { SessionCreateResponse } from "@ai-sidekicks/contracts/session/directory";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
@@ -125,7 +124,7 @@ export function TryIt(props: {
           );
         }}
       >
-        <Glyph name="play" size={GLYPH_SIZE_CHROME} />
+        <Glyph name="play" />
         {busy || running ? "Running…" : retry === undefined ? "Try it" : "Retry"}
       </button>
     );

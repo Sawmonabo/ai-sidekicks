@@ -23,7 +23,7 @@ import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhen
 import { refusedActCause } from "#renderer/lib/code-words.js";
 import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered-words.js";
 import { commandFailedLine } from "#renderer/registries/commands/refusal.js";
-import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import type { WaitingRow } from "../placement.js";
 import {
   notDeliveredReasonLine,
@@ -294,7 +294,7 @@ function WaitingRowAction(props: {
       aria-busy={props.isPending}
       onClick={props.onPress}
     >
-      <Glyph name={props.icon} size={GLYPH_SIZE_ROW} />
+      <Glyph name={props.icon} />
       {props.word}
     </button>
   );

@@ -1,7 +1,6 @@
 import { useMemo } from "react";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { FileActions } from "./FileActions.js";
 import { FilePathLabel } from "./FilePathLabel.js";
 import type { DiffFile } from "../model.js";
@@ -35,7 +34,7 @@ export function DiffFileHeader({
           aria-description={changeNotes || undefined}
           onClick={toggle}
         >
-          <Glyph name={folded ? "chevron-right" : "chevron-down"} size={GLYPH_SIZE_ROW} />
+          <Glyph name={folded ? "chevron-right" : "chevron-down"} />
           <FilePathLabel path={file.path} rowHasLabel />
         </button>
       </HoverLabel>

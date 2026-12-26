@@ -3,7 +3,6 @@ import type { ChildRunCounts } from "@ai-sidekicks/contracts/orchestration";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import {
   createChildRunLinks,
@@ -67,7 +66,7 @@ export function SidekicksBadge(props: SidekicksBadgeProps): React.JSX.Element | 
         className={`meridian-composer-strip__badge${waitingClass}`}
         onClick={props.openSidekicks}
       >
-        <Glyph name="agent" size={GLYPH_SIZE_ROW} />
+        <Glyph name="agent" />
         <span
           className={badge.isCountDimmed ? "meridian-composer-strip__count--dimmed" : undefined}
         >

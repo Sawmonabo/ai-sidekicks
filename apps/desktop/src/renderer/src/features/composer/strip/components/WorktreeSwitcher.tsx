@@ -28,7 +28,6 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { WorktreeRemovalConfirm } from "#renderer/components/FolderRemovalConfirm/WorktreeRemovalConfirm.js";
 import { busyFolderWords, occupancyCount } from "#renderer/lib/worktree-removal.js";
@@ -329,7 +328,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
       }}
     >
       <Popover.Trigger className="meridian-composer-chip meridian-composer-strip__worktree">
-        <Glyph name="worktree" size={GLYPH_SIZE_ROW} />
+        <Glyph name="worktree" />
         <HoverLabel
           text={base === undefined ? chipWords : `${chipWords} off ${base}`}
           textRole="visible-text"
@@ -344,7 +343,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
             )}
           </span>
         </HoverLabel>
-        <Glyph name="chevron-down" size={GLYPH_SIZE_ROW} />
+        <Glyph name="chevron-down" />
       </Popover.Trigger>
       <OverlayPopoverPopup
         className="meridian-composer-popover meridian-composer-worktrees"
@@ -503,7 +502,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                           }
                         }}
                       >
-                        <Glyph name="trash" size={GLYPH_SIZE_ROW} />
+                        <Glyph name="trash" />
                       </button>
                     </HoverLabel>
                   )}

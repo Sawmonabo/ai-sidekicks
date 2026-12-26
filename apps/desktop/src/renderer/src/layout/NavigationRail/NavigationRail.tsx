@@ -4,7 +4,7 @@
 // button while its list is open, and two marks: the attention pip and the Settings dot. Each
 // control has one string, its hover label and its spoken name at once.
 
-import { GLYPH_SIZE_NAVIGATION, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -97,7 +97,7 @@ export function NavigationRail(props: NavigationRailProps): React.JSX.Element {
               aria-controls={attention.controlsId}
               onClick={attention.onToggle}
             >
-              <Glyph size={GLYPH_SIZE_NAVIGATION} name="bell" />
+              <Glyph name="bell" />
               {names.pipFigure === undefined ? null : (
                 <span className="meridian-rail__pip" aria-hidden="true">
                   <DerivedFigure text={names.pipFigure} />
@@ -173,7 +173,7 @@ function RailDestinationButton(props: RailDestinationButtonProps): React.JSX.Ele
           }
         }}
       >
-        <Glyph size={GLYPH_SIZE_NAVIGATION} name={entry.glyph} />
+        <Glyph name={entry.glyph} />
         {props.children}
       </button>
     </HoverLabel>

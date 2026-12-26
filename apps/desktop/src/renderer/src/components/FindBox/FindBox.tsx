@@ -6,7 +6,6 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import type { FindStepDirection } from "#renderer/lib/find.js";
 import { useCaretOnOpen } from "./hooks/useCaretOnOpen.js";
 import { useFindDismissal } from "#renderer/hooks/useViewDismissal.js";
@@ -41,7 +40,7 @@ export function FindBox(props: FindBoxProps): React.JSX.Element {
   return (
     <div ref={box} className="meridian-find" role="search">
       <label className="meridian-find__field">
-        <Glyph name="search" size={GLYPH_SIZE_CHROME} />
+        <Glyph name="search" />
         <span className="meridian-find__label">{props.label ?? "Find in this session"}</span>
         <input
           ref={inputRef}
@@ -73,7 +72,7 @@ export function FindBox(props: FindBoxProps): React.JSX.Element {
         disabled={!hasMatches}
         aria-label="Previous match"
       >
-        <Glyph name="chevron-down" size={GLYPH_SIZE_CHROME} />
+        <Glyph name="chevron-down" />
       </button>
       <button
         type="button"
@@ -84,7 +83,7 @@ export function FindBox(props: FindBoxProps): React.JSX.Element {
         disabled={!hasMatches}
         aria-label="Next match"
       >
-        <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
+        <Glyph name="chevron-right" />
       </button>
 
       <button
@@ -93,7 +92,7 @@ export function FindBox(props: FindBoxProps): React.JSX.Element {
         onClick={props.onClose}
         aria-label="Close find"
       >
-        <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+        <Glyph name="close" />
       </button>
     </div>
   );

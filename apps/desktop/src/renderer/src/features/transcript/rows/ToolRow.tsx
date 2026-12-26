@@ -21,7 +21,6 @@ import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboard
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { opensCommand, RunningCommandsContext } from "#renderer/store/session/commands.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { TranscriptRowLayout } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { withoutResidualEscapes, withoutResidualEscapesInPieces } from "./ansi/escape-sequences.js";
 import { OutputHeightCut } from "./bodies/OutputHeightCut.js";
@@ -256,7 +255,7 @@ function RunningTool({
     <TranscriptRowLayout authorLabel="Command">
       <div className="meridian-tool-card">
         <span className="meridian-tool-card__mark" style={{ color: mark.color }}>
-          <Glyph name={mark.glyph} size={GLYPH_SIZE_CHROME} />
+          <Glyph name={mark.glyph} />
         </span>
         <RunningCommandRow
           row={command}

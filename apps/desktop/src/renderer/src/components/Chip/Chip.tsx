@@ -2,7 +2,7 @@
 
 import "./Chip.css";
 
-import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { formatWireString } from "#renderer/lib/wire/figures.js";
 
@@ -36,7 +36,7 @@ export function Chip(props: ChipProps): React.JSX.Element {
 
   return (
     <span className={className}>
-      {props.glyph !== undefined ? <Glyph name={props.glyph} size={GLYPH_SIZE_ROW} /> : null}
+      {props.glyph !== undefined ? <Glyph name={props.glyph} /> : null}
       <span className="meridian-chip__label">
         {isMono ? formatWireString(props.label) : props.label}
       </span>

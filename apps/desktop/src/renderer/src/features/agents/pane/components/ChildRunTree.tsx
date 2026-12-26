@@ -31,7 +31,6 @@ import { useChildRows } from "../hooks/useChildRows.js";
 import { useChildRunDisclosure } from "../hooks/useChildRunDisclosure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { PaneFrame, TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -261,7 +260,7 @@ function SiblingNavigation(props: {
           aria-label="Previous sidekick"
           onClick={() => onOpen(before.link)}
         >
-          <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="chevron-left" />
         </button>
       )}
       {after === undefined ? null : (
@@ -271,7 +270,7 @@ function SiblingNavigation(props: {
           aria-label="Next sidekick"
           onClick={() => onOpen(after.link)}
         >
-          <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="chevron-right" />
         </button>
       )}
     </>
@@ -401,7 +400,7 @@ function ChildRunBar(props: {
               stopButton.current?.focus();
             }}
           >
-            <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+            <Glyph name="close" />
           </button>
         </p>
       )}

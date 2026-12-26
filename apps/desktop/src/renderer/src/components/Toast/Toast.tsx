@@ -12,7 +12,6 @@ import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhen
 import { useAirspaceRegistration } from "#renderer/hooks/useAirspaceRegistration.js";
 import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { TryAgainButton } from "../TryAgainButton/TryAgainButton.js";
 import { useIsNoteFading } from "./hooks/useIsNoteFading.js";
@@ -147,7 +146,7 @@ export function Toast(props: ToastProps): React.JSX.Element | null {
           onClick={isBusy ? undefined : props.onGone}
           aria-label="Dismiss this notice"
         >
-          <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="close" />
         </button>
       ) : null}
     </div>

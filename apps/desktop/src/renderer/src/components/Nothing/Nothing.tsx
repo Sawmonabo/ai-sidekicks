@@ -15,7 +15,7 @@
 
 import "./Nothing.css";
 
-import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import type { AnnouncementPoliteness } from "../LiveAnnouncer/announcer.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { Glyph } from "../Glyph/Glyph.js";
@@ -162,7 +162,7 @@ function renderBadge(
   }
   return (
     <span className={className} aria-busy={traits.busy}>
-      {traits.glyph === undefined ? null : <Glyph name={traits.glyph} size={GLYPH_SIZE_ROW} />}
+      {traits.glyph === undefined ? null : <Glyph name={traits.glyph} />}
       <HoverLabel
         text={props.detail === undefined ? undefined : sentenceWords(props.detail)}
         textRole="description"
@@ -202,7 +202,7 @@ function renderBlock(
   return (
     <div className={className} aria-busy={traits.busy}>
       <p className="meridian-nothing__title">
-        {traits.glyph === undefined ? null : <Glyph name={traits.glyph} size={GLYPH_SIZE_ROW} />}
+        {traits.glyph === undefined ? null : <Glyph name={traits.glyph} />}
         {/* One flex item, so the title's gap sits after the glyph and never between its words. */}
         <span>
           <FigureSentence parts={sentenceParts(props.title)} />

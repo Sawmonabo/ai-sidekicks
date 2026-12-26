@@ -7,7 +7,6 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
 import type { CommandTail, LiveCommand } from "#renderer/lib/running-command.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { formatElapsedClock } from "#renderer/lib/wire/figures.js";
 import "./RunningCommandRow.css";
 
@@ -67,7 +66,7 @@ export function RunningCommandRow(props: {
           aria-expanded={opened}
           onClick={() => setOpened(!opened)}
         >
-          <Glyph size={GLYPH_SIZE_CHROME} name={opened ? "chevron-down" : "chevron-right"} />
+          <Glyph name={opened ? "chevron-down" : "chevron-right"} />
         </button>
       </div>
       {opened ? (

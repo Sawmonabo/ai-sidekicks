@@ -9,12 +9,9 @@
 // Three rules hold the set together, and they are why a face is compiled through our own plugin
 // rather than dropped in as markup:
 //
-//   1. **One geometry.** Every face is drawn inside a square box, stroked at
-//      {@link GLYPH_STROKE_WIDTH} scaled to that box, with round caps and joins, and never filled;
-//      a filled glyph reads heavier at 16 px, and the rail is the most-seen chrome. Tabler draws
-//      at a 24-unit box and a 2-unit stroke on the drawing elements, so the rule is applied at
-//      compile time: `vitest/icon-compilation.ts` strips what an icon set brought and puts the
-//      set's own back on the root.
+//   1. **One geometry.** Both collections keep their own view boxes. The icon compiler removes
+//      the supplied presentation and sets a shared stroke, round caps and joins, and no fill.
+//      The glyph sheet keeps those strokes at the same weight in screen pixels.
 //   2. **One vocabulary of parts.** Circles are two half-arcs, dots a zero-length segment under a
 //      round cap, and containers square-cornered rectangles softened by the join rather than an
 //      `rx`, so the corner radius scales with the stroke. This decides a name's face: a Tabler
@@ -28,36 +25,14 @@
 // section's entity kind, a state mark, one of the five kinds of nothing, a tool row's verb, a
 // composer toolbar control, or a control verb the app offers.
 
-/** The box the set's own faces are drawn in. Both axes; square by construction. */
-export const GLYPH_VIEWBOX_SIZE = 16;
+/** The line weight in CSS pixels, including on the rail. */
+export const GLYPH_STROKE_WIDTH = 2.25;
 
-/**
- * Stroke width every glyph is drawn at, in {@link GLYPH_VIEWBOX_SIZE} units. A ratio rather than
- * a per-collection number: a borrowed face drawn in a larger box carries the same share of it, so
- * the set reads as one weight. `vitest/icon-compilation.ts` does the arithmetic.
- */
-export const GLYPH_STROKE_WIDTH = 1.5;
+/** Edge length of an ordinary glyph, in CSS pixels at every text size. */
+export const GLYPH_DEFAULT_SIZE = 14;
 
-/** Edge length when a caller names no size, in CSS pixels at every text size. */
-export const GLYPH_DEFAULT_SIZE = 16;
-
-/** Primary destinations in the navigation rail, where the icon stands alone. */
-export const GLYPH_SIZE_NAVIGATION = 20;
-
-// The icon scale is a token so that tightening the icons by a pixel moves every glyph together.
-// The two steps are named for the density they belong to, and each is strictly below
-// `GLYPH_DEFAULT_SIZE`, the standalone size, because a glyph inside a row, chip or chrome is
-// subordinate to the text beside it.
-
-/** Inside a row, a chip, a toolbar toggle, or a card's leading mark. */
-export const GLYPH_SIZE_ROW = 12;
-
-/**
- * Beside a section heading, a disclosure summary, a refusal's leading alert, or a pane head's
- * control: marks that sit inside a frame rather than being what the frame is about. 14 reads
- * quiet against the default's 16 at this stroke width.
- */
-export const GLYPH_SIZE_CHROME = 14;
+/** The rail alone carries larger glyphs, including the bell and Settings. */
+export const GLYPH_SIZE_NAVIGATION = 16;
 
 /**
  * Every glyph the app can draw, in reading order: rail destinations and controls, entity and

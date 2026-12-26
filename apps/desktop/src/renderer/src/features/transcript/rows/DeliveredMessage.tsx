@@ -7,7 +7,6 @@ import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { cloudTaskLinkOf, projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { CloudTaskRow } from "../cloud/CloudTaskRow.js";
 import { ForkPrompt } from "./ForkPrompt.js";
 import { MessageRow, type MessageRowProps } from "./MessageRow.js";
@@ -74,17 +73,17 @@ export function DeliveredMessage({
               setFork(true);
             }}
           >
-            <Glyph name="fork" size={GLYPH_SIZE_ROW} />
+            <Glyph name="fork" />
             Fork
           </button>
           {cloud === undefined ? (
             <button type="button" className="meridian-icon-action" onClick={() => begin(true)}>
-              <Glyph name="pencil" size={GLYPH_SIZE_ROW} />
+              <Glyph name="pencil" />
               Edit
             </button>
           ) : null}
           <button type="button" className="meridian-icon-action" onClick={() => begin(false)}>
-            <Glyph name="undo" size={GLYPH_SIZE_ROW} />
+            <Glyph name="undo" />
             Undo
           </button>
         </>

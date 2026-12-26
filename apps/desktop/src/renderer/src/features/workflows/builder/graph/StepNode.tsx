@@ -15,7 +15,6 @@ import { FigureSentence } from "#renderer/components/FigureSentence/FigureSenten
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { ItemCount } from "../../canvas/ItemCount.js";
 import { workflowKindGlyph } from "../../canvas/kinds.js";
@@ -72,7 +71,7 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
       data-invalid={data.invalid}
     >
       <div className="meridian-workflow-node__title" data-workflow-category={kind?.category}>
-        <Glyph name={workflowKindGlyph(kind)} size={GLYPH_SIZE_ROW} />
+        <Glyph name={workflowKindGlyph(kind)} />
         {name === undefined ? (
           <strong
             onDoubleClick={(event) => {

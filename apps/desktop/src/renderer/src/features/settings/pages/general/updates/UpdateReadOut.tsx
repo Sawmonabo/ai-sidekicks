@@ -8,7 +8,6 @@ import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { UpdateReading } from "#renderer/store/update/reading.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import {
   lastCheckedLine,
   UPDATE_FAILED_DETAIL,
@@ -128,7 +127,7 @@ function UpdatePath(props: {
             aria-current={progress === "now" ? "step" : undefined}
           >
             <span className="meridian-settings-updates__label">
-              {progress === "done" ? <Glyph name="check" size={GLYPH_SIZE_ROW} /> : null}
+              {progress === "done" ? <Glyph name="check" /> : null}
               {step}
             </span>
           </li>

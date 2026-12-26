@@ -9,7 +9,6 @@ import { STATUS_DOT_WORDS, StatusDot } from "#renderer/components/StatusDot/Stat
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useRowMenu } from "../hooks/useRowMenu.js";
 import { canConvertSession } from "#renderer/store/session/directory/state.js";
 import { isProjectListed } from "../rows/lifecycle.js";
@@ -181,7 +180,7 @@ function SectionHeader({
                   ),
                 )}
             <span className="meridian-session-list__chevron">
-              <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
+              <Glyph name="chevron-right" />
             </span>
             {activityRows && <GroupActivity rows={activityRows} now={nowMilliseconds} />}
           </button>

@@ -4,7 +4,6 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import type { ListedPlugin, PluginSubmission } from "./catalog.js";
 import { usePluginDetails } from "./hooks/usePluginDetails.js";
 import { PluginPanel } from "./PluginPanel.js";
@@ -64,7 +63,7 @@ export function PluginRow({
         >
           <span className="meridian-plugins__name">
             <strong>{plugin.displayName}</strong>
-            <Glyph name={expanded ? "chevron-down" : "chevron-right"} size={GLYPH_SIZE_ROW} />
+            <Glyph name={expanded ? "chevron-down" : "chevron-right"} />
           </span>
           {plugin.description && (
             <span className="meridian-plugins__description">{plugin.description}</span>
@@ -82,7 +81,7 @@ export function PluginRow({
                 <span className="meridian-plugins__error">Didn't load</span>
               ) : (
                 <span className="meridian-plugins__installed">
-                  <Glyph name="check" size={GLYPH_SIZE_ROW} /> Installed
+                  <Glyph name="check" /> Installed
                 </span>
               )}
               {plugin.hasOptions && (

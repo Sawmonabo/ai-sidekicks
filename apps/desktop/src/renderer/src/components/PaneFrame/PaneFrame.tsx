@@ -17,7 +17,7 @@ import { Glyph } from "../Glyph/Glyph.js";
 import { RevealFocusContext } from "../LazyBody/reveal-focus-transfer.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { usePaneControls } from "./usePaneControls.js";
 import { type PaneKind } from "#renderer/routing/panes/kinds.js";
 
@@ -110,7 +110,7 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
                 data-reveal-control="back"
                 onClick={props.onBack}
               >
-                <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
+                <Glyph name="chevron-left" />
               </button>
             </HoverLabel>
           ) : (
@@ -141,7 +141,7 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
                   onClick={hostControls.window.toggle}
                   data-reveal-control="window"
                 >
-                  <Glyph name="copy" size={GLYPH_SIZE_CHROME} />
+                  <Glyph name="copy" />
                 </button>
               </HoverLabel>
             ) : null}
@@ -157,7 +157,7 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
                   aria-pressed={fullWidth.isHeld}
                   onClick={fullWidth.toggle}
                 >
-                  <Glyph name="expand" size={GLYPH_SIZE_CHROME} />
+                  <Glyph name="expand" />
                 </button>
               </HoverLabel>
             )}
@@ -169,7 +169,7 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
                   onClick={onClose}
                   data-reveal-control="close"
                 >
-                  <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+                  <Glyph name="close" />
                 </button>
               </HoverLabel>
             )}

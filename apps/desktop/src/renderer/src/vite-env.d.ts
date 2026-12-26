@@ -7,7 +7,7 @@
 /**
  * A compiled icon face, `~icons/tabler/<name>` or `~icons/signature/<name>`. `unplugin-icons`
  * resolves the specifier at build time and `@svgr` compiles it to a React component that forwards
- * its props onto the root `<svg>`, so a caller sets the size and accessible name (see
+ * its props onto the root `<svg>`, so a caller sets the class and accessible name (see
  * `vitest/icon-compilation.ts`). No file or `.d.ts` exists for a face, so the shape is declared
  * here.
  */

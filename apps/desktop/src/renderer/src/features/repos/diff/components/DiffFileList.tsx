@@ -1,7 +1,6 @@
 import "./DiffFileList.css";
 
 import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
@@ -116,7 +115,7 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
   return (
     <div className="meridian-diff-files">
       <label className="meridian-diff-files__filter" htmlFor={filterId}>
-        <Glyph name="search" size={GLYPH_SIZE_ROW} />
+        <Glyph name="search" />
         <span className="meridian-visually-hidden">Filter changed files</span>
         <input
           id={filterId}

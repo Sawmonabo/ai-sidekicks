@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import { quantity } from "#renderer/lib/wire/figures.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import "./CatalogHeader.css";
 
@@ -22,7 +21,7 @@ export function CatalogHeader(props: {
           disabled={editor.isSaving}
           onClick={editor.onBack}
         >
-          <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="chevron-left" />
           {editor.backLabel}
         </button>
       )}
@@ -54,7 +53,7 @@ export function CatalogHeader(props: {
             disabled={!editor.canSave}
             onClick={editor.onSave}
           >
-            <Glyph name="check" size={GLYPH_SIZE_CHROME} />
+            <Glyph name="check" />
             {editor.isSaving ? "Saving…" : "Save"}
           </button>
         </div>

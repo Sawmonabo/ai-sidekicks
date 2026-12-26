@@ -23,7 +23,6 @@ import { useReorderDrag } from "#renderer/hooks/useReorderDrag.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { type ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useFocusAfterClose } from "./hooks/useFocusAfterClose.js";
 import { TabMenu, type TabMenuRow, type TabMenuTarget } from "./TabMenu.js";
 
@@ -197,7 +196,7 @@ export function TabStrip<Key extends string>(props: TabStripProps<Key>): React.J
                       setMenuTarget({ key: tab.key, anchor: event.currentTarget })
                     }
                   >
-                    <Glyph name="more" size={GLYPH_SIZE_ROW} />
+                    <Glyph name="more" />
                   </button>
                 </HoverLabel>
               ) : null}
@@ -209,7 +208,7 @@ export function TabStrip<Key extends string>(props: TabStripProps<Key>): React.J
                   closeTab(tab.key);
                 }}
               >
-                <Glyph name="close" size={GLYPH_SIZE_ROW} />
+                <Glyph name="close" />
               </button>
             </li>
           );

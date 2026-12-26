@@ -15,7 +15,6 @@ import { codeWords } from "#renderer/lib/code-words.js";
 import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
 import type { ArtifactManifest } from "@ai-sidekicks/contracts/artifacts/manifest";
 import type { ArtifactInlineCardProps } from "#renderer/registries/inline-cards/registry.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 
 /** What the inline artifact card is given. */
@@ -37,7 +36,7 @@ export function InlineArtifactCard(props: InlineArtifactCardProps): React.JSX.El
     <section className="meridian-artifact-card" aria-labelledby={headingId}>
       <header className="meridian-artifact-card__header">
         <h4 className="meridian-artifact-card__heading" id={headingId}>
-          <Glyph name="artifact" size={GLYPH_SIZE_ROW} />
+          <Glyph name="artifact" />
           Artifact
         </h4>
         {/* Wire-verbatim; the hover label keeps the full string since the id is how a user finds

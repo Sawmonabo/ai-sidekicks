@@ -19,7 +19,6 @@ import {
   isRetiredSession,
 } from "#renderer/store/session/directory/state.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { SessionMenu } from "../header/components/SessionMenu.js";
 import { useRowMenu } from "../hooks/useRowMenu.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
@@ -159,7 +158,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               {row.muted ? (
                 <HoverLabel text="Notifications muted" textRole="spoken">
                   <span className="meridian-session-row__muted">
-                    <Glyph name="bell-off" size={GLYPH_SIZE_CHROME} />
+                    <Glyph name="bell-off" />
                   </span>
                 </HoverLabel>
               ) : null}
@@ -213,7 +212,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                   type="button"
                   onClick={openMenu}
                 >
-                  <Glyph name="more" size={GLYPH_SIZE_CHROME} />
+                  <Glyph name="more" />
                 </button>
               </HoverLabel>
             ) : null}

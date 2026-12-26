@@ -3,7 +3,6 @@ import { useId, type ReactNode } from "react";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import type { SettingsControl } from "#renderer/features/settings/types.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 
 /** Keep edits mounted and let a settings search open the panel around its destination. */
 export function ProviderDisclosure({
@@ -31,7 +30,7 @@ export function ProviderDisclosure({
           {...settingsControlAnchor(control)}
         >
           <span className="meridian-settings-provider__chevron">
-            <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
+            <Glyph name="chevron-right" />
           </span>
           <span>{control.label}</span>
           {control.hint && (

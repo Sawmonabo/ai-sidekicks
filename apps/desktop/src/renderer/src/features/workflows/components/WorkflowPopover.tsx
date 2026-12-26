@@ -2,7 +2,7 @@ import { Popover } from "@base-ui/react/popover";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { actionButtonClasses } from "./ActionButton.js";
 
 /** An action's anchored form. A controlled form can stay open on refusal and close on success. */
@@ -24,7 +24,7 @@ export function WorkflowPopover(props: {
         disabled={props.disabled}
         className={actionButtonClasses(props.primary ? "primary" : "outline", props.className)}
       >
-        {props.glyph !== undefined && <Glyph name={props.glyph} size={GLYPH_SIZE_ROW} />}
+        {props.glyph !== undefined && <Glyph name={props.glyph} />}
         {props.label}
       </Popover.Trigger>
       <OverlayPopoverPopup className="meridian-workflow-popup">

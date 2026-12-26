@@ -1,6 +1,5 @@
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { SettingsPageContent } from "./SettingsPageContent.js";
 import type { SettingsPageRegistry } from "../pages/registry.js";
 import type { SettingsPageContext } from "../types.js";
@@ -34,7 +33,7 @@ export function SettingsPane(props: SettingsPaneProps): React.JSX.Element {
           aria-label="Back to the Settings pages"
           onClick={onShowPageList}
         >
-          <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} /> Settings
+          <Glyph name="chevron-left" /> Settings
         </button>
       )}
       {renderPaneBody(props)}

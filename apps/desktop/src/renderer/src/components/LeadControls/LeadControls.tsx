@@ -41,7 +41,7 @@ import {
   type DriverCatalogReading,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { Switch } from "../Switch/Switch.js";
 
 import "./LeadControls.css";
@@ -580,7 +580,7 @@ function Choice(props: {
           ) : null}
         </span>
         <Menu.RadioItemIndicator>
-          <Glyph name="check" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="check" />
         </Menu.RadioItemIndicator>
       </Menu.RadioItem>
     </HoverLabel>

@@ -7,12 +7,9 @@
 // resolved in one and not the other would fail at import with an unplaceable specifier, and two
 // copies of the stroke contract would drift silently, since a face is legible at any weight.
 //
-// The stroke contract is applied here, not at the call site. `styles/glyphs.ts` fixes one
-// geometry for every icon: stroked at `GLYPH_STROKE_WIDTH` in a `GLYPH_VIEWBOX_SIZE` box, round
-// caps and joins, never filled. Tabler draws in a 24-unit box with a 2-unit stroke and puts those
-// attributes on the drawing elements, not the root `<svg>`, so a root attribute cannot override
-// them. `withoutDrawnPresentation` removes them from the body and `strokeContractFor` puts the
-// app's own on the root, scaled to the collection's box so the rendered weight matches.
+// Tabler sets presentation on the drawing elements. Those attributes would win over the
+// app's root stroke settings, so strip them before applying the shared contract. The glyph
+// sheet makes the stroke non-scaling on the drawing elements of both collections.
 //
 // Both collections are custom collections on purpose: `unplugin-icons` applies `transform` only to
 // a custom collection (measured: `@iconify/utils`' `getCustomIcon` is its only caller), so loading
@@ -28,7 +25,7 @@ import { ExternalPackageIconLoader, FileSystemIconLoader } from "unplugin-icons/
 import Icons from "unplugin-icons/vite";
 import type { Plugin } from "vitest/config";
 
-import { GLYPH_STROKE_WIDTH, GLYPH_VIEWBOX_SIZE } from "#renderer/styles/glyphs.ts";
+import { GLYPH_STROKE_WIDTH } from "#renderer/styles/glyphs.ts";
 
 /**
  * The `@svgr` JSX emitter as a value, correcting the package's mis-declaration.
@@ -58,29 +55,12 @@ const SIGNATURE_ICON_COLLECTION = "signature";
 /** The Iconify package the borrowed icons are drawn from. */
 const TABLER_ICON_PACKAGE = "@iconify-json/tabler";
 
-/**
- * The box Tabler draws in: `@iconify-json/tabler@1.2.38` declares `width: 24, height: 24` at the
- * set level and no icon overrides it. It is a constant because the scale needs a number before any
- * icon loads (`iconCustomizer` is given a collection and a name, never the icon's geometry).
- */
-const TABLER_VIEWBOX_SIZE = 24;
-
 /** The directory holding one `.svg` per signature face. */
 const SIGNATURE_FACE_DIRECTORY = fileURLToPath(
   new URL("../src/renderer/src/assets/icons/signature", import.meta.url),
 );
 
-/** The box each collection draws in, which is what the stroke scale divides by. */
-const COLLECTION_VIEWBOX_SIZES: Readonly<Record<string, number>> = {
-  [SIGNATURE_ICON_COLLECTION]: GLYPH_VIEWBOX_SIZE,
-  tabler: TABLER_VIEWBOX_SIZE,
-};
-
-/**
- * The presentation attributes the app owns, wherever an icon set put them. All five inherit,
- * so a `<path>` with none draws with whatever the root `<svg>` declares. `fill` is listed because
- * a filled face reads heavier than its neighbors at 16 px.
- */
+/** The attributes the app puts on each root, stripped off its descendants so they inherit. */
 const DRAWN_PRESENTATION_ATTRIBUTE =
   /\s(?:fill|stroke|stroke-width|stroke-linecap|stroke-linejoin)="[^"]*"/g;
 
@@ -95,22 +75,15 @@ function withoutDrawnPresentation(svg: string): string {
   return `${rootTag}${body.replace(DRAWN_PRESENTATION_ATTRIBUTE, "")}`;
 }
 
-/**
- * The icons' geometry as root attributes for one collection's box. The stroke width is a ratio
- * carried across boxes, so tightening every icon is one edit in `styles/glyphs.ts`.
- */
+/** One weight in CSS pixels for the two supported collections, regardless of view box. */
 function strokeContractFor(collection: string, iconName: string): Record<string, string> {
-  const viewBoxSize = COLLECTION_VIEWBOX_SIZES[collection];
-  if (viewBoxSize === undefined) {
-    throw new Error(
-      `The app draws no icons from "${collection}" (asked for "${iconName}"). ` +
-        `Add the collection's own viewBox size beside the ones the app already draws.`,
-    );
+  if (collection !== SIGNATURE_ICON_COLLECTION && collection !== "tabler") {
+    throw new Error(`The app draws no icons from "${collection}" (asked for "${iconName}").`);
   }
   return {
     fill: "none",
     stroke: "currentColor",
-    "stroke-width": String((GLYPH_STROKE_WIDTH * viewBoxSize) / GLYPH_VIEWBOX_SIZE),
+    "stroke-width": String(GLYPH_STROKE_WIDTH),
     "stroke-linecap": "round",
     "stroke-linejoin": "round",
   };

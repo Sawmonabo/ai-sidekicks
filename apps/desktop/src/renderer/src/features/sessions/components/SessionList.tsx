@@ -31,7 +31,6 @@ import {
   listedSessionOf,
 } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
-import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { SESSION_LIST_SEARCH_ID } from "../contributions/navigation.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
@@ -260,7 +259,7 @@ export function SessionList(
               frameStore.navigate({ kind: "draft", draftId: item.draft.draftId });
             }}
           >
-            <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
+            <Glyph name="workspace" />
             <span className="meridian-session-list__name">{item.draft.project.name}</span>
             <span className="meridian-session-list__tally">New session</span>
           </button>
@@ -268,7 +267,7 @@ export function SessionList(
       case "chats":
         return chatCount === undefined ? null : (
           <h2>
-            <Glyph name="comment" size={GLYPH_SIZE_ROW} />
+            <Glyph name="comment" />
             Chats {canAct && <span>{formatCount(chatCount)}</span>}
           </h2>
         );
@@ -277,7 +276,7 @@ export function SessionList(
           <>
             {groups.projects.length + groups.unlisted.length > 0 ? (
               <h2>
-                <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
+                <Glyph name="workspace" />
                 Projects
                 {hasProjectList && groups.unlisted.length === 0 && (
                   <span>{formatCount(groups.projects.length)}</span>
@@ -338,7 +337,7 @@ export function SessionList(
     >
       <div className="meridian-session-list__tools">
         <div className="meridian-session-list__search">
-          <Glyph name="search" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="search" />
           <input
             ref={search}
             type="search"

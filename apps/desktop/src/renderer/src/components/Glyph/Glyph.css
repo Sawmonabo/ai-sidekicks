@@ -1,11 +1,17 @@
-/*
- * `--meridian-glyph-color` is the public API: a caller sets it on its own class to draw the
- * glyph in another hue. Unset, the glyph takes the surrounding ink.
- */
+/* The rail supplies the only size override. A caller can provide its own ink. */
 .meridian-glyph {
   display: inline-block;
   flex: none;
+  inline-size: var(--meridian-glyph-size);
+  block-size: var(--meridian-glyph-size);
+  /* A library control can cap every SVG inside it below the glyph's own size. */
+  min-inline-size: var(--meridian-glyph-size);
+  min-block-size: var(--meridian-glyph-size);
   color: var(--meridian-glyph-color, currentcolor);
-  /* Optical: a 16 px square beside 14 px text sits high until nudged down. */
   vertical-align: -0.125em;
+}
+
+/* The effect applies to the drawing elements themselves and does not inherit from the SVG. */
+.meridian-glyph * {
+  vector-effect: non-scaling-stroke;
 }

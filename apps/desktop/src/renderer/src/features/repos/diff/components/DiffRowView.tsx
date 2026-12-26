@@ -12,7 +12,6 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { pageKey, type GapPages, type GapPage, type GapRange } from "../gap-pages.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import {
@@ -137,7 +136,7 @@ export const DiffRowView: React.MemoExoticComponent<
             />
           ) : (
             <>
-              <Glyph name="diff" size={GLYPH_SIZE_ROW} />
+              <Glyph name="diff" />
               {props.look === "flow" ? (
                 <span className="meridian-diff__flow-path">{file?.path ?? ""}</span>
               ) : (
@@ -227,7 +226,7 @@ export const DiffRowView: React.MemoExoticComponent<
                   aria-label={`Show ${formatCount(screen)} lines above`}
                   onClick={() => onExpandGap(row, "up", screen)}
                 >
-                  <Glyph name="arrow-up" size={GLYPH_SIZE_ROW} />
+                  <Glyph name="arrow-up" />
                 </button>
               )}
               {row.edge !== "top" && (
@@ -238,7 +237,7 @@ export const DiffRowView: React.MemoExoticComponent<
                   data-down=""
                   onClick={() => onExpandGap(row, "down", screen)}
                 >
-                  <Glyph name="arrow-up" size={GLYPH_SIZE_ROW} />
+                  <Glyph name="arrow-up" />
                 </button>
               )}
               {hidden}

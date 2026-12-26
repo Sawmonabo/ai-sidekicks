@@ -4,7 +4,6 @@ import { Handle, type NodeProps } from "@xyflow/react";
 
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { workflowKindGlyph } from "#renderer/features/workflows/canvas/kinds.js";
 import { ItemCount } from "#renderer/features/workflows/canvas/ItemCount.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
@@ -38,7 +37,7 @@ export function RunGraphNode(props: NodeProps<RunGraphFlowNode>): React.JSX.Elem
         />
       ))}
       <span className="meridian-run-graph-node__head" data-workflow-category={kind?.category}>
-        <Glyph name={workflowKindGlyph(kind)} size={GLYPH_SIZE_ROW} />
+        <Glyph name={workflowKindGlyph(kind)} />
         <span className="meridian-run-graph-node__name">{view.node.name}</span>
         {view.outputCount === undefined ? null : (
           <span className="meridian-run-graph-node__count">

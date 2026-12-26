@@ -11,7 +11,6 @@ import type {
 } from "@ai-sidekicks/contracts/question";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import {
   useQuestionDrafts,
   type QuestionDraft,
@@ -89,7 +88,7 @@ export function AnswerRows({
                   aria-hidden="true"
                   className={several ? "meridian-input-ask__box" : "meridian-input-ask__radio"}
                 >
-                  {several && row.isPressed ? <Glyph name="check" size={GLYPH_SIZE_ROW} /> : null}
+                  {several && row.isPressed ? <Glyph name="check" /> : null}
                 </span>
                 <span className="meridian-composer-answer">
                   <span>

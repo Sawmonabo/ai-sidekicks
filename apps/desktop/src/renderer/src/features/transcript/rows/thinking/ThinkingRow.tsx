@@ -2,7 +2,6 @@ import { useId } from "react";
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { describeRowKind } from "../kind.js";
 import { useDrawnLineCount } from "../hooks/useDrawnLineCount.js";
 import { REASONING_TAIL_LINE_COUNT } from "./reasoning-reading.js";
@@ -21,7 +20,7 @@ export function ThinkingRow(props: {
   const canToggle = hidden > 0 || props.isOpened;
   const verb = (
     <>
-      <Glyph name={describeRowKind("thinking").glyph} size={GLYPH_SIZE_CHROME} />
+      <Glyph name={describeRowKind("thinking").glyph} />
       think
     </>
   );

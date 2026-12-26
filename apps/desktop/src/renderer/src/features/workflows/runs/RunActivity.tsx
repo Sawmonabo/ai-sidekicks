@@ -17,7 +17,6 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { parseInstant } from "#renderer/lib/instant.js";
@@ -60,7 +59,7 @@ export function RunActivity(props: WorkflowSessionProps): React.JSX.Element {
   return (
     <article className="meridian-workflow-activity">
       <div className="meridian-workflow-activity__facts">
-        <Glyph name="workflow" size={GLYPH_SIZE_ROW} />
+        <Glyph name="workflow" />
         {activity.kind === "progress" ? (
           <RunProgress {...activity} />
         ) : (

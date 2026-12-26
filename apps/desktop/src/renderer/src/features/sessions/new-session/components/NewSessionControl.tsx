@@ -2,7 +2,6 @@ import { useId } from "react";
 import { BoundChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { NEW_SESSION_COMMAND } from "#renderer/registries/commands/groups.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import type { NewSessionControlProps } from "../control-contract.js";
 import { useNewSessionPick } from "../hooks/useNewSessionPick.js";
 import { NewSessionChoices } from "./NewSessionChoices.js";
@@ -23,7 +22,7 @@ export function NewSessionControl(props: NewSessionControlProps): React.JSX.Elem
         aria-describedby={shortcutId}
         onClick={picker.toggle}
       >
-        <Glyph name="plus" size={GLYPH_SIZE_CHROME} />
+        <Glyph name="plus" />
         {NEW_SESSION_COMMAND.title}
         <span className="meridian-session-list__shortcut" id={shortcutId}>
           <BoundChordHint commandId={NEW_SESSION_COMMAND.id} />

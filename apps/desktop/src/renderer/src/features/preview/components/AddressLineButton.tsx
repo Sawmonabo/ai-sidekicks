@@ -4,7 +4,7 @@ import "./AddressLineButton.css";
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 
 /**
  * One chrome control. `disabled` and `unavailableReason` come from the view's reported state and
@@ -37,7 +37,7 @@ export function AddressLineButton(props: {
         aria-pressed={props.pressed}
         onClick={isUnavailable ? undefined : props.onActivate}
       >
-        {props.glyph === undefined ? null : <Glyph name={props.glyph} size={GLYPH_SIZE_CHROME} />}
+        {props.glyph === undefined ? null : <Glyph name={props.glyph} />}
         {props.glyph === undefined ? props.label : null}
       </button>
     </HoverLabel>

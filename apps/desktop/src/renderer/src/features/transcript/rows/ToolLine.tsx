@@ -2,7 +2,6 @@ import { useContext, useRef } from "react";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { TranscriptRowLayout } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { ViewportSelectionTrackerContext } from "../viewport/selection/context.js";
 import { toolMark } from "./kind.js";
@@ -43,7 +42,7 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
           }}
         >
           <span className="meridian-tool-card__mark" style={{ color: mark.color }}>
-            <Glyph name={mark.glyph} size={GLYPH_SIZE_CHROME} />
+            <Glyph name={mark.glyph} />
           </span>
           <div className="meridian-transcript-tool__line">
             <HoverLabel
@@ -67,7 +66,7 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
             {props.failed ? " " : null}
             {props.failed ? (
               <span className="meridian-tool-card__failure">
-                <Glyph name="close" size={GLYPH_SIZE_CHROME} title="Failed" />
+                <Glyph name="close" title="Failed" />
                 <span>Failed</span>
               </span>
             ) : null}
@@ -85,7 +84,7 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
                 aria-label={word}
                 onClick={onToggle}
               >
-                <Glyph size={GLYPH_SIZE_CHROME} name={open ? "chevron-down" : "chevron-right"} />
+                <Glyph name={open ? "chevron-down" : "chevron-right"} />
               </button>
             ) : null}
           </div>

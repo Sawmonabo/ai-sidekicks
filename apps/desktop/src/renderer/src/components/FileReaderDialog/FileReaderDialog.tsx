@@ -5,7 +5,6 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 
 /** Cover only the conversation while the person reads this file. Side panes stay usable. */
 export function FileReaderDialog({
@@ -68,7 +67,7 @@ export function FileReaderDialog({
           className="meridian-reader__close"
           onClick={close}
         >
-          <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="close" />
         </button>
         {children}
       </section>

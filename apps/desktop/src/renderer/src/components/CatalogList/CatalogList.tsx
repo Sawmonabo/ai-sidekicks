@@ -1,7 +1,7 @@
 import type { ReactNode, Ref } from "react";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { formatCount, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
-import { GLYPH_DEFAULT_SIZE, GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
+import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { CatalogHeader } from "../CatalogHeader/CatalogHeader.js";
 import { ChordHint } from "../ChordHint/ChordHint.js";
 import { Glyph } from "../Glyph/Glyph.js";
@@ -34,7 +34,7 @@ export function CatalogList(props: {
       disabled={props.busy}
       onClick={props.onNew}
     >
-      <Glyph name="plus" size={GLYPH_SIZE_CHROME} />
+      <Glyph name="plus" />
       {props.newLabel}
     </button>
   );
@@ -45,7 +45,7 @@ export function CatalogList(props: {
         detail={props.count === undefined ? UNREADABLE_FIGURE : formatCount(props.count)}
       >
         <label className="meridian-catalog-search">
-          <Glyph name="search" size={GLYPH_SIZE_CHROME} />
+          <Glyph name="search" />
           <input
             type="search"
             ref={props.searchRef}
@@ -65,7 +65,7 @@ export function CatalogList(props: {
             disabled={props.busy}
             onClick={props.onBrowse}
           >
-            <Glyph name="plug" size={GLYPH_SIZE_CHROME} />
+            <Glyph name="plug" />
             Browse plugins
           </button>
           {props.count !== 0 && create}
@@ -76,7 +76,7 @@ export function CatalogList(props: {
           {props.notices}
           {props.count === 0 ? (
             <div className="meridian-catalog-empty">
-              <Glyph name={props.emptyIcon} size={GLYPH_DEFAULT_SIZE * 2} />
+              <Glyph name={props.emptyIcon} />
               <h2>{props.emptyTitle}</h2>
               <p>{props.emptyDetail}</p>
               {create}

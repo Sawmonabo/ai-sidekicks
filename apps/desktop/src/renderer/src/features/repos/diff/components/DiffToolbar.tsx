@@ -1,7 +1,6 @@
 import { createPortal } from "react-dom";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { type DiffViewControls } from "../hooks/useDiffViewControls.js";
 import { DiffToggle } from "./DiffToggle.js";
 
@@ -30,7 +29,7 @@ export function DiffToolbar(props: DiffToolbarProps): React.JSX.Element {
         aria-busy={props.folded === undefined}
         onClick={props.toggleAll}
       >
-        <Glyph name="fold" size={GLYPH_SIZE_ROW} />
+        <Glyph name="fold" />
       </button>
     </HoverLabel>
   );

@@ -1,4 +1,3 @@
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
 
 /** Where a copy control stands: at rest, or showing how its last press ended. */
@@ -30,7 +29,7 @@ export function CopyButton(props: CopyButtonProps): React.JSX.Element {
   const { status, copy } = props.clipboardCopy;
   return (
     <button type="button" className={COPY_BUTTON_CLASSES[props.look ?? "trigger"]} onClick={copy}>
-      {props.look === "action" ? <Glyph name="copy" size={GLYPH_SIZE_ROW} /> : null}
+      {props.look === "action" ? <Glyph name="copy" /> : null}
       {status === "rest" ? props.label : OUTCOME_LABELS[status]}
     </button>
   );
