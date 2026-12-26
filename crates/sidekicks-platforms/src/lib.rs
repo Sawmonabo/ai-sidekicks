@@ -375,9 +375,9 @@ pub use posix::askpass::askpass_listener;
 pub use posix::child_command::spawn_lasting_child as spawn_isolated_lasting_child;
 #[cfg(unix)]
 pub use posix::child_command::{
-    CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, ask_child_to_stop, lasting_child_asked_end,
-    prepare_child_command, spawn_lasting_child, wrap_child_command, wrap_group_child_command,
-    wrap_leading_child_command,
+    CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, ask_child_to_stop, is_native_spawn_refusal,
+    lasting_child_asked_end, prepare_child_command, spawn_lasting_child, wrap_child_command,
+    wrap_group_child_command, wrap_leading_child_command,
 };
 #[cfg(unix)]
 pub use posix::clone_refusal::read_clone_refusal;
@@ -500,7 +500,7 @@ pub use posix::socket::listener::bind_socket_listener;
 pub use posix::socket::path::{
     check_socket_path, check_socket_path as check_unix_domain_socket_path, local_socket_address,
     read_socket_path_entry, read_socket_path_entry as read_unix_domain_socket_path_entry,
-    short_socket_folder,
+    short_socket_folder, short_socket_parent,
 };
 #[cfg(unix)]
 pub use posix::stop_request::StopRequest;
@@ -537,7 +537,8 @@ pub use process::claim::ProcessClaim;
 pub use process::containment::CAN_TAKE_IN_ORPHANS;
 pub use process::containment::{
     ShellContainment, TakenInOrphans, contain_daemon_descendants, end_leftover_shell_containments,
-    reap_taken_in_orphans_except, stable_working_folder, take_in_orphans,
+    reap_taken_in_orphans_except, short_children_end_with_daemon, stable_working_folder,
+    take_in_orphans,
 };
 pub use process::identity::{pin_identified_process, process_identity};
 pub use process::start::{ProcessStart, VerifiedHelperArguments, read_verified_helper_arguments};
@@ -646,8 +647,8 @@ pub use windows::caller_process::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::child_command::{
-    CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, ask_child_to_stop, lasting_child_asked_end,
-    prepare_child_command, wrap_child_command, wrap_group_child_command,
+    CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, ask_child_to_stop, is_native_spawn_refusal,
+    lasting_child_asked_end, prepare_child_command, wrap_child_command, wrap_group_child_command,
     wrap_leading_child_command,
 };
 #[cfg(target_os = "windows")]
@@ -787,7 +788,7 @@ pub use windows::socket::listener::bind_socket_listener;
 #[cfg(target_os = "windows")]
 pub use windows::socket::path::{
     check_socket_path, check_unix_domain_socket_path, local_socket_address, read_socket_path_entry,
-    short_socket_folder,
+    short_socket_folder, short_socket_parent,
 };
 #[cfg(target_os = "windows")]
 pub use windows::socket::unix_domain::{

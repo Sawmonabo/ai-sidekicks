@@ -8,7 +8,9 @@ use interprocess::local_socket::{GenericFilePath, ToFsName};
 use windows_sys::Win32::Networking::WinSock::SOCKADDR_UN;
 
 use crate::socket::path::{LocalSocketAddress, SocketPathEntry, SocketPathRefused};
+use crate::windows::file_system::hold_parents;
 use crate::windows::socket::unix_domain::read_unix_domain_socket_path_entry;
+use crate::windows::volume::is_local_drive_path;
 
 // The longest path a socket address holds: `sun_path`'s 108 bytes less the NUL that ends it; the
 // struct is not padded, so `sun_path` runs from its offset to the end.
@@ -72,6 +74,32 @@ pub(crate) fn is_local_pipe_path(path: &Path) -> bool {
         && matches!(components.next(), Some(Component::RootDir))
         && matches!(components.next(), Some(Component::Normal(_)))
         && components.next().is_none()
+}
+
+/// Try the temporary root, then the daemon's data folder if the actual address
+/// or private directory cannot be used. Both must be on a local drive without
+/// reparse points. Return the fallback error if neither works.
+pub fn short_socket_parent<T>(
+    data: &Path,
+    name: &OsStr,
+    create: impl Fn(&Path, &OsStr) -> io::Result<T>,
+) -> io::Result<T> {
+    crate::held_folder::check_child_name(name)?;
+    let attempt = |path: &Path| {
+        // Even resolving a UNC path can start a stopped distribution.
+        if !is_local_drive_path(path) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let drive = path.ancestors().last().expect("an absolute drive path");
+        let relative = path.strip_prefix(drive).expect("the drive is a prefix");
+        let _held = hold_parents(drive, &relative.join(name), false)?;
+        let root = crate::real_path(path)?;
+        if !is_local_drive_path(&root) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        create(&root, name)
+    };
+    attempt(&std::env::temp_dir()).or_else(|_| attempt(data))
 }
 
 /// A new folder, removed with everything in it when dropped, short enough that a socket a few

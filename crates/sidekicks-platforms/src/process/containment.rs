@@ -14,6 +14,16 @@ use crate::linux::process_containment as system;
 use crate::windows::process_containment as system;
 use crate::{DaemonInstance, Spawner};
 
+#[cfg(target_os = "windows")]
+pub use system::short_children_end_with_daemon;
+
+/// Whether the daemon's exit guarantees the end of short children. A process
+/// group can survive its leader, and even a parent-death hangup can be ignored.
+#[cfg(unix)]
+pub fn short_children_end_with_daemon() -> bool {
+    false
+}
+
 /// Whether [`take_in_orphans`] makes this process a child subreaper: on Linux only, since no
 /// other system offers one.
 #[cfg(any(test, feature = "test-support"))]

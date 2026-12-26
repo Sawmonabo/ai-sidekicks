@@ -38,6 +38,19 @@ pub const CAN_SIGNAL_A_STOP: bool = true;
 /// point its callers at another listener, as every path here can.
 pub const CAN_LINK_A_SOCKET: bool = true;
 
+/// Whether an error directly from Tokio's `Command::spawn` proves the program never ran.
+/// Registering pipes or watching the child can fail after launch, so only definite
+/// path and argument refusals count. Wrapper errors must be handled separately.
+pub fn is_native_spawn_refusal(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::IsADirectory
+            | io::ErrorKind::ArgumentListTooLong
+    )
+}
+
 /// Prepares `command`, whose program is an absolute path, to start a child of the daemon
 /// `daemon_pid`. On Linux, before its program runs, the child arms itself to end with the daemon
 /// and checks the daemon is still its parent, since the daemon can end between the fork and the

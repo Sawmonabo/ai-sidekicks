@@ -1,6 +1,7 @@
 //! A local socket's path checked against `sun_path` on macOS and Linux, and what stands there read,
 //! before a bind.
 
+use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
@@ -50,11 +51,24 @@ pub fn read_socket_path_entry(path: &Path) -> io::Result<SocketPathEntry> {
     }
 }
 
+const SHORT_SOCKET_PARENT: &str = "/tmp";
+
+/// Select the resolved temporary root for a private socket directory. Propagate
+/// resolution and creation errors. The data path is unused on Unix.
+pub fn short_socket_parent<T>(
+    _data: &Path,
+    name: &OsStr,
+    create: impl Fn(&Path, &OsStr) -> io::Result<T>,
+) -> io::Result<T> {
+    crate::held_folder::check_child_name(name)?;
+    create(&crate::real_path(Path::new(SHORT_SOCKET_PARENT))?, name)
+}
+
 /// A new folder, removed with everything in it when dropped, short enough that a socket a few
 /// folders deep inside it stays under the system's limit: under `/tmp`, since macOS's own
 /// temporary folder takes half the limit. Fails with the folder's making error.
 pub fn short_socket_folder() -> io::Result<tempfile::TempDir> {
-    tempfile::tempdir_in("/tmp")
+    tempfile::tempdir_in(SHORT_SOCKET_PARENT)
 }
 
 #[cfg(test)]

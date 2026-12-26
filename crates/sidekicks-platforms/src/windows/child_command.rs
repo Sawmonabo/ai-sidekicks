@@ -20,6 +20,13 @@ pub const CAN_SIGNAL_A_STOP: bool = false;
 /// path is the socket itself, so its one listener is the one bound on it.
 pub const CAN_LINK_A_SOCKET: bool = false;
 
+/// Every error directly from Tokio's `Command::spawn` means the program never ran.
+/// Once `CreateProcessW` succeeds, constructing the child and its Tokio pipes cannot
+/// fail. The enclosing job wrapper can still fail and must be handled separately.
+pub fn is_native_spawn_refusal(_error: &io::Error) -> bool {
+    true
+}
+
 /// Prepares `command` to start a child of the daemon: it opens no console window, which a daemon
 /// with no console of its own would otherwise show for each child. The child joins the daemon's
 /// own job, which ends it at the daemon's end, a crash included, so `daemon_pid` is not read.
