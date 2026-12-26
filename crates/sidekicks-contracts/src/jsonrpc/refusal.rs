@@ -428,8 +428,7 @@ refusal_codes! {
     /// `provider.account.delete` refused because a run bound to the account is live or a workflow
     /// step waits on it.
     ProviderAccountInUse = "provider.account.inUse" (FailedPrecondition, 409);
-    /// `provider.account.memory.import` refused because the account's one memory import has
-    /// already run; its outcome stays on the account and nothing is copied again.
+    /// Every applicable source and destination already has an import receipt.
     ProviderAccountMemoryAlreadyImported = "provider.account.memory.alreadyImported"
         (FailedPrecondition, 409);
     /// The account's sign-in is gone or the provider refused it: `provider.account.current.update`

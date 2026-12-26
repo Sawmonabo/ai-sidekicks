@@ -385,8 +385,8 @@ function answerSignOut(
       };
 }
 
-function importOutcome(accountId: ProviderAccountId): ProviderAccountMemoryImportOutcome {
-  return accountId === WORK_ACCOUNT_ID
+function importOutcome(provider: ProviderId): ProviderAccountMemoryImportOutcome {
+  return provider === CLAUDE
     ? { outcome: "imported", count: 2, importedAt: OBSERVED_AT }
     : { outcome: "nothingToImport" };
 }
@@ -405,11 +405,11 @@ function answerMemoryImport(
   if (account.memoryImport !== null) {
     const refusal: ScenarioRefusalEnvelope = {
       code: PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE,
-      message: "This account has already imported its memories.",
+      message: "These memories have already been imported.",
     };
     throw refusal;
   }
-  return importOutcome(account.accountId);
+  return importOutcome(account.provider);
 }
 
 function answerAccountDelete(
@@ -563,6 +563,7 @@ function currentAccounts(
   observedAtMilliseconds: number,
 ): readonly ProviderAccount[] {
   const accounts = new Map(SCRIPTED_ACCOUNTS.map((account) => [account.accountId, account]));
+  const imports = new Map<ProviderId, ProviderAccountMemoryImportOutcome>();
   // Several writes carry only an account id. The playback keeps the same request in both views.
   const methods = new Map<unknown, (typeof REGISTRY_WRITES)[number]>();
   for (const method of REGISTRY_WRITES) {
@@ -613,7 +614,7 @@ function currentAccounts(
         accounts.set(accountId, updateAccount(account, request));
         break;
       case "provider.account.memory.import":
-        accounts.set(accountId, { ...account, memoryImport: importOutcome(accountId) });
+        imports.set(provider, importOutcome(provider));
         break;
       case "provider.account.current.update":
         for (const [id, row] of accounts) {
@@ -630,7 +631,10 @@ function currentAccounts(
       }
     }
   }
-  return [...accounts.values()];
+  return [...accounts.values()].map((account) => ({
+    ...account,
+    memoryImport: imports.get(account.provider) ?? account.memoryImport,
+  }));
 }
 
 /**

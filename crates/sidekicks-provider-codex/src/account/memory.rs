@@ -1,8 +1,5 @@
-//! Codex's two memory stores, its first `memories/` and its second `memories_v2/`, and the rule
-//! that picks one for a home; and the memory import of the store Codex picks for the person, into
-//! the same store of the account home and of the switching home, which holds the memories of every
-//! session that follows the current account whichever account pays for it. Neither home carries
-//! the person's config, so the folders standing in each then pick that store there.
+//! Resolve the personal store Codex selected. Only summaries attributed to an attached
+//! project are eligible for import. Codex owns generation and both native stores.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -115,7 +112,7 @@ pub(crate) async fn resolve_codex_memory_store(
 }
 
 /// Select the store using the personal profile's own reported settings and files.
-/// The account and switching services use the same name on that disk.
+/// Both versions emit the same per-conversation header before the summary body.
 pub(super) fn codex_memory_import_stores(
     legs: &CodexAccountLegs,
     guest: Option<&Arc<GuestHome>>,
@@ -129,8 +126,13 @@ pub(super) fn codex_memory_import_stores(
     Ok(vec![MemoryImportStore {
         profile,
         folder: store.folder_name().to_owned(),
-        target: MemoryImportTarget::AccountAndSwitching {
+        target: MemoryImportTarget::ProjectSummaries {
             profile_identity,
+            summaries: "rollout_summaries".to_owned(),
+            header: ["thread_id", "updated_at", "rollout_path", "cwd"]
+                .map(str::to_owned)
+                .into(),
+            optional_field: "git_branch".to_owned(),
             if_missing: fallback.map(|store| store.folder_name().to_owned()),
         },
     }])
@@ -178,6 +180,7 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::{Value, json};
+    use sidekicks_provider::account::memory_import::project_notes;
     use sidekicks_provider::account::memory_import::test_fixture::{
         Fixture, imported_count, snapshot, write,
     };
@@ -193,17 +196,33 @@ mod tests {
     use crate::service::supervisor::test_service::{
         ScriptedCodexService, start_scripted_terminal_service,
     };
-    // Codex's own memories land in the account's home and in the switching home, each file
-    // counted once, a file the switching home already holds kept, and the person's own folder left
-    // as it was. Killed by the switching home left out, by a file counted per home, by an overwrite
-    // there, by a config read sent with a folder, and by a feature list read for a conversation.
+
+    // One import of the project's notes, preserving the original, any existing note and
+    // both private stores. The settings reads must still name no project or conversation.
     #[tokio::test(flavor = "multi_thread")]
-    async fn codex_memories_land_in_the_account_and_switching_homes_and_count_once() {
+    async fn codex_summaries_land_in_the_shared_project_and_count_once() {
         let fixture = Fixture::new(Arc::new(find_codex_descriptor)).await;
         let (legs, switching_home, mut scripted) = codex_legs(&fixture).await;
         let own = scripted.service.home().codex_home.clone();
-        write(&own.join("memories/one.md"), b"one");
-        write(&own.join("memories/two.md"), b"two");
+        let (project, cwd) = fixture.attach_project();
+        let folder = "memories/rollout_summaries";
+        let memories = project_notes(
+            fixture.data_folder.path(),
+            &crate::DESCRIPTOR,
+            None,
+            project,
+        )
+        .join(folder);
+        for title in ["one", "two", "three"] {
+            let summary = format!(
+                "thread_id: {title}\nupdated_at: 2026-09-01T00:00:00Z\nrollout_path: original\ncwd: {cwd}\n\n{title}\n"
+            );
+            write(
+                &own.join(folder).join(format!("{title}.md")),
+                summary.as_bytes(),
+            );
+        }
+        write(&memories.join("two.md"), b"existing");
         let switching = switching_home.join("memories");
         write(&switching.join("two.md"), b"another account's");
         let account = fixture.account("codex").await;
@@ -218,10 +237,17 @@ mod tests {
 
         assert_eq!(snapshot(&own), before);
         assert_eq!(imported_count(&outcome), Some(2));
-        let memories = account.credential_home.path().join("memories");
-        assert_eq!(fs::read(memories.join("one.md")).expect("copied"), b"one");
-        assert_eq!(fs::read(memories.join("two.md")).expect("copied"), b"two");
-        assert_eq!(fs::read(switching.join("one.md")).expect("copied"), b"one");
+        assert_eq!(fs::read(memories.join("one.md")).expect("copied"), b"one\n");
+        assert_eq!(
+            fs::read(memories.join("two.md")).expect("kept"),
+            b"existing"
+        );
+        assert_eq!(
+            fs::read(memories.join("three.md")).expect("copied"),
+            b"three\n"
+        );
+        assert!(!account.credential_home.path().join(folder).exists());
+        assert!(!switching.join("rollout_summaries").exists());
         assert_eq!(
             fs::read(switching.join("two.md")).expect("kept"),
             b"another account's"

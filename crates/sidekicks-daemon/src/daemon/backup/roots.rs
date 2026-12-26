@@ -46,7 +46,8 @@ use sidekicks_store::backup_mirror::{
     prepare_mirror_folder,
 };
 use sidekicks_store::data_folder::{
-    agent_memory_folder, data_folder, session_storage_root, workflow_run_folder,
+    agent_memory_folder, data_folder, project_memory_folder, session_storage_root,
+    workflow_run_folder,
 };
 use sidekicks_workflow::runs::deletion::live_run_captures;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
@@ -142,6 +143,10 @@ fn fixed_places(home_folder: &Path) -> Vec<(String, PathBuf)> {
             managed_workspaces_folder(home_folder),
         ),
         ("agent-memory".to_owned(), agent_memory_folder(&data_folder)),
+        (
+            "project-memory".to_owned(),
+            project_memory_folder(&data_folder),
+        ),
         ("agents".to_owned(), own_agent_folder(home_folder)),
         ("skills".to_owned(), home_folder.join(OWN_ROOT)),
         (

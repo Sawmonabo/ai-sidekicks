@@ -1,5 +1,5 @@
-//! The import copies each project memory folder under the name Claude Code gave it. Agents'
-//! notes go into the daemon's shared agent-memory folder.
+//! Match a project folder by the working directory its sessions reported.
+//! User-scoped agent notes are shared across projects.
 
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::account::{MemoryImportStore, MemoryImportTarget};
@@ -39,6 +39,7 @@ pub(super) fn claude_memory_import_stores(
             profile: profile.clone(),
             folder: PROJECTS_FOLDER.to_owned(),
             target: MemoryImportTarget::Projects {
+                sessions: "jsonl".to_owned(),
                 memory: PROJECT_MEMORY_FOLDER.to_owned(),
             },
         },

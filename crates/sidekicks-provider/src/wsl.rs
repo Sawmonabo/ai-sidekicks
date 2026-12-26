@@ -90,14 +90,14 @@ pub enum Request {
     },
     /// Run an installer or update command as the signed-in user.
     Install(GuestInstall),
-    /// Copy personal memory into the selected account on its own file system.
+    /// Import each installation's authorized notes into the corresponding app folders.
     ImportMemory {
         /// The registered account and selected storage roots.
         roots: GuestRoots,
         /// The owner of the account's local stores.
         provider: ProviderId,
         /// Personal stores and the scopes the driver selected.
-        stores: Vec<crate::driver::contract::account::MemoryImportStore>,
+        selection: crate::account::memory_import::ImportSelection,
     },
     /// Retire a pending guest mint after the native registry committed its identity.
     ConfirmHome {
@@ -321,7 +321,7 @@ pub async fn serve(
         Request::ImportMemory {
             roots,
             provider,
-            stores,
+            selection,
         } => {
             let (id, selected) = roots.selected_account()?;
             let folders = roots.checked(spawner).await?.clone();
@@ -330,9 +330,8 @@ pub async fn serve(
                 stream,
                 data.clone(),
                 folders.mounted_data.clone(),
-                crate::account::credential_home::home_path(&data, &id),
                 descriptor(&provider)?,
-                stores,
+                selection,
                 move || {
                     folders.verify()?;
                     crate::account::credential_home::verify_guest_home(&data, &id, selected)

@@ -546,27 +546,43 @@ pub struct MemoryImportStore {
     pub profile: PathBuf,
     /// The provider's folder name inside that profile.
     pub folder: String,
-    /// Which managed homes receive these files.
+    /// Which app-owned folders may receive these notes.
     pub target: MemoryImportTarget,
 }
 
 /// The provider chooses the scope. The account registry owns the paths.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryImportTarget {
-    /// Same store name under the selected account and the provider's switching home.
-    AccountAndSwitching {
+    /// Per-conversation notes filed under an attached project in the original place.
+    ProjectSummaries {
         /// The personal folder selected before reading the effective settings.
         profile_identity: DirectoryIdentity,
         /// Use this store instead only if the preferred store is absent.
         if_missing: Option<String>,
+        /// The subfolder of summary notes inside this store.
+        summaries: String,
+        /// Ordered metadata keys, ending with the working directory.
+        header: Vec<String>,
+        /// The optional field between the working directory and the first blank line.
+        optional_field: String,
     },
     /// Only the named subfolder of each project under the store.
     Projects {
+        /// The extension of the provider's newline-delimited session metadata.
+        sessions: String,
         /// The provider's one memory folder name, relative to each project.
         memory: String,
     },
     /// The service's shared agent notes on the host.
     AgentNotes,
+}
+
+/// Only the working directory is material to selecting a destination. The rest of
+/// a session row is ignored, including conversation text.
+#[derive(Deserialize)]
+pub struct ProjectSessionHeader {
+    /// The directory captured when the provider recorded this session, when present.
+    pub cwd: Option<PathBuf>,
 }
 
 /// Where the provider keeps the person's memory and which scope receives it.

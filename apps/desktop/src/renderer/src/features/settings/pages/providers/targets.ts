@@ -203,8 +203,14 @@ export function accountControls(id: ProviderAccountId) {
 }
 
 /** A memory import names the provider whose terminal memories are available. */
-export function memoryControl(id: ProviderAccountId, providerName: string) {
-  return { id: `memories-${id}`, label: `Import memories from ${providerName} in the terminal` };
+export function memoryControl(account: ProviderAccount, providerName: string) {
+  if (account.memoryImport !== null && account.memoryImport.outcome !== "unassigned")
+    return undefined;
+  const label =
+    account.memoryImport === null
+      ? `Import memories from ${providerName} in the terminal`
+      : "Try importing again";
+  return { id: `memories-${account.accountId}`, label };
 }
 
 /** API keys only show the limit controls when usage windows are available. */
@@ -277,7 +283,8 @@ function controlsForSection(
     if (!account.isDefault) actions.push(rows.makeDefault);
     actions.push(rows.billing);
     if (account.displayLabel !== undefined) actions.push(rows.rename);
-    if (account.memoryImport === null) actions.push(memoryControl(accountId, section.name));
+    const memories = memoryControl(account, section.name);
+    if (memories) actions.push(memories);
     if (showsSignOut(account)) actions.push(rows.signOut);
     actions.push(rows.remove);
     for (const action of actions) result.push({ ...action, heading: `${heading} › ${label}` });

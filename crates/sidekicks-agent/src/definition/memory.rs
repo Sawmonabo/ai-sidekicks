@@ -8,7 +8,7 @@ use sidekicks_contracts::agent::definition::{
 };
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::agent_run::AgentSettings;
-use sidekicks_provider::driver::agent_run::memory::AgentMemory;
+use sidekicks_provider::driver::agent_run::memory::{AgentMemory, agent_memory_key};
 use sidekicks_store::data_folder::agent_memory_folder;
 
 /// Uses the role's packed spelling on every provider. Preserve a separate identity when a
@@ -56,10 +56,7 @@ pub(super) fn memory_folder(
     name: &NonEmptyText,
     scope: AgentMemoryScope,
 ) -> PathBuf {
-    memory_root(data_folder, working_folder, scope).join(name.as_str().replace(
-        |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
-        "-",
-    ))
+    memory_root(data_folder, working_folder, scope).join(agent_memory_key(name.as_str()))
 }
 
 /// The folder watched for changes to any agent's index in this scope.

@@ -104,6 +104,7 @@ test-support = [
   "sidekicks-platforms/test-support",
   "sidekicks-std/test-support",
   "sidekicks-store/test-support",
+  "sidekicks-workspace/test-support",
 ]
 
 [lints]

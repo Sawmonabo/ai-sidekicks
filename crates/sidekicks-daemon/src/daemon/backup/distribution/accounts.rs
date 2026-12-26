@@ -179,7 +179,7 @@ const COLUMNS: &str = "provider, display_label, display_label_folded, credential
     observed_account_plan, observed_account_org_id, observed_account_org_name,
     removal_intent, read_hold_rung, read_held_until, limits_read_at,
     reset_credits_available,
-    window_start_sent_at, memory_import_outcome, memory_import_count, memory_imported_at,
+    window_start_sent_at,
     created_at, updated_at";
 
 fn merge_registration(

@@ -6,11 +6,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, ProviderAccountMemoryImportOutcome,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_store::database::writer::test_file::TestDatabase;
+use sidekicks_workspace::test_rows::{project_and_mount_rows, workspace_mount_id};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -80,7 +82,28 @@ impl Fixture {
             .expect("the account is admitted")
     }
 
-    /// Imports the person's memory into `account`'s home through `legs`.
+    /// Attach the existing test folder and return the registration and provider path.
+    pub fn attach_project(&self) -> (ProjectId, String) {
+        let id = workspace_mount_id().text();
+        let root = sidekicks_platforms::real_path(self.own_home.path()).expect("project root");
+        let cwd = root.to_str().expect("a UTF-8 root");
+        let connection = self.database.reader();
+        for sql in project_and_mount_rows(id.as_str(), None) {
+            connection.execute_batch(&sql).expect("an attached project");
+        }
+        connection
+            .execute(
+                "UPDATE repo_mounts SET canonical_root = ?1, local_path = ?1 WHERE id = ?2",
+                [cwd, id.as_str()],
+            )
+            .expect("the test project's root");
+        (
+            ProjectId::new(id.as_str()).expect("the project id"),
+            cwd.to_owned(),
+        )
+    }
+
+    /// Imports the provider's notes using the selected account.
     pub async fn import(
         &self,
         legs: &Arc<dyn ProviderMemoryImportLegs>,
@@ -94,7 +117,7 @@ impl Fixture {
             Arc::clone(legs),
             account.account_id.clone(),
             &CancellationToken::new(),
-            |updated| assert_eq!(updated.account_id, account.account_id),
+            |updated| assert_eq!(updated.provider, account.provider),
         )
         .await
     }
@@ -133,10 +156,11 @@ pub fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).expect("the file is written");
 }
 
-/// The count of an `imported` outcome, `None` for `nothingToImport`.
+/// The number copied, including partial results. None when nothing was found.
 pub fn imported_count(outcome: &ProviderAccountMemoryImportOutcome) -> Option<u64> {
     match outcome {
         ProviderAccountMemoryImportOutcome::Imported { count, .. } => Some(count.get()),
+        ProviderAccountMemoryImportOutcome::Unassigned { count } => Some(count.get()),
         ProviderAccountMemoryImportOutcome::NothingToImport {} => None,
     }
 }

@@ -61,6 +61,11 @@ pub fn agent_memory_folder(data_folder: &Path) -> PathBuf {
     data_folder.join(AGENT_MEMORY_FOLDER_NAME)
 }
 
+/// App-managed project notes, separate from provider homes and their databases.
+pub fn project_memory_folder(data_folder: &Path) -> PathBuf {
+    data_folder.join("project-memory")
+}
+
 /// The shared copies handed to the providers, separate from the original folders.
 pub fn session_packs_folder(data_folder: &Path) -> PathBuf {
     data_folder.join("session-packs")

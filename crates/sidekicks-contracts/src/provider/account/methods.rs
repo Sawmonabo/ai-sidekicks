@@ -57,7 +57,7 @@ ts_constants! {
     /// The named account is not signed in, so it is refused as a switch target before anything
     /// moves.
     PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE = RefusalCode::ProviderAccountNotAuthenticated;
-    /// The account's one memory import has already run, so it is not run again.
+    /// All applicable folders of this provider have already been imported.
     PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE =
         RefusalCode::ProviderAccountMemoryAlreadyImported;
 }
@@ -295,8 +295,7 @@ pub struct ProviderAccountProbeResponse {
     pub credential_generation: CredentialGeneration,
 }
 
-/// Copies the person's own provider memory into this account's home, once, never overwriting a
-/// file, and answers with the outcome the account keeps; a repeat is refused and copies nothing.
+/// Imports applicable notes for this provider from each installation, skipping completed scopes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -599,7 +598,7 @@ methods! {
             result: ProviderAccountSignInAttemptCancelResponse,
             refusals: [ProviderAccountPermissionDenied, ProviderTimeout, ProviderUnavailable],
         },
-        /// Copies the person's provider memory into the account's home, once.
+        /// Copies applicable notes into shared project and agent folders once per source.
         ProviderAccountMemoryImport = mutation "provider.account.memory.import" {
             mutating: true,
             params: ProviderAccountMemoryImportRequest,

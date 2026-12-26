@@ -2,10 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use sidekicks_provider::account::memory_import::MemoryImportError;
 use sidekicks_provider::account::memory_import::test_fixture::{
     Fixture, imported_count, snapshot, write,
 };
+use sidekicks_provider::account::memory_import::{MemoryImportError, project_notes};
 use sidekicks_provider::driver::contract::account::ProviderMemoryImportLegs;
 use sidekicks_store::data_folder::agent_memory_folder;
 
@@ -40,15 +40,23 @@ async fn memory_import_preserves_both_stores_and_can_only_run_once() {
         &own.join("projects/-work-app/memory/topics/build.md"),
         b"build notes",
     );
-    write(&own.join("projects/-work-app/session.jsonl"), b"{}");
+    let (project, cwd) = fixture.attach_project();
+    let header = serde_json::json!({"cwd": cwd});
+    write(
+        &own.join("projects/-work-app/session.jsonl"),
+        format!("{header}\n").as_bytes(),
+    );
     write(&own.join("projects/-work-other/session.jsonl"), b"{}");
     write(&own.join("agent-memory/reviewer/notes.md"), b"review notes");
     let account = fixture.account("claude").await;
     let home = account.credential_home.path().to_owned();
-    write(
-        &home.join("projects/-work-app/memory/account-only.md"),
-        b"the account's",
+    let project_memory = project_notes(
+        fixture.data_folder.path(),
+        &crate::DESCRIPTOR,
+        None,
+        project,
     );
+    write(&project_memory.join("account-only.md"), b"the account's");
     write(
         &own.join("agent-memory/reviewer/style.md"),
         b"the person's style",
@@ -65,7 +73,7 @@ async fn memory_import_preserves_both_stores_and_can_only_run_once() {
 
     assert_eq!(snapshot(&own), before);
     assert_eq!(imported_count(&outcome), Some(3));
-    let project_memory = home.join("projects/-work-app/memory");
+    assert!(!home.join("projects/-work-app/memory").exists());
     assert_eq!(
         fs::read(project_memory.join("MEMORY.md")).expect("copied"),
         b"index"

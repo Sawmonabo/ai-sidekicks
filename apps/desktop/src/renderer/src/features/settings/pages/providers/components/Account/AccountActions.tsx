@@ -5,7 +5,7 @@ import {
   PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE,
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import type { ProviderAccountMemoryImportOutcome } from "@ai-sidekicks/contracts/provider/account/record";
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Rename } from "#renderer/features/settings/components/Rename.js";
@@ -36,10 +36,9 @@ export function AccountActions({
   const providerName = useProviderName(provider);
   const signOut = useRowEdit();
   const memory = useRowEdit();
-  const [imported, setImported] = useState<ProviderAccountMemoryImportOutcome>();
-  const outcome = account.memoryImport ?? imported;
+  const outcome = account.memoryImport;
   const controls = accountControls(accountId);
-  const memories = memoryControl(accountId, providerName);
+  const memories = memoryControl(account, providerName);
   const pasted = hasPastedCredential(account);
   const alreadyImported = memory.refusal?.code === PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE;
   const busy = signOut.pending || memory.pending;
@@ -47,7 +46,7 @@ export function AccountActions({
   function importMemories(): void {
     memory.submit(async () => {
       const reply = await callDaemon(bridge, "provider.account.memory.import", { accountId });
-      // Another window can finish the one import before this one.
+      // Another account or window may have finished the same import.
       if (
         reply.status === "served" ||
         reply.refusal.code === PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE
@@ -55,7 +54,7 @@ export function AccountActions({
         onChanged();
       }
       return reply;
-    }, setImported);
+    });
   }
 
   function endLogin(): void {
@@ -93,20 +92,19 @@ export function AccountActions({
           onRenamed={onChanged}
         />
       )}
-      {outcome === undefined ? (
+      {outcome !== null && <MemoryReceipt outcome={outcome} />}
+      {memories && (
         <button
           className="meridian-clickable-word"
           type="button"
-          disabled={busy || alreadyImported}
+          disabled={busy}
           {...settingsControlAnchor(memories)}
           onClick={importMemories}
         >
           {memory.pending ? "Importing…" : memories.label}
         </button>
-      ) : (
-        <MemoryReceipt outcome={outcome} />
       )}
-      {outcome === undefined && memory.refusal && !alreadyImported && (
+      {memories && memory.refusal && !alreadyImported && (
         <InlineRefusal
           isQuiet
           code={memory.refusal.code}
@@ -172,10 +170,16 @@ function MemoryReceipt({
   readonly outcome: ProviderAccountMemoryImportOutcome;
 }): ReactNode {
   const locale = useClockLocale();
-  const words =
-    outcome.outcome === "nothingToImport"
-      ? "Nothing to import"
-      : `Imported ${formatCount(outcome.count)} ${outcome.count === 1 ? "memory" : "memories"}` +
-        ` on ${formatDate(outcome.importedAt, locale, "monthDay")}`;
+  let words = "Nothing to import";
+  if (outcome.outcome !== "nothingToImport") {
+    const copied = `Imported ${formatCount(outcome.count)} ${outcome.count === 1 ? "memory" : "memories"}`;
+    if (outcome.outcome === "imported") {
+      words = `${copied} on ${formatDate(outcome.importedAt, locale, "monthDay")}`;
+    } else {
+      const unmatched =
+        "Some files stayed in the terminal. Only Markdown notes for one project or Sidekick can be imported.";
+      words = outcome.count === 0 ? unmatched : `${copied}. ${unmatched}`;
+    }
+  }
   return <AnnouncedLine element="p" words={words} politeness="polite" />;
 }

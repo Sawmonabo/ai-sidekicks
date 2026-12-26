@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use strum::{IntoStaticStr, VariantArray, VariantNames};
+use strum::{IntoStaticStr, VariantArray};
 
 use crate::place::Place;
 use crate::provider::id::ProviderId;
@@ -289,39 +289,14 @@ impl JsonSchema for DisplayLabel {
     }
 }
 
-/// The kind of a memory import that copied something.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, IntoStaticStr,
-)]
-#[serde(rename_all = "camelCase")]
-#[schemars(inline)]
-#[strum(serialize_all = "camelCase")]
-pub enum MemoryImportOutcomeKind {
-    /// Copied.
-    Imported,
-}
-
-/// How the account's one memory import went: `imported` counts what was copied and when,
-/// `nothingToImport` found nothing. The outcome is kept on the account, and a repeat is refused.
-#[derive(
-    Clone,
-    Debug,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    garde::Validate,
-    VariantNames,
-    IntoStaticStr,
-)]
+/// The provider's last explicit import. Unassigned notes stay at the source for a later attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
     tag = "outcome",
     rename_all = "camelCase",
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-#[strum(serialize_all = "camelCase")]
 #[garde(allow_unvalidated)]
 pub enum ProviderAccountMemoryImportOutcome {
     /// Something was copied.
@@ -331,6 +306,11 @@ pub enum ProviderAccountMemoryImportOutcome {
         /// When.
         #[garde(dive)]
         imported_at: WireInstant,
+    },
+    /// Some notes had no verified destination in this installation.
+    Unassigned {
+        /// The number of notes successfully copied.
+        count: SafeInt<0>,
     },
     /// Nothing was found to copy.
     NothingToImport {},
@@ -450,7 +430,7 @@ macro_rules! provider_account_arm {
             #[schemars(with = "crate::wire::NullableSchema<WireInstant>")]
             #[garde(dive)]
             pub sign_in_needed_at_estimate: Option<WireInstant>,
-            /// The account's one memory import, or `null` until it has run.
+            /// The provider's latest memory import, or `null` until it has run.
             #[serde(deserialize_with = "crate::wire::nullable")]
             #[schemars(with = "crate::wire::NullableSchema<ProviderAccountMemoryImportOutcome>")]
             #[garde(dive)]

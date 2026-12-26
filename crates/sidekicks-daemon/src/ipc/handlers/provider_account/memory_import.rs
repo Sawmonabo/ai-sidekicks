@@ -1,5 +1,5 @@
-//! `provider.account.memory.import`: the person's own provider memory copied into an account's
-//! home once, under its home lock, its outcome kept on the account and published with it.
+//! Import notes once per provider source and destination. The selected account authorizes
+//! the operation and every account of the provider sees the resulting receipt.
 
 use std::sync::Arc;
 

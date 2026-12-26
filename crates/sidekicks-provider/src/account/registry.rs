@@ -16,15 +16,15 @@
 //!   resumes a hold where it stood.
 //! - The limit resets an account can redeem are kept from its last limits read, none where that
 //!   read carried no count.
-//! - An account's one memory import is kept on its row once it has run.
+//! - Import receipts belong to the provider and the selected note folders.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use rusqlite::ErrorCode;
 use rusqlite::types::{Type, Value};
+use rusqlite::{ErrorCode, OptionalExtension};
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, CredentialGeneration, DisplayLabel, PROVIDER_ACCOUNT_DISPLAY_LABEL_MAX_LEN,
@@ -42,8 +42,9 @@ use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, StatementResult, WriteStatement, nullable_text_binding,
     text_binding,
 };
-use sidekicks_store::database::stored_column::returned_text;
+use sidekicks_store::database::stored_column::{returned_text, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_workspace::project::records::{AttachedProjectRoot, read_roots_on};
 
 pub use self::distribution::HomePlacements;
 use self::record::{
@@ -135,14 +136,12 @@ static RECORD_RESET_CREDITS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static RECORD_MEMORY_IMPORT_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE provider_accounts
-     SET memory_import_outcome = @outcome, memory_import_count = @count,
-         memory_imported_at = @imported_at, updated_at = {DATABASE_NOW_SQL}
-   WHERE account_id = @account_id AND removal_intent = 0"
-    )
-});
+const RECORD_MEMORY_IMPORT_SQL: &str = "INSERT INTO provider_memory_imports
+    (provider, completed, outcome)
+    SELECT provider, @completed, @outcome FROM provider_accounts
+     WHERE account_id = @account_id AND removal_intent = 0
+    ON CONFLICT(provider) DO UPDATE SET
+      completed = excluded.completed, outcome = excluded.outcome";
 
 // Whether another account of the provider holds the folded name, as the unique name compares it.
 const DISPLAY_LABEL_HELD_SQL: &str = "SELECT EXISTS (SELECT 1 FROM provider_accounts \
@@ -258,7 +257,7 @@ pub struct RegisteredAccount {
     pub sign_in_needed_at_estimate: Option<WireInstant>,
     /// When the credential was last seen renewed, `None` for none seen.
     pub last_refresh_observed_at: Option<WireInstant>,
-    /// The account's one memory import, `None` until it has run.
+    /// The provider's latest memory import, `None` until it has run.
     pub memory_import: Option<ProviderAccountMemoryImportOutcome>,
 }
 
@@ -427,7 +426,7 @@ impl ProviderAccountRegistry {
         Ok(())
     }
 
-    /// Prepares and records each installed copy's home before copying memory, even where no
+    /// Prepares and records each installed copy's home before importing notes, even where no
     /// session has run yet. Fails if any home is unreachable.
     pub(super) async fn memory_import_homes(
         &self,
@@ -439,7 +438,7 @@ impl ProviderAccountRegistry {
             .await
             .map_err(std::io::Error::other)?;
         if places.is_empty() {
-            // A missing installation must not consume the account's one import.
+            // A missing installation must not consume an import attempt.
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "No installation was available to read the provider's memory.",
@@ -612,27 +611,43 @@ impl ProviderAccountRegistry {
         .map(drop)
     }
 
-    /// Stores `outcome` as `account_id`'s one memory import. Fails with
-    /// [`ProviderAccountRegistryError::NotFound`] for an account not registered or being removed.
+    /// Read the attached workspaces and completed note scopes at one point in the import.
+    /// Fail if either registration cannot be read.
+    pub(super) async fn import_scopes(
+        &self,
+        provider: ProviderId,
+    ) -> Result<(BTreeSet<String>, Vec<AttachedProjectRoot>), ProviderAccountRegistryError> {
+        self.reads
+            .read(ReadLength::Short, move |connection| {
+                let completed = connection
+                    .query_row(
+                        "SELECT completed FROM provider_memory_imports WHERE provider = ?1",
+                        [provider.as_str()],
+                        |row| text_column(row, 0, |text| serde_json::from_str(&text)),
+                    )
+                    .optional()?
+                    .unwrap_or_default();
+                Ok((completed, read_roots_on(connection, None)?))
+            })
+            .await
+    }
+
+    /// Keep the completed scope keys and their visible outcome together. Fails on removal or
+    /// when the database rejects the write.
     pub(super) async fn record_memory_import(
         &self,
         account_id: &ProviderAccountId,
+        completed: &BTreeSet<String>,
         outcome: &ProviderAccountMemoryImportOutcome,
     ) -> Result<(), ProviderAccountRegistryError> {
-        let (count, imported_at) = match outcome {
-            ProviderAccountMemoryImportOutcome::Imported { count, imported_at } => (
-                Value::Integer(i64::try_from(count.get()).expect("a safe integer fits an i64")),
-                Some(imported_at.as_str()),
-            ),
-            ProviderAccountMemoryImportOutcome::NothingToImport {} => (Value::Null, None),
-        };
+        let completed = serde_json::to_string(completed).expect("scope digests serialize");
+        let outcome = serde_json::to_string(outcome).expect("import outcomes serialize");
         self.write(vec![WriteStatement {
-            sql: Cow::Borrowed(RECORD_MEMORY_IMPORT_SQL.as_str()),
+            sql: Cow::Borrowed(RECORD_MEMORY_IMPORT_SQL),
             bindings: StatementBindings::Named(vec![
                 text_binding("@account_id", account_id.as_str()),
-                text_binding("@outcome", outcome.into()),
-                (Cow::Borrowed("@count"), count),
-                nullable_text_binding("@imported_at", imported_at),
+                text_binding("@completed", &completed),
+                text_binding("@outcome", &outcome),
             ]),
             expected_row_count: Some(1),
         }])

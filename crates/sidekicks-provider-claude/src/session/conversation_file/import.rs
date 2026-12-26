@@ -5,11 +5,11 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
-use serde::Deserialize;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::contract::account::ProjectSessionHeader;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::{
     ConversationListing, ConversationRead, ConversationReader, ConversationSource, ImportedTurn,
@@ -28,11 +28,6 @@ use crate::delivery::messages::ClaudeMessageFrame;
 use crate::lifecycle::ClaudeDriver;
 use crate::plugins::command::guest_plugin_folder;
 use crate::run::routes::ClaudeBoundRun;
-
-#[derive(Deserialize)]
-struct Header {
-    cwd: Option<PathBuf>,
-}
 
 impl ConversationReader for ClaudeDriver {
     fn list_conversations(&self) -> BoxFuture<'_, Result<ConversationListing, DriverError>> {
@@ -180,7 +175,7 @@ async fn read_header(
     let mut title = None;
     read_conversation_lines::<ConversationEntry>(input, file, 0, |line| {
         if directory.is_none()
-            && let Ok(header) = serde_json::from_str::<Header>(line.text)
+            && let Ok(header) = serde_json::from_str::<ProjectSessionHeader>(line.text)
         {
             directory = header
                 .cwd

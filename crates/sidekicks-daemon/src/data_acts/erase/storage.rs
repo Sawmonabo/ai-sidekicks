@@ -38,8 +38,8 @@ use sidekicks_std::file::real_location::real_location;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::credential_store::ITEMS_FILE_NAME;
 use sidekicks_store::data_folder::{
-    WORKFLOWS_FOLDER_NAME, agent_memory_folder, program_link_folder, service_log_folder,
-    session_packs_folder, session_storage_root, tools_folder,
+    WORKFLOWS_FOLDER_NAME, agent_memory_folder, program_link_folder, project_memory_folder,
+    service_log_folder, session_packs_folder, session_storage_root, tools_folder,
 };
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME,
@@ -72,6 +72,7 @@ fn folder_names() -> Vec<String> {
     let root = Path::new("");
     let mut folders = [
         agent_memory_folder(root),
+        project_memory_folder(root),
         service_log_folder(root),
         session_storage_root(root),
         session_packs_folder(root),

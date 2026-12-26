@@ -1,34 +1,31 @@
-//! The memory import: the person's own provider memory copied into one account's home once, on
-//! their press, under the home's lock. The provider's legs name each store and where it lands;
-//! here each is copied, never over a file already there and never back, the files copied counted
-//! once each however many folders took them, and the outcome kept on the account's row. Nothing
-//! is written in the person's own home, and the two homes are never joined.
+//! Import once per provider, execution place and note scope. A credential home authorizes
+//! the request, never a destination for notes. Publication never replaces existing files.
 
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read as _, Seek as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
     ProviderAccountId, ProviderAccountMemoryImportOutcome,
 };
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    DirectoryIdentity, HeldFolder, PathRules, RegularFileChange, RegularFileOpen, ReplacementMode,
-    Spawner, check_mount_path, contains_location, entry_identity, file_facts_of, open_regular_file,
-    real_path, wsl,
+    DirectoryIdentity, FileFacts, HeldFolder, PathRules, RegularFileChange, RegularFileOpen,
+    ReplacementMode, Spawner, check_mount_path, contains_location, entry_identity, file_facts_of,
+    open_regular_file, real_path, wsl,
 };
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::file::tree_copy::{EntryCopy, TreeCopyError, copy_entries};
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::missing_entry::MissingEntry as _;
-use sidekicks_store::data_folder::agent_memory_folder;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -38,13 +35,18 @@ use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use crate::driver::ProviderDescriptor;
-use crate::driver::contract::account::{
-    MemoryImportStore, MemoryImportTarget, ProviderMemoryImportLegs,
-};
+use crate::driver::contract::account::{MemoryImportTarget, ProviderMemoryImportLegs};
 use crate::wsl::{GuestHome, GuestTarget, Request};
+
+mod scope;
+
+use scope::ImportReport;
+pub use scope::{ImportSelection, project_notes};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
+
+static IMPORTS: LazyLock<KeyedLock<ProviderId>> = LazyLock::new(KeyedLock::new);
 
 /// Why a memory import did not run or did not finish. A copy that failed partway keeps what it
 /// copied and records no outcome, so the import can run again and copies only what is missing.
@@ -56,8 +58,8 @@ pub enum MemoryImportError {
     /// The earlier sign-in still owns the home after an unconfirmed stop.
     #[error(transparent)]
     SignInInFlight(#[from] DomainError),
-    /// The account's one memory import has already run; nothing was copied.
-    #[error("the account's memory has already been imported")]
+    /// All applicable scopes have already been imported.
+    #[error("the provider's memory has already been imported")]
     AlreadyImported,
     /// A memory folder could not be read, a file not copied, or the person's provider settings not
     /// read; a folder's or a file's failure names no path.
@@ -75,7 +77,7 @@ pub enum MemoryImportError {
 #[derive(Serialize, Deserialize)]
 enum ImportProgress {
     Ready,
-    Complete(u64),
+    Complete(ImportReport),
 }
 
 struct ImportPermit<'call> {
@@ -89,13 +91,8 @@ struct FolderChain {
     folders: Vec<(PathBuf, HeldFolder)>,
 }
 
-/// Copies the person's own memory into `account_id`'s home as `legs` name it, holding the home's
-/// lock from the once check through the published account change. Honor cancellation
-/// through staging the first file, or the last read of a scan that would copy nothing.
-/// A started publication finishes under the same hold. Returns
-/// `imported` with how many memory files were copied, else `nothingToImport`. Fails with
-/// [`MemoryImportError::AlreadyImported`] for an account whose import has run, copying nothing,
-/// and as [`MemoryImportError`] says otherwise.
+/// Imports applicable notes for the selected account's provider. Cancellation is honored
+/// until first publication. Fails on an unsafe copy, unavailable home or completed selection.
 pub async fn import_memory(
     registry: &ProviderAccountRegistry,
     spawner: &Spawner,
@@ -103,7 +100,7 @@ pub async fn import_memory(
     legs: Arc<dyn ProviderMemoryImportLegs>,
     account_id: ProviderAccountId,
     cancellation: &CancellationToken,
-    publish: impl FnOnce(&RegisteredAccount),
+    publish: impl Fn(&RegisteredAccount),
 ) -> Result<ProviderAccountMemoryImportOutcome, MemoryImportError> {
     let _hold = tokio::select! {
         biased;
@@ -111,9 +108,13 @@ pub async fn import_memory(
         held = home_lock.hold_after_sign_in(&account_id) => held?,
     };
     let account = registry.read(account_id.clone()).await?;
-    if account.memory_import.is_some() {
-        return Err(MemoryImportError::AlreadyImported);
-    }
+    let _import = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err(MemoryImportError::Canceled),
+        held = IMPORTS.acquire(account.provider.clone()) => held,
+    };
+    let account = registry.read(account_id.clone()).await?;
+    let (mut completed, projects) = registry.import_scopes(account.provider.clone()).await?;
     let descriptor = registry
         .provider_descriptor(&account.provider)
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
@@ -143,7 +144,7 @@ pub async fn import_memory(
         cancellation,
         started: false,
     };
-    let mut copied = 0;
+    let mut report = ImportReport::default();
     for guest in homes? {
         let check_owner = async || {
             check().await?;
@@ -166,11 +167,12 @@ pub async fn import_memory(
         check_owner().await?;
         permit.check()?;
         let stores = stores.map_err(io::Error::other)??;
+        let selection = ImportSelection::new(guest.as_deref(), &projects, &completed, stores)?;
         let result = if let Some(guest) = &guest {
             let request = Request::ImportMemory {
                 roots: guest.roots(),
                 provider: account.provider.clone(),
-                stores,
+                selection,
             };
             permit.request(spawner, guest, &request, &check).await
         } else {
@@ -178,9 +180,8 @@ pub async fn import_memory(
             copy_stores(
                 data.clone(),
                 data,
-                account.credential_home.path().to_owned(),
                 descriptor,
-                stores,
+                selection,
                 verify.clone(),
                 async || permit.begin().map_err(io::Error::other),
             )
@@ -189,20 +190,46 @@ pub async fn import_memory(
         };
         check_owner().await?;
         permit.check()?;
-        copied += result?;
+        report.include(result?)?;
     }
     permit.begin()?;
-    let outcome = SafeInt::new(copied).map_or(
-        ProviderAccountMemoryImportOutcome::NothingToImport {},
-        |count| ProviderAccountMemoryImportOutcome::Imported {
-            count,
+    if report.completed.is_empty()
+        && report.repeated
+        && !report.unassigned
+        && matches!(
+            account.memory_import,
+            Some(
+                ProviderAccountMemoryImportOutcome::Imported { .. }
+                    | ProviderAccountMemoryImportOutcome::NothingToImport {}
+            )
+        )
+    {
+        return Err(MemoryImportError::AlreadyImported);
+    }
+    let outcome = if report.unassigned {
+        ProviderAccountMemoryImportOutcome::Unassigned {
+            count: SafeInt::new(report.copied)
+                .ok_or(io::ErrorKind::InvalidData)
+                .map_err(io::Error::from)?,
+        }
+    } else if report.copied == 0 {
+        ProviderAccountMemoryImportOutcome::NothingToImport {}
+    } else {
+        ProviderAccountMemoryImportOutcome::Imported {
+            count: SafeInt::new(report.copied)
+                .ok_or(io::ErrorKind::InvalidData)
+                .map_err(io::Error::from)?,
             imported_at: WireInstant::now(),
-        },
-    );
-    registry.record_memory_import(&account_id, &outcome).await?;
-    let publication = registry.publication().await;
-    let updated = publication.read(account_id).await?;
-    publish(&updated);
+        }
+    };
+    completed.extend(report.completed);
+    registry
+        .record_memory_import(&account_id, &completed, &outcome)
+        .await?;
+    let _publication = registry.publication().await;
+    for updated in registry.list(Some(account.provider)).await? {
+        publish(&updated);
+    }
     Ok(outcome)
 }
 
@@ -214,7 +241,7 @@ impl From<MemoryImportError> for HandlerError {
             MemoryImportError::Canceled => Self::Canceled,
             MemoryImportError::SignInInFlight(refusal) => Self::Refused(refusal),
             MemoryImportError::AlreadyImported => Self::Refused(DomainError::new(
-                "The account's memory has already been imported",
+                "These memories have already been imported",
                 RefusalCode::ProviderAccountMemoryAlreadyImported,
             )),
             MemoryImportError::Registry(failure) => failure.into(),
@@ -245,7 +272,7 @@ impl ImportPermit<'_> {
         guest: &GuestHome,
         request: &Request,
         check_home: impl AsyncFnOnce() -> Result<(), ProviderAccountRegistryError>,
-    ) -> Result<u64, MemoryImportError> {
+    ) -> Result<ImportReport, MemoryImportError> {
         let deadline = tokio::time::Instant::now() + wsl::CALL_DEADLINE;
         let mut stream = tokio::time::timeout_at(
             deadline,
@@ -257,7 +284,7 @@ impl ImportPermit<'_> {
             .await
             .map_err(io::Error::from)??
         {
-            ImportProgress::Complete(0) => return Ok(0),
+            ImportProgress::Complete(report) if report.copied == 0 => return Ok(report),
             ImportProgress::Complete(_) => {
                 return Err(io::Error::from(io::ErrorKind::InvalidData).into());
             }
@@ -295,13 +322,12 @@ pub(crate) async fn copy_guest(
     mut stream: wsl::WslStream,
     data: PathBuf,
     shared: PathBuf,
-    home: PathBuf,
     descriptor: &'static ProviderDescriptor,
-    stores: Vec<MemoryImportStore>,
+    selection: ImportSelection,
     verify: impl Fn() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
     timeout(wsl::CALL_DEADLINE, async {
-        let count = copy_stores(data, shared, home, descriptor, stores, verify, async || {
+        let count = copy_stores(data, shared, descriptor, selection, verify, async || {
             stream.reply(&ImportProgress::Ready).await?;
             if stream.read_reply::<bool>().await? {
                 Ok(())
@@ -320,12 +346,11 @@ pub(crate) async fn copy_guest(
 async fn copy_stores(
     data: PathBuf,
     shared: PathBuf,
-    home: PathBuf,
     descriptor: &'static ProviderDescriptor,
-    stores: Vec<MemoryImportStore>,
+    mut selection: ImportSelection,
     verify: impl Fn() -> io::Result<()> + Send + 'static,
     authorize: impl AsyncFnOnce() -> io::Result<()>,
-) -> io::Result<u64> {
+) -> io::Result<ImportReport> {
     let mut private_folders = Vec::new();
     let other = wsl::other_data_folder(&data);
     for folder in [Some(&data), Some(&shared), other.as_ref()]
@@ -337,6 +362,7 @@ async fn copy_stores(
             private_folders.push(path);
         }
     }
+    let stores = std::mem::take(&mut selection.stores);
     let mut sources = Vec::with_capacity(stores.len());
     for store in stores {
         if !store.profile.is_absolute()
@@ -375,10 +401,10 @@ async fn copy_stores(
             verify()
         };
         check()?;
-        let mut copied = 0;
+        let mut report = ImportReport::default();
         for (profile, store) in sources {
             let Some(profile_hold) = FolderChain::open(&profile, &profile, false)? else {
-                if matches!(store.target, MemoryImportTarget::AccountAndSwitching { .. }) {
+                if matches!(store.target, MemoryImportTarget::ProjectSummaries { .. }) {
                     return Err(io::ErrorKind::NotFound.into());
                 }
                 continue;
@@ -386,7 +412,7 @@ async fn copy_stores(
             let check_source = || {
                 check()?;
                 profile_hold.verify()?;
-                if let MemoryImportTarget::AccountAndSwitching {
+                if let MemoryImportTarget::ProjectSummaries {
                     profile_identity, ..
                 } = &store.target
                     && (profile_identity.is_ambiguous()
@@ -401,7 +427,7 @@ async fn copy_stores(
             };
             check_source()?;
             let mut source = profile.join(folder_name(&store.folder)?);
-            if let MemoryImportTarget::AccountAndSwitching {
+            if let MemoryImportTarget::ProjectSummaries {
                 if_missing: Some(other),
                 ..
             } = &store.target
@@ -421,74 +447,19 @@ async fn copy_stores(
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
             }
-            match &store.target {
-                MemoryImportTarget::AccountAndSwitching { .. } => {
-                    let switching = descriptor
-                        .switching_home_folder
-                        .ok_or(io::ErrorKind::InvalidData)?;
-                    let folder = source.file_name().ok_or(io::ErrorKind::InvalidData)?;
-                    let destinations = [
-                        (home.as_path(), home.join(folder)),
-                        (
-                            data.as_path(),
-                            data.join(folder_name(switching)?).join(folder),
-                        ),
-                    ];
-                    copied += copy_store(&source, &destinations, &check_store, &mut publish)?;
-                }
-                MemoryImportTarget::Projects { memory } => {
-                    let memory = folder_name(memory)?;
-                    for entry in fs::read_dir(&source)? {
-                        let entry = entry?;
-                        if !entry.file_type()?.is_dir() {
-                            continue;
-                        }
-                        check_store()?;
-                        let project = entry.path().join(memory);
-                        let Some(project_hold) = FolderChain::open(&source, &project, false)?
-                        else {
-                            continue;
-                        };
-                        let target = home
-                            .join(&store.folder)
-                            .join(entry.file_name())
-                            .join(memory);
-                        copied += copy_store(
-                            &project,
-                            &[(&home, target)],
-                            &|| {
-                                check_store()?;
-                                project_hold.verify()
-                            },
-                            &mut publish,
-                        )?;
-                    }
-                }
-                MemoryImportTarget::AgentNotes => {
-                    let destination = agent_memory_folder(&shared);
-                    for entry in fs::read_dir(&source)? {
-                        let entry = entry?;
-                        if !entry.file_type()?.is_dir() {
-                            continue;
-                        }
-                        let notes = entry.path();
-                        let held = FolderChain::open(&source, &notes, false)?
-                            .ok_or(io::ErrorKind::NotFound)?;
-                        copied += copy_store(
-                            &notes,
-                            &[(&shared, destination.join(entry.file_name()))],
-                            &|| {
-                                check_store()?;
-                                held.verify()
-                            },
-                            &mut publish,
-                        )?;
-                    }
-                }
+            scope::StoreCopy {
+                descriptor,
+                source: &source,
+                shared: &shared,
+                selection: &selection,
+                verify: &check_store,
+                publish: &mut publish,
+                report: &mut report,
             }
+            .copy(&store.target)?;
         }
         check()?;
-        Ok(copied)
+        Ok(report)
     });
     let answer = tokio::select! {
         result = &mut copying => return result?,
@@ -559,114 +530,155 @@ impl FolderChain {
     }
 }
 
-// Count each file once across the destinations that took it. An existing
-// entry stays untouched. Root and child checks precede every file copy.
+// A personal directory has only one authorized destination. Only Markdown files
+// are notes. A linked file, pipe or displaced folder remains a failed copy.
 fn copy_store(
     source: &Path,
-    destinations: &[(&Path, PathBuf)],
+    root: &Path,
+    destination: &Path,
     verify: &dyn Fn() -> io::Result<()>,
     publish: &mut dyn FnMut() -> io::Result<()>,
-) -> io::Result<u64> {
-    let mut copied = HashSet::new();
-    for (root, destination) in destinations {
+) -> io::Result<ImportReport> {
+    verify()?;
+    let mut report = ImportReport::default();
+    let mut selection = FolderChain::open(root, destination, false)?;
+    copy_entries(source, destination, |path, target, entry| {
         verify()?;
-        let mut selection = FolderChain::open(root, destination, false)?;
-        copy_entries(source, destination, |path, target, entry| {
-            let metadata = &entry.metadata;
-            verify()?;
-            if let Some(selection) = &selection {
-                selection.verify()?;
-            }
-            if metadata.is_dir() {
-                FolderChain::open(source, path, false)?.ok_or(io::ErrorKind::NotFound)?;
-                return Ok(EntryCopy::Copied);
-            }
-            if !metadata.is_file() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let relative = path.strip_prefix(source).map_err(io::Error::other)?;
-            let RegularFileOpen::Opened(file) = open_regular_file(source, relative)? else {
-                return Err(io::ErrorKind::InvalidData.into());
-            };
-            let facts = file_facts_of(&file)?;
-            if facts.identity != entry.identity || facts.link_count != 1 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let parent = target.parent().ok_or(io::ErrorKind::InvalidData)?;
-            let name = Path::new(target.file_name().ok_or(io::ErrorKind::InvalidData)?);
-            let confirm_source = || {
-                verify()?;
-                if file_facts_of(&file)? != facts
-                    || entry_identity(path)?.identity != facts.identity
-                {
-                    return Err(io::Error::from(io::ErrorKind::InvalidData));
-                }
-                Ok(())
-            };
-            let mut staged = None;
-            let parents = match FolderChain::open(root, parent, false)? {
-                Some(parents) => parents,
-                None => {
-                    // Creating even an empty store can change which notes the provider
-                    // selects. Stage the first file without creating a visible directory.
-                    let mut temporary = tempfile::tempfile()?;
-                    copy_bytes(&file, &mut temporary, facts.size)?;
-                    temporary.rewind()?;
-                    confirm_source()?;
-                    publish()?;
-                    confirm_source()?;
-                    if let Some(selection) = &selection {
-                        selection.verify()?;
-                    }
-                    staged = Some(temporary);
-                    FolderChain::open(root, parent, true)?.ok_or(io::ErrorKind::NotFound)?
-                }
-            };
-            if selection.is_none() {
-                selection = FolderChain::open(root, destination, false)?;
-            }
-            let selected = selection.as_ref().ok_or(io::ErrorKind::NotFound)?;
-            parents.verify()?;
-            if present(parent, name)? {
-                return Ok(EntryCopy::Kept);
-            }
-            let confirm = || {
-                confirm_source()?;
-                selected.verify()?;
-                parents.verify()
-            };
-            let (_, held) = parents.folders.last().expect("a held parent");
-            let published = held.write_regular_file_while(
-                parent,
-                name,
-                ReplacementMode::Create(0o600),
-                |out| {
-                    confirm()?;
-                    copy_bytes(staged.as_ref().unwrap_or(&file), out, facts.size)
-                },
-                || {
-                    confirm()?;
-                    publish()?;
-                    confirm()?;
-                    Ok(RegularFileChange::Create)
-                },
-            )?;
-            if !published {
-                if !present(parent, name)? {
-                    return Err(io::ErrorKind::NotFound.into());
-                }
-                return Ok(EntryCopy::Kept);
-            }
-            copied.insert(relative.to_owned());
-            Ok(EntryCopy::Copied)
-        })
-        .map_err(copy_failure)?;
         if let Some(selection) = &selection {
             selection.verify()?;
         }
-        verify()?;
+        if entry.metadata.is_dir() {
+            FolderChain::open(source, path, false)?.ok_or(io::ErrorKind::NotFound)?;
+            return Ok(EntryCopy::Copied);
+        }
+        if !entry.metadata.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if !is_note(path) {
+            report.unassigned = true;
+            return Ok(EntryCopy::Kept);
+        }
+        let relative = path.strip_prefix(source).map_err(io::Error::other)?;
+        let RegularFileOpen::Opened(file) = open_regular_file(source, relative)? else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        let facts = file_facts_of(&file)?;
+        if facts.identity != entry.identity || facts.link_count != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let note = Note { path, file, facts };
+        let result = note.copy(
+            root,
+            target,
+            &|| {
+                verify()?;
+                if let Some(selected) = &selection {
+                    selected.verify()?;
+                }
+                Ok(())
+            },
+            publish,
+        )?;
+        if matches!(result, EntryCopy::Copied) {
+            report.copied += 1;
+        }
+        if selection.is_none() {
+            selection = FolderChain::open(root, destination, false)?;
+        }
+        Ok(result)
+    })
+    .map_err(copy_failure)?;
+    if let Some(selection) = selection {
+        selection.verify()?;
     }
-    Ok(u64::try_from(copied.len()).expect("a count of files fits a u64"))
+    verify()?;
+    Ok(report)
+}
+
+fn is_note(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+struct Note<'a> {
+    path: &'a Path,
+    file: fs::File,
+    facts: FileFacts,
+}
+
+impl Note<'_> {
+    // The caller may have read the metadata header. Publish only the remaining body
+    // from the same held file, rechecking its identity and size before the write.
+    fn copy(
+        mut self,
+        root: &Path,
+        target: &Path,
+        verify: &dyn Fn() -> io::Result<()>,
+        publish: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<EntryCopy> {
+        let offset = self.file.stream_position()?;
+        let Self { path, file, facts } = self;
+        let size = facts
+            .size
+            .checked_sub(offset)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let parent = target.parent().ok_or(io::ErrorKind::InvalidData)?;
+        let name = Path::new(target.file_name().ok_or(io::ErrorKind::InvalidData)?);
+        let confirm_source = || {
+            verify()?;
+            if file_facts_of(&file)? != facts || entry_identity(path)?.identity != facts.identity {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            Ok(())
+        };
+        let mut staged = None;
+        let parents = match FolderChain::open(root, parent, false)? {
+            Some(parents) => parents,
+            None => {
+                // Creating even an empty store can change which notes the provider
+                // selects. Stage the first file without creating a visible directory.
+                let mut temporary = tempfile::tempfile()?;
+                copy_bytes(&file, &mut temporary, size)?;
+                temporary.rewind()?;
+                confirm_source()?;
+                publish()?;
+                confirm_source()?;
+                staged = Some(temporary);
+                FolderChain::open(root, parent, true)?.ok_or(io::ErrorKind::NotFound)?
+            }
+        };
+        parents.verify()?;
+        if present(parent, name)? {
+            return Ok(EntryCopy::Kept);
+        }
+        let confirm = || {
+            confirm_source()?;
+            parents.verify()
+        };
+        let (_, held) = parents.folders.last().expect("a held parent");
+        let published = held.write_regular_file_while(
+            parent,
+            name,
+            ReplacementMode::Create(0o600),
+            |out| {
+                confirm()?;
+                copy_bytes(staged.as_ref().unwrap_or(&file), out, size)
+            },
+            || {
+                confirm()?;
+                publish()?;
+                confirm()?;
+                Ok(RegularFileChange::Create)
+            },
+        )?;
+        if !published {
+            if !present(parent, name)? {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            return Ok(EntryCopy::Kept);
+        }
+        Ok(EntryCopy::Copied)
+    }
 }
 
 fn copy_bytes(file: &fs::File, out: &mut fs::File, size: u64) -> io::Result<()> {

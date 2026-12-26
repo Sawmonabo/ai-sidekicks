@@ -16,6 +16,14 @@ use tokio::io::AsyncReadExt as _;
 /// The environment switch for agent notes shared across providers.
 pub const DISABLE_AGENT_MEMORY: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
 
+/// The directory name used by both saved definitions and personal notes.
+pub fn agent_memory_key(name: &str) -> String {
+    name.replace(
+        |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
+        "-",
+    )
+}
+
 /// An explicit session switch replaces the inherited variable. A provider's own answer
 /// can still withhold notes under its managed settings.
 pub fn agent_memory_enabled(switch: Option<bool>, environment: &[(String, String)]) -> bool {

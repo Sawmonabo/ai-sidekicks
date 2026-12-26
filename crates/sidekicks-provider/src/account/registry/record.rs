@@ -1,6 +1,6 @@
 //! A registered account as its row reads, and as `provider.account.*` sends it: the stored columns
-//! the registry owns, the identity its provider last reported, and its one memory import. Only an
-//! undecided account goes without the time its health was observed.
+//! the registry owns, the identity its provider last reported, and the provider's memory import.
+//! Only an undecided account goes without the time its health was observed.
 
 use std::borrow::Cow;
 use std::io;
@@ -10,13 +10,11 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row};
 use sidekicks_contracts::place::{Place, WindowsPlace};
 use sidekicks_contracts::provider::account::record::{
-    MemoryImportOutcomeKind, ObservedHealthState, ObservedProviderAccount, ProviderAccount,
-    ProviderAccountHealthState, ProviderAccountId, ProviderAccountMemoryImportOutcome,
-    UndecidedHealthState, UndecidedProviderAccount,
+    ObservedHealthState, ObservedProviderAccount, ProviderAccount, ProviderAccountHealthState,
+    ProviderAccountId, UndecidedHealthState, UndecidedProviderAccount,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -46,7 +44,8 @@ static ACCOUNT_COLUMNS_SQL: LazyLock<String> = LazyLock::new(|| {
          observed_auth_mode, display_label,
          observed_account_email, observed_account_plan, observed_account_org_id,
          observed_account_org_name, logged_in_at, last_refresh_observed_at,
-         memory_import_outcome, memory_import_count, memory_imported_at, distribution_homes,
+         (SELECT outcome FROM provider_memory_imports WHERE provider = provider_accounts.provider),
+         distribution_homes,
          sign_in_needed_at_estimate, credential_home_identity
     FROM provider_accounts
    WHERE removal_intent = 0"
@@ -279,8 +278,8 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {
         provider: text_column(row, 1, |text| {
             ProviderId::new(text).ok_or(StoredValueRefused("provider id"))
         })?,
-        credential_home: CredentialHome::from_row(row, 2, 21)?,
-        distribution_homes: text_column(row, 19, |value| serde_json::from_str(&value))?,
+        credential_home: CredentialHome::from_row(row, 2, 19)?,
+        distribution_homes: text_column(row, 17, |value| serde_json::from_str(&value))?,
         credential_generation: super::credential_generation(3, row.get(3)?)?,
         billing_mode: text_column(row, 4, closed_word)?,
         is_default: row.get(5)?,
@@ -297,43 +296,8 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {
             org_name: optional_text_column(row, 13, FreeFormText::new)?,
         },
         signed_in_at: optional_text_column(row, 14, WireInstant::try_from)?,
-        sign_in_needed_at_estimate: optional_text_column(row, 20, WireInstant::try_from)?,
+        sign_in_needed_at_estimate: optional_text_column(row, 18, WireInstant::try_from)?,
         last_refresh_observed_at: optional_text_column(row, 15, WireInstant::try_from)?,
-        memory_import: read_memory_import(row, 16)?,
+        memory_import: optional_text_column(row, 16, |text| serde_json::from_str(&text))?,
     })
-}
-
-// The import's outcome at `index`, its count and its time in the two columns after it; the table
-// holds a count and a time exactly on an import that copied something.
-fn read_memory_import(
-    row: &Row<'_>,
-    index: usize,
-) -> rusqlite::Result<Option<ProviderAccountMemoryImportOutcome>> {
-    let imported = <&'static str>::from(MemoryImportOutcomeKind::Imported);
-    let outcome: Option<String> = row.get(index)?;
-    Ok(match outcome {
-        None => None,
-        Some(outcome) if outcome == imported => {
-            Some(ProviderAccountMemoryImportOutcome::Imported {
-                count: stored_count(row, index + 1)?,
-                imported_at: text_column(row, index + 2, WireInstant::try_from)?,
-            })
-        }
-        Some(_) => Some(ProviderAccountMemoryImportOutcome::NothingToImport {}),
-    })
-}
-
-// The positive count stored in the column at `index`.
-fn stored_count(row: &Row<'_>, index: usize) -> rusqlite::Result<SafeInt<1>> {
-    let stored: i64 = row.get(index)?;
-    u64::try_from(stored)
-        .ok()
-        .and_then(SafeInt::new)
-        .ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                index,
-                rusqlite::types::Type::Integer,
-                Box::new(StoredValueRefused("memory import count")),
-            )
-        })
 }

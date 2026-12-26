@@ -5,12 +5,10 @@
 //! keychain. No column holds credential material.
 
 use sidekicks_contracts::provider::account::record::{
-    BillingMode, MemoryImportOutcomeKind, ProviderAccountHealthState,
-    ProviderAccountMemoryImportOutcome, ProviderAccountUsageWindowSource, ProviderAuthMode,
+    BillingMode, ProviderAccountHealthState, ProviderAccountUsageWindowSource, ProviderAuthMode,
 };
-use strum::VariantNames as _;
 
-use crate::database::sql_list::{sql_list_of, sql_list_of_every};
+use crate::database::sql_list::sql_list_of_every;
 
 /// The provider accounts' tables, indexes and triggers, in foreign-key order.
 pub(super) fn provider_accounts_schema_sql() -> String {
@@ -18,9 +16,6 @@ pub(super) fn provider_accounts_schema_sql() -> String {
     let health_states = sql_list_of_every::<ProviderAccountHealthState>();
     let indeterminate = <&'static str>::from(ProviderAccountHealthState::Indeterminate);
     let auth_modes = sql_list_of_every::<ProviderAuthMode>();
-    let imported = <&'static str>::from(MemoryImportOutcomeKind::Imported);
-    let memory_import_outcomes =
-        sql_list_of(ProviderAccountMemoryImportOutcome::VARIANTS.iter().copied());
     let reading_sources = sql_list_of_every::<ProviderAccountUsageWindowSource>();
     format!(
         "
@@ -105,25 +100,20 @@ CREATE TABLE provider_accounts (
   -- When the daemon last spent a turn that starts the account's closed windows; NULL before the
   -- first. A window whose reset came before it was started by it, so a restart sends no second.
   window_start_sent_at      TEXT,
-  -- The one memory import: NULL until it runs, then imported with its count and time, or nothing
-  -- to import with neither.
-  memory_import_outcome     TEXT
-                            CHECK(memory_import_outcome IS NULL
-                              OR memory_import_outcome IN ({memory_import_outcomes})),
-  memory_import_count       INTEGER
-                            CHECK(memory_import_count IS NULL OR memory_import_count >= 1),
-  memory_imported_at        TEXT,
   created_at                TEXT NOT NULL,
   updated_at                TEXT NOT NULL,
   -- The observation is a pair: a reading without its time, or a time without a reading, is
   -- refused.
   CHECK((health_state IS NULL) = (health_observed_at IS NULL)),
-  -- An import that copied something has its count and time; no other outcome has either.
-  CHECK((memory_import_outcome IS '{imported}')
-    = (memory_import_count IS NOT NULL AND memory_imported_at IS NOT NULL)),
-  CHECK((memory_import_count IS NULL) = (memory_imported_at IS NULL)),
   -- A typed name and its fold are written together, so the unique index never misses a name.
   CHECK((display_label IS NULL) = (display_label_folded IS NULL))
+) STRICT;
+
+-- Shared by every account. Only the daemon sees the digests of completed source/destination pairs.
+CREATE TABLE provider_memory_imports (
+  provider TEXT PRIMARY KEY,
+  completed TEXT NOT NULL CHECK(json_valid(completed)),
+  outcome TEXT NOT NULL CHECK(json_valid(outcome))
 ) STRICT;
 
 -- One current account per provider. Two concurrent updates would each see no other; the index
