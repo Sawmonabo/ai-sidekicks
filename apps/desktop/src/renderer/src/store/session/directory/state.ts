@@ -20,17 +20,17 @@ import type { Feed } from "../../shared-feed.js";
  */
 export type SessionDirectoryState =
   | { readonly status: "reading" }
-  | {
+  | (SessionListing & {
       readonly status: "served";
       /** Whether the connection that supplied the whole list still holds. */
       readonly isCurrent?: () => boolean;
-      readonly sessions: readonly SessionListEntry[];
-      readonly chatCount: number;
-    }
+    })
   | {
       readonly status: "failed";
       readonly refusal: Refusal;
       readonly retryStanding: RetryStanding;
+      /** For display and navigation only. Absent until this feed completes its first listing. */
+      readonly lastListing?: SessionListing;
     };
 
 /**
@@ -61,17 +61,23 @@ export type SessionDirectoryFrame =
  */
 export type SessionDirectoryFeed = Feed<SessionDirectoryFrame>;
 
+/** The last complete list on this feed, even while a replacement read is being retried. */
+export function lastSessionListing(directory: SessionDirectoryState): SessionListing | undefined {
+  if (directory.status === "served") return directory;
+  return directory.status === "failed" ? directory.lastListing : undefined;
+}
+
 /**
- * The session `sessionId` as the service's list names it, or `undefined` while the list is not
- * served or does not name that session yet.
+ * The session as the service's list names it. Only display and read-only checks may opt
+ * into the last complete answer during a refusal.
  */
 export function listedSessionOf(
   directory: SessionDirectoryState,
   sessionId: string,
+  reading: "served" | "lastListed" = "served",
 ): SessionListEntry | undefined {
-  return directory.status === "served"
-    ? directory.sessions.find((session) => session.sessionId === sessionId)
-    : undefined;
+  if (reading === "served" && directory.status !== "served") return undefined;
+  return lastSessionListing(directory)?.sessions.find((session) => session.sessionId === sessionId);
 }
 
 /** A kept window can return only to a session still open and readable. */
@@ -82,4 +88,25 @@ export function canRestoreSession(row: SessionListEntry | undefined): boolean {
 /** Only sessions with readable history may be opened from a row, command or result. */
 export function canOpenSession(row: SessionListEntry): boolean {
   return row.state !== "purgeRequested" && row.historyDamage?.state !== "damaged";
+}
+
+/** Rows kept apart from live sessions, including an interrupted deletion. */
+export function isRetiredSession(row: SessionListEntry): boolean {
+  return row.state === "archived" || row.state === "closed" || row.state === "purgeRequested";
+}
+
+/** A retired session or one awaiting a recovery decision opens read-only. */
+export function canEditSession(row: SessionListEntry): boolean {
+  return !isRetiredSession(row) && row.historyDamage === undefined;
+}
+
+/** A workflow's history has no chat workspace to copy into a project. */
+export function canConvertSession(row: SessionListEntry): boolean {
+  return row.shape === "chat" && row.workflowDefinitionId === undefined && canEditSession(row);
+}
+
+/** A complete directory and its daemon-supplied count, kept together across paged reads. */
+interface SessionListing {
+  readonly sessions: readonly SessionListEntry[];
+  readonly chatCount: number;
 }

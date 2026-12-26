@@ -1,7 +1,7 @@
 // A plain project shows just its folder until the project feed reports Git. On a chat the strip
 // offers conversion to a project. The Sidekicks badge stays at the right on both.
 
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -15,6 +15,8 @@ import {
   sessionNotesLabel,
 } from "#renderer/store/session/directory/display-title.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
+import { canConvertSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { ConvertToProjectForm } from "./ConvertToProjectForm.js";
 import { SidekicksBadge } from "./SidekicksBadge.js";
@@ -44,15 +46,25 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
     props.sessionId,
   );
   const worktree = sessionWorktreeName(session, project);
-  const [isConverting, setIsConverting] = useState(false);
+  const [conversion, setConversion] = useState<{
+    feed: typeof directoryFeed;
+    sessionId: SessionId;
+  }>();
+  const lastEntry = session ?? listedSessionOf(directory, props.sessionId, "lastListed");
+  const convertible = lastEntry !== undefined && canConvertSession(lastEntry);
+  const isConverting =
+    conversion?.feed === directoryFeed && conversion.sessionId === props.sessionId && convertible;
+  useLayoutEffect(() => {
+    if (conversion && !isConverting) setConversion(undefined);
+  }, [conversion, isConverting]);
   return (
     <>
-      {isConverting && session?.shape === "chat" ? (
+      {isConverting ? (
         <ConvertToProjectForm
           bridge={props.bridge}
           sessionId={props.sessionId}
           onClose={() => {
-            setIsConverting(false);
+            setConversion(undefined);
           }}
         />
       ) : null}
@@ -75,7 +87,9 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
             ) : null}
           </div>
         ) : null}
-        {session?.shape === "chat" ? (
+        {session?.shape === "chat" &&
+        convertible &&
+        sessionDirectoryFeeds.isCurrent(directoryFeed, directory) ? (
           <>
             <WorkspaceChip />
             <span className="meridian-composer-strip__notes">{sessionNotesLabel(session)}</span>
@@ -83,7 +97,8 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
               type="button"
               className="meridian-composer-chip"
               onClick={() => {
-                setIsConverting(true);
+                if (sessionDirectoryFeeds.isCurrent(directoryFeed, directory))
+                  setConversion({ feed: directoryFeed, sessionId: props.sessionId });
               }}
             >
               Attach a repo

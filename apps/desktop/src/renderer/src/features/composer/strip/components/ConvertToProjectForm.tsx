@@ -10,7 +10,10 @@ import { AttachWarning } from "#renderer/components/AttachConfirm/AttachWarning.
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
+import { canConvertSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 
 /** What the form converts and how it closes. */
 export interface ConvertToProjectFormProps {
@@ -29,7 +32,15 @@ export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JS
   const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
   const warningId = useId();
   const field = useRef<HTMLInputElement>(null);
-  const canConvert = !isConverting && path.trim().length > 0;
+  const feed = sessionDirectoryFeedFor(props.bridge);
+  const directory = sessionDirectoryFeeds.stateOf(feed);
+  const session = listedSessionOf(directory, props.sessionId);
+  const canConvert =
+    !isConverting &&
+    path.trim().length > 0 &&
+    session !== undefined &&
+    canConvertSession(session) &&
+    sessionDirectoryFeeds.isCurrent(feed, directory);
   useLayoutEffect(() => {
     field.current?.focus();
   }, []);
@@ -48,7 +59,7 @@ export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JS
       }}
       onSubmit={(event) => {
         event.preventDefault();
-        if (!canConvert) {
+        if (!canConvert || !sessionDirectoryFeeds.isCurrent(feed, directory)) {
           return;
         }
         setIsConverting(true);

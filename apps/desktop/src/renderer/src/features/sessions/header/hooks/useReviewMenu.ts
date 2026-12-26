@@ -23,8 +23,8 @@ export function useReviewMenu(
   layout: PaneLayoutStore,
   store: SessionStore | undefined,
   entry: SessionListEntry | undefined,
+  isDirectoryCurrent: (() => boolean) | undefined,
 ): ReviewMenu {
-  const current = useLatestRef(store);
   const button = useRef<HTMLButtonElement>(null);
   const project = projectOfSession(useProjectList(projectListFeedFor(bridge)), entry);
   const sessionId =
@@ -34,6 +34,16 @@ export function useReviewMenu(
       ? entry.sessionId
       : undefined;
   const { state, refresh, retry } = useWorkingChanges(bridge, store, sessionId, false);
+  const current = useLatestRef({ store, sessionId, isDirectoryCurrent });
+  const canReview = useCallback(() => {
+    const latest = current.current;
+    return (
+      !!sessionId &&
+      latest.sessionId === sessionId &&
+      latest.store === store &&
+      latest.isDirectoryCurrent?.() === true
+    );
+  }, [current, sessionId, store]);
   const { isCommandTarget } = useSessionViews();
   const scope = useReadScope(store ?? frame, isCommandTarget ? sessionId : undefined);
   const host = useChangeRequests(
@@ -57,7 +67,7 @@ export function useReviewMenu(
             : undefined;
   const open = useCallback(
     async (requestNumber?: number) => {
-      if (!store || !sessionId) return;
+      if (!store || !sessionId || !canReview()) return;
       const owner = scope.openRound();
       const { lastOpened, focusedPaneId } = layout.snapshot();
       const { sessionsTrackList, isModalDialogOpen } = frame.getState();
@@ -74,6 +84,7 @@ export function useReviewMenu(
             const latest = layout.snapshot();
             if (
               !owner.isCurrent ||
+              !canReview() ||
               frame.getState().sessionsTrackList !== sessionsTrackList ||
               latest.lastOpened !== lastOpened ||
               (focusedPaneId !== undefined && latest.focusedPaneId !== focusedPaneId)
@@ -88,13 +99,12 @@ export function useReviewMenu(
           refresh,
         },
       );
-      if (owner.isCurrent && current.current === store)
-        frame.reportAct("open Review", refusal, sessionId);
+      if (owner.isCurrent && canReview()) frame.reportAct("open Review", refusal, sessionId);
     },
-    [store, sessionId, bridge, current, frame, layout, refresh, scope],
+    [store, sessionId, bridge, canReview, frame, layout, refresh, scope],
   );
   const toggle = useCallback(() => {
-    if (reason !== undefined) return;
+    if (reason !== undefined || !canReview()) return;
     if (retry) {
       retry();
       return;
@@ -108,14 +118,14 @@ export function useReviewMenu(
       );
     if (pane) layout.close(pane.paneId);
     else void open();
-  }, [reason, retry, layout, open]);
+  }, [reason, retry, layout, open, canReview]);
   const words = requestWords(host.hostKind);
   return useMemo(
     () => ({
       button,
       summary,
       reason,
-      failure: failure ? { label: failure, retry } : undefined,
+      failure: failure ? { label: failure, retry: retry ? toggle : undefined } : undefined,
       run: toggle,
       request: newest && {
         label: `${words.short} ${words.prefix}${newest.number}`,

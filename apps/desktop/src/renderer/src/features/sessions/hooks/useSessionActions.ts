@@ -1,15 +1,35 @@
-import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionGroupId } from "@ai-sidekicks/contracts/session/groups";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { DaemonParams } from "#shared/daemon/method-bindings.js";
 
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
-import { isRetiredSession } from "../rows/lifecycle.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
+import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcessState.js";
+import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js";
+import {
+  canConvertSession,
+  canEditSession,
+  isRetiredSession,
+  listedSessionOf,
+  type SessionDirectoryState,
+} from "#renderer/store/session/directory/state.js";
+import { canDeleteSession } from "../rows/lifecycle.js";
 import type { SessionStart } from "../start.js";
 
 /** One field at a time, on the row that opened it or in the header of the addressed view. */
@@ -37,6 +57,9 @@ const ACTS = {
 type LocalAnswer = (answer: Refusal | undefined) => boolean;
 
 interface SessionActions extends Pick<SessionStart["context"], "bridge" | "frameStore"> {
+  readonly isServiceUnreachable: boolean;
+  readonly isDirectoryCurrent: () => boolean;
+  readonly canApplyEdit: (edit: SessionEdit) => boolean;
   readonly edit: SessionEdit | undefined;
   readonly setEdit: React.Dispatch<React.SetStateAction<SessionEdit | undefined>>;
   readonly dragging: React.RefObject<SessionListEntry | undefined>;
@@ -69,16 +92,38 @@ export function useWindowSessionActions({
   draftStore,
 }: SessionStart["context"]): SessionActions {
   const { directory } = useAttention();
+  const feed = sessionDirectoryFeedFor(bridge);
+  const { connection } = useMainProcessState(frameStore);
+  const isServiceUnreachable =
+    connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered";
+  const isDirectoryCurrent = useCallback(
+    () => !isServiceUnreachable && sessionDirectoryFeeds.isCurrent(feed, directory),
+    [feed, directory, isServiceUnreachable],
+  );
+  const canApplyEdit = useCallback(
+    (target: SessionEdit) => isDirectoryCurrent() && matchesEditTarget(target, directory),
+    [directory, isDirectoryCurrent],
+  );
+  const previousFeed = useRef(feed);
   const previous = useRef<readonly SessionListEntry[]>([]);
   const [edit, setEdit] = useState<SessionEdit>();
   const dragging = useRef<SessionListEntry | undefined>(undefined);
   useLayoutEffect(() => {
-    if (directory.status !== "served") {
+    if (feed !== previousFeed.current) {
+      previousFeed.current = feed;
+      previous.current = [];
+      dragging.current = undefined;
+      setEdit(undefined);
+    }
+    if (directory.status !== "served" || !isDirectoryCurrent()) {
+      dragging.current = undefined;
       return;
     }
     const last = previous.current;
     previous.current = directory.sessions;
     const current = new Map(directory.sessions.map((row) => [row.sessionId, row]));
+    // A replacement can revoke an edit without changing the row's id or lifecycle state.
+    setEdit((held) => (held && matchesEditTarget(held, directory) ? held : undefined));
     for (const { sessionId, state, historyDamage } of last) {
       const next = current.get(sessionId);
       if (next === undefined || (next.state !== state && isRetiredSession(next))) {
@@ -90,11 +135,6 @@ export function useWindowSessionActions({
           const composer = findComposerRenderers();
           if (composer !== undefined) draftStore.forgetSession(composer.draftKey(sessionId));
         }
-        setEdit((held) => {
-          if (held === undefined || held.kind === "renameGroup") return held;
-          const editingId = held.kind === "newGroup" ? held.row.sessionId : held.sessionId;
-          return editingId === sessionId ? undefined : held;
-        });
       } else if (
         historyDamage !== undefined &&
         next.historyDamage === undefined &&
@@ -103,20 +143,39 @@ export function useWindowSessionActions({
         sessionStoreRegistry.requestRefresh(sessionId, "user-request");
       }
     }
-  }, [directory, frameStore, sessionStoreRegistry, draftStore]);
-  return useMemo(
+  }, [directory, feed, frameStore, sessionStoreRegistry, draftStore, isDirectoryCurrent]);
+  // Registered commands outlive a directory update. Keep their dispatch stable and check
+  // the last committed listing when they run.
+  const committed = useLatestRef({ feed, isDirectoryCurrent, directory, canApplyEdit });
+  const dispatch = useMemo<Pick<SessionActions, "setEdit" | "perform">>(
     () => ({
-      bridge,
-      frameStore,
-      edit,
-      setEdit,
-      dragging,
+      setEdit(next) {
+        // A retained editor can always be dismissed, even while the list is offline.
+        if (
+          typeof next !== "object" ||
+          (committed.current.feed === feed && committed.current.canApplyEdit(next))
+        )
+          setEdit(next);
+      },
       perform<Method extends keyof typeof ACTS>(
         method: Method,
         request: DaemonParams<Method>,
         local?: LocalAnswer,
       ): boolean {
+        if (committed.current.feed !== feed || !committed.current.isDirectoryCurrent())
+          return false;
         const sessionId = "sessionId" in request ? request.sessionId : undefined;
+        if (sessionId !== undefined) {
+          const row = listedSessionOf(committed.current.directory, sessionId);
+          if (!row) return false;
+          if (method === "session.recovery.delete") {
+            if (!canDeleteSession(row)) return false;
+          } else if (method === "session.recovery.continue") {
+            if (row.historyDamage?.state !== "degraded") return false;
+          } else if (method === "session.reactivate") {
+            if (row.state !== "archived" || row.historyDamage) return false;
+          } else if (!canEditSession(row)) return false;
+        }
         const groupId = "sessionId" in request ? undefined : request.groupId;
         // Delete and Continue are mutually exclusive, including across the menu and the header.
         // A later move may choose a different group while the first move is still settling.
@@ -140,6 +199,38 @@ export function useWindowSessionActions({
         return true;
       },
     }),
-    [bridge, frameStore, edit],
+    [bridge, frameStore, committed, feed],
+  );
+  return useMemo(
+    () => ({
+      bridge,
+      frameStore,
+      edit,
+      dragging,
+      isDirectoryCurrent,
+      canApplyEdit,
+      isServiceUnreachable,
+      ...dispatch,
+    }),
+    [bridge, frameStore, edit, isDirectoryCurrent, canApplyEdit, isServiceUnreachable, dispatch],
+  );
+}
+
+function matchesEditTarget(edit: SessionEdit, directory: SessionDirectoryState): boolean {
+  if (directory.status !== "served") return false;
+  if (edit.kind === "renameGroup")
+    return directory.sessions.some(
+      (row) =>
+        row.shape === "project" && row.group?.groupId === edit.groupId && !isRetiredSession(row),
+    );
+  const row = listedSessionOf(
+    directory,
+    edit.kind === "newGroup" ? edit.row.sessionId : edit.sessionId,
+  );
+  if (!row) return false;
+  if (edit.kind === "convert") return canConvertSession(row);
+  return (
+    canEditSession(row) &&
+    (edit.kind !== "newGroup" || (row.shape === "project" && row.projectId === edit.row.projectId))
   );
 }

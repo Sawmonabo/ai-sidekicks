@@ -1,7 +1,7 @@
 import "./SessionHeader.css";
 
 import type { SessionPaneControl, SessionPaneControls } from "../panes.js";
-import { type ReactNode, useContext } from "react";
+import type { ReactNode } from "react";
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -13,8 +13,7 @@ import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js
 import { SessionConversion } from "../../components/SessionConversion.js";
 import { SessionName } from "../../components/SessionName.js";
 import { SessionRecovery } from "../../components/SessionRecovery.js";
-import { SessionActionsContext } from "../../hooks/useSessionActions.js";
-import { canEditSession } from "../../rows/lifecycle.js";
+import { canEditSession } from "#renderer/store/session/directory/state.js";
 import { useSessionHeaderRead } from "../hooks/useSessionHeaderRead.js";
 import { SessionMenu } from "./SessionMenu.js";
 import { SessionTitle } from "./SessionTitle.js";
@@ -29,11 +28,13 @@ export interface SessionHeaderProps {
 /** Keep the title's place while the session list loads, without displaying a raw identifier. */
 export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
   const views = useSessionViews();
-  const { controls } = props;
+  const { title, entry, lastEntry, actions } = useSessionHeaderRead(
+    props.sessionId,
+    props.draftShape,
+  );
+  const controls = entry ? props.controls : undefined;
   const review = controls?.review;
   const summary = review?.summary;
-  const actions = useContext(SessionActionsContext);
-  const { title, entry } = useSessionHeaderRead(props.sessionId, props.draftShape);
   const name = title === undefined ? null : <SessionTitle title={title} />;
   const canRename = entry !== undefined && canEditSession(entry);
   return (
@@ -52,10 +53,10 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
             }
           }}
         >
-          {entry === undefined || actions === undefined ? (
+          {lastEntry === undefined || actions === undefined ? (
             name
           ) : (
-            <SessionName row={entry} source="header">
+            <SessionName row={lastEntry} source="header">
               {name}
             </SessionName>
           )}
@@ -103,13 +104,9 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
           </HoverLabel>
         ) : null}
       </header>
-      {entry === undefined ? null : (
-        <>
-          <SessionConversion row={entry} source="header" />
-          {entry.historyDamage === undefined ? null : (
-            <SessionRecovery key={entry.sessionId} row={entry} damage={entry.historyDamage} />
-          )}
-        </>
+      {lastEntry && actions && <SessionConversion row={lastEntry} source="header" />}
+      {entry?.historyDamage === undefined ? null : (
+        <SessionRecovery key={entry.sessionId} row={entry} damage={entry.historyDamage} />
       )}
     </>
   );

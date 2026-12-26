@@ -7,22 +7,31 @@ export const SessionMenuAnchor: React.Context<(key: string | undefined) => void>
 >(() => undefined);
 
 /** A right-click anchors to the pointer. A keyboard press anchors to the focused button. */
-export function useRowMenu(key: string): {
+export function useRowMenu(
+  key: string,
+  isCurrent: () => boolean,
+): {
   readonly anchor: Anchor | undefined;
   readonly open: (event: MouseEvent<HTMLElement>) => void;
   readonly dismiss: () => void;
 } {
   const [anchor, setAnchor] = useState<Anchor>();
   const hold = useContext(SessionMenuAnchor);
+  const available = isCurrent();
   useLayoutEffect(() => {
     if (!anchor) return;
+    if (!available) {
+      setAnchor(undefined);
+      return;
+    }
     hold(key);
     return () => hold(undefined);
-  }, [anchor, hold, key]);
+  }, [anchor, hold, key, available]);
   return {
-    anchor,
+    anchor: available ? anchor : undefined,
     open(event) {
       event.preventDefault();
+      if (!isCurrent()) return;
       const { clientX, clientY, currentTarget } = event;
       setAnchor(
         event.button === 2

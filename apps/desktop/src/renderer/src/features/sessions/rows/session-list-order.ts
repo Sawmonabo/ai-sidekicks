@@ -1,10 +1,10 @@
 import type { ProjectId, ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry, SessionListGroup } from "@ai-sidekicks/contracts/session/directory";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { canOpenSession } from "#renderer/store/session/directory/state.js";
+import { canEditSession, canOpenSession } from "#renderer/store/session/directory/state.js";
 import type { CloneDraft } from "../destination-acts.js";
 import type { SessionEdit } from "../hooks/useSessionActions.js";
-import { canDeleteSession, canEditSession, isProjectListed } from "./lifecycle.js";
+import { canDeleteSession, isProjectListed } from "./lifecycle.js";
 import type { ProjectPrefix } from "./project-prefixes.js";
 import type { sessionDirectoryRows } from "./session-directory-rows.js";
 
@@ -78,6 +78,7 @@ export function sessionRowKey(sessionId: string): string {
  */
 export function sessionListOrder(
   groups: ReturnType<typeof sessionDirectoryRows>,
+  canAct: boolean,
   reading?: SessionListReading,
   limit?: GroupLimit,
 ): SessionListOrder {
@@ -137,14 +138,14 @@ export function sessionListOrder(
       }
       const hasMenu = hasSessionMenu(row);
       if (editing) editingIndex = items.length;
-      if (!(editing && edit?.kind === "rename") && (hasMenu || canOpenSession(row))) {
+      if (!(editing && edit?.kind === "rename") && ((hasMenu && canAct) || canOpenSession(row))) {
         actions.push(items.length);
         numbered.push(row);
       }
       items.push({ kind: "session", key, row, section, hasMenu });
     }
     if (hidden.length) {
-      const first = hidden.find((row) => canOpenSession(row) || hasSessionMenu(row));
+      const first = hidden.find((row) => canOpenSession(row) || (canAct && hasSessionMenu(row)));
       actions.push(items.length);
       items.push({
         kind: "more",
@@ -185,7 +186,7 @@ export function sessionListOrder(
         key: groupKey,
         project,
         group: { groupId, name: group.name },
-        label: `${group.name} · ${formatCount(group.count)}`,
+        label: canAct ? `${group.name} · ${formatCount(group.count)}` : group.name,
         folded,
       };
       header(folded ? { ...section, activityRows: group.rows } : section, parent.folded);
@@ -197,7 +198,7 @@ export function sessionListOrder(
   if (groups.archivedCount > 0) {
     const archived: SessionSection = {
       key: "archived",
-      label: `Archived (${formatCount(groups.archivedCount)})`,
+      label: canAct ? `Archived (${formatCount(groups.archivedCount)})` : "Archived",
       folded: reading?.isFolded("archived", groups.archived.length > 0) ?? false,
     };
     header(archived);

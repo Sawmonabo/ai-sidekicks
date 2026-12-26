@@ -9,7 +9,12 @@ import type {
 } from "@ai-sidekicks/contracts/session/directory";
 
 import { SharedFeeds, type FeedFold } from "../../shared-feed.js";
-import type { SessionDirectoryFrame, SessionDirectoryState } from "./state.js";
+import {
+  lastSessionListing,
+  type SessionDirectoryFeed,
+  type SessionDirectoryFrame,
+  type SessionDirectoryState,
+} from "./state.js";
 
 /**
  * Every session-list feed being read, each folded into one state its readers share. Keyed by the
@@ -21,6 +26,15 @@ export class SessionDirectoryFeeds extends SharedFeeds<
 > {
   public constructor() {
     super(SESSION_DIRECTORY_FOLD);
+  }
+
+  /** Recheck at the press, since a stream may have ended since the control was drawn. */
+  public isCurrent(feed: SessionDirectoryFeed, directory: SessionDirectoryState): boolean {
+    return (
+      directory.status === "served" &&
+      directory.isCurrent?.() !== false &&
+      this.stateOf(feed) === directory
+    );
   }
 }
 
@@ -48,8 +62,10 @@ function openSessionDirectoryFold(): (
     isComplete: boolean,
   ): SessionDirectoryState => {
     if (!isComplete) {
+      // Wake readers once to withdraw old controls, without exposing any incoming rows.
+      const replacing = incoming !== list && state.status === "served";
       incoming = list;
-      return state;
+      return replacing ? { ...state, isCurrent: () => false } : state;
     }
     incoming = undefined;
     return { status: "served", ...list };
@@ -66,9 +82,16 @@ function openSessionDirectoryFold(): (
           },
           frame.isComplete,
         );
-      case "lost":
+      case "lost": {
         incoming = undefined;
-        return { status: "failed", refusal: frame.refusal, retryStanding: frame.retryStanding };
+        const last = lastSessionListing(state);
+        return {
+          status: "failed",
+          refusal: frame.refusal,
+          retryStanding: frame.retryStanding,
+          ...(last && { lastListing: { sessions: last.sessions, chatCount: last.chatCount } }),
+        };
+      }
       case "change": {
         const { change } = frame;
         if (change.kind !== "page") {

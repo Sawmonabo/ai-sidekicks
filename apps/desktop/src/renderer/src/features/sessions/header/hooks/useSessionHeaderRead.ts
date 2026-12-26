@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { SessionActionsContext } from "../../hooks/useSessionActions.js";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
 
@@ -14,9 +16,18 @@ export function useSessionHeaderRead(
   draftShape: SessionShape | undefined,
 ): {
   readonly title: SessionDisplayTitle | undefined;
+  readonly actions: React.ContextType<typeof SessionActionsContext>;
   readonly entry: SessionListEntry | undefined;
+  readonly lastEntry: SessionListEntry | undefined;
 } {
   const { directory } = useAttention();
-  const entry = sessionId === undefined ? undefined : listedSessionOf(directory, sessionId);
-  return { title: sessionDisplayTitleOf(entry ?? { shape: draftShape }), entry };
+  const actions = useContext(SessionActionsContext);
+  const lastEntry =
+    sessionId === undefined ? undefined : listedSessionOf(directory, sessionId, "lastListed");
+  return {
+    actions,
+    title: sessionDisplayTitleOf(lastEntry ?? { shape: draftShape }),
+    entry: actions?.isDirectoryCurrent() ? lastEntry : undefined,
+    lastEntry,
+  };
 }

@@ -5,7 +5,6 @@ import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory
 import { BoundChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { ListActionButton } from "#renderer/components/ListActionButton/ListActionButton.js";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import {
   WindowedListRow,
@@ -25,7 +24,11 @@ import {
   lastProjectListing,
   projectLists,
 } from "#renderer/store/projects/list.js";
-import { canOpenSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
+import {
+  canOpenSession,
+  lastSessionListing,
+  listedSessionOf,
+} from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
@@ -43,6 +46,7 @@ import { NewSessionControl } from "../new-session/components/NewSessionControl.j
 import { sessionRowsChangeAt } from "../rows/list-row.js";
 import { sessionDirectoryRows } from "../rows/session-directory-rows.js";
 import { SessionListNothing } from "./SessionListNothing.js";
+import { SessionListRefusal } from "./SessionListRefusal.js";
 import { SessionRowGroup } from "./SessionRowGroup.js";
 import "./SessionList.css";
 
@@ -59,6 +63,7 @@ export function SessionList(
   const isOpen = useWindowStore(frameStore, (state) => state.sessionsTrackList === "sessions");
   const pickerOpen = useWindowStore(frameStore, (state) => state.newSessionPicker !== undefined);
   const { directory, recheckDirectory } = useAttention();
+  const { edit, isDirectoryCurrent, isServiceUnreachable } = useSessionActions();
   const listed = useLatestRef(directory);
   const projectFeed = projectListFeedFor(bridge);
   const projectList = useProjectList(projectFeed);
@@ -67,15 +72,17 @@ export function SessionList(
   function isProjectListCurrent(): boolean {
     return (
       projectList.status === "served" &&
+      !isServiceUnreachable &&
       projectList.isCurrent?.() !== false &&
       projectLists.stateOf(projectFeed) === projectList
     );
   }
   const hasProjectList = isProjectListCurrent();
-  const sessions = directory.status === "served" ? directory.sessions : NO_SESSIONS;
+  const listing = lastSessionListing(directory);
+  const sessions = listing?.sessions ?? NO_SESSIONS;
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
-  const projectRefusalRef = useCallback<React.RefCallback<HTMLDivElement>>(
+  const refusalRef = useCallback<React.RefCallback<HTMLDivElement>>(
     (line) => {
       if (!line) return;
       return () => {
@@ -95,7 +102,7 @@ export function SessionList(
   const { isOnScreen } = useSessionViews();
   const destinations = useSessionDestinations();
   const pending = useContext(PendingClonesContext);
-  const { edit } = useSessionActions();
+  const canAct = isDirectoryCurrent();
   const clock = useClock();
   const opening = useRef<ScheduledHandle | undefined>(undefined);
   const cancelOpen = useCallback(() => {
@@ -106,7 +113,7 @@ export function SessionList(
   }, [clock]);
   useLayoutEffect(() => {
     return cancelOpen;
-  }, [cancelOpen, isOpen, pickerOpen]);
+  }, [cancelOpen, isOpen, pickerOpen, bridge]);
   const onOpen = useCallback(
     (sessionId: string, waitForRename: boolean) => {
       cancelOpen();
@@ -126,7 +133,7 @@ export function SessionList(
           latest.sessionsTrackList !== "sessions"
         )
           return;
-        const row = listedSessionOf(listed.current, sessionId);
+        const row = listedSessionOf(listed.current, sessionId, "lastListed");
         if (row && canOpenSession(row)) destinations.openSession(sessionId);
       }, 300);
     },
@@ -161,34 +168,19 @@ export function SessionList(
     groups.archived.length > 0 ||
     groups.projects.some((project) => project.hasMatches);
   const noMatches =
-    directory.status === "served" &&
+    listing !== undefined &&
     needle.length > 0 &&
     !hasMatches &&
     matchingClones.length === 0 &&
     (groups.hasSessions || pending.length > 0);
   const { isFolded, toggle } = useSessionFolds(props.uiStateStore, needle);
-  const chatCount = directory.status === "served" ? directory.chatCount : undefined;
+  const chatCount = listing?.chatCount;
   const showChats = chatCount !== undefined && chatCount > 0;
   const showProjectFailure =
     projectList.status === "failed" && projectList.lastProjects === undefined;
-  const projectRefusal =
-    projectList.status === "failed" ? (
-      <div
-        ref={projectRefusalRef}
-        className={showProjectFailure ? undefined : "meridian-session-list__refresh"}
-      >
-        <InlineRefusal
-          isQuiet
-          code="projects-unavailable"
-          detail={showProjectFailure ? "Couldn't load projects" : "Couldn't refresh"}
-          onTryAgain={
-            projectList.retryStanding === "spent"
-              ? () => projectLists.reread(projectFeed)
-              : undefined
-          }
-        />
-      </div>
-    ) : null;
+  const retryProjects = () => projectLists.reread(projectFeed);
+  const sessionRefresh = directory.status === "failed" && directory.lastListing !== undefined;
+  const projectRefresh = projectList.status === "failed" && !showProjectFailure;
   const reading = useMemo<SessionListReading>(
     () => ({
       clones: matchingClones,
@@ -209,7 +201,7 @@ export function SessionList(
     clearFilter: () => setQuery(""),
     isOpen,
     cancelOpen,
-    ready: directory.status === "served" && projectList.status !== "reading",
+    ready: listing !== undefined && projectList.status !== "reading",
   });
   const { order } = rows;
   const positions = useSessionPositions(isOpen, order.numbered, pickerOpen);
@@ -242,8 +234,13 @@ export function SessionList(
               destinations={destinations}
               recentProjects={{ entries: recentProjects, isCurrent: isProjectListCurrent }}
             />
-            {!groups.hasSessions && pending.length === 0 ? (
-              <SessionListNothing directory={directory} onReadAgain={recheckDirectory} />
+            {!groups.hasSessions &&
+            (pending.length === 0 || (directory.status === "failed" && !listing)) ? (
+              <SessionListNothing
+                directory={directory}
+                onReadAgain={recheckDirectory}
+                refusalRef={refusalRef}
+              />
             ) : null}
             {noMatches ? (
               <p className="meridian-session-list__empty">No matching sessions</p>
@@ -270,7 +267,7 @@ export function SessionList(
         return chatCount === undefined ? null : (
           <h2>
             <Glyph name="comment" size={GLYPH_SIZE_ROW} />
-            Chats <span>{formatCount(chatCount)}</span>
+            Chats {canAct && <span>{formatCount(chatCount)}</span>}
           </h2>
         );
       case "projects":
@@ -285,7 +282,14 @@ export function SessionList(
                 )}
               </h2>
             ) : null}
-            {showProjectFailure && projectRefusal}
+            {showProjectFailure && (
+              <SessionListRefusal
+                refusalRef={refusalRef}
+                code="projects-unavailable"
+                detail="Couldn't load projects"
+                projects={{ state: projectList, retry: retryProjects }}
+              />
+            )}
           </>
         );
       case "section":
@@ -351,7 +355,22 @@ export function SessionList(
           )}
         </div>
         <ListActionButton label="Close sessions list" glyph="chevron-left" onClick={close} />
-        {!showProjectFailure && projectRefusal}
+        {(sessionRefresh || projectRefresh || (isServiceUnreachable && listing !== undefined)) && (
+          <SessionListRefusal
+            refusalRef={refusalRef}
+            className="meridian-session-list__refresh"
+            code={
+              sessionRefresh
+                ? directory.refusal.code
+                : projectRefresh
+                  ? "projects-unavailable"
+                  : "sessions-unavailable"
+            }
+            detail="Couldn't refresh"
+            sessions={sessionRefresh ? { state: directory, retry: recheckDirectory } : undefined}
+            projects={projectRefresh ? { state: projectList, retry: retryProjects } : undefined}
+          />
+        )}
       </div>
       <div ref={rows.scroll} className="meridian-session-list__scroll">
         <SessionMenuAnchor value={rows.holdMenu}>

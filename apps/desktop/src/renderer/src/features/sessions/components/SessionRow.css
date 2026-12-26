@@ -94,11 +94,18 @@
   pointer-events: none;
 }
 
-.meridian-session-row:is(:hover, :focus-within) .meridian-session-row__age > button {
+.meridian-session-row__menu:disabled,
+.meridian-session-row__age > button:disabled {
+  visibility: hidden;
+}
+
+.meridian-session-row:is(:hover, :focus-within) .meridian-session-row__age > button:enabled {
   opacity: 1;
   pointer-events: auto;
 }
 
-.meridian-session-row:is(:hover, :focus-within) .meridian-session-row__age:has(button) > span {
+.meridian-session-row:is(:hover, :focus-within)
+  .meridian-session-row__age:has(button:enabled)
+  > span {
   visibility: hidden;
 }

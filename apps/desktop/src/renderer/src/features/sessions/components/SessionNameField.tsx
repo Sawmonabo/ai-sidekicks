@@ -11,7 +11,7 @@ export function SessionNameField({
   readonly edit: NameEdit;
   readonly initialName: string;
 }): React.JSX.Element {
-  const { bridge, frameStore, setEdit } = useSessionActions();
+  const { bridge, frameStore, setEdit, canApplyEdit, isDirectoryCurrent } = useSessionActions();
   const input = useRef<HTMLInputElement>(null);
   const [isSaving, setSaving] = useState(false);
   const [invalid, setInvalid] = useState(false);
@@ -24,7 +24,7 @@ export function SessionNameField({
     input.current?.select();
   }, []);
   async function save(name: string): Promise<void> {
-    if (isSaving || (edit.kind !== "rename" && !name)) {
+    if (isSaving || !canApplyEdit(edit) || (edit.kind !== "rename" && !name)) {
       return;
     }
     const sessionId =
@@ -71,10 +71,10 @@ export function SessionNameField({
       aria-invalid={invalid || undefined}
       aria-label={edit.kind === "rename" ? "Session name" : "Group name"}
       ref={input}
-      readOnly={isSaving}
+      readOnly={isSaving || !canApplyEdit(edit)}
       defaultValue={initialName}
       onBlur={() => {
-        if (!isSaving) dismiss();
+        if (!isSaving && isDirectoryCurrent()) dismiss();
       }}
       onChange={() => {
         withdraw.current?.();

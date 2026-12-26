@@ -13,11 +13,12 @@ import { ageChangesAt, formatAge, formatCount } from "#renderer/lib/wire/figures
 import { sessionNotesLabel } from "#renderer/store/session/directory/display-title.js";
 
 /** The row's secondary fact, shown on hover and matched by the sessions search. */
-export function sessionRowDetail(row: SessionListEntry): string | undefined {
+export function sessionRowDetail(row: SessionListEntry, showCounts = true): string | undefined {
   if (row.exchange !== undefined) {
-    return `talking to ${row.exchange.peerName} · ${formatCount(row.exchange.messageCount)}`;
+    const count = showCounts ? ` · ${formatCount(row.exchange.messageCount)}` : "";
+    return `talking to ${row.exchange.peerName}${count}`;
   }
-  return row.shape === "project" ? row.branch : sessionNotesLabel(row);
+  return row.shape === "project" ? row.branch : sessionNotesLabel(row, showCounts);
 }
 
 /** The daemon's status, aged to idle when renewal has stopped. */

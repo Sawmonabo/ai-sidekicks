@@ -5,7 +5,8 @@ import type { SessionGroupId } from "@ai-sidekicks/contracts/session/groups";
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
 import type { SessionEdit } from "../hooks/useSessionActions.js";
-import { isProjectListed, isRetiredSession } from "./lifecycle.js";
+import { isRetiredSession } from "#renderer/store/session/directory/state.js";
+import { isProjectListed } from "./lifecycle.js";
 import { sessionRowDetail } from "./list-row.js";
 
 /**

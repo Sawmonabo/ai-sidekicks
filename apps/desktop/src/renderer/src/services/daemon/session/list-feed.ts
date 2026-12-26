@@ -1,7 +1,7 @@
 // The service's session list, read off `session.list`: the list as it stands when the stream
 // opens, the acknowledgment that alone carries the subscription's id, in pages when it outgrows
 // one message, then each change to it. A re-open the daemon refuses is handed on as the list being
-// lost, so its reader says the list could not be read rather than show a list that may be wrong.
+// lost. The directory can keep its last complete rows on screen while it waits for a replacement.
 // A refused open is retried by itself on the shared retry waits until its retries are spent, then
 // only when the transport comes back or a reader asks again; the `lost` frame carries where its
 // retries stand. A stream that ends is opened again and restates the list.

@@ -10,14 +10,14 @@ import {
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { useReviewMenu } from "./header/hooks/useReviewMenu.js";
+import { useSessionHeaderRead } from "./header/hooks/useSessionHeaderRead.js";
 import type { SessionPaneControls } from "./header/panes.js";
 import { usePreview } from "#renderer/services/daemon/session/hooks/usePreview.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
-import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
-import { listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { canEditSession } from "#renderer/store/session/directory/state.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { isUnreadableRecordRefusal } from "#renderer/store/persistence/durable-view-state.js";
 
@@ -41,7 +41,6 @@ import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { ChildNavigationContext } from "#renderer/registries/transcript/child.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
-import { canEditSession } from "./rows/lifecycle.js";
 import { SessionFrame } from "./SessionFrame.js";
 
 /** The stores and pane registry that belong to this session's window. */
@@ -60,8 +59,8 @@ export type SessionScreenProps = Pick<
 /** The open session's panes, transcript and composer, each mounted through its own registry. */
 export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   const sessionId = routeSessionId(props.route);
-  const { directory } = useAttention();
-  const entry = sessionId === undefined ? undefined : listedSessionOf(directory, sessionId);
+  const { entry, lastEntry, actions } = useSessionHeaderRead(sessionId, undefined);
+  const isDirectoryCurrent = actions?.isDirectoryCurrent;
   const wireSessionId = sessionId === undefined ? undefined : readSessionId(sessionId);
   const clone =
     props.sessionStore === undefined
@@ -151,11 +150,12 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   );
 
   const { sessionStore } = props;
-  const isChat = entry?.shape === "chat";
-  const isReadOnly = entry !== undefined && !canEditSession(entry);
+  // Subscription routing follows the known session, even between complete listings.
+  const isChat = lastEntry?.shape === "chat";
+  const isReadOnly = lastEntry !== undefined && !canEditSession(lastEntry);
   const workflowDefinitionId = useSyncExternalStore(
     sessionStore?.readable.subscribe ?? subscribeToNothing,
-    () => sessionStore?.snapshot().workflowDefinitionId ?? entry?.workflowDefinitionId,
+    () => sessionStore?.snapshot().workflowDefinitionId ?? lastEntry?.workflowDefinitionId,
   );
   const isWorkflow = workflowDefinitionId !== undefined;
   const isOrdinaryChat = isChat && !isWorkflow;
@@ -170,6 +170,11 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     : undefined;
   const togglePane = useCallback(
     (kind: "browser" | "terminal", opener: HTMLButtonElement | undefined) => {
+      if (
+        !isDirectoryCurrent?.() ||
+        (kind === "browser" ? previewReason : terminalReason) !== undefined
+      )
+        return;
       const docked = layout.snapshot().panes.find((pane) => pane.kind === kind);
       if (docked) {
         layout.close(docked.paneId);
@@ -185,7 +190,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
         },
       );
     },
-    [layout, props.frameStore],
+    [layout, props.frameStore, isDirectoryCurrent, previewReason, terminalReason],
   );
   const review = useReviewMenu(
     props.bridge,
@@ -193,6 +198,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     layout,
     isReadOnly ? undefined : sessionStore,
     entry,
+    isDirectoryCurrent,
   );
   const controls = useMemo<SessionPaneControls | undefined>(
     () =>

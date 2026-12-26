@@ -9,10 +9,11 @@ import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
 import { projectOfSession } from "#renderer/store/projects/list.js";
+import { isRetiredSession, lastSessionListing } from "#renderer/store/session/directory/state.js";
 import { useGoneSessionRaise } from "#renderer/store/window/hooks/useGoneSessionRaise.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { NewSessionChoices } from "./new-session/components/NewSessionChoices.js";
-import { isProjectListed, isRetiredSession } from "./rows/lifecycle.js";
+import { isProjectListed } from "./rows/lifecycle.js";
 
 /** Offer a new session when the directory has no active chats or projects. */
 export function SessionsScreen(
@@ -20,10 +21,11 @@ export function SessionsScreen(
 ): React.JSX.Element {
   const destinations = useSessionDestinations();
   const { directory } = useAttention();
-  const projects = useProjectList(projectListFeedFor(props.bridge), directory.status === "served");
+  const listing = lastSessionListing(directory);
+  const projects = useProjectList(projectListFeedFor(props.bridge), listing !== undefined);
   const hasNoActiveSessions =
-    directory.status === "served" &&
-    directory.sessions.every(
+    listing !== undefined &&
+    listing.sessions.every(
       (row) =>
         isRetiredSession(row) || !isProjectListed(projectOfSession(projects, row, "lastListed")),
     );

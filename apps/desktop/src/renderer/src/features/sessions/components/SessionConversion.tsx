@@ -1,6 +1,6 @@
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
-import { canConvertSession } from "../rows/lifecycle.js";
+import { canConvertSession } from "#renderer/store/session/directory/state.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 
 /** Converting from the list leaves the current view and its composer alone. */

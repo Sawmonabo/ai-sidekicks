@@ -4,7 +4,7 @@ import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
 import { lastProjectListing } from "#renderer/store/projects/list.js";
-import { canOpenSession } from "#renderer/store/session/directory/state.js";
+import { canOpenSession, lastSessionListing } from "#renderer/store/session/directory/state.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { sessionNavigation } from "../contributions/navigation.js";
 import { sessionDirectoryRows } from "../rows/session-directory-rows.js";
@@ -24,13 +24,14 @@ export const OpenSessionListContext: React.Context<
 > = createContext<React.RefObject<OpenSessionList | undefined> | undefined>(undefined);
 
 /** Numbered presses use visible rows. Next and previous use the entire unfiltered directory. */
-export function useSessionNavigation({
-  frameStore,
-  bridge,
-  hasServiceAnswered,
-}: Pick<ScreenContext, "frameStore" | "bridge" | "hasServiceAnswered">): React.RefObject<
-  OpenSessionList | undefined
-> {
+export function useSessionNavigation(
+  {
+    frameStore,
+    bridge,
+    hasServiceAnswered,
+  }: Pick<ScreenContext, "frameStore" | "bridge" | "hasServiceAnswered">,
+  isDirectoryCurrent: () => boolean,
+): React.RefObject<OpenSessionList | undefined> {
   const list = useRef<OpenSessionList | undefined>(undefined);
   const owner = useOwnerWindow();
   const { directory } = useAttention();
@@ -53,13 +54,14 @@ export function useSessionNavigation({
           list.current?.press(request.index);
           return;
         }
-        if (directory.status !== "served") return;
+        const listing = lastSessionListing(directory);
+        if (!listing) return;
         const groups = sessionDirectoryRows(
-          directory.sessions,
+          listing.sessions,
           lastProjectListing(projects) ?? [],
           "",
         );
-        const rows = sessionListOrder(groups).numbered;
+        const rows = sessionListOrder(groups, isDirectoryCurrent()).numbered;
         if (request.kind === "open") {
           const row = rows[request.index];
           if (row && canOpenSession(row))
@@ -83,7 +85,7 @@ export function useSessionNavigation({
           }
         }
       }),
-    [directory, projects, owner, frameStore, isOnScreen],
+    [directory, projects, owner, frameStore, isOnScreen, isDirectoryCurrent],
   );
   return list;
 }

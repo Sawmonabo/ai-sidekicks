@@ -11,7 +11,8 @@ import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSe
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useRowMenu } from "../hooks/useRowMenu.js";
-import { canConvertSession, isProjectListed } from "../rows/lifecycle.js";
+import { canConvertSession } from "#renderer/store/session/directory/state.js";
+import { isProjectListed } from "../rows/lifecycle.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { drawnSessionActivityOf, sessionRowAge } from "../rows/list-row.js";
 import type { SessionListItem, SessionSection } from "../rows/session-list-order.js";
@@ -34,11 +35,12 @@ export function SessionRowGroup(props: {
   const { section } = item;
   const project = section?.project;
   const group = section?.group;
-  const { setEdit, perform, dragging } = useSessionActions();
+  const { setEdit, perform, dragging, isDirectoryCurrent } = useSessionActions();
 
   function canDrop(row: SessionListEntry): boolean {
     return (
       project !== undefined &&
+      isDirectoryCurrent() &&
       props.isProjectListCurrent() &&
       isProjectListed(project) &&
       (row.shape === "chat" ? canConvertSession(row) : row.projectId === project.projectId)
@@ -92,7 +94,7 @@ export function SessionRowGroup(props: {
           type="button"
           onClick={() => props.onShowMore(item)}
         >
-          Show {formatCount(item.hidden.length)} more
+          {isDirectoryCurrent() ? `Show ${formatCount(item.hidden.length)} more` : "Show more"}
           <GroupActivity rows={item.hidden} now={nowMilliseconds} />
         </button>
       ) : (
@@ -125,9 +127,9 @@ function SectionHeader({
   readonly nowMilliseconds: number;
 }): React.JSX.Element {
   const { project, group, label, prefix, folded: isFolded, activityRows } = section;
-  const { edit, setEdit, perform } = useSessionActions();
+  const { edit, setEdit, perform, isDirectoryCurrent } = useSessionActions();
   const destinations = useSessionDestinations();
-  const menu = useRowMenu(section.key);
+  const menu = useRowMenu(section.key, isDirectoryCurrent);
   const hasProjectList = isProjectListCurrent();
   const tally = group === undefined ? project?.sessionTally : undefined;
   const isRenaming =
@@ -146,7 +148,7 @@ function SectionHeader({
             {...target}
             type="button"
             aria-expanded={!isFolded}
-            onContextMenu={group === undefined ? undefined : menu.open}
+            onContextMenu={group === undefined || !isDirectoryCurrent() ? undefined : menu.open}
             onClick={(event) => {
               if (group !== undefined && event.detail > 1) {
                 setEdit({ kind: "renameGroup", groupId: group.groupId });
@@ -200,7 +202,7 @@ function SectionHeader({
               <Menu.Item
                 className="meridian-session-menu__row"
                 onClick={() => {
-                  if (!isProjectListCurrent()) return;
+                  if (!isProjectListCurrent() || !isDirectoryCurrent()) return;
                   destinations.openDraft({
                     ...projectDestinationOf(project),
                     groupId: group.groupId,

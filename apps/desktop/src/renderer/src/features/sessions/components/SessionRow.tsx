@@ -11,13 +11,17 @@ import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
-import { canOpenSession } from "#renderer/store/session/directory/state.js";
+import {
+  canOpenSession,
+  canConvertSession,
+  canEditSession,
+  isRetiredSession,
+} from "#renderer/store/session/directory/state.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { SessionMenu } from "../header/components/SessionMenu.js";
 import { useRowMenu } from "../hooks/useRowMenu.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
-import { canConvertSession, canEditSession, isRetiredSession } from "../rows/lifecycle.js";
 import type { WindowedRowTargetProps } from "#renderer/components/WindowedListRow/WindowedListRow.js";
 import { sessionRowKey } from "../rows/session-list-order.js";
 import { sessionRowDetail } from "../rows/list-row.js";
@@ -41,19 +45,20 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
     const { row, activity, cancelOpen, isCurrent, age, hasMenu, onOpen, ...target } = props;
     const { sessionId, state } = row;
     const position = useContext(SessionPositions)?.get(sessionId);
-    const { perform, dragging, setEdit } = useSessionActions();
-    const menu = useRowMenu(sessionRowKey(sessionId));
+    const { perform, dragging, setEdit, isDirectoryCurrent } = useSessionActions();
+    const menu = useRowMenu(sessionRowKey(sessionId), isDirectoryCurrent);
+    const canAct = isDirectoryCurrent();
     const views = useSessionViews();
     const isBeside = !isCurrent && views.isOnScreen(sessionId);
     const clockLocale = useClockLocale();
     const { text, isUntitled } = sessionDisplayTitleOf(row);
-    const detail = sessionRowDetail(row);
+    const detail = sessionRowDetail(row, canAct);
     const stamp =
       activity === "running" ? (row.workStartedAt ?? row.lastActivityAt) : row.lastActivityAt;
     const label = detail === undefined ? text : `${text} · ${detail}`;
     const isArchived = state === "archived";
     const isRetired = isRetiredSession(row);
-    const canEdit = canEditSession(row);
+    const canEdit = canAct && canEditSession(row);
     const canOpen = canOpenSession(row);
     const archive = isArchived ? "Unarchive" : "Archive";
     const primary = useRef<HTMLButtonElement>(null);
@@ -78,7 +83,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               moveWithinRow(event, ":scope > button, :scope > .meridian-session-row__age > button")
             }
             onContextMenu={
-              hasMenu
+              hasMenu && canAct
                 ? (event) => {
                     cancelOpen();
                     menu.open(event);
@@ -92,10 +97,14 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               {...target}
               type="button"
               aria-current={isCurrent ? "page" : undefined}
-              aria-haspopup={hasMenu ? "menu" : undefined}
-              disabled={!canOpen && !hasMenu}
-              draggable={row.shape === "chat" ? canConvertSession(row) : canEdit}
+              aria-haspopup={hasMenu && canAct ? "menu" : undefined}
+              disabled={!canOpen && !(hasMenu && canAct)}
+              draggable={canAct && (row.shape === "chat" ? canConvertSession(row) : canEdit)}
               onDragStart={(event) => {
+                if (!isDirectoryCurrent()) {
+                  event.preventDefault();
+                  return;
+                }
                 cancelOpen();
                 dragging.current = row;
                 event.dataTransfer.effectAllowed = "move";
@@ -157,7 +166,8 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                     type="button"
                     className="meridian-clickable-word"
                     tabIndex={-1}
-                    ref={holdAction}
+                    ref={canAct ? holdAction : undefined}
+                    disabled={!canAct}
                     aria-label={`${archive} ${text}`}
                     onClick={() => {
                       cancelOpen();
@@ -174,7 +184,8 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               <button
                 className="meridian-session-row__menu"
                 tabIndex={-1}
-                ref={holdAction}
+                ref={canAct ? holdAction : undefined}
+                disabled={!canAct}
                 type="button"
                 aria-label="Session menu"
                 onClick={(event) => {

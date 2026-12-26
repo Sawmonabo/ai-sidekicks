@@ -27,7 +27,7 @@ export function SessionDestinationsProvider({
   const { frameStore, draftStore } = context;
   const clock = useClock();
   const actions = useWindowSessionActions(context);
-  const list = useSessionNavigation(context);
+  const list = useSessionNavigation(context, actions.isDirectoryCurrent);
   const [pending, setPending] = useState<readonly CloneDraft[]>([]);
   const destinations = useMemo(
     () =>

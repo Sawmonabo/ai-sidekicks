@@ -49,9 +49,11 @@ const UNTITLED_SESSION_WORDS: Readonly<Record<SessionShape, string>> = {
 };
 
 /** A chat's Notes label and file count, shared by the row hover and the open session. */
-export function sessionNotesLabel(row: SessionListEntry): string | undefined {
+export function sessionNotesLabel(row: SessionListEntry, showCount = true): string | undefined {
   if (row.shape !== "chat") return undefined;
-  return row.documentCount ? `Notes · ${quantity(row.documentCount, "file")}` : "Notes";
+  return showCount && row.documentCount
+    ? `Notes · ${quantity(row.documentCount, "file")}`
+    : "Notes";
 }
 
 /** The session named by an occupancy notice, once its listing has arrived. */

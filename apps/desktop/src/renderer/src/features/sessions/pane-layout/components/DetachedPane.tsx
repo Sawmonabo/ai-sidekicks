@@ -12,13 +12,12 @@ import { useSessionDismissals } from "#renderer/registries/keybindings/hooks/use
 import { closesPane } from "../acts.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
-import { listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { canEditSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
 import { paneWindowSizePx } from "../widths.js";
 import { RunningCommands } from "../../components/RunningCommands.js";
-import { canEditSession } from "../../rows/lifecycle.js";
 import { PaneBody } from "./PaneBody.js";
 
 /** A pane in its own window keeps the session binding even after its view closes. */
@@ -42,7 +41,7 @@ export function DetachedPane({
       findComposerRenderers()?.prepareDraft(bridge, sessionStore, draftStore, clock);
   }, [bridge, sessionStore, draftStore, clock]);
   const { directory } = useAttention();
-  const entry = sessionStore && listedSessionOf(directory, sessionStore.sessionId);
+  const entry = sessionStore && listedSessionOf(directory, sessionStore.sessionId, "lastListed");
   const showCommands = address.kind === "agents" && (!entry || canEditSession(entry));
 
   const isPassive = useWindowStore(frameStore, (state) => state.detachedAction !== "raise");

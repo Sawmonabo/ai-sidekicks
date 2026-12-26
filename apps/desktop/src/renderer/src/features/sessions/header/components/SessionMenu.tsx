@@ -29,11 +29,10 @@ import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { openSessionPane } from "#renderer/store/window/open-session-pane.js";
 import {
   canConvertSession,
-  canDeleteSession,
   canEditSession,
   isRetiredSession,
-  sessionDeletionQuestion,
-} from "../../rows/lifecycle.js";
+} from "#renderer/store/session/directory/state.js";
+import { canDeleteSession, sessionDeletionQuestion } from "../../rows/lifecycle.js";
 import { useSessionActions } from "../../hooks/useSessionActions.js";
 import "./SessionMenu.css";
 

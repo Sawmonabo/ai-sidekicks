@@ -54,7 +54,8 @@ export function useSessionListWindow({
   const list = useRef<HTMLUListElement>(null);
   const scroll = useDrawOverlayScrollbar(container);
   const commands = useContext(OpenSessionListContext);
-  const { dragging } = useSessionActions();
+  const { dragging, isDirectoryCurrent, frameStore } = useSessionActions();
+  const canAct = isDirectoryCurrent();
   const [focused, setFocused] = useState<string>();
   const [drag, setDrag] = useState<string>();
   const [menu, holdMenu] = useState<string>();
@@ -69,6 +70,7 @@ export function useSessionListWindow({
     () =>
       sessionListOrder(
         groups,
+        canAct,
         reading,
         filtering
           ? undefined
@@ -78,7 +80,7 @@ export function useSessionListWindow({
               held: [focused, drag, menu],
             },
       ),
-    [groups, reading, filtering, capacity, expanded, focused, drag, menu],
+    [groups, canAct, reading, filtering, capacity, expanded, focused, drag, menu],
   );
   const { items, actions, numbered, indexes, editingIndex } = order;
   const first = actions[0] === undefined ? undefined : items[actions[0]];
@@ -137,15 +139,42 @@ export function useSessionListWindow({
     const endedEdit = focusedEditor.current !== undefined && editingIndex === undefined;
     focusedEditor.current =
       editingIndex !== undefined && editingIndex === focusedIndex ? focused : undefined;
-    if (!endedEdit && (!focused || focusedIndex !== undefined)) return;
+    // A damaged row can lose its only action while its element and key remain.
+    const disabled =
+      focusedIndex !== undefined &&
+      editingIndex !== focusedIndex &&
+      items[focusedIndex]?.kind === "session" &&
+      !actions.includes(focusedIndex);
+    if (!endedEdit && !disabled && (!focused || focusedIndex !== undefined)) return;
     const doc = list.current?.ownerDocument;
-    if (focusedIndex === undefined) setFocused(undefined);
-    const moving = claim?.act === "focus" && indexes.has(claim.key);
-    if (!moving && isOpen && doc && doc.activeElement === doc.body) {
+    const disabledRow = disabled ? rowElementAt(list.current, focusedIndex) : undefined;
+    if (focusedIndex === undefined || disabled) setFocused(undefined);
+    const moving = claim?.act === "focus" && actions.includes(indexes.get(claim.key) ?? -1);
+    const { newSessionPicker, isModalDialogOpen } = frameStore.getState();
+    if (
+      !moving &&
+      isOpen &&
+      !newSessionPicker &&
+      !isModalDialogOpen &&
+      doc &&
+      (doc.activeElement === doc.body ||
+        (disabledRow?.contains(doc.activeElement) && doc.activeElement?.matches(":disabled")))
+    ) {
       setFocused(undefined);
       search.current?.focus({ preventScroll: true });
     }
-  }, [editingIndex, focused, focusedIndex, isOpen, search, claim, indexes]);
+  }, [
+    editingIndex,
+    focused,
+    focusedIndex,
+    isOpen,
+    search,
+    claim,
+    indexes,
+    items,
+    actions,
+    frameStore,
+  ]);
 
   useLayoutEffect(() => {
     const box = container.current;
@@ -177,11 +206,11 @@ export function useSessionListWindow({
 
   // Removing the source during a drag can leave the browser with no dragend target.
   useLayoutEffect(() => {
-    if (drag && (!isOpen || !indexes.has(drag))) {
+    if (drag && (!canAct || !isOpen || !indexes.has(drag))) {
       dragging.current = undefined;
       setDrag(undefined);
     }
-  }, [drag, dragging, indexes, isOpen]);
+  }, [drag, dragging, indexes, isOpen, canAct]);
   useLayoutEffect(
     () => () => {
       dragging.current = undefined;
@@ -307,7 +336,10 @@ export function useSessionListWindow({
       ref: list,
       style: windowed ? { blockSize: virtualizer.getTotalSize() } : undefined,
       onFocusCapture: (event) => setFocused(keyAt(event.target)),
-      onBlurCapture: () => setFocused(undefined),
+      onBlurCapture: (event) => {
+        if (!event.relatedTarget && (event.target as HTMLElement).matches(":disabled")) return;
+        setFocused(undefined);
+      },
       onDragStartCapture: (event) => setDrag(keyAt(event.target)),
       onDragEndCapture: () => setDrag(undefined),
       onDropCapture: () => setDrag(undefined),
