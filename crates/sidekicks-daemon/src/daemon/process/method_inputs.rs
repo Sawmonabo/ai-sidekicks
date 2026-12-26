@@ -23,6 +23,7 @@ use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
+use self::worktree::{WorktreeServiceStart, WorktreeServices, build_worktree_services};
 use crate::daemon::backup::methods::BackupMethodsDeps;
 use crate::daemon::config_methods::ConfigMethodsDeps;
 use crate::daemon::machine_settings::methods::{
@@ -39,9 +40,6 @@ use crate::daemon::process::method_inputs::recovery::{
     RecoveryServiceStart, RecoveryServices, build_recovery_services,
 };
 use crate::daemon::process::method_inputs::wire_forms::filesystem_path;
-use crate::daemon::process::method_inputs::worktree::{
-    WorktreeServiceStart, WorktreeServices, build_worktree_services,
-};
 use crate::daemon::process::method_tables::{MethodTableServices, register_method_tables};
 use crate::daemon::process::provider_accounts::{
     ProviderAccountPlaneStart, build_provider_account_plane,
@@ -114,7 +112,7 @@ pub(crate) async fn register_method_inputs(
         email_digest,
     } = attention::prepare(&start);
     let MethodInputsStart {
-        is_isolated: _,
+        is_isolated,
         database,
         repo,
         providers,
@@ -374,6 +372,7 @@ pub(crate) async fn register_method_inputs(
         .await
         .map_err(MethodInputsError::WorkflowEngine)?;
     let accounts = build_provider_account_plane(ProviderAccountPlaneStart {
+        is_isolated,
         project_changes: repo.mounts.attach_notice().subscribe(),
         reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),

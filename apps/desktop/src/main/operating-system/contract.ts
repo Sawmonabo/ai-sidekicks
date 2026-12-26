@@ -60,6 +60,13 @@ export interface ApplicationMenuParts {
   readonly trailingMenus: (appName: string) => readonly MenuItemConstructorOptions[];
 }
 
+/** Both hosts that require an administrator use the same wake switch. */
+export const WAKE_HELPER = {
+  disclosure:
+    "Turning this on asks once for administrator approval to install a helper that only schedules wakes. Turning it off asks for approval to remove it.",
+  missing: "The wake helper is missing. Turn this off and on to install it again.",
+} as const;
+
 /** The facts and readers of one operating system that main's windows, menus and files take. */
 export interface MainOperatingSystem
   extends OwnerOnlyFileOperatingSystem, ClipboardOperatingSystem {

@@ -6,6 +6,8 @@
 
 use std::fmt;
 use std::str::FromStr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::SystemTime;
 
 /// One request to the wake helper, each naming the asked time in whole seconds since 1970.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,4 +145,12 @@ impl WakeRefusal {
             Self::Malformed => "malformed",
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Whole seconds since 1970, rounded down, the unit a request names its time in, so a booking and
+/// its cancel name the same second; a time before 1970 reads as 0, which a booking refuses as past.
+pub(crate) fn seconds_since_1970(time: SystemTime) -> i64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs().cast_signed())
 }

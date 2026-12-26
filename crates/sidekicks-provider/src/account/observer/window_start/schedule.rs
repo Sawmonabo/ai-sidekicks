@@ -2,7 +2,7 @@
 //! second coalesce while a helper call is in flight. A shared time stays booked until
 //! its last timer lets go.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -11,8 +11,10 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{WakeRefusal, WakeReply, WakeTimer, WallClock};
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
-use sidekicks_std::scheduler::{ScheduleError, ScheduledJobOutcome, Scheduler};
+use sidekicks_std::scheduler::armed_instant::{ARM_RETRY_DELAY, ArmedInstant, InstantJob};
+use sidekicks_std::scheduler::{
+    JobCondition, ScheduleError, ScheduledJobHandle, ScheduledJobOutcome, Scheduler,
+};
 use tokio::sync::Notify;
 
 use super::{ObserverShared, TurnPurpose, WINDOW_START_JOB};
@@ -40,6 +42,8 @@ struct Timers {
     // The account's home serializes paid reads. A later one always gets a new identity.
     admissions: HashMap<ProviderAccountId, (TurnPurpose, Arc<()>)>,
     pending: BTreeSet<u64>,
+    reconcile: bool,
+    recovery: Option<ScheduledJobHandle>,
     updating: bool,
     // A stop drops the service's timer handles as soon as any in-flight update ends.
     booked: Arc<tokio::sync::Mutex<HashMap<u64, Booking>>>,
@@ -65,6 +69,7 @@ struct Booking {
 }
 
 enum WakeChange {
+    Reconcile,
     Book(SystemTime),
     Cancel { second: u64, retry: bool },
 }
@@ -199,6 +204,8 @@ impl WindowSchedule {
         let Some(timers) = timers.as_mut() else {
             return;
         };
+        // Startup and every machine switch change reconcile even an empty account set.
+        timers.reconcile = self.helper.is_some();
         if !start {
             for timer in std::mem::take(&mut timers.accounts).into_values() {
                 timers.withdraw(timer);
@@ -228,6 +235,9 @@ impl WindowSchedule {
     pub(in crate::account::observer) fn stop(&self) {
         let removed = lock(&self.timers).take();
         if let Some(timers) = removed {
+            if let Some(retry) = timers.recovery {
+                retry.cancel();
+            }
             for timer in timers.accounts.into_values() {
                 ArmedInstant::arm(&timer.job, None);
             }
@@ -275,7 +285,7 @@ impl WindowSchedule {
         let Some(timers) = timers.as_mut() else {
             return false;
         };
-        if timers.updating || timers.pending.is_empty() {
+        if timers.updating || (timers.pending.is_empty() && !timers.reconcile) {
             return false;
         }
         timers.updating = true;
@@ -284,13 +294,19 @@ impl WindowSchedule {
 
     fn next_update(
         &self,
-        batch: &mut BTreeMap<u64, Option<SystemTime>>,
+        batch: &mut VecDeque<(u64, Option<SystemTime>)>,
         retries: &mut BTreeSet<u64>,
     ) -> Option<WakeChange> {
         let mut timers = lock(&self.timers);
         let timers = timers.as_mut()?;
+        if std::mem::take(&mut timers.reconcile) {
+            timers
+                .pending
+                .extend(batch.drain(..).map(|(second, _)| second));
+            return Some(WakeChange::Reconcile);
+        }
         loop {
-            while let Some((second, reset)) = batch.pop_first() {
+            while let Some((second, reset)) = batch.pop_front() {
                 // If the time changed during a helper call, the next batch decides it.
                 if !timers.pending.contains(&second) {
                     retries.remove(&second);
@@ -307,16 +323,24 @@ impl WindowSchedule {
                 break;
             }
             // Take one snapshot for all changed seconds, including shared wakes.
-            batch.extend(
-                std::mem::take(&mut timers.pending)
-                    .into_iter()
-                    .map(|second| (second, None)),
-            );
+            let mut changes: BTreeMap<_, Option<SystemTime>> = std::mem::take(&mut timers.pending)
+                .into_iter()
+                .map(|second| (second, None))
+                .collect();
             for timer in timers.accounts.values().filter(|timer| timer.wake) {
                 for &reset in &timer.wake_resets {
-                    if let Some(selected) = batch.get_mut(&booking_second(reset)) {
+                    if let Some(selected) = changes.get_mut(&booking_second(reset)) {
                         *selected = Some(selected.map_or(reset, |prior| prior.min(reset)));
                     }
+                }
+            }
+            // Free stale bookings before requesting new ones, even if every old slot
+            // was occupied and the new resets are earlier.
+            for (second, reset) in changes {
+                if reset.is_none() {
+                    batch.push_front((second, reset));
+                } else {
+                    batch.push_back((second, reset));
                 }
             }
         }
@@ -359,6 +383,89 @@ impl WindowSchedule {
         Some(booked.lock_owned().await)
     }
 
+    // Import only a complete inventory. Keep uncertain changes available for another
+    // cancellation if the helper cannot report them. The current account set decides
+    // which of the returned instants should be kept.
+    async fn reconcile(&self, booked: &mut HashMap<u64, Booking>) -> bool {
+        let Some(helper) = &self.helper else {
+            return true;
+        };
+        let mut confirmed = true;
+        let resets = match helper.booked().await {
+            Ok(resets) => resets,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the wake helper's bookings could not be recovered"
+                );
+                confirmed = false;
+                None
+            }
+        };
+        let mut timers = lock(&self.timers);
+        let Some(timers) = timers.as_mut() else {
+            return true;
+        };
+        let Some(resets) = resets else {
+            timers.pending.extend(
+                booked
+                    .iter()
+                    .filter_map(|(&second, booking)| (!booking.confirmed).then_some(second)),
+            );
+            return confirmed;
+        };
+        timers.pending.extend(booked.keys().copied());
+        booked.clear();
+        for reset in resets {
+            let second = booking_second(reset);
+            timers.pending.insert(second);
+            booked.insert(
+                second,
+                Booking {
+                    reset,
+                    confirmed: true,
+                    timer: None,
+                },
+            );
+        }
+        true
+    }
+
+    // An empty account set or suspended parent has no later window check to
+    // finish an interrupted cancellation. Rejoin this queue through the service
+    // scheduler. The retry cannot start an account turn or install a helper.
+    fn retry_changes(&self) {
+        let mut timers = lock(&self.timers);
+        let Some(timers) = timers.as_mut() else {
+            return;
+        };
+        if timers.recovery.is_some() {
+            return;
+        }
+        let shared = self.observer.clone();
+        match self.scheduler.schedule(
+            "retry window wake changes",
+            JobCondition::Always,
+            ARM_RETRY_DELAY,
+            move |_| {
+                if let Some(observer) = shared.upgrade() {
+                    if let Some(timers) = lock(&observer.windows.timers).as_mut() {
+                        timers.recovery = None;
+                        timers.reconcile = true;
+                    }
+                    observer.spawn_wake_update();
+                }
+                async { Ok(()) }.boxed()
+            },
+        ) {
+            Ok(retry) => timers.recovery = Some(retry),
+            Err(error) => tracing::debug!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the scheduler stopped before a wake retry"
+            ),
+        }
+    }
+
     /// Check the current need for each changed time just before booking. Neither
     /// a failed booking nor a failed cancellation retries on an unrelated account's look.
     pub(super) async fn apply_pending(&self, clock: &dyn WallClock) {
@@ -367,10 +474,15 @@ impl WindowSchedule {
         };
         let now = clock.now();
         booked.retain(|_, booking| booking.reset > now);
-        let mut batch = BTreeMap::new();
+        let mut inventory_confirmed = true;
+        let mut batch = VecDeque::new();
         let mut retries = BTreeSet::new();
         while let Some(change) = self.next_update(&mut batch, &mut retries) {
             let reset = match change {
+                WakeChange::Reconcile => {
+                    inventory_confirmed = self.reconcile(&mut booked).await;
+                    continue;
+                }
                 WakeChange::Book(reset) => reset,
                 WakeChange::Cancel { second, retry } => {
                     cancel(self.helper.as_deref(), &mut booked, second).await;
@@ -454,10 +566,14 @@ impl WindowSchedule {
                 }
             }
         }
+        if !inventory_confirmed || booked.values().any(|booking| !booking.confirmed) {
+            self.retry_changes();
+        }
     }
 
     /// Before the last uninstall, retry each outstanding cancellation once. Never remove
-    /// the helper while a timer still needs it or a booking may remain on the machine.
+    /// the helper while in use. Only an uninstaller that confirms cancellation itself
+    /// can take over a booking the ordinary socket could not cancel.
     pub(in crate::account::observer) async fn release_wakes(&self, clock: &dyn WallClock) -> bool {
         self.wait_idle().await;
         let Some(mut booked) = self.bookings().await else {
@@ -475,6 +591,10 @@ impl WindowSchedule {
             cancel(self.helper.as_deref(), &mut booked, second).await;
         }
         booked.is_empty()
+            || self
+                .helper
+                .as_ref()
+                .is_some_and(|helper| helper.cancels_on_removal())
     }
 }
 

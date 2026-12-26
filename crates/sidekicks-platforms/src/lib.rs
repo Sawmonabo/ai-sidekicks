@@ -288,6 +288,8 @@ pub use linux::user_scope::leave_daemon_scope;
 #[cfg(target_os = "linux")]
 pub use linux::volume::read_volume;
 #[cfg(target_os = "linux")]
+pub use linux::wake_helper::{WakeHelper, WakeRegistration, wake_helper};
+#[cfg(target_os = "linux")]
 pub use linux::windowless_app::launch_app_windowless;
 #[cfg(target_os = "linux")]
 pub use linux::{SHOULD_MEMORY_MAP_READS, machine_name, windows_drive_mounts};
@@ -633,8 +635,12 @@ pub use volume::{
     contains_location, create_volume_folder, is_volume_user_folder_name, read_volume_identity,
     volume_user_folder_name,
 };
+#[cfg(not(target_os = "linux"))]
+pub use wake_helper::WakeRegistration;
+#[cfg(target_os = "macos")]
+use wake_helper::message::seconds_since_1970;
 pub use wake_helper::message::{UnknownWakeMessage, WakeRefusal, WakeReply, WakeRequest};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use wake_helper::{WakeHelper, wake_helper};
 pub use wake_helper::{WakeHelperError, WakeHelperStatus};
 pub use wake_watch::WakeWatchError;

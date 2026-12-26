@@ -59,6 +59,7 @@ pub(crate) mod trash;
 pub(crate) mod user_namespace;
 pub(crate) mod user_scope;
 pub(crate) mod volume;
+pub(crate) mod wake_helper;
 pub(crate) mod wake_watch;
 pub(crate) mod wall_clock_timer;
 pub(crate) mod watch;

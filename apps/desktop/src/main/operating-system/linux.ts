@@ -10,7 +10,7 @@ import type { ColorScheme } from "#shared/color-scheme.js";
 import { linuxClipboardHost } from "../bridge/native/clipboard/linux.js";
 import { LinuxInstalledEditors } from "../bridge/native/editors/linux.js";
 import { isMissingPath } from "../services/missing-path.js";
-import type { MainOperatingSystem } from "./contract.js";
+import { type MainOperatingSystem, WAKE_HELPER } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 import { pcMainOperatingSystem } from "./pc.js";
 
@@ -18,6 +18,7 @@ import { pcMainOperatingSystem } from "./pc.js";
 export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   ...pcMainOperatingSystem((run) => new LinuxInstalledEditors(run)),
   platform: "linux",
+  wakeHelper: WAKE_HELPER,
   daemon: DAEMON_OPERATING_SYSTEMS.linux,
   readHostColorScheme,
   get usesNativeViewDrag() {

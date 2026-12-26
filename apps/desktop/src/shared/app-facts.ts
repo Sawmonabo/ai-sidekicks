@@ -29,7 +29,7 @@ export interface AppFacts {
   /** Installation disclosure and remedies on hosts that schedule wakes through a helper. */
   readonly wakeHelper?: {
     readonly disclosure: string;
-    readonly turnedOff: string;
+    readonly turnedOff?: string;
     readonly missing: string;
   };
   readonly arch: Arch;
@@ -117,7 +117,9 @@ export function appFactsSwitches(facts: AppFacts): string[] {
       ? []
       : [
           `${WAKE_HELPER_SWITCH}${encodeURIComponent(facts.wakeHelper.disclosure)}`,
-          `${WAKE_HELPER_OFF_SWITCH}${encodeURIComponent(facts.wakeHelper.turnedOff)}`,
+          ...(facts.wakeHelper.turnedOff === undefined
+            ? []
+            : [`${WAKE_HELPER_OFF_SWITCH}${encodeURIComponent(facts.wakeHelper.turnedOff)}`]),
           `${WAKE_HELPER_MISSING_SWITCH}${encodeURIComponent(facts.wakeHelper.missing)}`,
         ]),
     `${ARCH_SWITCH}${facts.arch}`,
@@ -138,6 +140,7 @@ export function appFactsSwitches(facts: AppFacts): string[] {
 export function readAppFactsSwitches(argv: readonly string[]): AppFacts {
   const microphoneSettings = readSwitchValue(argv, MICROPHONE_SWITCH);
   const disclosure = readSwitchValue(argv, WAKE_HELPER_SWITCH);
+  const turnedOff = readSwitchValue(argv, WAKE_HELPER_OFF_SWITCH);
   const physicalMemoryBytes = Number(readRequiredSwitchValue(argv, PHYSICAL_MEMORY_SWITCH));
   if (!Number.isSafeInteger(physicalMemoryBytes) || physicalMemoryBytes <= 0) {
     throw new RangeError("The physical memory switch is not a positive whole number of bytes.");
@@ -150,7 +153,7 @@ export function readAppFactsSwitches(argv: readonly string[]): AppFacts {
       : {
           wakeHelper: {
             disclosure,
-            turnedOff: readRequiredSwitchValue(argv, WAKE_HELPER_OFF_SWITCH),
+            ...(turnedOff === undefined ? {} : { turnedOff }),
             missing: readRequiredSwitchValue(argv, WAKE_HELPER_MISSING_SWITCH),
           },
         }),

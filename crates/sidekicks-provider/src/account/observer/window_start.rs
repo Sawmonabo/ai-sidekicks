@@ -178,7 +178,8 @@ impl AccountWindows {
 
 impl ProviderAccountObserver {
     /// Wait out any booking already in progress and cancel all outstanding wakes before
-    /// uninstalling the helper. Return false if a wake may still be booked.
+    /// uninstalling the helper. Return false if a wake still needs the helper or if
+    /// the uninstaller cannot take over an outstanding cancellation.
     pub async fn release_wakes(&self) -> bool {
         self.shared
             .windows

@@ -4,7 +4,7 @@ import { systemPreferences } from "electron";
 import { MacMachineClockReader } from "../bridge/machine-clock/mac.js";
 import { macClipboardHost } from "../bridge/native/clipboard/mac.js";
 import { MacInstalledEditors } from "../bridge/native/editors/mac.js";
-import type { MainOperatingSystem } from "./contract.js";
+import { type MainOperatingSystem, WAKE_HELPER } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 
 /**
@@ -19,11 +19,9 @@ export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   isTokenPresented: (isPackaged) => !isPackaged,
   microphoneSettings: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
   wakeHelper: {
-    disclosure:
-      "Turning this on asks once for an administrator password to install a small helper that only schedules wakes. Turning it off removes the helper.",
+    ...WAKE_HELPER,
     turnedOff:
       "The wake helper is turned off in System Settings › General › Login Items & Extensions, so this Mac starts the window at the next wake.",
-    missing: "The wake helper is missing. Turn this off and on to install it again.",
   },
   requestMicrophone: async () => {
     const status = systemPreferences.getMediaAccessStatus("microphone");

@@ -560,7 +560,7 @@ impl MethodInputs {
                 update_maintenance: account_maintenance(
                     Arc::clone(&observer),
                     Arc::clone(&sign_in),
-                    Some(wake_helper),
+                    crate::daemon::machine_settings::account::WakeAccess::Helper(wake_helper),
                 ),
                 driver_set_names: Vec::new(),
                 find_branch_pattern_refusal: Arc::new(|_pattern| async { Ok(None) }.boxed()),

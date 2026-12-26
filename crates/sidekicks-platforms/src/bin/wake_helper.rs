@@ -1,10 +1,11 @@
-//! `sidekicks-wake-helper`, the macOS root program launchd starts from a property list in
+//! `sidekicks-wake-helper`. On Linux systemd hands the helper one accepted socket per request.
+//! On macOS, the root program launchd starts from a property list in
 //! `/Library/LaunchDaemons` when a connection reaches the socket it holds for the helper: it books
 //! and cancels the wakes from sleep the console user's service asks for over that socket, and does
 //! nothing else. It answers each connection in turn and exits once none has come for a while, so
 //! no root process stays running between requests; launchd starts it again on the next. It
 //! includes its module and the socket's message file by path rather than linking this crate's
-//! library, so a program running as root carries only the power-event calls.
+//! library, keeping the privileged program limited to the wake service.
 #![warn(dead_code_pub_in_binary)]
 #![cfg_attr(
     target_os = "macos",
@@ -18,7 +19,7 @@
     )
 )]
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "../wake_helper/message.rs"]
 pub mod message;
 #[cfg(target_os = "macos")]
@@ -26,21 +27,31 @@ pub mod message;
 pub mod program;
 
 // The program's module names the message types at `crate::`, where the library's root has them too.
-#[cfg(target_os = "macos")]
-use message::{WakeRefusal, WakeReply, WakeRequest};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use message::{WakeRefusal, WakeReply, WakeRequest, seconds_since_1970};
+
+#[cfg(target_os = "linux")]
+#[path = "../wake_helper/bookings.rs"]
+mod bookings;
+#[cfg(target_os = "linux")]
+#[path = "../linux/wake_helper/program.rs"]
+mod program;
+
+#[cfg(target_os = "linux")]
+fn main() -> std::io::Result<()> {
+    program::run()
+}
 
 #[cfg(target_os = "macos")]
 fn main() -> std::io::Result<()> {
     activation::serve_until_idle()
 }
 
-// Linux books its wakes through a systemd timer and Windows needs no helper, so the program has
-// nothing to run there.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "the wake helper runs only on macOS",
+        "the wake helper runs only on macOS and Linux",
     ))
 }
 

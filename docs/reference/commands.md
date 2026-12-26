@@ -91,7 +91,7 @@ Nobody types these. One program, `sidekicks-daemon`, is signed and shipped; the 
 | --- | --- | --- |
 | `sidekicks` | The person | The command line. |
 | `sidekicks-daemon` | The operating system, once `sidekicks daemon install` registers it | The background service and every mode above. |
-| `sidekicks-wake-helper` | macOS | The wake helper: its own program because it runs as root, links only IOKit and talks only over its socket. |
+| `sidekicks-wake-helper` | macOS or Linux | The administrator-approved helper schedules wakes through IOKit or [Linux system timers](../operations/local-daemon-runbook.md#optional-wakes-on-linux). |
 | `sidekicks-command-wrapper` | Claude Code (`CLAUDE_CODE_SHELL_PREFIX`), and Codex through the executor relay | A link to `sidekicks-daemon` that wraps each command an agent runs, so the service sees and controls it. |
 | `sidekicks-command-askpass` | git and ssh inside an agent's command (`GIT_ASKPASS`, `SSH_ASKPASS`) | A link to `sidekicks-daemon` that brings git's and ssh's password questions to the person. |
 | `sidekicks-git-askpass` | git, during a clone the service runs | A link to `sidekicks-daemon` that brings a clone's questions to the clone card. |

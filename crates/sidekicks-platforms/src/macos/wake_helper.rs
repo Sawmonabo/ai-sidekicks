@@ -8,9 +8,8 @@ pub(crate) mod program;
 mod status;
 
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 
 use crate::spawner::Spawner;
@@ -21,13 +20,6 @@ use crate::{WakeHelperError, WakeHelperStatus, WakeReply, WakeRequest};
 /// so a folder of the helper's own there would be gone before launchd binds. The console user's
 /// service connects to it.
 pub const WAKE_HELPER_SOCKET_PATH: &str = "/var/run/sidekicks-wake-helper.sock";
-
-// How long one exchange with the helper may take, as long as the helper gives a connection.
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
-
-// The longest reply line read: `failed 0x` and eight digits, or the longest refusal, with room to
-// spare.
-const MOST_REPLY_BYTES: u64 = 64;
 
 /// The macOS wake helper, which this system supplies.
 #[derive(Clone, Copy, Debug)]
@@ -45,13 +37,21 @@ impl WakeHelper {
     /// takes over five seconds, and with [`WakeHelperError::UnknownReply`] on a line the helper
     /// never writes.
     pub async fn book(&self, asked_at: SystemTime) -> Result<WakeReply, WakeHelperError> {
-        exchange(WakeRequest::Book(program::seconds_since_1970(asked_at))).await
+        crate::wake_helper::exchange(
+            UnixStream::connect(WAKE_HELPER_SOCKET_PATH),
+            WakeRequest::Book(crate::seconds_since_1970(asked_at)),
+        )
+        .await
     }
 
     /// Cancels the wake booked for `asked_at`, the time [`Self::book`] was given, and answers the
     /// helper's reply. Fails as [`Self::book`] fails.
     pub async fn cancel(&self, asked_at: SystemTime) -> Result<WakeReply, WakeHelperError> {
-        exchange(WakeRequest::Cancel(program::seconds_since_1970(asked_at))).await
+        crate::wake_helper::exchange(
+            UnixStream::connect(WAKE_HELPER_SOCKET_PATH),
+            WakeRequest::Cancel(crate::seconds_since_1970(asked_at)),
+        )
+        .await
     }
 
     /// Installs `helper_program` as the helper and starts it, behind one administrator prompt, in
@@ -62,8 +62,9 @@ impl WakeHelper {
         &self,
         spawner: &Spawner,
         helper_program: &Path,
-    ) -> Result<(), WakeHelperError> {
-        install::install(spawner, helper_program).await
+    ) -> Result<Option<crate::WakeRegistration>, WakeHelperError> {
+        install::install(spawner, helper_program).await?;
+        Ok(None)
     }
 
     /// Stops the helper and removes its program, its property list and its socket, behind one
@@ -79,26 +80,4 @@ impl WakeHelper {
     pub fn status(&self) -> Result<WakeHelperStatus, WakeHelperError> {
         status::read_status()
     }
-}
-
-// Sends `request` on the helper's socket and reads its one reply line.
-async fn exchange(request: WakeRequest) -> Result<WakeReply, WakeHelperError> {
-    let reply = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
-        let mut stream = UnixStream::connect(WAKE_HELPER_SOCKET_PATH).await?;
-        stream.write_all(format!("{request}\n").as_bytes()).await?;
-        let mut reply = String::new();
-        stream
-            .take(MOST_REPLY_BYTES)
-            .read_to_string(&mut reply)
-            .await?;
-        Ok(reply)
-    })
-    .await
-    .map_err(|elapsed| WakeHelperError::Unreachable(elapsed.into()))?
-    .map_err(WakeHelperError::Unreachable)?;
-    reply
-        .parse()
-        .map_err(|_unknown| WakeHelperError::UnknownReply {
-            line: reply.trim().to_owned(),
-        })
 }

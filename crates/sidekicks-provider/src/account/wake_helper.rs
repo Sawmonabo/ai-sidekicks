@@ -9,7 +9,9 @@ use std::time::SystemTime;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::methods::ProviderWakeHelperState;
-use sidekicks_platforms::{Spawner, WakeHelper, WakeHelperError, WakeHelperStatus, WakeReply};
+use sidekicks_platforms::{
+    Spawner, WakeHelper, WakeHelperError, WakeHelperStatus, WakeRegistration, WakeReply,
+};
 use tokio::sync::RwLock;
 
 /// The wake helper the window start books its wakes on and the machine settings install.
@@ -27,9 +29,21 @@ pub trait MachineWakeHelper: Send + Sync {
     /// [`Self::book`] fails.
     fn cancel(&self, asked_at: SystemTime) -> BoxFuture<'_, Result<WakeReply, WakeHelperError>>;
 
-    /// Installs the helper behind one administrator prompt. Fails with the prompt's or the step's
+    /// Recover the reset instants the helper still owns after a service restart.
+    /// None leaves the service's own records alone. Fails if the queue could not be read.
+    fn booked(&self) -> BoxFuture<'_, Result<Option<Vec<SystemTime>>, WakeHelperError>> {
+        std::future::ready(Ok(None)).boxed()
+    }
+
+    /// Whether uninstall also confirms cancellation under the native registration lock.
+    fn cancels_on_removal(&self) -> bool {
+        false
+    }
+
+    /// Installs the helper behind one administrator prompt. A pending registration
+    /// must be confirmed only after saving the choice. Fails with the prompt's or the step's
     /// cause, [`WakeHelperError::Canceled`] when the person cancels.
-    fn install(&self) -> BoxFuture<'_, Result<(), WakeHelperError>>;
+    fn install(&self) -> BoxFuture<'_, Result<Option<WakeRegistration>, WakeHelperError>>;
 
     /// Removes the helper behind one administrator prompt. Fails as [`Self::install`] fails.
     fn uninstall(&self) -> BoxFuture<'_, Result<(), WakeHelperError>>;
@@ -39,7 +53,7 @@ pub trait MachineWakeHelper: Send + Sync {
     fn status(&self) -> BoxFuture<'_, Result<WakeHelperStatus, WakeHelperError>>;
 }
 
-/// The system's wake helper, installed from the helper program the service ships beside it.
+/// The system's wake helper. The platform decides which installation source to trust.
 pub struct SystemWakeHelper {
     settings: RwLock<()>,
     helper: WakeHelper,
@@ -106,7 +120,15 @@ impl MachineWakeHelper for SystemWakeHelper {
         self.helper.cancel(asked_at).boxed()
     }
 
-    fn install(&self) -> BoxFuture<'_, Result<(), WakeHelperError>> {
+    fn booked(&self) -> BoxFuture<'_, Result<Option<Vec<SystemTime>>, WakeHelperError>> {
+        self.helper.booked().boxed()
+    }
+
+    fn cancels_on_removal(&self) -> bool {
+        WakeHelper::CANCELS_ON_REMOVAL
+    }
+
+    fn install(&self) -> BoxFuture<'_, Result<Option<WakeRegistration>, WakeHelperError>> {
         self.helper
             .install(&self.spawner, &self.helper_program)
             .boxed()
@@ -176,7 +198,7 @@ impl MachineWakeHelper for ScriptedWakeHelper {
         async { Ok(WakeReply::Canceled) }.boxed()
     }
 
-    fn install(&self) -> BoxFuture<'_, Result<(), WakeHelperError>> {
+    fn install(&self) -> BoxFuture<'_, Result<Option<WakeRegistration>, WakeHelperError>> {
         self.record(WakeHelperCall::Install);
         let answer = if self
             .is_install_refused
@@ -185,7 +207,7 @@ impl MachineWakeHelper for ScriptedWakeHelper {
             Err(WakeHelperError::Canceled)
         } else {
             self.set_status(WakeHelperStatus::Installed);
-            Ok(())
+            Ok(None)
         };
         async move { answer }.boxed()
     }

@@ -32,7 +32,8 @@ export function AccountMaintenance({
       wakeHelper !== undefined &&
       wakeHelper.state !== "installed"
     ) {
-      wakeLines.push(helper[wakeHelper.state]);
+      const remedy = helper[wakeHelper.state];
+      if (remedy !== undefined) wakeLines.push(remedy);
     }
   }
   return (

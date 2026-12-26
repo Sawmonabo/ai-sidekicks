@@ -66,7 +66,9 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
-use crate::daemon::machine_settings::account::{UpdateMaintenance, account_maintenance};
+use crate::daemon::machine_settings::account::{
+    UpdateMaintenance, WakeAccess, account_maintenance,
+};
 use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
 use crate::ipc::handlers::provider_account::ProviderAccountMethodSources;
@@ -78,11 +80,13 @@ use crate::orchestration::account_switch::{AccountSwitch, AccountSwitchDeps};
 // What the background sweep of new accounts' homes does, as a stop that ends it names it.
 const MINTED_HOME_SWEEP_TASK: &str = "sweep of the homes a stop left minted for new accounts";
 
-// The wake helper's program, which the service ships beside its own.
+// The bundled helper name on systems installing from the application.
 const WAKE_HELPER_PROGRAM_NAME: &str = "sidekicks-wake-helper";
 
 /// What the account plane is built from.
 pub(crate) struct ProviderAccountPlaneStart<'start> {
+    /// An isolated service never controls another profile's system helper.
+    pub(crate) is_isolated: bool,
     /// Changes of the attached roots that the providers keep in their own account settings.
     pub(crate) project_changes: watch::Receiver<()>,
     /// The settings all accounts follow.
@@ -109,7 +113,7 @@ pub(crate) struct ProviderAccountPlaneStart<'start> {
     pub(crate) machine_device_id: DeviceId,
     /// The thread every child starts on, the wake helper's administrator prompt among them.
     pub(crate) spawner: Spawner,
-    /// The daemon's own program, beside which the wake helper's program is shipped.
+    /// The daemon's program, for platforms with a bundled helper.
     pub(crate) daemon_program: &'start Path,
     /// The sessions' provider processes, whose level control a switch moves a level through.
     pub(crate) provider_sessions: Arc<ProviderSessions>,
@@ -214,6 +218,7 @@ pub(crate) async fn build_provider_account_plane(
     start: ProviderAccountPlaneStart<'_>,
 ) -> ProviderAccountPlane {
     let ProviderAccountPlaneStart {
+        is_isolated,
         project_changes,
         settings,
         reads,
@@ -235,13 +240,19 @@ pub(crate) async fn build_provider_account_plane(
         find_descriptor,
         daemon_started_at,
     } = start;
-    let wake_helper = wake_helper().map(|helper| {
-        Arc::new(SystemWakeHelper::new(
+    let wake = match wake_helper() {
+        None => WakeAccess::Direct,
+        Some(_) if is_isolated => WakeAccess::Isolated,
+        Some(helper) => WakeAccess::Helper(Arc::new(SystemWakeHelper::new(
             helper,
             spawner.clone(),
             daemon_program.with_file_name(WAKE_HELPER_PROGRAM_NAME),
-        )) as Arc<dyn MachineWakeHelper>
-    });
+        ))),
+    };
+    let wake_helper = match &wake {
+        WakeAccess::Helper(helper) => Some(Arc::clone(helper)),
+        WakeAccess::Direct | WakeAccess::Isolated => None,
+    };
     let publisher = Arc::new(ProviderAccountNotifications::new());
     let registry = Arc::new(
         ProviderAccountRegistry::new(
@@ -360,11 +371,7 @@ pub(crate) async fn build_provider_account_plane(
     ));
     ProviderAccountPlane {
         starts,
-        update_maintenance: account_maintenance(
-            Arc::clone(&observer),
-            Arc::clone(&sign_in),
-            wake_helper.clone(),
-        ),
+        update_maintenance: account_maintenance(Arc::clone(&observer), Arc::clone(&sign_in), wake),
         wake_helper,
         methods: ProviderAccountMethodSources {
             accounts: Arc::clone(&registry),

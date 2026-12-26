@@ -202,7 +202,7 @@ async fn the_wake_helper_installs_and_uninstalls_behind_one_prompt() {
     let helper = sidekicks_platforms::wake_helper().expect("macOS supplies the wake helper");
     let program = std::path::Path::new(env!("CARGO_BIN_EXE_sidekicks-wake-helper"));
 
-    helper
+    let _registration = helper
         .install(&spawner, program)
         .await
         .expect("the helper installs");

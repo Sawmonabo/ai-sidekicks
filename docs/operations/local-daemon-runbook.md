@@ -58,6 +58,14 @@ sidekicks daemon stop
 sidekicks daemon start
 ```
 
+## Optional wakes on Linux
+
+**Wake this computer for it** in Settings › Providers needs a system package that supplies `/usr/lib/ai-sidekicks/sidekicks-wake-helper`. The local desktop build does not install this program. The helper and its parent directories must belong to root, have no symbolic links and allow no group or public writes. A checkout, a desktop bundle or a temporary image cannot supply the privileged program.
+
+The system needs systemd, the system bus, `/usr/bin/pkexec`, an authentication agent and hardware that supports waking from sleep. Only one user can register the helper. An isolated profile cannot enable it. Turning the switch on asks for administrator approval. Turning it off cancels outstanding wakes and asks for approval to remove the registration. Turning off a parent switch cancels wakes and keeps the registration.
+
+The helper schedules up to 64 distinct wakes, one minute before an eligible reset within eight days. Its timers activate an empty target. If the machine sleeps through a reset, the service checks eligibility when the machine wakes.
+
 ## SLOs and Thresholds
 
 | Metric                       | Target |
