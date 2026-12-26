@@ -45,6 +45,8 @@ use crate::spawn::environment::{
     ClaudeEnvironmentSources, claude_config_folder, claude_profile_places,
     compose_claude_scratch_folder,
 };
+use crate::spawn::launch::control_only::prepare_guest_control_folder;
+use crate::spawn::launch::installed_build::has_local_managed_mcp_file;
 use crate::spawn::own_setup::distribution;
 
 impl ClaudeSpawnSources {
@@ -96,6 +98,12 @@ pub(crate) enum Request {
     PersonalConfig(ConfigProfile),
     /// Verify or edit one declaration or project switch beside Claude Code.
     Mcp(ConfigRequest),
+    /// Check whether this installation can open its administrator's MCP file.
+    HasManagedMcpFile,
+    /// Prepare the empty working folder for a turn whose launch checks policy separately.
+    ControlFolder,
+    /// Prepare the working folder and read its installation's MCP policy together.
+    PrepareControlRead,
     /// List the original configuration owners whose sessions now use this sign-in.
     RetainedHomes(ProviderAccountId),
     /// Apply a host-verified attachment or switch decision on the disk of the launch.
@@ -176,7 +184,13 @@ impl Request {
     ) -> Result<T, DriverError> {
         if matches!(
             self,
-            Self::NamesSocket { .. } | Self::PeerSend { .. } | Self::Mcp(_)
+            Self::NamesSocket { .. }
+                | Self::PeerSend { .. }
+                | Self::Mcp(_)
+                | Self::HandOver { .. }
+                | Self::HasManagedMcpFile
+                | Self::ControlFolder
+                | Self::PrepareControlRead
         ) {
             return RuleFileRequest::send_if_running(
                 spawner,
@@ -239,14 +253,22 @@ impl Request {
                 .await?
             }
             Self::HandOver { account, user } => {
-                distribution::apply(spawner, &account, user).await?;
-                Ok(Value::Null)
+                serde_json::to_value(distribution::apply(spawner, &account, user).await?)
+                    .map_err(io::Error::other)
             }
             Self::Mcp(request) => {
                 let login = guest_environment(spawner)?.snapshot();
                 let person = check_person_paths(data, &login, &folders.login).await?;
                 request.serve(data, &person).await
             }
+            Self::HasManagedMcpFile => Ok(Value::Bool(has_local_managed_mcp_file().await)),
+            Self::ControlFolder => Ok(serde_json::to_value(
+                prepare_guest_control_folder(data).await?,
+            )?),
+            Self::PrepareControlRead => Ok(serde_json::to_value((
+                prepare_guest_control_folder(data).await?,
+                has_local_managed_mcp_file().await,
+            ))?),
             Self::PersonalConfig(profile) => {
                 let login = guest_environment(spawner)?.snapshot();
                 if profile != ConfigProfile::in_environment(&login, PathRules::Posix) {

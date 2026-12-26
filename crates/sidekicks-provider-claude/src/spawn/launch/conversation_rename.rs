@@ -19,8 +19,7 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeControlSubtype, ClaudeTitleSource,
 };
-use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
-use crate::spawn::launch::control_only::{CLAUDE_SHORT_PROCESS_ARGUMENTS, ClaudeShortProcess};
+use crate::spawn::launch::control_only::ClaudeShortProcess;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 
 /// Renames `conversation` to `title` through Claude Code's own `rename_session`, on one process
@@ -31,7 +30,6 @@ use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 pub(crate) async fn rename_claude_conversation(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
-    has_managed_mcp_file: bool,
     conversation: ClaudeEndedConversation,
     title: String,
 ) -> Result<(), ClaudeLaunchError> {
@@ -43,7 +41,6 @@ pub(crate) async fn rename_claude_conversation(
     let short = ClaudeShortProcess::resume(
         launcher,
         executable,
-        compose_claude_rename_arguments(has_managed_mcp_file),
         working_directory,
         provider_session_id.clone(),
         conversation.payer.launch_token(),
@@ -87,20 +84,6 @@ pub(crate) async fn rename_claude_conversation(
             .into())
         }
     }
-}
-
-// The rename's command line before its resume: a short process with saving on, so the titles
-// Claude Code writes are kept, loading no MCP file of the person's unless an administrator's MCP
-// file is present, under which the flag makes Claude Code exit at start.
-fn compose_claude_rename_arguments(has_managed_mcp_file: bool) -> Vec<String> {
-    let mut arguments: Vec<String> = CLAUDE_SHORT_PROCESS_ARGUMENTS
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    if !has_managed_mcp_file {
-        arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
-    }
-    arguments
 }
 
 // Whether `error` says the process ended before it answered, so the words it left say why.

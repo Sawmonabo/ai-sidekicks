@@ -52,8 +52,10 @@ use crate::session::transport::user_message::{
 use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeRunVisibility, ClaudeSessionSpawn, bring_up_claude_process,
+    compose_claude_session_start_permissions,
 };
 use crate::spawn::launch::control_only::{ClaudeShortProcessArrival, ForwardedArrivals};
+use crate::spawn::launch::questions::{QuestionSource, run_question};
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::settings::ClaudePreApprovals;
 
@@ -85,9 +87,9 @@ pub(crate) struct ClaudeOneTurnRequest<'a> {
     pub(crate) message_checks: Option<ClaudeMessageChecks>,
 }
 
-// What the lead frames so far say about the turn's reply.
+/// What the lead frames so far say about the turn's reply.
 #[derive(Debug, Default)]
-struct OneTurnReading {
+pub(super) struct OneTurnReading {
     // The responses the lead streamed and the block each last started.
     responses: ClaudeStreamedResponses,
     // The id of the last assistant message.
@@ -160,8 +162,36 @@ pub(crate) async fn run_claude_one_turn(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
     shell_lines: &ShellLineReadingBound,
-    request: ClaudeOneTurnRequest<'_>,
+    mut request: ClaudeOneTurnRequest<'_>,
 ) -> ClaudeOneTurnOutcome {
+    if matches!(request.pre_approvals, ClaudePreApprovals::DenyRulesOnly(_)) {
+        let legs = request.spawn.legs;
+        request.spawn.path_rules = legs.path_rules();
+        let permissions = match compose_claude_session_start_permissions(
+            &request.spawn,
+            request.pre_approvals,
+            &[],
+            None,
+        ) {
+            Ok(permissions) => permissions,
+            Err(error) => {
+                return ClaudeOneTurnOutcome {
+                    reply: Err(error.into()),
+                    spend: None,
+                };
+            }
+        };
+        return run_question(
+            launcher,
+            executable,
+            QuestionSource::Session(legs),
+            request.resume_handle,
+            permissions,
+            &request.text,
+            &request.stop,
+        )
+        .await;
+    }
     let session_id = request.spawn.legs.session_id;
     let background_work = &request.spawn.legs.background_work;
     let servers = request.spawn.in_process_servers.cloned();
@@ -215,16 +245,7 @@ pub(crate) async fn run_claude_one_turn(
         ..ClaudeOneTurnSpend::default()
     };
     let turn = async {
-        let frame =
-            compose_claude_user_frame(&request.text, mint_uuid_v7().to_string(), Vec::new());
-        if request.stop.is_cancelled() {
-            return Err(ClaudeLaunchError::TurnStopped);
-        }
-        if let ClaudeWriteAttempt::Failed { cause, .. } =
-            process.send_user_frame(frame, request.hook).await
-        {
-            return Err(ClaudeLaunchError::MessageUnwritten(cause));
-        }
+        send_turn(&process, &request.text, request.hook, &request.stop).await?;
         let mut reading = OneTurnReading::default();
         while let Some((arrival, _)) = arrivals.recv().await {
             match arrival {
@@ -234,13 +255,9 @@ pub(crate) async fn run_claude_one_turn(
                     if let Some(apart_run) = apart_run {
                         apart_run.read_frame(&frame.observation.frame_kind, &frame.text);
                     }
-                    if frame.observation.subagent_id.is_some() {
-                        continue;
+                    if let Some(reply) = reading.read(&frame) {
+                        return reply;
                     }
-                    if is_claude_result_frame_kind(&frame.observation.frame_kind) {
-                        return read_reply(&frame, reading);
-                    }
-                    read_lead_frame(&frame, &mut reading);
                 }
                 ClaudeShortProcessArrival::Request(ClaudeInboundRequestEvent::Request(asked)) => {
                     if asked.request_id.withdrawn.is_cancelled() {
@@ -401,6 +418,23 @@ impl ClaudeOneTurnSpend {
     }
 }
 
+impl OneTurnReading {
+    /// Ignore helper frames and finish only at the lead result, retaining provider refusals.
+    pub(super) fn read(
+        &mut self,
+        frame: &ClaudeStreamFrame,
+    ) -> Option<Result<ClaudeOneTurnReply, ClaudeLaunchError>> {
+        if frame.observation.subagent_id.is_some() {
+            return None;
+        }
+        if is_claude_result_frame_kind(&frame.observation.frame_kind) {
+            return Some(read_reply(frame, std::mem::take(self)));
+        }
+        read_lead_frame(frame, self);
+        None
+    }
+}
+
 // What a lead frame says of the reply, as Claude Code reads a turn: an assistant message's id, its
 // block and the refusal it ends on, a refusal no other model took, and another model taking the
 // refused turn, which retracts the refusal. A streamed message's frame is the block the response
@@ -493,8 +527,25 @@ fn read_reply(
     })
 }
 
-// A stopped turn ends its process at once; a finished one closes it as any session closes.
-async fn end_process(process: &ClaudeCodeProcess, is_stopped: bool) {
+/// Write one message unless already stopped. Propagate a failed write to its caller.
+pub(super) async fn send_turn(
+    process: &ClaudeCodeProcess,
+    text: &OutboundText,
+    hook: Option<HookDispatch>,
+    stop: &CancellationToken,
+) -> Result<(), ClaudeLaunchError> {
+    let frame = compose_claude_user_frame(text, mint_uuid_v7().to_string(), Vec::new());
+    if stop.is_cancelled() {
+        return Err(ClaudeLaunchError::TurnStopped);
+    }
+    if let ClaudeWriteAttempt::Failed { cause, .. } = process.send_user_frame(frame, hook).await {
+        return Err(ClaudeLaunchError::MessageUnwritten(cause));
+    }
+    Ok(())
+}
+
+/// A stopped turn ends its process at once. A finished one closes it as any session closes.
+pub(super) async fn end_process(process: &ClaudeCodeProcess, is_stopped: bool) {
     if is_stopped {
         process.terminate().await;
     } else {

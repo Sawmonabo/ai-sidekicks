@@ -23,6 +23,8 @@ use zeroize::Zeroizing;
 use crate::lifecycle::{ClaudeDriver, internal};
 use crate::session::distribution::Request;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::session::process::ClaudeProcessOutput;
+use crate::session::transport::control::ClaudePermissionMode;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
     claude_profile_places, compose_claude_process_environment, compose_claude_scratch_folder,
@@ -160,26 +162,28 @@ impl<'sources> Commands<'sources> {
         })
     }
 
-    /// Starts the provider's synchronous plugin install without a turn, hooks, or tool servers.
+    /// Starts the provider's synchronous plugin install without a turn, personal hooks or tools.
     pub(super) async fn warm(
         &self,
         driver: &ClaudeDriver,
         account: &RegisteredAccount,
     ) -> Result<(), DriverError> {
-        use crate::spawn::launch::control_only::CLAUDE_CONTROL_ONLY_ARGUMENTS;
-        let arguments = CLAUDE_CONTROL_ONLY_ARGUMENTS
-            .into_iter()
-            .chain(["--strict-mcp-config", "--permission-mode", "dontAsk"])
-            .map(str::to_owned)
-            .collect();
-        let process = ClaudeShortProcess::start(
-            &driver.launcher,
+        let launch = ClaudeShortProcess::compose_launch(
             &self.executable,
-            arguments,
+            driver
+                .launcher
+                .compose_isolated_read_arguments(&self.executable, None)
+                .await?,
             self.scratch.clone(),
             Some(account.account_id.clone()),
             None,
             None,
+            ClaudePermissionMode::DontAsk,
+        );
+        let process = ClaudeShortProcess::open(
+            &driver.launcher,
+            launch,
+            ClaudeProcessOutput::ControlReplies,
         )
         .await
         .map_err(internal)?;

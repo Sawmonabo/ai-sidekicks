@@ -63,6 +63,27 @@ pub(crate) struct Rule {
     not_in_effect: bool,
 }
 
+impl Rule {
+    /// A restriction held by the command line, including initialize delivery.
+    pub(super) fn cli_deny(&self) -> Option<&str> {
+        (!self.not_in_effect && self.source == "cliArg" && self.behavior == "deny")
+            .then_some(self.rule.as_str())
+    }
+
+    /// The tool whose calls might run under a standing grant in dontAsk mode.
+    pub(super) fn preapproved_tool(&self) -> Option<&str> {
+        if self.not_in_effect || self.behavior != "allow" {
+            return None;
+        }
+        Some(
+            self.rule
+                .split_once('(')
+                .map_or(self.rule.as_str(), |(tool, _)| tool)
+                .trim(),
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Description {
     prefix: String,

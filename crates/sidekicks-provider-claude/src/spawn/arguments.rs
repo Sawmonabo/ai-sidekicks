@@ -1,8 +1,7 @@
 //! The command line a Claude Code session process starts with: stream-json both ways with the
 //! person's messages replayed, every permission prompt sent to the daemon, the level's permission
 //! mode, the session's model, how the conversation starts, and the person's own config file of
-//! tool servers, with none of the person's settings files loaded for a process pre-approved
-//! nothing. The daemon's servers ride Claude Code's in-process route, named at `initialize`. Its
+//! tool servers. The daemon's servers use Claude Code's in-process route at `initialize`. Its
 //! settings document and its project's tool servers are named by the launcher, by their files'
 //! paths alone.
 
@@ -19,6 +18,12 @@ use crate::tools::CLAUDE_BUILT_IN_TOOLS;
 /// The flag that has Claude Code load no MCP server but those its command line names; under an
 /// administrator's MCP file it makes Claude Code exit at start instead.
 pub(crate) const CLAUDE_NO_MCP_SERVERS: &str = "--strict-mcp-config";
+
+/// An empty built-in list leaves MCP tools available unless denied separately.
+pub(crate) const NO_BUILT_IN_TOOLS: [&str; 2] = ["--tools", ""];
+
+/// Deny tools from every server, including those loaded by mandatory policy.
+pub(crate) const NO_MCP_TOOLS: [&str; 2] = ["--disallowedTools", "mcp__*"];
 
 /// An empty list keeps all of the person's settings files out of a process.
 pub(crate) const NO_SETTING_SOURCES: [&str; 2] = ["--setting-sources", ""];
@@ -110,9 +115,6 @@ pub(crate) struct ClaudeArgumentsRequest<'a> {
     /// The socket the process listens on for other sessions' messages, which the daemon chose;
     /// `None` leaves Claude Code its own.
     pub(crate) messaging_socket: Option<&'a Path>,
-    /// Whether Claude Code loads the person's user, project and local settings files; the managed
-    /// settings load either way.
-    pub(crate) loads_settings_files: bool,
     /// Whether the model is offered any tool, built in or from a tool server.
     pub(crate) offers_tools: bool,
 }
@@ -140,12 +142,7 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     .map(str::to_owned)
     .into();
     arguments.push(<&str>::from(request.permission_mode).to_owned());
-    arguments.push("--model".to_owned());
-    arguments.push(request.model.to_owned());
-    // Claude Code checks the level itself and clamps one the model does not take.
-    if let Some(RequestedEffort::Level(level)) = request.effort {
-        arguments.extend(["--effort".to_owned(), level.as_str().to_owned()]);
-    }
+    add_model_arguments(&mut arguments, request.model, request.effort);
     if let Some(instructions) = request.agent.map(AgentSettings::instructions)
         && !instructions.is_empty()
     {
@@ -184,9 +181,10 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     let allowlist = request
         .agent
         .and_then(|agent| agent.tool_allowlist.as_deref());
-    if !request.offers_tools || matches!(allowlist, Some([])) {
-        arguments.extend(["--tools", ""].map(str::to_owned));
-        disallowed_tools.push("mcp__*");
+    let [deny_tools, all_mcp] = NO_MCP_TOOLS;
+    let deny_mcp = if !request.offers_tools || matches!(allowlist, Some([])) {
+        arguments.extend(NO_BUILT_IN_TOOLS.map(str::to_owned));
+        true
     } else if let Some(tools) = allowlist {
         let built_ins = CLAUDE_BUILT_IN_TOOLS
             .into_iter()
@@ -194,12 +192,15 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
             .filter(|name| tools.iter().any(|tool| tool.as_str() == *name))
             .collect::<Vec<_>>();
         arguments.extend(["--tools".to_owned(), built_ins.join(",")]);
-        if built_ins.len() == tools.len() {
-            disallowed_tools.push("mcp__*");
-        }
+        built_ins.len() == tools.len()
+    } else {
+        false
+    };
+    if deny_mcp {
+        disallowed_tools.push(all_mcp);
     }
     if !disallowed_tools.is_empty() {
-        arguments.push("--disallowedTools".to_owned());
+        arguments.push(deny_tools.to_owned());
         arguments.extend(disallowed_tools.into_iter().map(str::to_owned));
     }
     // The daemon counts the steps and stops the run at its bound itself; Claude Code's own limit,
@@ -214,11 +215,21 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
         arguments.push("--messaging-socket-path".to_owned());
         arguments.push(socket.display().to_string());
     }
-    // An empty list loads none of the person's files, so none of their allow rules applies.
-    if !request.loads_settings_files {
-        arguments.extend(NO_SETTING_SOURCES.map(str::to_owned));
-    }
     arguments
+}
+
+/// Select the session's model and optional effort on a session or its question copy.
+pub(super) fn add_model_arguments(
+    arguments: &mut Vec<String>,
+    model: &str,
+    effort: Option<&RequestedEffort>,
+) {
+    arguments.push("--model".to_owned());
+    arguments.push(model.to_owned());
+    // Claude Code checks the level itself and clamps one the model does not take.
+    if let Some(RequestedEffort::Level(level)) = effort {
+        arguments.extend(["--effort".to_owned(), level.as_str().to_owned()]);
+    }
 }
 
 /// The arguments that open `conversation` on a process's command line.
@@ -310,7 +321,6 @@ mod tests {
                 provider_session_id: "conversation".to_owned(),
             },
             messaging_socket: None,
-            loads_settings_files: true,
             offers_tools: true,
         });
 

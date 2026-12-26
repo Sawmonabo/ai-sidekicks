@@ -2,7 +2,6 @@
 //! Account ids select local files even after the person switched to another sign-in.
 
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -21,33 +20,33 @@ use crate::mcp::config::trust::ProjectChange;
 use crate::session::conversation_home::guest_config_account;
 use crate::session::distribution::Request;
 use crate::session::rules::FileRequest;
-use crate::spawn::environment::claude_config_folder;
+use crate::spawn::environment::{claude_config_folder, is_claude_telemetry_name};
+use crate::spawn::settings::account_pins::read_account_telemetry;
 
 // The WSL server serves exactly one login for the life of its connection.
 static COPIES: OnceLock<Arc<SetupCopies>> = OnceLock::new();
 
-/// Refresh the actual configuration home before reading its settings for account pins.
+/// Refresh the configuration home and return only its telemetry variable names.
 /// Temporary sign-in folders and the terminal user's own folder receive no copies.
 pub(crate) async fn hand_over(
     spawner: &Spawner,
     guest: &GuestHome,
     environment: &[(String, String)],
     user: Option<ProviderAccountId>,
-) -> Result<Option<PathBuf>, DriverError> {
+) -> Result<Option<Vec<String>>, DriverError> {
     let Some(folder) = claude_config_folder(environment, PathRules::Posix)
         .filter(|folder| is_account_home(&guest.data, folder))
     else {
         return Ok(None);
     };
     let account = guest_config_account(&guest.data, &folder).map_err(internal)?;
-    RuleFileRequest::send::<()>(
-        spawner,
-        guest,
-        DESCRIPTOR.provider_id(),
-        &FileRequest::Session(Request::HandOver { account, user }, None),
-    )
-    .await?;
-    Ok(Some(guest.host_path(&folder)))
+    let names: Vec<String> = Request::HandOver { account, user }
+        .send(spawner, guest)
+        .await?;
+    if !names.iter().all(|name| is_claude_telemetry_name(name)) {
+        return Err(internal(io::Error::from(io::ErrorKind::InvalidData)));
+    }
+    Ok(Some(names))
 }
 
 /// Stop each active server's updates. A disconnected server has lost its watches already.
@@ -77,18 +76,21 @@ pub(crate) async fn apply(
     spawner: &Spawner,
     account: &ProviderAccountId,
     user: Option<ProviderAccountId>,
-) -> io::Result<()> {
+) -> io::Result<Vec<String>> {
     let guest = guest_folders(spawner)?;
     let copies = COPIES
         .get_or_init(|| SetupCopies::new(guest.data.clone(), Some(guest.mounted_data.clone())));
     let login = guest_environment(spawner)?.clone();
     let held = Arc::clone(&copies.handed_over).lock_owned().await;
+    let home = home_path(&guest.data, account);
     if copies
-        .hand_over(held, login, &home_path(&guest.data, account), user)
+        .hand_over(held, login, &home, user)
         .await
         .map_err(io::Error::other)?
     {
-        Ok(())
+        read_account_telemetry(&home)
+            .await
+            .map_err(io::Error::other)
     } else {
         Err(io::ErrorKind::NotFound.into())
     }

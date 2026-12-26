@@ -134,6 +134,7 @@ pub(crate) fn compose_claude_initialize_request(
         agents.extend(agent_pack.iter().map(crate::agent_list::stand_in));
     }
     ClaudeControlRequest::Initialize {
+        disallowed_tools: None,
         hooks: Some(ClaudeHooks {
             user_prompt_submit: vec![unheld(None, ClaudeHookCallback::DeliveryAtPrompt)],
             pre_tool_use,
@@ -250,9 +251,8 @@ impl ClaudeDialogKind {
     }
 }
 
-// The helpers as Claude Code's `initialize` takes them, by name; it refuses one with no
-// description or prompt.
-fn compose_claude_agents(
+/// The named helper definitions for session initialization and the resting session listing.
+pub(crate) fn compose_claude_agents(
     definitions: &[SubagentDefinition],
 ) -> BTreeMap<String, ClaudeAgentDefinition> {
     definitions

@@ -1,9 +1,7 @@
 //! The commands and agents of a session at rest, read from a process that keeps nothing, started in
 //! the session's folder on its account and offered the session's helpers: its `initialize` reply
-//! lists the commands, skills and agents, with no model turn run. The session's own tool servers
-//! are not loaded, so their prompts are not in it. The person's hooks are off, and their own MCP
-//! files are loaded only where an administrator's MCP file is present, since the flag that skips
-//! them makes Claude Code exit at start there.
+//! lists the commands, skills and agents, with no model turn run. The person's hooks and all tools
+//! are off. Mandatory MCP configuration still applies.
 
 use std::path::PathBuf;
 
@@ -12,10 +10,9 @@ use sidekicks_provider::driver::contract::known_names::ProviderAgent;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
-use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
-use crate::spawn::launch::control_only::{
-    ClaudeShortProcess, compose_claude_control_only_arguments,
-};
+use crate::hooks::registration::compose_claude_agents;
+use crate::session::transport::control::ClaudeControlRequest;
+use crate::spawn::launch::control_only::ClaudeShortProcess;
 use crate::spawn::launch::initialize_reply::{
     ClaudeListedCommand, read_claude_initialize_declaration, read_claude_listed_command_rows,
 };
@@ -40,14 +37,15 @@ pub(crate) async fn read_claude_session_listing(
     executable: &ResolvedProviderExecutable,
     working_directory: PathBuf,
     provider_account_id: ProviderAccountId,
-    has_managed_mcp_file: bool,
     definitions: &[SubagentDefinition],
     pack: &sidekicks_provider::driver::session_pack::SkillPack,
 ) -> Result<ClaudeSessionListing, ClaudeLaunchError> {
     let short = ClaudeShortProcess::start(
         launcher,
         executable,
-        compose_claude_command_read_arguments(has_managed_mcp_file),
+        launcher
+            .compose_isolated_read_arguments(executable, None)
+            .await?,
         working_directory,
         Some(provider_account_id),
         None,
@@ -55,20 +53,17 @@ pub(crate) async fn read_claude_session_listing(
     )
     .await?;
     // Sent first and alone, so its wait for the command load is cut short by no other request.
-    let reply = short.initialize_offering(definitions).await;
+    let mut request = ClaudeControlRequest::bare_initialize();
+    if !definitions.is_empty()
+        && let ClaudeControlRequest::Initialize { agents, .. } = &mut request
+    {
+        *agents = Some(compose_claude_agents(definitions));
+    }
+    let reply = short.process.send_initialize(request).await;
     short.close().await;
-    let reply = reply?;
+    let reply = reply?.response;
     Ok(ClaudeSessionListing {
         commands: read_claude_listed_command_rows(reply.as_deref()),
         agents: read_claude_initialize_declaration(reply.as_deref()).agents,
     })
-}
-// The read's command line: a process that keeps nothing, loading no MCP file of the person's unless
-// an administrator's MCP file is present, under which the flag makes Claude Code exit at start.
-fn compose_claude_command_read_arguments(has_managed_mcp_file: bool) -> Vec<String> {
-    let mut arguments = compose_claude_control_only_arguments(None);
-    if !has_managed_mcp_file {
-        arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
-    }
-    arguments
 }

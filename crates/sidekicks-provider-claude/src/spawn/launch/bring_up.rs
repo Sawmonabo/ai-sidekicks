@@ -1,6 +1,6 @@
 //! A session's process brought up: the command line composed from its legs, the process started
-//! with its reader running, then `initialize` with the daemon's hooks and in-process tool
-//! servers, the summarized thinking display and the settings readback, any failure ending the
+//! with its reader running, then `initialize` with the callbacks and servers the process
+//! needs, the summarized thinking display and the settings readback, any failure ending the
 //! process and failing the spawn, since nothing runs on a half-set process.
 
 use std::path::Path;
@@ -13,7 +13,7 @@ use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
 use sidekicks_provider::driver::native_helpers::PackAgent;
-use sidekicks_provider::driver::session_control::{RequestedEffort, SubagentPolicy};
+use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServers, SpawnInProcessToolServers, ToolServerSecretError,
@@ -101,8 +101,7 @@ pub(crate) struct ClaudeBringUpRequest<'a> {
     /// The socket the process listens on for other sessions' messages; `None` for a process
     /// no inbox passes messages to.
     pub(crate) messaging_socket: Option<&'a Path>,
-    /// What the process may do unasked; with only deny rules, it loads none of the person's
-    /// settings files.
+    /// The session's permissions. A question with only deny rules has a separate launch.
     pub(crate) pre_approvals: ClaudePreApprovals<'a>,
     /// Whether the person sees the process, which decides whether their hooks run in it.
     pub(crate) visibility: ClaudeRunVisibility,
@@ -192,8 +191,7 @@ pub(crate) async fn bring_up_claude_process(
         compose_claude_session_start_permissions(&spawn, request.pre_approvals, &[], git.as_ref())?;
     let mut settings = compose_claude_spawn_settings(legs);
     let mut launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
-    let loads_settings_files = matches!(request.pre_approvals, ClaudePreApprovals::Kept);
-    let has_managed_mcp_file = super::installed_build::has_managed_mcp_file(executable).await;
+    let has_managed_mcp_file = launcher.has_managed_mcp_file(executable).await?;
     let mut uses_launch_switches = false;
     let mut persons_servers = None;
     let loads_external = has_managed_mcp_file
@@ -216,7 +214,6 @@ pub(crate) async fn bring_up_claude_process(
                 account: request.account.read(),
                 payer: &legs.payer.folders,
                 settings: &settings,
-                loads_settings_files,
                 working_directory: &legs.working_directory,
             },
         )
@@ -253,6 +250,22 @@ pub(crate) async fn bring_up_claude_process(
         None => ClaudeToolServerSources::NoneOfThePersons,
     };
     settings.disable_all_hooks = matches!(request.visibility, ClaudeRunVisibility::Hidden { .. });
+    let offers_tools = !matches!(
+        request.visibility,
+        ClaudeRunVisibility::Hidden {
+            offers_tools: false
+        }
+    );
+    // The title, generation and prompt workers need no callbacks. A held task
+    // resumes a real conversation and still needs its registered servers.
+    let tool_free_worker = !offers_tools
+        && matches!(
+            request.conversation,
+            ClaudeConversationStart::Unkept {
+                resume_handle: None
+            }
+        )
+        && spawn.in_process_servers.is_none();
     // A fork's predecessor keeps running on the session's channel until the fork is adopted, which
     // binds the channel then, so a fork that fails leaves it on the predecessor's process.
     let binds_command_channel =
@@ -271,21 +284,14 @@ pub(crate) async fn bring_up_claude_process(
         tool_servers,
         conversation: request.conversation,
         messaging_socket: request.messaging_socket,
-        loads_settings_files,
-        offers_tools: !matches!(
-            request.visibility,
-            ClaudeRunVisibility::Hidden {
-                offers_tools: false
-            }
-        ),
+        offers_tools,
     });
-    crate::agent_list::restrict_lead(&mut arguments, legs);
-    if !matches!(
-        request.visibility,
-        ClaudeRunVisibility::Hidden {
-            offers_tools: false
-        }
-    ) {
+    if tool_free_worker {
+        settings.hooks = None;
+    } else {
+        crate::agent_list::restrict_lead(&mut arguments, legs);
+    }
+    if offers_tools {
         crate::session_pack::apply_pack(
             &sidekicks_std::mutex_lock::lock(&legs.skill_pack),
             &mut arguments,
@@ -336,12 +342,21 @@ pub(crate) async fn bring_up_claude_process(
             return Err(ClaudeLaunchError::Spawn(error));
         }
     }
+    // disableAllHooks suppresses personal hooks but leaves SDK callbacks active.
+    let initialize = if tool_free_worker {
+        ClaudeControlRequest::bare_initialize()
+    } else {
+        compose_claude_initialize_request(
+            legs.subagent_policy.as_ref(),
+            spawn.agent_pack,
+            in_process_servers,
+            legs.command_channel.is_some(),
+        )
+    };
     match configure(
         &process,
         legs.effort.as_ref(),
-        legs.subagent_policy.as_ref(),
-        spawn.agent_pack,
-        (in_process_servers, legs.command_channel.is_some()),
+        initialize,
         &ClaudeAddedFolderPlaces::of(
             &legs.working_folders,
             &legs.spawn_environment,
@@ -401,30 +416,11 @@ pub(crate) fn compose_claude_session_start_permissions(
     )
 }
 
-// `initialize`, the model's default effort where the session asks for it, the settings readback,
-// the session's rules and sandbox and the thinking display, in order: the readback names the
-// folders the person's settings add, resolved in `places`, which the rules
-// `compose_start_permissions` makes of them cover, and rules sent before any turn are replaced
-// whole by each later send, where a launch value would stack under it.
-async fn configure(
-    process: &ClaudeCodeProcess,
+/// Apply the requested model default in memory. Fail if the provider refuses the change.
+pub(super) async fn apply_model_default(
+    process: &dyn ClaudeProcessChannel,
     effort: Option<&RequestedEffort>,
-    subagent_policy: Option<&SubagentPolicy>,
-    agent_pack: &[PackAgent],
-    (in_process_servers, wrapped): (Vec<String>, bool),
-    places: &ClaudeAddedFolderPlaces<'_>,
-    compose_start_permissions: impl FnOnce(
-        &[ClaudeAddedFolder],
-    ) -> Result<ClaudeFlagSettings, ClaudeRulesError>,
-) -> Result<(Option<Box<RawValue>>, ClaudeSettingsReadback), ClaudeLaunchError> {
-    let initialize = process
-        .send_initialize(compose_claude_initialize_request(
-            subagent_policy,
-            agent_pack,
-            in_process_servers,
-            wrapped,
-        ))
-        .await?;
+) -> Result<(), ClaudeLaunchError> {
     // The model's own default is a flag setting, never `/effort auto`, which rewrites the person's
     // settings file; sent before the read-back, so the level it reports is the one applied.
     if matches!(effort, Some(RequestedEffort::ModelDefault)) {
@@ -437,6 +433,25 @@ async fn configure(
             })
             .await?;
     }
+    Ok(())
+}
+
+// `initialize`, the model's default effort where the session asks for it, the settings readback,
+// the session's rules and sandbox and the thinking display, in order: the readback names the
+// folders the person's settings add, resolved in `places`, which the rules
+// `compose_start_permissions` makes of them cover, and rules sent before any turn are replaced
+// whole by each later send, where a launch value would stack under it.
+async fn configure(
+    process: &ClaudeCodeProcess,
+    effort: Option<&RequestedEffort>,
+    initialize: ClaudeControlRequest,
+    places: &ClaudeAddedFolderPlaces<'_>,
+    compose_start_permissions: impl FnOnce(
+        &[ClaudeAddedFolder],
+    ) -> Result<ClaudeFlagSettings, ClaudeRulesError>,
+) -> Result<(Option<Box<RawValue>>, ClaudeSettingsReadback), ClaudeLaunchError> {
+    let initialize = process.send_initialize(initialize).await?;
+    apply_model_default(process, effort).await?;
     let settings = process
         .send_control_request(ClaudeControlRequest::GetSettings {})
         .await?;

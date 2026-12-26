@@ -46,6 +46,7 @@ mod reading;
 
 pub(crate) use listing::Request as FileRequest;
 pub use listing::serve_rule_files;
+pub(crate) use reading::question_preapprovals;
 
 // The project's own settings file Claude Code keeps on this machine, from a folder, and its exclude
 // line, read from the worktree's root.

@@ -40,7 +40,6 @@ use crate::session::process::{
     CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken, ClaudeProcessLaunch,
 };
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
-use crate::spawn::arguments::NO_SETTING_SOURCES;
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::control_only::{
     ClaudeShortProcess, compose_claude_control_only_arguments,
@@ -64,8 +63,6 @@ pub(crate) struct ClaudeLaunchProbe<'a> {
     pub(crate) payer: &'a ProviderAccountFolders,
     /// The launch settings before adding exclusions for individual names.
     pub(crate) settings: &'a ClaudeSpawnSettings,
-    /// Whether this process loads the person's settings files.
-    pub(crate) loads_settings_files: bool,
     /// The session folder as the child spells it.
     pub(crate) working_directory: &'a Path,
 }
@@ -77,7 +74,6 @@ pub(super) struct ProbeInput {
     folder: ProbeFolder,
     expected: [u8; 32],
     names: BTreeSet<String>,
-    loads_settings_files: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,40 +134,39 @@ impl ProbeInput {
         if let Some(user) = config.user {
             profile[MCP_SERVERS_MEMBER] = Value::Object(user);
         }
-        // Hold the highest-priority name so no other profile can override the copy.
-        let mut inputs = vec![(
-            LEGACY_PERSON_CONFIG_FILE.to_owned(),
-            serde_json::to_vec(&profile)?,
-        )];
-        let mut telemetry = Vec::new();
-        if self.loads_settings_files {
-            // Do not queue a second read behind our own lock on the profile.
-            let selected = read_within_ceiling(&files.user_settings, resolve).await?;
-            if selected == source.file {
+        // Do not queue a second read behind our own lock on the profile.
+        let selected = read_within_ceiling(&files.user_settings, resolve).await?;
+        if selected == source.file {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let settings = match ConfigFile::personal(&files.user_settings, data, None).await {
+            Ok(settings) if settings.file != selected => {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            let settings = match ConfigFile::personal(&files.user_settings, data, None).await {
-                Ok(settings) if settings.file != selected => {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                Ok(settings) => {
-                    read_checked_file(&settings, |bytes| {
-                        Ok(
-                            serde_json::from_str::<Map<String, Value>>(&decode_inbound_json(bytes))
-                                .ok(),
-                        )
-                    })
-                    .await?
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            telemetry = telemetry_names(settings.as_ref());
-            inputs.push((
+            Ok(settings) => {
+                read_checked_file(&settings, |bytes| {
+                    Ok(
+                        serde_json::from_str::<Map<String, Value>>(&decode_inbound_json(bytes))
+                            .ok(),
+                    )
+                })
+                .await?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let telemetry = telemetry_names(settings.as_ref());
+        // Hold the highest-priority name so no other profile can override the copy.
+        let inputs = vec![
+            (
+                LEGACY_PERSON_CONFIG_FILE.to_owned(),
+                serde_json::to_vec(&profile)?,
+            ),
+            (
                 CLAUDE_USER_SETTINGS_FILE.to_owned(),
                 serde_json::to_vec(&settings.unwrap_or_default())?,
-            ));
-        }
+            ),
+        ];
         source.verify().await?;
         let parent = compose_claude_private_files_folder(data);
         run_on_blocking_thread(move || match self.folder {
@@ -305,7 +300,6 @@ impl ClaudeLaunchProbe<'_> {
                 .map(claude_reported_server_name)
                 .chain(session_off.iter().cloned())
                 .collect(),
-            loads_settings_files: self.loads_settings_files,
         };
         let telemetry = access
             .prepare_probe(self.working_directory, switches, input)
@@ -324,10 +318,6 @@ impl ClaudeLaunchProbe<'_> {
         mut settings: ClaudeSpawnSettings,
     ) -> io::Result<HashMap<McpServerName, McpServerBindingRef>> {
         let guest = self.executable.guest.as_deref();
-        let mut arguments = compose_claude_control_only_arguments(None);
-        if !self.loads_settings_files {
-            arguments.extend(NO_SETTING_SOURCES.map(str::to_owned));
-        }
         let mut environment = self.executable.environment.clone();
         let rules = if guest.is_some() {
             PathRules::Posix
@@ -357,7 +347,7 @@ impl ClaudeLaunchProbe<'_> {
         let launch = ClaudeProcessLaunch {
             guest: self.executable.guest.clone(),
             start: self.executable.start.clone(),
-            arguments,
+            arguments: compose_claude_control_only_arguments(None),
             settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
             project_tool_servers: None,
             environment,

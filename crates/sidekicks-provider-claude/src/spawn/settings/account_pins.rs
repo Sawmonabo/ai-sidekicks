@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
-use sidekicks_platforms::{PathRules, distribution_of};
+use sidekicks_platforms::PathRules;
 
 use crate::DESCRIPTOR;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
@@ -44,32 +44,22 @@ pub(crate) struct ClaudeAccountPins {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NoCommand;
 
-impl ClaudeSpawnSettings {
-    /// Pins a process started in `environment` on `account_home` to that account over the person's
-    /// settings copy there, as [`Self::pin_to_account`] does. Fails as the copy cannot be read.
-    pub(crate) async fn pin_to_account_home(
-        &mut self,
-        environment: &[(String, String)],
-        account_home: &Path,
-    ) -> Result<(), ClaudeSettingsReadError> {
-        let copy_file = account_home.join(CLAUDE_USER_SETTINGS_FILE);
-        let copy = read_claude_settings_file(&copy_file)
-            .await
-            .map_err(|failure| ClaudeSettingsReadError {
-                path: copy_file,
-                failure,
-            })?;
-        // Linux names are case-sensitive. Never promote a differently cased variable into
-        // a credential setting when the host reads the distribution's settings over UNC.
-        let rules = if distribution_of(account_home).is_some() {
-            PathRules::Posix
-        } else {
-            PathRules::NATIVE
-        };
-        self.pin_to_account(environment, telemetry_names(copy.as_ref()), rules);
-        Ok(())
-    }
+/// Read the copied telemetry names on the same system as the account home.
+/// Fail if the settings copy is unreadable.
+pub(crate) async fn read_account_telemetry(
+    account_home: &Path,
+) -> Result<Vec<String>, ClaudeSettingsReadError> {
+    let copy_file = account_home.join(CLAUDE_USER_SETTINGS_FILE);
+    let copy = read_claude_settings_file(&copy_file)
+        .await
+        .map_err(|failure| ClaudeSettingsReadError {
+            path: copy_file,
+            failure,
+        })?;
+    Ok(telemetry_names(copy.as_ref()))
+}
 
+impl ClaudeSpawnSettings {
     /// Pin sign-in, routing and folder variables to the process's own environment.
     /// Clear telemetry from the selected settings copy unless the daemon supplies it.
     pub(crate) fn pin_to_account(

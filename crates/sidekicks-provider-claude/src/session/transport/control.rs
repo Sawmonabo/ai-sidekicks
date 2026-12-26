@@ -25,6 +25,9 @@ pub(crate) enum ClaudeControlRequest {
         /// carrying hooks resolves every callback still held.
         #[serde(skip_serializing_if = "Option::is_none")]
         hooks: Option<ClaudeHooks>,
+        /// Restrictions sent over stdin when requested by `--initialize-fields`.
+        #[serde(rename = "disallowedTools", skip_serializing_if = "Option::is_none")]
+        disallowed_tools: Option<Vec<String>>,
         /// The session's helper definitions by name; absent when it declares none.
         #[serde(skip_serializing_if = "Option::is_none")]
         agents: Option<BTreeMap<String, ClaudeAgentDefinition>>,
@@ -714,6 +717,7 @@ impl ClaudeControlRequest {
     pub(crate) fn bare_initialize() -> Self {
         Self::Initialize {
             hooks: None,
+            disallowed_tools: None,
             agents: None,
             supported_dialog_kinds: None,
             per_task_stop_affordance: None,
@@ -726,14 +730,7 @@ impl ClaudeControlRequest {
     /// which answers what the process holds, or the negative control; `None` for any other name.
     pub(crate) fn probe(probe_name: &str) -> Option<Self> {
         if probe_name == ClaudeControlSubtype::Initialize.as_str() {
-            Some(Self::Initialize {
-                hooks: None,
-                agents: None,
-                supported_dialog_kinds: None,
-                per_task_stop_affordance: None,
-                sdk_mcp_servers: None,
-                sdk_mcp_server_configs: None,
-            })
+            Some(Self::bare_initialize())
         } else if probe_name == ClaudeControlSubtype::NegativeControl.as_str() {
             Some(Self::NegativeControl {})
         } else {

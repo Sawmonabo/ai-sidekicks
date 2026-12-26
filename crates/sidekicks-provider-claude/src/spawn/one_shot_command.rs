@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_platforms::{
-    ChildExit, Spawner, is_native_spawn_refusal, read_child_exit, wrap_child_command,
+    ChildExit, PathRules, Spawner, is_native_spawn_refusal, read_child_exit, wrap_child_command,
 };
 use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::driver::ProviderAccountFolders;
@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::arguments::CLAUDE_SETTINGS_FLAG;
 use super::command::compose_claude_command;
 use super::settings::ClaudeSpawnSettings;
+use super::settings::account_pins::read_account_telemetry;
 use crate::account::ClaudeProbeFolders;
 use crate::session::settings_file::ClaudeSettingsReadError;
 
@@ -56,13 +57,6 @@ pub(crate) enum ClaudeCommandInput<'a> {
     KeepErrors,
     /// Write a single JSON object to stdin without retaining errors.
     Secrets(&'a [u8]),
-    /// A question on a terminal copy, written on stdin, with only deny rules in its settings.
-    Question {
-        /// The question, kept off the command line.
-        text: &'a str,
-        /// The provider and person's denies, with no allows.
-        permissions: crate::session::transport::control::ClaudePermissionsDocument,
-    },
 }
 
 /// How a one-shot command ended.
@@ -102,19 +96,21 @@ pub(crate) fn compose_claude_subcommand_arguments(
         .collect()
 }
 
-/// The export-off document of a subcommand started in `environment`, pinned to its account where
-/// it runs on `account_home`. Fails as the person's settings copy there cannot be read.
-pub(crate) async fn compose_claude_subcommand_settings(
-    environment: &[(String, String)],
-    account_home: Option<&Path>,
-) -> Result<ClaudeSpawnSettings, ClaudeSettingsReadError> {
+/// Disable exporters and pin a subcommand to the selected account. A temporary
+/// sign-in home has no settings copy, so it supplies an empty list.
+pub(crate) fn compose_claude_subcommand_settings(
+    executable: &ResolvedProviderExecutable,
+    telemetry: Option<Vec<String>>,
+) -> ClaudeSpawnSettings {
     let mut settings = ClaudeSpawnSettings::export_off();
-    if let Some(account_home) = account_home {
-        settings
-            .pin_to_account_home(environment, account_home)
-            .await?;
+    if let Some(names) = telemetry {
+        let rules = executable
+            .guest
+            .as_ref()
+            .map_or(PathRules::NATIVE, |_| PathRules::Posix);
+        settings.pin_to_account(&executable.environment, names, rules);
     }
-    Ok(settings)
+    settings
 }
 
 /// Runs `executable` with `arguments` after the export-off settings, pinned to its account where it
@@ -134,26 +130,39 @@ pub(crate) async fn run_claude_one_shot(
     take_output: Option<&mut ClaudeOneShotOutputTaker<'_>>,
     input: ClaudeCommandInput<'_>,
 ) -> Result<ClaudeOneShotExit, ClaudeOneShotError> {
-    let host_home = match (&executable.guest, account_home) {
-        (Some(guest), Some(folder)) => {
-            let home = super::own_setup::distribution::hand_over(
+    let telemetry = match (&executable.guest, account_home) {
+        (_, None) => None,
+        (None, Some(home)) => Some(
+            read_account_telemetry(home)
+                .await
+                .map_err(ClaudeOneShotError::SettingsCopy)?,
+        ),
+        (Some(_), Some(_))
+            if matches!(
+                input,
+                ClaudeCommandInput::LoginStatus(_)
+                    | ClaudeCommandInput::SignOut {
+                        temporary: Some(_),
+                        ..
+                    }
+            ) =>
+        {
+            Some(Vec::new())
+        }
+        (Some(guest), Some(_)) => {
+            let names = super::own_setup::distribution::hand_over(
                 spawner,
                 guest,
                 &executable.environment,
                 None,
             )
             .await
-            .map_err(|error| ClaudeOneShotError::Start(io::Error::other(error)))?;
-            Some(home.unwrap_or_else(|| guest.host_path(folder)))
+            .map_err(|error| ClaudeOneShotError::Start(io::Error::other(error)))?
+            .ok_or_else(|| ClaudeOneShotError::Start(io::ErrorKind::InvalidInput.into()))?;
+            Some(names)
         }
-        _ => None,
     };
-    let mut settings = compose_claude_subcommand_settings(
-        &executable.environment,
-        host_home.as_deref().or(account_home),
-    )
-    .await
-    .map_err(ClaudeOneShotError::SettingsCopy)?;
+    let settings = compose_claude_subcommand_settings(executable, telemetry);
     let keeps_errors = matches!(input, ClaudeCommandInput::KeepErrors);
     let mut sign_out = None;
     let mut login = None;
@@ -172,10 +181,6 @@ pub(crate) async fn run_claude_one_shot(
             None
         }
         ClaudeCommandInput::Secrets(bytes) => Some(bytes),
-        ClaudeCommandInput::Question { text, permissions } => {
-            settings.permissions = Some(permissions);
-            Some(text.as_bytes())
-        }
     };
     let arguments = compose_claude_subcommand_arguments(&settings, arguments);
     if let Some(guest) = &executable.guest {

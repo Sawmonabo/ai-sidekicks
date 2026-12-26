@@ -41,9 +41,7 @@ use crate::session::process::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken};
 use crate::session::rules::FileRequest;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
-use crate::spawn::launch::control_only::{
-    ClaudeShortProcess, compose_claude_control_only_arguments,
-};
+use crate::spawn::launch::control_only::{ClaudeShortProcess, isolated_read_arguments};
 
 /// The data folder's folder of the limits reads' own folders, one per read.
 const CLAUDE_LIMITS_READ_FOLDER: [&str; 2] = ["claude", "limits-read"];
@@ -98,15 +96,15 @@ async fn observe_claude_limits(
                     Some(_) => sidekicks_platforms::PathRules::NATIVE.posix_form(&debug_file),
                     None => debug_file.to_string_lossy().into_owned(),
                 };
-                let mut arguments = compose_claude_control_only_arguments(None);
+                let (working_folder, managed) =
+                    legs.launcher.prepare_control_read(executable).await?;
+                let mut arguments = isolated_read_arguments(managed, None);
                 arguments.extend(["--debug-file".to_owned(), debug_argument]);
                 let short = ClaudeShortProcess::start(
                     &legs.launcher,
                     executable,
                     arguments,
-                    legs.launcher
-                        .control_folder_for(executable.guest.as_deref())
-                        .await?,
+                    working_folder,
                     Some(provider_account_id.clone()),
                     Some(ClaudeLaunchToken::for_probe(selection, None)),
                     None,

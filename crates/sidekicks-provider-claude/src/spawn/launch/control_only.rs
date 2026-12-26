@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -19,14 +19,14 @@ use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::inspector::SessionAutoMemoryReading;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
-use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
 use sidekicks_provider::lenient_json::{read_is_non_empty_text, read_lenient};
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::hooks::registration::compose_claude_initialize_request;
+use crate::session::distribution::Request;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
@@ -40,12 +40,12 @@ use crate::session::transport::control::{
 };
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeModelCatalogReading};
-use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
+use crate::spawn::arguments::{CLAUDE_NO_MCP_SERVERS, NO_BUILT_IN_TOOLS, NO_MCP_TOOLS};
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::settings::{ClaudeLaunchSettings, ClaudeSpawnSettings};
 
 /// The command line every short process starts with: stream-json both ways, each frame written.
-pub(crate) const CLAUDE_SHORT_PROCESS_ARGUMENTS: [&str; 6] = [
+pub(super) const CLAUDE_SHORT_PROCESS_ARGUMENTS: [&str; 6] = [
     "-p",
     "--input-format",
     "stream-json",
@@ -242,20 +242,35 @@ impl ClaudeProcessListener for ForwardedArrivals {
     }
 }
 
-/// Initializes a short process with its helper definitions and no in-process tool server.
-pub(crate) fn compose_claude_short_initialize_request(
-    definitions: &[SubagentDefinition],
-) -> ClaudeControlRequest {
-    let offered = SubagentPolicy::Enabled {
-        helpers_at_once: None,
-        helper_depth: None,
-        definitions: definitions.to_vec(),
-    };
-    compose_claude_initialize_request(Some(&offered), &[], Vec::new(), false)
-}
-
 impl ClaudeProcessLauncher {
-    /// Creates the empty working folder where the executable runs, in its path spelling.
+    /// Compose a tool-free read. Fail if the selected distribution cannot report its MCP policy.
+    pub(crate) async fn compose_isolated_read_arguments(
+        &self,
+        executable: &ResolvedProviderExecutable,
+        model: Option<&str>,
+    ) -> Result<Vec<String>, DriverError> {
+        let managed = self.has_managed_mcp_file(executable).await?;
+        Ok(isolated_read_arguments(managed, model))
+    }
+
+    /// Make the empty folder and check policy in one request. Fail if the guest cannot answer
+    /// or the folder cannot be made.
+    pub(crate) async fn prepare_control_read(
+        &self,
+        executable: &ResolvedProviderExecutable,
+    ) -> Result<(PathBuf, bool), ClaudeLaunchError> {
+        if let Some(guest) = &executable.guest {
+            return Ok(Request::PrepareControlRead
+                .send(&self.spawner, guest)
+                .await?);
+        }
+        Ok((
+            self.control_only_folder().await?,
+            self.has_managed_mcp_file(executable).await?,
+        ))
+    }
+
+    /// Create the empty folder for a subsequent turn. Fail if its target cannot prepare it.
     pub(crate) async fn control_folder_for(
         &self,
         guest: Option<&sidekicks_provider::wsl::GuestHome>,
@@ -263,15 +278,37 @@ impl ClaudeProcessLauncher {
         let Some(guest) = guest else {
             return self.control_only_folder().await;
         };
-        let folder = super::CLAUDE_CONTROL_ONLY_FOLDER
-            .iter()
-            .fold(guest.data.clone(), |path, name| path.join(name));
-        let folder = PathBuf::from(sidekicks_platforms::PathRules::NATIVE.posix_form(&folder));
-        tokio::fs::create_dir_all(guest.host_path(&folder))
-            .await
-            .map_err(ClaudeLaunchError::ControlOnlyFolder)?;
-        Ok(folder)
+        Ok(Request::ControlFolder.send(&self.spawner, guest).await?)
     }
+}
+
+/// Create the control folder under the distribution's verified data root or return the I/O error.
+pub(crate) async fn prepare_guest_control_folder(data: &Path) -> std::io::Result<PathBuf> {
+    let folder = super::CLAUDE_CONTROL_ONLY_FOLDER
+        .iter()
+        .fold(data.to_owned(), |path, name| path.join(name));
+    tokio::fs::create_dir_all(&folder).await?;
+    Ok(folder)
+}
+
+/// Compose a read after its working folder and MCP policy have been resolved together.
+pub(crate) fn isolated_read_arguments(managed: bool, model: Option<&str>) -> Vec<String> {
+    let mut arguments = compose_claude_control_only_arguments(model);
+    isolate_tools(managed, &mut arguments);
+    arguments
+}
+
+fn isolate_tools(managed: bool, arguments: &mut Vec<String>) {
+    arguments.extend(NO_BUILT_IN_TOOLS.map(str::to_owned));
+    arguments.extend(NO_MCP_TOOLS.map(str::to_owned));
+    if let Some(flag) = strict_mcp_argument(managed) {
+        arguments.push(flag.to_owned());
+    }
+}
+
+/// Restrict discovery only where Claude Code accepts the flag.
+pub(crate) fn strict_mcp_argument(managed: bool) -> Option<&'static str> {
+    (!managed).then_some(CLAUDE_NO_MCP_SERVERS)
 }
 
 impl ClaudeShortProcess {
@@ -295,11 +332,12 @@ impl ClaudeShortProcess {
             provider_account_id,
             token,
             pack,
+            ClaudePermissionMode::Default,
         );
         Self::open(launcher, launch, ClaudeProcessOutput::ControlReplies).await
     }
 
-    /// Prepare a short process in default mode, including its probe folders and any
+    /// Prepare a short process in the requested mode, including its probe folders and any
     /// supplied token, before choosing how to read its output.
     pub(crate) fn compose_launch(
         executable: &ResolvedProviderExecutable,
@@ -308,39 +346,44 @@ impl ClaudeShortProcess {
         provider_account_id: Option<ProviderAccountId>,
         token: Option<ClaudeLaunchToken>,
         pack: Option<&sidekicks_provider::driver::session_pack::SkillPack>,
+        mode: ClaudePermissionMode,
     ) -> ClaudeProcessLaunch {
         let mut settings = ClaudeSpawnSettings::short_process();
         if let Some(pack) = pack {
             crate::session_pack::apply_pack(pack, &mut arguments, &mut settings);
         }
-        Self::in_default_mode(ClaudeProcessLaunch {
-            guest: executable.guest.clone(),
-            start: executable.start.clone(),
-            arguments,
-            settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
-            project_tool_servers: None,
-            environment: executable.environment.clone(),
-            working_folder,
-            provider_session_id: mint_uuid_v7().to_string(),
-            account: ClaudeProcessAccount::new(provider_account_id),
-            token,
-            telemetry_target: None,
-        })
+        Self::in_mode(
+            ClaudeProcessLaunch {
+                guest: executable.guest.clone(),
+                start: executable.start.clone(),
+                arguments,
+                settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
+                project_tool_servers: None,
+                environment: executable.environment.clone(),
+                working_folder,
+                provider_session_id: mint_uuid_v7().to_string(),
+                account: ClaudeProcessAccount::new(provider_account_id),
+                token,
+                telemetry_target: None,
+            },
+            mode,
+        )
     }
 
-    /// Starts `executable` with `arguments` in `working_folder`, resuming the conversation
-    /// `provider_session_id`, which names the process in its diagnostics, with a short process's
-    /// settings and every hook of the person's off. It reads no account's sealed token, since
-    /// Claude Code answers a resumed conversation's requests without a sign-in. Fails as the
-    /// launcher's start does.
-    pub(crate) async fn resume(
+    /// Resumes a conversation with saving on, tools and personal hooks off. Fails if policy
+    /// cannot be checked or the process cannot start.
+    pub(super) async fn resume(
         launcher: &ClaudeProcessLauncher,
         executable: &ResolvedProviderExecutable,
-        mut arguments: Vec<String>,
         working_folder: PathBuf,
         provider_session_id: String,
         token: ClaudeLaunchToken,
     ) -> Result<Self, ClaudeLaunchError> {
+        let mut arguments: Vec<String> = CLAUDE_SHORT_PROCESS_ARGUMENTS.map(str::to_owned).into();
+        isolate_tools(
+            launcher.has_managed_mcp_file(executable).await?,
+            &mut arguments,
+        );
         arguments.extend(["--resume".to_owned(), provider_session_id.clone()]);
         let launch = ClaudeProcessLaunch {
             guest: executable.guest.clone(),
@@ -366,22 +409,22 @@ impl ClaudeShortProcess {
     ) -> Result<Self, ClaudeLaunchError> {
         Self::open(
             launcher,
-            Self::in_default_mode(launch),
+            Self::in_mode(launch, ClaudePermissionMode::Default),
             ClaudeProcessOutput::ControlReplies,
         )
         .await
     }
 
-    fn in_default_mode(mut launch: ClaudeProcessLaunch) -> ClaudeProcessLaunch {
+    fn in_mode(mut launch: ClaudeProcessLaunch, mode: ClaudePermissionMode) -> ClaudeProcessLaunch {
         launch.arguments.extend([
             "--permission-mode".to_owned(),
-            <&str>::from(ClaudePermissionMode::Default).to_owned(),
+            <&str>::from(mode).to_owned(),
         ]);
         launch
     }
 
     /// Start the prepared launch with the output its caller consumes. Propagate launch failures.
-    pub(super) async fn open(
+    pub(crate) async fn open(
         launcher: &ClaudeProcessLauncher,
         launch: ClaudeProcessLaunch,
         output: ClaudeProcessOutput,
@@ -394,51 +437,11 @@ impl ClaudeShortProcess {
         })
     }
 
-    /// Starts a process that keeps nothing in `working_folder`, the daemon's empty folder where
-    /// `None`, on `model` and under `provider_account_id`'s account where given, handed `token`
-    /// as [`Self::start`] hands it. Fails as the launcher's start does.
-    pub(crate) async fn start_control_only(
-        launcher: &ClaudeProcessLauncher,
-        executable: &ResolvedProviderExecutable,
-        working_folder: Option<PathBuf>,
-        model: Option<&str>,
-        provider_account_id: Option<ProviderAccountId>,
-        token: Option<ClaudeLaunchToken>,
-    ) -> Result<Self, ClaudeLaunchError> {
-        let working_folder = match working_folder {
-            Some(folder) => folder,
-            None => {
-                launcher
-                    .control_folder_for(executable.guest.as_deref())
-                    .await?
-            }
-        };
-        Self::start(
-            launcher,
-            executable,
-            compose_claude_control_only_arguments(model),
-            working_folder,
-            provider_account_id,
-            token,
-            None,
-        )
-        .await
-    }
-
     /// Sends `initialize` and answers its reply. Fails as `send_initialize` does.
     pub(crate) async fn initialize(&self) -> Result<Option<Box<RawValue>>, ClaudeSessionError> {
-        self.initialize_offering(&[]).await
-    }
-
-    /// Sends `initialize` offering `definitions` as the process's agents, beside the ones it finds
-    /// on disk, and answers its reply. Fails as `send_initialize` does.
-    pub(crate) async fn initialize_offering(
-        &self,
-        definitions: &[SubagentDefinition],
-    ) -> Result<Option<Box<RawValue>>, ClaudeSessionError> {
         Ok(self
             .process
-            .send_initialize(compose_claude_short_initialize_request(definitions))
+            .send_initialize(ClaudeControlRequest::bare_initialize())
             .await?
             .response)
     }
@@ -472,19 +475,13 @@ pub(super) async fn read_agent_memory_switch(
     executable: &ResolvedProviderExecutable,
     working_folder: PathBuf,
     switch: Option<bool>,
-    has_managed_mcp_file: bool,
 ) -> Result<bool, ClaudeLaunchError> {
     let deadline = tokio::time::Instant::now() + CLAUDE_REQUEST_DEADLINE;
     let mut settings = ClaudeSpawnSettings::short_process();
     settings.auto_memory_enabled = switch;
-    let mut arguments: Vec<_> = CLAUDE_CONTROL_ONLY_ARGUMENTS
-        .into_iter()
-        .chain(["--tools", ""])
-        .map(str::to_owned)
-        .collect();
-    if !has_managed_mcp_file {
-        arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
-    }
+    let arguments = launcher
+        .compose_isolated_read_arguments(executable, None)
+        .await?;
     let short = ClaudeShortProcess::launch(
         launcher,
         ClaudeProcessLaunch {
@@ -506,26 +503,42 @@ pub(super) async fn read_agent_memory_switch(
     let cancel = tokio_util::sync::CancellationToken::new();
     let _cancel = cancel.clone().drop_guard();
     tokio::spawn(async move {
-        let read=async {
-            short.process.send_initialize(ClaudeControlRequest::bare_initialize()).await?;
-            let reply=short.process.send_control_request(ClaudeControlRequest::GetMemoryDialog{}).await?;
+        let read = async {
+            short.initialize().await?;
+            let reply = short
+                .process
+                .send_control_request(ClaudeControlRequest::GetMemoryDialog {})
+                .await?;
             match crate::session::memory::read_claude_memory_dialog(reply.response.as_deref()) {
-                SessionAutoMemoryReading::Read { enabled, .. }=> Ok(enabled),
-                SessionAutoMemoryReading::Unread{..}|SessionAutoMemoryReading::ListedAtNextStart{..}=>
-                    Err(ClaudeLaunchError::Unanswered{what:"the Auto memory switch".to_owned()}),
+                SessionAutoMemoryReading::Read { enabled, .. } => Ok(enabled),
+                SessionAutoMemoryReading::Unread { .. }
+                | SessionAutoMemoryReading::ListedAtNextStart { .. } => {
+                    Err(ClaudeLaunchError::Unanswered {
+                        what: "the Auto memory switch".to_owned(),
+                    })
+                }
             }
         };
-        let answer=tokio::select! {
-            ()=cancel.cancelled()=>Err(ClaudeLaunchError::Stopping),
-            answer=tokio::time::timeout_at(deadline,read)=>answer.unwrap_or_else(|_|Err(ClaudeLaunchError::Unanswered{what:"the memory dialog".to_owned()})),
+        let answer = tokio::select! {
+            () = cancel.cancelled() => Err(ClaudeLaunchError::Stopping),
+            answer = tokio::time::timeout_at(deadline, read) => {
+                answer.unwrap_or_else(|_| Err(ClaudeLaunchError::Unanswered {
+                    what: "the memory dialog".to_owned(),
+                }))
+            }
         };
-        if answer.is_ok(){
-            short.process.stop(CLAUDE_REQUEST_DEADLINE,Some(deadline)).await;
-        }else{
+        if answer.is_ok() {
+            short
+                .process
+                .stop(CLAUDE_REQUEST_DEADLINE, Some(deadline))
+                .await;
+        } else {
             short.process.terminate().await;
         }
         answer
-    }).await.map_err(|error|ClaudeLaunchError::Spawn(std::io::Error::other(error)))?
+    })
+    .await
+    .map_err(|error| ClaudeLaunchError::Spawn(std::io::Error::other(error)))?
 }
 
 /// Reads the context usage of the process behind `channel`, a short process or a session's live
@@ -588,13 +601,15 @@ pub(crate) async fn probe_claude_sign_in(
     provider_account_id: Option<ProviderAccountId>,
     token: ClaudeLaunchToken,
 ) -> Result<ClaudeSignInSources, ClaudeLaunchError> {
-    let short = ClaudeShortProcess::start_control_only(
+    let (working_folder, managed) = launcher.prepare_control_read(executable).await?;
+    let short = ClaudeShortProcess::start(
         launcher,
         executable,
-        None,
-        None,
+        isolated_read_arguments(managed, None),
+        working_folder,
         provider_account_id,
         Some(token),
+        None,
     )
     .await?;
     let reply = short.initialize().await;
@@ -629,13 +644,6 @@ pub(crate) fn read_sign_in_sources(
     }))
 }
 
-/// Controls for reading models and settings in a project without launching its MCP servers.
-pub(crate) fn compose_claude_catalog_arguments(model: Option<&str>) -> Vec<String> {
-    let mut arguments = compose_claude_control_only_arguments(model);
-    arguments.push("--strict-mcp-config".to_owned());
-    arguments
-}
-
 /// Reads the model catalog from a process that keeps nothing on `provider_account_id`'s account:
 /// only the picker asks for the full list, and only a draft needs settings in its own folder.
 /// Fails as the start or a request does.
@@ -645,23 +653,24 @@ pub(crate) async fn read_claude_model_catalog(
     provider_account_id: ProviderAccountId,
     request: ClaudeCatalogRead,
 ) -> Result<ClaudeModelCatalogReading, ClaudeLaunchError> {
-    let working_folder = if let ClaudeCatalogRead::Draft {
+    let (working_folder, managed) = if let ClaudeCatalogRead::Draft {
         folder: Some(folder),
         ..
     } = &request
     {
-        folder.clone()
+        (
+            folder.clone(),
+            launcher.has_managed_mcp_file(executable).await?,
+        )
     } else {
-        launcher
-            .control_folder_for(executable.guest.as_deref())
-            .await?
+        launcher.prepare_control_read(executable).await?
     };
     let model = match &request {
         ClaudeCatalogRead::Draft { model, .. } => model.as_ref(),
         ClaudeCatalogRead::Window(model) => Some(model),
         ClaudeCatalogRead::Initialize | ClaudeCatalogRead::Models => None,
     };
-    let arguments = compose_claude_catalog_arguments(model.map(FreeFormText::as_str));
+    let arguments = isolated_read_arguments(managed, model.map(FreeFormText::as_str));
     // The catalog reads Claude Code's own starting mode, so it sends no permission-mode flag.
     let short = ClaudeShortProcess::open(
         launcher,

@@ -25,11 +25,10 @@ use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeCodeProcess, ClaudeProcessLaunch};
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
-use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
+use crate::spawn::arguments::{CLAUDE_MCP_CONFIG_FLAG, CLAUDE_NO_MCP_SERVERS, NO_SETTING_SOURCES};
 use crate::spawn::environment::compose_claude_person_config_environment;
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::control_only::{CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess};
-use crate::spawn::launch::installed_build::has_managed_mcp_file;
 use crate::spawn::settings::{ClaudeConfigSwitchSettings, ClaudeLaunchSettings};
 
 /// Parent for the empty credential store made separately for each switch.
@@ -103,7 +102,7 @@ pub(crate) async fn write_claude_config_switch(
         guest,
         person: &person,
     };
-    let managed = has_managed_mcp_file(&executable).await;
+    let managed = launcher.has_managed_mcp_file(&executable).await?;
     let checked = access
         .switches(
             switch.working_folder,
@@ -199,11 +198,10 @@ fn compose_config_switch_launch(
         "mcpServers": { server_name: { "type": "http", "url": STAND_IN_SERVER_ADDRESS } }
     });
     let mut arguments: Vec<String> = CLAUDE_CONTROL_ONLY_ARGUMENTS.map(str::to_owned).to_vec();
+    arguments.extend(NO_SETTING_SOURCES.map(str::to_owned));
     arguments.extend([
-        "--setting-sources".to_owned(),
-        String::new(),
         CLAUDE_NO_MCP_SERVERS.to_owned(),
-        "--mcp-config".to_owned(),
+        CLAUDE_MCP_CONFIG_FLAG.to_owned(),
         stand_in.to_string(),
     ]);
     ClaudeProcessLaunch {

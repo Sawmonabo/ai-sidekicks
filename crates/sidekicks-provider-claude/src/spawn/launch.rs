@@ -41,6 +41,7 @@ use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::environment::claude_config_folder;
 use crate::spawn::own_setup::{ClaudeOwnSetup, ClaudeOwnSetupError, distribution};
 use crate::spawn::settings::ClaudeLaunchSettings;
+use crate::spawn::settings::account_pins::read_account_telemetry;
 use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 
 pub(crate) mod bring_up;
@@ -50,6 +51,7 @@ pub(crate) mod figures;
 pub(crate) mod initialize_reply;
 pub(crate) mod installed_build;
 pub(crate) mod one_turn;
+pub(crate) mod questions;
 pub(crate) mod session_listing;
 
 /// The data folder's folder a process that keeps nothing runs in: empty, so Claude Code reads no
@@ -234,16 +236,28 @@ impl ClaudeProcessLauncher {
         listener: Arc<dyn ClaudeProcessListener>,
         turn_holds: Option<ClaudeTurnHolds>,
     ) -> Result<Arc<ClaudeCodeProcess>, ClaudeLaunchError> {
+        launch.telemetry_target = self.telemetry_target.port().cloned();
+        self.start_prepared(launch, listener, turn_holds).await
+    }
+
+    // A terminal question keeps the original terminal query's exporters off.
+    async fn start_prepared(
+        &self,
+        mut launch: ClaudeProcessLaunch,
+        listener: Arc<dyn ClaudeProcessListener>,
+        turn_holds: Option<ClaudeTurnHolds>,
+    ) -> Result<Arc<ClaudeCodeProcess>, ClaudeLaunchError> {
         if self.lock().stop_deadline.is_some() {
             return Err(ClaudeLaunchError::Stopping);
         }
-        if let Some(account_home) = self.prepare_account_home(&launch).await?
+        if let Some(telemetry) = self.prepare_account_home(&launch).await?
             && let ClaudeLaunchSettings::Daemon(settings) = &mut launch.settings
         {
-            settings
-                .pin_to_account_home(&launch.environment, &account_home)
-                .await
-                .map_err(ClaudeLaunchError::SettingsCopy)?;
+            let rules = launch
+                .guest
+                .as_ref()
+                .map_or(PathRules::NATIVE, |_| PathRules::Posix);
+            settings.pin_to_account(&launch.environment, telemetry, rules);
         }
         let token = launch.token.get_or_insert_default();
         if token.value.is_none()
@@ -253,7 +267,6 @@ impl ClaudeProcessLauncher {
                 .await
                 .map_err(ClaudeLaunchError::SealedToken)?;
         }
-        launch.telemetry_target = self.telemetry_target.port().cloned();
         let process = Arc::new(
             ClaudeCodeProcess::start(
                 &self.spawner,
@@ -328,7 +341,7 @@ impl ClaudeProcessLauncher {
     async fn prepare_account_home(
         &self,
         launch: &ClaudeProcessLaunch,
-    ) -> Result<Option<PathBuf>, ClaudeLaunchError> {
+    ) -> Result<Option<Vec<String>>, ClaudeLaunchError> {
         let user = launch.account.read();
         let trust = if let Some(LaunchSettingsSources { own_setup, .. }) = &self.settings
             && let Some(config) =
@@ -360,7 +373,10 @@ impl ClaudeProcessLauncher {
         if let Some(LaunchSettingsSources { own_setup, .. }) = &self.settings {
             own_setup.hand_over_for(&home, user).await?;
         }
-        Ok(Some(home))
+        read_account_telemetry(&home)
+            .await
+            .map(Some)
+            .map_err(ClaudeLaunchError::SettingsCopy)
     }
 
     fn lock(&self) -> MutexGuard<'_, LiveProcesses> {

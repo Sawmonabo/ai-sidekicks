@@ -1,6 +1,7 @@
 //! One short process per home and project pair. Claude Code decides which settings apply.
-//! The process receives no sign-in, messages, hooks or tool servers and keeps no conversation.
+//! No sign-in, messages, personal hooks or tools. The process keeps no conversation.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -31,7 +32,7 @@ use crate::spawn::environment::{
     claude_profile_places, compose_claude_person_config_environment,
     compose_claude_process_environment,
 };
-use crate::spawn::launch::control_only::{CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess};
+use crate::spawn::launch::control_only::ClaudeShortProcess;
 
 #[derive(Deserialize)]
 struct Reply {
@@ -45,6 +46,49 @@ struct State {
     errors: Vec<ClaudeSettingsErrorRow>,
     #[serde(default)]
     withheld: bool,
+}
+
+// Every consumer needs an actual rule list, including when it is empty.
+async fn read_active_rules(channel: &dyn ClaudeProcessChannel) -> Result<State, DriverError> {
+    let answer = channel
+        .send_control_request(ClaudeControlRequest::ListPermissionRules {})
+        .await?;
+    let reply: Reply = serde_json::from_str(
+        answer
+            .response
+            .as_deref()
+            .ok_or_else(|| internal(io::Error::other("missing permission rules")))?
+            .get(),
+    )
+    .map_err(internal)?;
+    if reply.state.withheld {
+        return Err(internal(io::Error::other("Claude Code withheld its rules")));
+    }
+    Ok(reply.state)
+}
+
+/// Confirm the copy received every restriction as a distinct active CLI rule.
+/// Return the tools a policy still grants without approval. Fail on an incomplete read.
+pub(crate) async fn question_preapprovals(
+    channel: &dyn ClaudeProcessChannel,
+    restrictions: &[String],
+) -> Result<HashSet<String>, DriverError> {
+    let state = read_active_rules(channel).await?;
+    let denied: HashSet<_> = state.rules.iter().filter_map(Rule::cli_deny).collect();
+    if !restrictions
+        .iter()
+        .all(|rule| denied.contains(rule.as_str()))
+    {
+        return Err(internal(io::Error::other(
+            "Claude Code did not confirm every restriction for the question.",
+        )));
+    }
+    Ok(state
+        .rules
+        .iter()
+        .filter_map(Rule::preapproved_tool)
+        .map(str::to_owned)
+        .collect())
 }
 
 impl ClaudeDriver {
@@ -146,11 +190,11 @@ impl ClaudeDriver {
                 environment,
             )
             .await?;
-        let arguments = CLAUDE_CONTROL_ONLY_ARGUMENTS
-            .into_iter()
-            .chain(["--bare", "--strict-mcp-config"])
-            .map(str::to_owned)
-            .collect();
+        let mut arguments = self
+            .launcher
+            .compose_isolated_read_arguments(&executable, None)
+            .await?;
+        arguments.push("--bare".to_owned());
         let working = project.map_or(empty, |project| project.project_folder.clone());
         let short = ClaudeShortProcess::start(
             &self.launcher,
@@ -164,23 +208,7 @@ impl ClaudeDriver {
         .await?;
         let answer = async {
             short.initialize().await?;
-            let answer = short
-                .process
-                .send_control_request(ClaudeControlRequest::ListPermissionRules {})
-                .await?;
-            let mut reply: Reply = serde_json::from_str(
-                answer
-                    .response
-                    .as_deref()
-                    .ok_or_else(|| internal(std::io::Error::other("missing permission rules")))?
-                    .get(),
-            )
-            .map_err(internal)?;
-            if reply.state.withheld {
-                return Err(internal(std::io::Error::other(
-                    "Claude Code withheld its rules",
-                )));
-            }
+            let mut state = read_active_rules(&*short.process).await?;
             let sandbox = if paths {
                 let answer = short
                     .process
@@ -189,13 +217,13 @@ impl ClaudeDriver {
                 let settings = ClaudeSettingsReply::read(answer.response.as_deref());
                 let denies = sandbox_denies(&settings);
                 if let Some(errors) = settings.errors {
-                    reply.state.errors.extend(errors.0);
+                    state.errors.extend(errors.0);
                 }
                 denies
             } else {
                 Vec::new()
             };
-            Ok::<_, DriverError>((reply.state, sandbox))
+            Ok::<_, DriverError>((state, sandbox))
         }
         .await;
         short.close().await;

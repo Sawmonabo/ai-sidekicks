@@ -23,7 +23,8 @@ use crate::session::reply_reserve::{
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
-    ClaudeContextUsageDetail, ClaudeControlRequest, ClaudeFlagSettings, ClaudeSettingsReply,
+    ClaudeContextUsageDetail, ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode,
+    ClaudeSettingsReply,
 };
 use crate::session::transport::declarations::ClaudeOfferedModel;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
@@ -34,7 +35,7 @@ use crate::session::transport::readings::{
 use crate::session::transport::user_message::{ClaudeWriteAttempt, compose_claude_user_frame};
 use crate::spawn::launch::control_only::{
     ClaudeShortProcess, ClaudeShortProcessArrival, ClaudeShortProcessMessage,
-    compose_claude_catalog_arguments, read_claude_context_usage,
+    read_claude_context_usage,
 };
 use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 use crate::spawn::launch::one_turn::answer_short_request;
@@ -120,11 +121,14 @@ async fn start_figure_read(
 ) -> Result<ClaudeShortProcess, ClaudeLaunchError> {
     let launch = ClaudeShortProcess::compose_launch(
         executable,
-        compose_claude_catalog_arguments(Some(&place.model)),
+        launcher
+            .compose_isolated_read_arguments(executable, Some(&place.model))
+            .await?,
         place.working_directory.clone(),
         Some(place.provider_account_id.clone()),
         None,
         None,
+        ClaudePermissionMode::Default,
     );
     ClaudeShortProcess::open(launcher, launch, output).await
 }

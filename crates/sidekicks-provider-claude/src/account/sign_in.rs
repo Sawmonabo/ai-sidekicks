@@ -46,7 +46,6 @@ use crate::account::credentials::CUSTOM_SIGN_IN_HOST_VARIABLE;
 use crate::account::sign_in::process::{Input, Output, SignInChild, SignInProcess, settle_login};
 use crate::account::{ClaudeAccountCommand, ClaudeAccountLegs, CompletedLogin, SIGN_IN_FOLDER};
 use crate::session::process::ClaudeLaunchToken;
-use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::launch::control_only::{
     CLAUDE_SUBSCRIPTION_SOURCE, ClaudeSignInSources, probe_claude_sign_in,
 };
@@ -178,9 +177,6 @@ enum ClaudeSignInError {
     /// The home's scratch folder, where the command runs, could not be made.
     #[error("the folder Claude Code's sign-in runs in could not be made")]
     WorkingFolder(#[source] io::Error),
-    /// The person's settings copy in the account's home could not be read.
-    #[error("the person's Claude Code settings copy in the account's home could not be read")]
-    SettingsCopy(#[source] ClaudeSettingsReadError),
     /// The command could not start.
     #[error("Claude Code's sign-in could not start")]
     Start(#[source] io::Error),
@@ -225,19 +221,13 @@ pub(super) async fn start_claude_sign_in(
         .await?;
     command.verify(&legs.sources, &folders).await?;
     let executable = &command.executable;
-    let (account_home, working_folder) = legs
+    let (_, working_folder) = legs
         .sources
         .command_folders(executable, &folders)
         .await
         .map_err(ClaudeSignInError::WorkingFolder)?;
-    let settings_home = match &executable.guest {
-        Some(guest) => guest.host_path(&account_home),
-        None => account_home,
-    };
-    let settings =
-        compose_claude_subcommand_settings(&executable.environment, Some(&settings_home))
-            .await
-            .map_err(ClaudeSignInError::SettingsCopy)?;
+    // Login has a freshly created configuration folder. Only the credential store is reused.
+    let settings = compose_claude_subcommand_settings(executable, Some(Vec::new()));
     command.verify(&legs.sources, &folders).await?;
     let SignInProcess {
         child,

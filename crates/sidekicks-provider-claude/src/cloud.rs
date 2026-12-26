@@ -31,6 +31,7 @@ use crate::spawn::launch::installed_build::{resolve_claude_build, resolve_guest_
 use crate::spawn::one_shot_command::{
     compose_claude_subcommand_arguments, compose_claude_subcommand_settings,
 };
+use crate::spawn::settings::account_pins::read_account_telemetry;
 
 const COMMAND_DEADLINE: Duration = Duration::from_secs(120);
 
@@ -157,7 +158,7 @@ impl ClaudeSpawnSources {
                 resolve_claude_build(&self.command_search, &self.home_folder, environment).await?
             }
         };
-        let home = match guest {
+        let telemetry = match guest {
             Some(guest) => {
                 crate::spawn::own_setup::distribution::hand_over(
                     &self.spawner,
@@ -175,13 +176,17 @@ impl ClaudeSpawnSources {
                         .hand_over_for(folder, None)
                         .await
                         .map_err(crate::lifecycle::internal)?;
+                    Some(
+                        read_account_telemetry(folder)
+                            .await
+                            .map_err(crate::lifecycle::internal)?,
+                    )
+                } else {
+                    None
                 }
-                home
             }
         };
-        let settings = compose_claude_subcommand_settings(&executable.environment, home.as_deref())
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let settings = compose_claude_subcommand_settings(&executable, telemetry);
         terminal
             .open(
                 executable,

@@ -29,7 +29,6 @@ use crate::account::ClaudeAccountLegs;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::stream::CLAUDE_LOGIN_REFUSAL;
 use crate::event_normalizer::ClaudeWireFrameKind;
-use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::rate_limit_windows::{ClaudeUsageProbeModels, read_claude_quota_windows};
 use crate::session::process::{
     CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken, ClaudeProcessEnd, ClaudeProcessListener,
@@ -37,34 +36,39 @@ use crate::session::process::{
 };
 use crate::session::state::CLAUDE_THREAD_FRAME_ROUTER_CONFIG;
 use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
-use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
+use crate::spawn::arguments::{NO_BUILT_IN_TOOLS, NO_MCP_TOOLS};
 use crate::spawn::launch::ClaudeLaunchError;
-use crate::spawn::launch::control_only::ClaudeShortProcess;
+use crate::spawn::launch::control_only::{ClaudeShortProcess, strict_mcp_argument};
 use crate::spawn::launch::one_turn::ClaudeOneTurnSpend;
 
 /// The smallest turn's command line before its MCP flag and its line: the stream written as frames
 /// so its `rate_limit_event` and `result` can be read, the model's lowest effort, no conversation
 /// kept, and every MCP tool denied, since `--tools` reaches only the built-in ones and an
 /// administrator's MCP file loads its servers whatever the flag.
-pub(super) const CLAUDE_WINDOW_TURN_ARGUMENTS: [&str; 16] = [
-    "-p",
-    "--output-format",
-    "stream-json",
-    "--verbose",
-    "--model",
-    "haiku",
-    "--effort",
-    "low",
-    "--tools",
-    "",
-    "--system-prompt",
-    "Reply with ok.",
-    "--disallowedTools",
-    "mcp__*",
-    "--disable-slash-commands",
-    "--no-session-persistence",
-];
+pub(super) const CLAUDE_WINDOW_TURN_ARGUMENTS: [&str; 16] = {
+    let [tools, none] = NO_BUILT_IN_TOOLS;
+    let [disallowed, all_mcp] = NO_MCP_TOOLS;
+    [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "haiku",
+        "--effort",
+        "low",
+        tools,
+        none,
+        "--system-prompt",
+        "Reply with ok.",
+        disallowed,
+        all_mcp,
+        "--disable-slash-commands",
+        "--no-session-persistence",
+    ]
+};
 
 /// The one line the smallest turn sends, given on the command line.
 pub(super) const CLAUDE_WINDOW_TURN_LINE: &str = "ok";
@@ -180,25 +184,13 @@ async fn run_claude_smallest_turn(
         folders,
         &CLAUDE_WINDOW_TURN_FOLDER,
         async |executable, selection| {
-            let working_folder = legs
-                .launcher
-                .control_folder_for(executable.guest.as_deref())
-                .await?;
+            let (working_folder, managed) = legs.launcher.prepare_control_read(executable).await?;
             let mut arguments: Vec<String> = CLAUDE_WINDOW_TURN_ARGUMENTS
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            // An administrator's MCP file makes Claude Code exit at start under the flag; it then
-            // loads only the organization's servers.
-            let managed = match &executable.guest {
-                Some(guest) => guest
-                    .managed_settings
-                    .as_deref()
-                    .map(|path| guest.host_path(path)),
-                None => DESCRIPTOR.managed_settings_folder(),
-            };
-            if !has_readable_managed_mcp_file(managed.as_deref()).await {
-                arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
+            if let Some(flag) = strict_mcp_argument(managed) {
+                arguments.push(flag.to_owned());
             }
             arguments.push(CLAUDE_WINDOW_TURN_LINE.to_owned());
             let turn = Arc::new(SmallestTurn {
@@ -219,6 +211,7 @@ async fn run_claude_smallest_turn(
                         .with_window(turn.receipt.clone()),
                 ),
                 None,
+                ClaudePermissionMode::Default,
             );
             let deadline = turn.receipt.deadline();
             let _fallback = MessageFallback(&turn);

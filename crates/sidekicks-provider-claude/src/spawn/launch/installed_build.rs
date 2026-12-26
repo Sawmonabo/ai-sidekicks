@@ -41,22 +41,25 @@ use crate::mcp::connectors::{ClaudeAccountServerProcess, ClaudeAccountServersRea
 use crate::mcp::machine_probe::ClaudeMcpProbeProcessRequest;
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::mcp::sign_in::ClaudeMcpSignInStart;
+use crate::session::distribution::Request;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::process::{ClaudeLaunchToken, ClaudeProcessOutput};
 use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::control::ClaudeControlRequest;
+use crate::session::transport::control::{ClaudeControlRequest, ClaudePermissionMode};
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::readings::{
     ClaudeCatalogRead, ClaudeCommandChoicesReading, ClaudeCreationFiguresReading,
     ClaudeModelCatalogReading, ClaudeReplyReserveReads, ClaudeSessionFolderReadRequest,
 };
+use crate::spawn::arguments::{CLAUDE_MCP_CONFIG_FLAG, CLAUDE_NO_MCP_SERVERS};
 use crate::spawn::environment::claude_config_folder;
 use crate::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeSettingsReadback, bring_up_claude_process,
 };
 use crate::spawn::launch::control_only::{
-    CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess, read_claude_model_catalog,
+    CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess, compose_claude_control_only_arguments,
+    read_claude_model_catalog,
 };
 use crate::spawn::launch::conversation_rename::rename_claude_conversation;
 use crate::spawn::launch::figures::{
@@ -267,6 +270,7 @@ impl ClaudeInstalledBuild {
             provider_account_id,
             token,
             None,
+            ClaudePermissionMode::Default,
         );
         let short =
             ClaudeShortProcess::open(&self.launcher, launch, ClaudeProcessOutput::OrderedStream)
@@ -329,18 +333,22 @@ impl ClaudeProcessLauncher {
         }
         resolve_claude_build(search, home, environment).await
     }
+
+    /// Check policy beside the selected executable. Fail if its distribution cannot answer.
+    pub(crate) async fn has_managed_mcp_file(
+        &self,
+        executable: &ResolvedProviderExecutable,
+    ) -> Result<bool, DriverError> {
+        if let Some(guest) = &executable.guest {
+            return Request::HasManagedMcpFile.send(&self.spawner, guest).await;
+        }
+        Ok(has_local_managed_mcp_file().await)
+    }
 }
 
-/// Whether the selected installation has an administrator's MCP file.
-pub(crate) async fn has_managed_mcp_file(executable: &ResolvedProviderExecutable) -> bool {
-    let managed_folder = match &executable.guest {
-        Some(guest) => guest
-            .managed_settings
-            .as_ref()
-            .map(|folder| guest.host_path(folder)),
-        None => DESCRIPTOR.managed_settings_folder(),
-    };
-    has_readable_managed_mcp_file(managed_folder.as_deref()).await
+/// Check the running system's managed folder with the identity Claude Code will use.
+pub(crate) async fn has_local_managed_mcp_file() -> bool {
+    has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref()).await
 }
 
 impl ClaudeProcessStarts for ClaudeInstalledBuild {
@@ -417,13 +425,11 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     environment,
                 )
                 .await?;
-            let has_managed_mcp_file = has_managed_mcp_file(&executable).await;
             super::control_only::read_agent_memory_switch(
                 &self.launcher,
                 &executable,
                 legs.working_directory.clone(),
                 legs.auto_memory,
-                has_managed_mcp_file,
             )
             .await
         }
@@ -537,13 +543,11 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             let executable = launcher
                 .resolve_session_build(&command_search, &home_folder, guest.as_ref(), environment)
                 .await?;
-            let has_managed_mcp_file = has_managed_mcp_file(&executable).await;
             read_claude_session_listing(
                 &launcher,
                 &executable,
                 working_directory,
                 provider_account_id,
-                has_managed_mcp_file,
                 &definitions,
                 &pack,
             )
@@ -567,15 +571,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     conversation.spawn_environment.clone(),
                 )
                 .await?;
-            let has_managed_mcp_file = has_managed_mcp_file(&executable).await;
-            rename_claude_conversation(
-                &self.launcher,
-                &executable,
-                has_managed_mcp_file,
-                conversation,
-                title,
-            )
-            .await
+            rename_claude_conversation(&self.launcher, &executable, conversation, title).await
         }
         .boxed()
     }
@@ -634,16 +630,19 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 })?;
             let short = self.note_failed_version_read(
                 native,
-                ClaudeShortProcess::start_control_only(
+                ClaudeShortProcess::start(
                     &self.launcher,
                     &executable,
-                    Some(working_folder),
-                    None,
+                    self.launcher
+                        .compose_isolated_read_arguments(&executable, None)
+                        .await?,
+                    working_folder,
                     None,
                     Some(ClaudeLaunchToken::for_probe(
                         ClaudeProbeFolders::without_account(temporary.clone()),
                         None,
                     )),
+                    None,
                 )
                 .await,
             )?;
@@ -695,12 +694,13 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             tokio::fs::create_dir_all(&request.working_folder)
                 .await
                 .map_err(ClaudeLaunchError::ControlOnlyFolder)?;
-            let short = ClaudeShortProcess::start_control_only(
+            let short = ClaudeShortProcess::start(
                 &self.launcher,
                 &executable,
-                Some(request.working_folder),
-                None,
+                compose_claude_control_only_arguments(None),
+                request.working_folder,
                 Some(request.provider_account_id),
+                None,
                 None,
             )
             .await?;
@@ -734,8 +734,8 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     .await?;
             let servers_file = start.servers_file.into_iter().flat_map(|servers_file| {
                 [
-                    "--strict-mcp-config".to_owned(),
-                    "--mcp-config".to_owned(),
+                    CLAUDE_NO_MCP_SERVERS.to_owned(),
+                    CLAUDE_MCP_CONFIG_FLAG.to_owned(),
                     servers_file.to_string_lossy().into_owned(),
                 ]
             });

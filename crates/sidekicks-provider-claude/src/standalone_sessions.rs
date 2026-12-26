@@ -188,11 +188,6 @@ async fn registry_environment<'home>(
         }
         ClaudeRegistryHome::Account(folders) => {
             let folder = folders.configuration_folder.as_path();
-            sources
-                .own_setup
-                .hand_over_for(folder, None)
-                .await
-                .map_err(internal)?;
             Ok((
                 sources.account_process_environment(folders, &[], &[])?,
                 Some(folder),
@@ -211,6 +206,15 @@ async fn run_claude_agents(
     let (mut environment, account_home) = registry_environment(sources, home)
         .await
         .map_err(ClaudeAgentsListError::Build)?;
+    // The terminal question goes through the shared launcher, which hands over its own home.
+    if let Some(folder) = account_home {
+        sources
+            .own_setup
+            .hand_over_for(folder, None)
+            .await
+            .map_err(internal)
+            .map_err(ClaudeAgentsListError::Build)?;
+    }
     if let Some(background_work) = &DESCRIPTOR.background_work {
         let off_switch = background_work.off_switch.0;
         let is_persons_own = PathRules::NATIVE
