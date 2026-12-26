@@ -404,11 +404,17 @@ impl ClaudeSessionTask {
             &mut lock(&services.helper_steers),
             |helper| {
                 let start = &services.self_started.start;
-                let run_id = match helper {
-                    Some(id) => start.routes.child_run_for(session_id, id),
-                    None => start.routes.lead_run_on(session_id).map(|lead| lead.run_id),
+                let routes = &start.routes;
+                let at_cap = |id| start.engine.has_reached_turn_cap(id);
+                let Some(id) = helper else {
+                    let lead = routes.lead_run_on(session_id).map(|lead| lead.run_id);
+                    return (lead, lead.is_some_and(at_cap));
                 };
-                run_id.is_some_and(|id| start.engine.has_reached_turn_cap(id))
+                let Some((run, route)) = routes.child_route_for(session_id, id) else {
+                    return (None, false);
+                };
+                let admitted = !route.is_refused && routes.controls_child(run, session_id, id);
+                (admitted.then_some(run), at_cap(run))
             },
         );
         // Answered first, so the report never holds the helper's call back.

@@ -55,6 +55,7 @@ pub trait AppendedPayload {
 pub struct SessionEventDraft {
     session_id: SessionId,
     actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    correlation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     event_type: SessionEventType,
     payload: Map<String, Value>,
     run: Option<EventRun>,
@@ -287,6 +288,7 @@ impl SessionEventDraft {
         Ok(Self {
             session_id,
             actor,
+            correlation_id: None,
             event_type: event.event_type(),
             payload: payload_members(event)?,
             run: event.run(),
@@ -294,6 +296,17 @@ impl SessionEventDraft {
             content_body: None,
             occurred_at: None,
         })
+    }
+
+    /// The event's registered type before the append assigns it a sequence.
+    pub fn event_type(&self) -> SessionEventType {
+        self.event_type
+    }
+
+    /// Relate this draft to its operation even when it precedes another event in the write.
+    /// An explicit id on the main event's linkage takes precedence.
+    pub fn set_correlation_id(&mut self, correlation_id: FreeFormText<EVENT_FIELD_MAX_LEN>) {
+        self.correlation_id = Some(correlation_id);
     }
 
     /// The draft with `body`, its machine-authored prose, kept beside its payload when it is
@@ -330,6 +343,7 @@ impl UnsequencedEventEnvelope {
         let SessionEventDraft {
             session_id,
             actor,
+            correlation_id: draft_correlation_id,
             event_type,
             payload,
             run,
@@ -341,7 +355,7 @@ impl UnsequencedEventEnvelope {
             id: FreeFormText::new(mint_uuid_v7().to_string()).expect("a minted UUID is an id"),
             occurred_at,
             actor,
-            correlation_id,
+            correlation_id: correlation_id.or(draft_correlation_id),
             causation_id,
             version,
             session_id,

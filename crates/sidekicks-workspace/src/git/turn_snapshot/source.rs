@@ -258,9 +258,9 @@ impl CheckoutSource {
         Ok(())
     }
 
-    /// A guest may supply a managed folder's initial proof. It may never
-    /// substitute a new checkout or change the selected guest names.
-    pub(super) fn accepts(&self, answer: &Self, opening: bool) -> bool {
+    /// A managed folder's initial selection accepts its bound capture. Once bound,
+    /// every capture and recovery must keep the original proof and exact path spelling.
+    pub fn accepts(&self, answer: &Self, opening: bool) -> bool {
         self.execution_root.as_os_str() == answer.execution_root.as_os_str()
             && self.checkout_root.as_os_str() == answer.checkout_root.as_os_str()
             && match self.repository {

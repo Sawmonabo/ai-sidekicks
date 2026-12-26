@@ -17,7 +17,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::command::channel::records::NotedWrapperCalls;
+use sidekicks_provider::command::channel::records::{NotedWrapperCall, NotedWrapperCalls};
 use sidekicks_provider::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowId, CommandWindowOpenError, CommandWindowStart,
 };
@@ -67,6 +67,8 @@ pub(crate) struct ClaudeCommandTarget {
     pub(crate) command: String,
     /// The calling helper's id, `None` on the lead.
     pub(crate) agent_id: Option<String>,
+    /// Resolved at the pre-tool hook, before a pause or wrapper start can change the route.
+    pub(crate) executing_run_id: Option<RunId>,
     /// Where the command's window opens.
     pub(crate) leg: ClaudeCommandLeg,
 }
@@ -116,6 +118,7 @@ enum ClaudeCommandWindowState {
     // Equal concurrent lines share a count of confirmed starts until their calls settle.
     Noted {
         line: String,
+        executing_run_id: Option<RunId>,
         command: String,
         is_background: bool,
         shared_starts: Option<Arc<AtomicUsize>>,
@@ -205,6 +208,7 @@ pub(crate) fn read_claude_command_target(
         tool_use_id: tool_use_id.to_owned(),
         command: command.to_owned(),
         agent_id: agent_id.map(str::to_owned),
+        executing_run_id: None,
         leg,
     })
 }
@@ -237,8 +241,11 @@ impl ClaudeCommandWindows {
         &self,
         session_id: SessionId,
         process: ProviderProcessIdentity,
-        target: ClaudeCommandTarget,
+        mut target: ClaudeCommandTarget,
     ) -> ClaudeCommandOpening {
+        if target.agent_id.is_none() && self.apart_run.is_some() {
+            target.executing_run_id = self.apart_run;
+        }
         let mut windows = lock(&self.windows);
         let key = (session_id, target.tool_use_id.clone());
         if let Entry::Occupied(entry) = windows.entry(key.clone()) {
@@ -261,7 +268,12 @@ impl ClaudeCommandWindows {
                 )
             }
             ClaudeCommandLeg::Wrapper { is_background } => (
-                ClaudeCommandWindowState::note(&target.command, is_background, None),
+                ClaudeCommandWindowState::note(
+                    &target.command,
+                    is_background,
+                    target.executing_run_id,
+                    None,
+                ),
                 None,
             ),
         };
@@ -338,6 +350,7 @@ impl ClaudeCommandWindows {
         let start = CommandWindowStart {
             session_id,
             apart_run: self.apart_run,
+            executing_run_id: target.executing_run_id,
             command: target.command,
             tool_call_id: ToolCallId::new(key.1.clone()).ok(),
         };
@@ -621,9 +634,15 @@ impl ClaudeCommandEnd {
 }
 
 impl ClaudeCommandWindowState {
-    fn note(command: &str, is_background: bool, edit: Option<Arc<()>>) -> Self {
+    fn note(
+        command: &str,
+        is_background: bool,
+        executing_run_id: Option<RunId>,
+        edit: Option<Arc<()>>,
+    ) -> Self {
         Self::Noted {
             line: bash_line_text(command),
+            executing_run_id,
             command: command.to_owned(),
             is_background,
             shared_starts: None,
@@ -661,6 +680,7 @@ impl ClaudeCommandWindowState {
             Self::Noted { .. } if end == CommandWindowEnd::Unrun => None,
             Self::Noted {
                 command,
+                executing_run_id,
                 shared_starts,
                 ..
             } => {
@@ -677,6 +697,7 @@ impl ClaudeCommandWindowState {
                 Some(ClaudeCommandClosing::Uncovered(CommandWindowStart {
                     session_id,
                     apart_run: None,
+                    executing_run_id,
                     command,
                     tool_call_id: shared_starts
                         .is_none()
@@ -702,7 +723,7 @@ impl ClaudeCommandOwner {
 }
 
 impl NotedWrapperCalls for ClaudeCommandWindows {
-    fn pair_started_wrapper(&self, session_id: SessionId, line: &str) -> Option<ToolCallId> {
+    fn pair_started_wrapper(&self, session_id: SessionId, line: &str) -> Option<NotedWrapperCall> {
         let mut windows = lock(&self.windows);
         let matches = windows
             .iter_mut()
@@ -738,8 +759,17 @@ impl NotedWrapperCalls for ClaudeCommandWindows {
             return None;
         }
         let key = (session_id, (*id).clone());
-        let ((_, id), _) = windows.remove_entry(&key)?;
-        ToolCallId::new(id).ok()
+        let ((_, id), entry) = windows.remove_entry(&key)?;
+        let ClaudeCommandWindowState::Noted {
+            executing_run_id, ..
+        } = entry.state
+        else {
+            return None;
+        };
+        Some(NotedWrapperCall {
+            tool_call_id: ToolCallId::new(id).ok()?,
+            executing_run_id,
+        })
     }
 }
 

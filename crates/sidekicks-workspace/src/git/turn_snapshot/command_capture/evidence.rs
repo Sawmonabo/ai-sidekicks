@@ -45,6 +45,7 @@ pub struct FileEvidence {
     prefix: String,
     saved: Saved,
     missing: BTreeSet<String>,
+    has_non_files: bool,
 }
 
 // Only paths with non-default permissions or subject to conversion need
@@ -97,7 +98,20 @@ impl FileEvidence {
             } else {
                 self.saved.incomplete = true;
             }
+        } else {
+            // A gitlink, for example, says nothing about work inside the other checkout.
+            self.has_non_files = true;
         }
+    }
+
+    /// Whole-checkout comparisons require more than a usable image for one path.
+    pub(super) fn is_complete(&self) -> bool {
+        !self.prefix.is_empty()
+            && !self.has_non_files
+            && !self.saved.incomplete
+            && !self.saved.unchecked_filters
+            && self.saved.excluded.is_empty()
+            && self.missing.is_empty()
     }
 
     /// The original mode only if the captured blob can restore the raw bytes.

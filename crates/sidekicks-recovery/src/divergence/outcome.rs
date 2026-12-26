@@ -13,6 +13,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::record_reading::{
     ConversationAnchor, ProviderStep, ReadRecordParams, RecordAnchor, RecordReading, StepEffect,
 };
+use sidekicks_session::run::conversation_anchors::RecoveryPrefix;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
@@ -27,7 +28,11 @@ pub(super) struct Outcome {
 
 impl Outcome {
     /// Compares within turns, but cuts only at the opening of a turn.
-    pub(super) fn compare(anchors: &[ConversationAnchor], reading: RecordReading) -> Self {
+    pub(super) fn compare(
+        anchors: &[ConversationAnchor],
+        reading: RecordReading,
+        imported: &RecoveryPrefix,
+    ) -> Self {
         let through = reading
             .agreed_anchor
             .as_ref()
@@ -36,7 +41,8 @@ impl Outcome {
         let mut read_only = reading.provider_steps;
         let prefix = read_only
             .iter()
-            .take_while(|step| step.effect == StepEffect::ReadOnly)
+            // Every imported step needs at least one row to identify it after a restart.
+            .take_while(|step| step.effect == StepEffect::ReadOnly && !step.rows.is_empty())
             .count();
         let surplus = read_only.split_off(prefix);
         let missing_turns = SafeInt::<1>::new(reading.missing_turn_openings.len() as u64);
@@ -64,9 +70,7 @@ impl Outcome {
         let mut unseen_runs = HashSet::new();
         let unseen = anchors[through..]
             .iter()
-            .skip_while(|anchor| {
-                missing_turns.is_some() && !matches!(anchor.anchor, RecordAnchor::TurnOpening(_))
-            })
+            .filter(|anchor| !imported.marked(anchor.run_id, anchor.sequence))
             .filter(|anchor| unseen_runs.insert(anchor.run_id))
             .map(|anchor| (anchor.run_id, anchor.sequence))
             .collect();
@@ -110,7 +114,9 @@ impl Outcome {
     ) -> Result<(), SessionEventDraftError> {
         let session_id = params.session_id;
         let run_id = params.run_id;
-        if self.surplus.is_empty() {
+        // A marker ends at its own sequence. Emit it before importing any rows so
+        // Keep cannot later mark the already imported prefix outside the context.
+        if self.surplus.is_empty() || !self.read_only.is_empty() {
             self.append_unseen(params, provider, write)?;
         }
         if let Some(count) = SafeInt::<1>::new(self.read_only.len() as u64) {

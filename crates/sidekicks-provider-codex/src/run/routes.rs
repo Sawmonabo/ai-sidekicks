@@ -357,6 +357,41 @@ impl CodexRunRoutes {
         self.lock().proxies.get(&session_id)?.upgrade()
     }
 
+    /// The command's owner at a relayed start. When the executor omits the turn,
+    /// only a unique lead turn or a unique admitted helper can supply the caller.
+    pub(crate) fn command_run(
+        &self,
+        session_id: SessionId,
+        thread_id: &str,
+        turn_id: Option<&str>,
+    ) -> Option<RunId> {
+        let routes = self.lock();
+        let turn = if turn_id.is_some() {
+            turn_id
+        } else {
+            let mut leads = routes
+                .turn_runs
+                .iter()
+                .filter_map(|((session, turn), (thread, _))| {
+                    (*session == session_id && thread == thread_id).then_some(turn.as_str())
+                });
+            let lead = leads.next();
+            if leads.next().is_some() {
+                return None;
+            }
+            lead
+        };
+        if turn.is_some_and(|id| id.trim().is_empty()) {
+            return None;
+        }
+        match routes.hook_registration(session_id, thread_id, turn) {
+            HookRegistration::Ready(run) => Some(run.run_id),
+            HookRegistration::Pending(_)
+            | HookRegistration::Denied
+            | HookRegistration::Refused(_) => None,
+        }
+    }
+
     /// The calling conversation's admitted run, or `None` until uniquely bound.
     pub(crate) fn hook_run(
         &self,

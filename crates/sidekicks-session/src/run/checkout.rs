@@ -30,7 +30,7 @@ const SELECT_RUN_CHECKOUT_SQL: &str = "SELECT context.execution_root, context.ch
  WHERE context.run_id = @run_id";
 
 /// Where a run works and the place git runs for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RunCheckout {
     /// The paths and original registration of the admitted checkout.
     pub source: CheckoutSource,

@@ -145,9 +145,18 @@ impl RecordedNotes {
 }
 
 impl NotedWrapperCalls for RecordedNotes {
-    fn pair_started_wrapper(&self, _session_id: SessionId, line: &str) -> Option<ToolCallId> {
+    fn pair_started_wrapper(
+        &self,
+        _session_id: SessionId,
+        line: &str,
+    ) -> Option<super::NotedWrapperCall> {
         lock(&self.asked).push(line.to_owned());
-        self.paired.clone()
+        self.paired
+            .clone()
+            .map(|tool_call_id| super::NotedWrapperCall {
+                tool_call_id,
+                executing_run_id: None,
+            })
     }
 }
 

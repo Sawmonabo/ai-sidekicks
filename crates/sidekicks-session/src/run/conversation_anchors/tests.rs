@@ -98,7 +98,7 @@ fn two_turns_read_oldest_first_and_a_superseded_turn_is_left_out() {
     queue_item_event("agent.queueItem.canceled", canceled_item, "canceled");
 
     let reader = log.reader();
-    let anchors = read_conversation_anchors(&reader, |_: &SessionId| None, &session_id)
+    let (anchors, _) = read_conversation_anchors(&reader, |_: &SessionId| None, &session_id, None)
         .expect("the anchors read");
 
     let anchor = |anchor: RecordAnchor, sequence: i64| ConversationAnchor {

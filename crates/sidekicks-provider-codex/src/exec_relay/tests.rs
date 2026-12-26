@@ -140,11 +140,12 @@ fn relay_for(session_id: SessionId, folder: &Path) -> Arc<CodexExecRelay> {
 
 // `THREAD` and the side question's copy `COPY_THREAD`, both `session_id`'s.
 fn session_threads(session_id: SessionId) -> CodexThreadSessions {
-    Arc::new(move |thread_id: &str| {
+    Arc::new(move |thread_id: &str, _| {
         [THREAD, COPY_THREAD]
             .contains(&thread_id)
             .then_some(RelayedThread {
                 session_id,
+                executing_run_id: None,
                 is_side_question: thread_id == COPY_THREAD,
             })
     })
@@ -163,6 +164,10 @@ fn relay_reporting_to(
     }
     let spawner = Spawner::new(Handle::current()).expect("the spawner thread starts");
     let dependencies = Arc::new(CodexExecRelayDependencies {
+        shells: Arc::new(crate::shells::CodexShellLookup::new(
+            sidekicks_platforms::LoginEnvironment::fixed([]),
+        )),
+        lead_routes: Arc::new(|_, _| None),
         spawner: spawner.clone(),
         command_channel_root: folder.join("channels"),
         caller_processes: Arc::new(

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
@@ -328,7 +329,7 @@ pub(crate) fn route_claude_request(
     legs: Option<&crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs>,
     pauses: &mut ClaudeRunPauses,
     helper_steers: &mut ClaudeHelperSteers,
-    is_at_cap: impl FnOnce(Option<&str>) -> bool,
+    caller: impl FnOnce(Option<&str>) -> (Option<RunId>, bool),
 ) -> (ClaudeRequestRoute, Option<ClaudeHelperEffort>) {
     let agent_tools = legs.and_then(ClaudeAgentTools::of);
     let request = match event {
@@ -364,7 +365,12 @@ pub(crate) fn route_claude_request(
         return (route, None);
     }
     let agent_id = hook_agent_id(input.as_ref());
-    if matches!(hook, RegisteredHook::PauseBeforeTool) && is_at_cap(agent_id.as_deref()) {
+    let (executing_run_id, is_at_cap) = if matches!(hook, RegisteredHook::PauseBeforeTool) {
+        caller(agent_id.as_deref())
+    } else {
+        (None, false)
+    };
+    if is_at_cap {
         return (
             ClaudeRequestRoute::Answer {
                 request_id: request.request_id,
@@ -421,13 +427,16 @@ pub(crate) fn route_claude_request(
                     to,
                 }
             } else {
-                let capture = read_hooked_capture(
+                let mut capture = read_hooked_capture(
                     session_id,
                     call_id.as_deref(),
                     input.as_ref(),
                     agent_id.as_deref(),
                     legs.is_some_and(|legs| legs.command_channel.is_some()),
                 );
+                if let Some(ClaudeToolCapture::Command(target)) = &mut capture {
+                    target.executing_run_id = executing_run_id;
+                }
                 route_before_tool(pauses, session_id, request.request_id, agent_id, capture)
             }
         }

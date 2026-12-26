@@ -36,6 +36,7 @@ use crate::checkpoints::schema::{
     CheckpointVersionContent, CheckpointVersionKind, CheckpointVersionLeg, NotKeptReason,
 };
 use crate::checkpoints::store::shadows::ShadowId;
+use crate::run::checkout::RunCheckout;
 
 // A prompt already kept keeps its first checkpoint: a steer that lands again writes nothing.
 static INSERT_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -86,9 +87,10 @@ static OPEN_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO checkpoint_commands
   (window_id, checkpoint_id, tree_before, head_before, commit_before, git_common_dir,
-   ignored_folders, repo_mount_id, command, tool_call_id, started_at)
+   ignored_folders, repo_mount_id, command, tool_call_id, apart_run_id, executing_run_id, started_at)
   VALUES (@windowId, @checkpointId, @treeBefore, @headBefore, @commitBefore, @gitCommonDir,
-          @ignoredFolders, @repoMountId, @command, @toolCallId, {DATABASE_NOW_SQL})"
+          @ignoredFolders, @repoMountId, @command, @toolCallId, @apartRunId, @executingRunId,
+          {DATABASE_NOW_SQL})"
     )
 });
 
@@ -97,7 +99,7 @@ static CLOSE_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE checkpoint_commands
   SET tree_after = @treeAfter, head_after = @headAfter, commit_after = @commitAfter,
-      covered = @covered,
+      covered = @covered, comparison = @comparison,
       ended_at = {DATABASE_NOW_SQL}
   WHERE window_id = @windowId AND ended_at IS NULL"
     )
@@ -362,6 +364,10 @@ pub struct CommandWindowOpening {
     pub window_id: CommandWindowId,
     /// The session's newest checkpoint when the command runs: its turn's opening or a later steer.
     pub checkpoint_id: SnapshotId,
+    /// A separate run whose checkout the command used instead of the checkpoint's run.
+    pub apart_run: Option<RunId>,
+    /// The caller, independently of the checkpoint and process that own its images.
+    pub executing_run_id: Option<RunId>,
     /// The before-capture's tree, `None` when it failed.
     pub tree_before: Option<GitObjectId>,
     /// The checkout's HEAD before, `None` when it had none.
@@ -395,6 +401,17 @@ pub struct CommandWindowClosing {
     pub commit_after: Option<GitObjectId>,
     /// Whether the before-capture was taken before the command ran.
     pub is_covered: bool,
+    /// Only present when the whole command can be compared on recovery.
+    pub comparison: Option<CommandComparison>,
+}
+
+/// A command's immutable recovery evidence, independent of relocatable undo images.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CommandComparison {
+    /// Where the command actually ran, including a managed checkout's initial binding.
+    pub checkout: RunCheckout,
+    /// The same complete worktree, permissions and HEAD at both ends of the command.
+    pub digest: Sha256Hex,
 }
 
 /// An edit whose copy failed before its write, which a dry run names among the uncovered by its
@@ -551,11 +568,18 @@ pub fn open_command_window_statement(opening: &CommandWindowOpening) -> WriteSta
     let repo_mount_id = opening
         .repo_mount_id
         .map(|repo_mount_id| repo_mount_id.text());
+    let apart_run = opening.apart_run.as_ref().map(RunId::text);
+    let executing_run_id = opening.executing_run_id.as_ref().map(RunId::text);
     WriteStatement {
         sql: Cow::Borrowed(OPEN_WINDOW_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
             text_binding("@windowId", opening.window_id.text().as_str()),
             text_binding("@checkpointId", opening.checkpoint_id.as_str()),
+            nullable_text_binding("@apartRunId", apart_run.as_ref().map(UuidText::as_str)),
+            nullable_text_binding(
+                "@executingRunId",
+                executing_run_id.as_ref().map(UuidText::as_str),
+            ),
             nullable_text_binding(
                 "@treeBefore",
                 opening.tree_before.as_ref().map(GitObjectId::as_str),
@@ -587,10 +611,16 @@ pub fn open_command_window_statement(opening: &CommandWindowOpening) -> WriteSta
 /// The close of an open command window, with its after-capture and whether it was covered;
 /// refused when the window is unknown or already closed.
 pub fn close_command_window_statement(closing: &CommandWindowClosing) -> WriteStatement {
+    // An unrepresentable checkout disables automatic recovery without losing its undo images.
+    let comparison = closing
+        .comparison
+        .as_ref()
+        .and_then(|proof| serde_json::to_string(proof).ok());
     WriteStatement {
         sql: Cow::Borrowed(CLOSE_WINDOW_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
             text_binding("@windowId", closing.window_id.text().as_str()),
+            nullable_text_binding("@comparison", comparison.as_deref()),
             nullable_text_binding(
                 "@treeAfter",
                 closing.tree_after.as_ref().map(GitObjectId::as_str),

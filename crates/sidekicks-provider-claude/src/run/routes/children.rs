@@ -42,6 +42,21 @@ impl ClaudeRunRoutes {
         self.lock().children.remove(&run_id);
     }
 
+    /// A control addressed to a helper by Claude Code's id is safe only while it
+    /// still names this invocation alone. Two bindings can overlap during handoff.
+    pub(crate) fn controls_child(
+        &self,
+        run_id: RunId,
+        session_id: SessionId,
+        agent_id: &str,
+    ) -> bool {
+        let tables = self.lock();
+        let mut owners = tables.children.iter().filter(|(_, route)| {
+            route.session_id == session_id && route.agent_id.as_str() == agent_id
+        });
+        owners.next().is_some_and(|(owner, _)| *owner == run_id) && owners.next().is_none()
+    }
+
     /// The child run of the helper Claude Code named `agent_id` on a session, if one is bound.
     pub(crate) fn child_run_for(&self, session_id: SessionId, agent_id: &str) -> Option<RunId> {
         self.lock()

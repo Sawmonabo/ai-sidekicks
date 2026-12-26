@@ -79,12 +79,21 @@ struct FollowedAskpass {
 /// A followed party whose process ended: its id and which following of that id it was.
 type EndedParty = (PartyId, u64);
 
+/// The call paired to a wrapper, including its caller as observed before the process started.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotedWrapperCall {
+    /// The provider's id of the call.
+    pub tool_call_id: ToolCallId,
+    /// The admitted caller, if uniquely known.
+    pub executing_run_id: Option<RunId>,
+}
+
 /// The provider's tool calls noted before the wrapper that runs each one starts, which a line's
 /// start pairs with.
 pub trait NotedWrapperCalls: Send + Sync {
     /// Records a wrapper start for `line` in `session_id`, returning the tool call only when
     /// the provider's notes establish a unique match.
-    fn pair_started_wrapper(&self, session_id: SessionId, line: &str) -> Option<ToolCallId>;
+    fn pair_started_wrapper(&self, session_id: SessionId, line: &str) -> Option<NotedWrapperCall>;
 }
 
 /// How a channel's lines are captured: the capture each line's command opens a window on, once
@@ -204,7 +213,7 @@ impl RecordFollower {
                 let is_line = !received.is_nested && process.is_none();
                 // Match only against this channel's notes, even if no capture is registered.
                 let notes = self.line_capture.noted_calls.as_ref().filter(|_| is_line);
-                let tool_call_id =
+                let noted =
                     notes.and_then(|calls| calls.pair_started_wrapper(session_id, &command));
                 // A nested wrapper inherits its command's budget, including the parent.
                 let limit = self
@@ -220,8 +229,9 @@ impl RecordFollower {
                         CommandWindowStart {
                             session_id,
                             apart_run: self.apart_run,
+                            executing_run_id: noted.as_ref().and_then(|call| call.executing_run_id),
                             command: command.clone(),
-                            tool_call_id: tool_call_id.clone(),
+                            tool_call_id: noted.as_ref().map(|call| call.tool_call_id.clone()),
                         },
                         party,
                         Arc::clone(&self.channel),
@@ -251,7 +261,9 @@ impl RecordFollower {
                     // A missing or ambiguous match cannot route output or input by line alone.
                     let command = match process {
                         Some(process) => WrapperCommand::Process(process),
-                        None if notes.is_some() => WrapperCommand::ToolCall(tool_call_id),
+                        None if notes.is_some() => {
+                            WrapperCommand::ToolCall(noted.map(|call| call.tool_call_id))
+                        }
                         None => WrapperCommand::Line(command),
                     };
                     self.set

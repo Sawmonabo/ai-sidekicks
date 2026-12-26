@@ -33,6 +33,7 @@ use serde_json::json;
 use serde_json::value::RawValue;
 use sidekicks_contracts::command::{CommandId, ExitCode};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_platforms::Spawner;
@@ -63,8 +64,10 @@ use self::session_environments::{SessionEnvironment, SessionEnvironmentKind};
 use self::start_rewrite::HeldStart;
 use self::write_hold::WriteHolds;
 use crate::app_server_protocol::EnvironmentAddParams;
+use crate::run::routes::CodexRunRoutes;
 use crate::service::home::CodexHomeKind;
 use crate::service::registry::home_exec_switches;
+use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
 mod channel;
@@ -88,8 +91,16 @@ pub(crate) const CODEX_RELAY_ENVIRONMENT_ID: &str = "sidekicks-relay";
 /// The folder under a session's channel folder that its relayed commands' channel opens in.
 const RELAY_CHANNEL_FOLDER: &str = "codex-relay";
 
+/// The lead's routes only while the session belongs to this service.
+pub(crate) type LeadRoutes =
+    Arc<dyn Fn(SessionId, &Arc<CodexService>) -> Option<Arc<CodexRunRoutes>> + Send + Sync>;
+
 /// What every relay of one driver starts and reports through.
 pub(crate) struct CodexExecRelayDependencies {
+    /// The shell paths used to interpret this driver's command history.
+    pub(crate) shells: Arc<crate::shells::CodexShellLookup>,
+    /// Resolves a shared conversation without keeping the driver alive.
+    pub(crate) lead_routes: LeadRoutes,
     /// The daemon's spawner thread, which starts the executor.
     pub(crate) spawner: Spawner,
     /// The folder each session's command channel opens under.
@@ -114,13 +125,16 @@ pub(crate) struct CodexExecRelayDependencies {
 
 /// The session a conversation of the relay's service belongs to and what kind it is; `None` for
 /// one the service holds for no session.
-pub(crate) type CodexThreadSessions = Arc<dyn Fn(&str) -> Option<RelayedThread> + Send + Sync>;
+pub(crate) type CodexThreadSessions =
+    Arc<dyn Fn(&str, Option<&str>) -> Option<RelayedThread> + Send + Sync>;
 
 /// A conversation of a session, as the relay reads it for a start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RelayedThread {
     /// The session.
     pub(crate) session_id: SessionId,
+    /// The unique admitted run on the requested conversation and turn.
+    pub(crate) executing_run_id: Option<RunId>,
     /// Whether it is a side question's read-only copy, whose commands ask the person nothing.
     pub(crate) is_side_question: bool,
 }

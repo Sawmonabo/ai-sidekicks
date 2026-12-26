@@ -31,7 +31,7 @@ fn route_hook_input(
         None,
         &mut lock(pauses),
         &mut ClaudeHelperSteers::default(),
-        |_| false,
+        |_| (None, false),
     )
     .0
 }
@@ -63,7 +63,7 @@ fn a_helpers_own_hook_reports_the_level_it_runs_at_and_the_leads_reports_none() 
             None,
             &mut ClaudeRunPauses::default(),
             &mut ClaudeHelperSteers::default(),
-            |_| false,
+            |_| (None, false),
         )
     };
     let (route, helper_effort) = route_pre_tool(&json!({

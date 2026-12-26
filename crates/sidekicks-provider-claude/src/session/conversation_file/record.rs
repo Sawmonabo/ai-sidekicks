@@ -242,15 +242,17 @@ pub(crate) async fn read_claude_record_after(
     }
     let mut reading = comparison.finish();
     for step in &mut reading.provider_steps {
-        if let Some(line) = commands.remove(&step.provider_id)
-            && shell_lines
+        if let Some(line) = commands.remove(&step.provider_id) {
+            step.effect = shell_lines
                 .read(line.len(), move |reader| {
-                    is_read_only_command(reader, &line, &[] as &[&Path])
+                    if is_read_only_command(reader, &line, &[] as &[&Path]) {
+                        StepEffect::ReadOnlyCommand(line.into())
+                    } else {
+                        StepEffect::Changes
+                    }
                 })
                 .await
-                .map_err(internal)?
-        {
-            step.effect = StepEffect::ReadOnlyCommand;
+                .map_err(internal)?;
         }
         if calls.contains_key(&step.provider_id) {
             step.effect = StepEffect::Unreadable;

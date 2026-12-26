@@ -4,29 +4,33 @@ pub mod history;
 mod outcome;
 pub mod resolve;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use sidekicks_approval::service::ApprovalService;
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::control::AgentRunRecoveryRequestedPayload;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::control::{AgentRunRecoveryRequestedPayload, RunRecoveryQuestion};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::record_reading::{ReadRecordParams, StepEffect};
+use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, StepEffect};
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::checkpoints::command_windows::CommandWindows;
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
 use sidekicks_session::run::conversation_anchors::{
-    ConversationAnchorsReadError, read_conversation_anchors,
+    ConversationAnchorsReadError, RecoveryPrefix, read_conversation_anchors,
 };
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
@@ -106,7 +110,24 @@ pub enum RecoveryDecisionError {
 struct OpenQuestion {
     sequence: i64,
     id: String,
+    comparison: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     payload: AgentRunRecoveryRequestedPayload,
+}
+
+// A recovery write can end in a steps-added notice, a question or a Keep answer.
+// Link its imported rows even when it did not need to ask the person anything.
+fn link_import(drafts: &mut [SessionEventDraft], open: Option<&OpenQuestion>) {
+    if drafts.is_empty() {
+        return;
+    }
+    let comparison = open
+        .and_then(|open| open.comparison.clone())
+        .unwrap_or_else(|| {
+            FreeFormText::new(mint_uuid_v7().to_string()).expect("a minted UUID is an operation id")
+        });
+    for draft in drafts {
+        draft.set_correlation_id(comparison.clone());
+    }
 }
 
 impl RecoveryDecisions {
@@ -154,6 +175,7 @@ impl RecoveryDecisions {
                         return Ok(Some(OpenQuestion {
                             sequence: i64::from(event.sequence),
                             id: event.id.as_str().to_owned(),
+                            comparison: event.correlation_id,
                             payload,
                         }));
                     }
@@ -168,16 +190,22 @@ impl RecoveryDecisions {
     async fn record_params(
         &self,
         live: &LiveRun,
-    ) -> Result<Option<(ProviderId, ReadRecordParams)>, RecoveryDecisionError> {
+        open: Option<&OpenQuestion>,
+    ) -> Result<Option<(ProviderId, ReadRecordParams, RecoveryPrefix)>, RecoveryDecisionError> {
         let session_id = live.run.session_id;
         let run_id = live.run_id;
         let is_lead = live.is_lead();
+        let comparison = open.and_then(|open| open.comparison.clone());
+        let expected = open.map(|open| open.payload.provider.clone());
         let status = Arc::clone(&self.status);
         self.reads
             .read(ReadLength::Long, move |reader| {
                 let Some(bound) = read_run_provider(reader, &run_id)? else {
                     return Ok(None);
                 };
+                if expected.is_some_and(|provider| provider != bound.provider) {
+                    return Err(RecoveryDecisionError::Stale);
+                }
                 let runs = RunStateReader::new(reader);
                 let Some(resumed) = runs
                     .list_live_run_resumes(&session_id)?
@@ -186,10 +214,11 @@ impl RecoveryDecisions {
                 else {
                     return Ok(None);
                 };
-                let mut anchors = read_conversation_anchors(
+                let (mut anchors, prefix) = read_conversation_anchors(
                     reader,
                     |id| status.read_damaged_from_sequence(id),
                     &session_id,
+                    comparison.as_ref().map(FreeFormText::as_str),
                 )?;
                 let mut belongs = HashMap::from([(run_id, true)]);
                 for anchor in &anchors {
@@ -225,6 +254,7 @@ impl RecoveryDecisions {
                         subagent_id: resumed.subagent_id,
                         anchors: anchors.into(),
                     },
+                    prefix,
                 )))
             })
             .await
@@ -234,28 +264,44 @@ impl RecoveryDecisions {
         &self,
         driver: &dyn ProviderDriver,
         params: &ReadRecordParams,
+        open: Option<&OpenQuestion>,
+        prefix: RecoveryPrefix,
     ) -> Result<Outcome, RecoveryDecisionError> {
         let mut reading = driver.read_record_after(params.clone()).await?;
-        if reading
-            .provider_steps
-            .iter()
-            .any(|step| step.effect == StepEffect::ReadOnlyCommand)
+        // The read starts at the original agreement, even after a restart. A changed
+        // prefix cannot be reconciled by deleting matching ids elsewhere in the record.
+        if !prefix.take_imported(&mut reading.provider_steps) {
+            return Err(RecoveryDecisionError::Stale);
+        }
+        // Once asked, keep the command in the person's choice. A later capture or a
+        // reverted file cannot turn an unanswered question into an automatic import.
+        let pending = open.is_some_and(|open| {
+            matches!(
+                open.payload.question,
+                RunRecoveryQuestion::ProviderAhead { .. }
+            )
+        });
+        if !pending
+            && reading
+                .provider_steps
+                .iter()
+                .any(|step| matches!(step.effect, StepEffect::ReadOnlyCommand(_)))
+            && let Some(windows) = self.windows.upgrade()
         {
-            let unchanged = match self.windows.upgrade() {
-                Some(windows) => windows.unchanged_since_capture(params.session_id).await,
-                None => false,
-            };
-            for step in &mut reading.provider_steps {
-                if step.effect == StepEffect::ReadOnlyCommand {
-                    step.effect = if unchanged {
-                        StepEffect::ReadOnly
-                    } else {
-                        StepEffect::Changes
-                    };
-                }
+            let calls = command_prefix(params, &reading);
+            let confirmed = windows
+                .unchanged_since_capture(params.session_id, params.run_id, calls)
+                .await;
+            for step in reading
+                .provider_steps
+                .iter_mut()
+                .filter(|step| matches!(step.effect, StepEffect::ReadOnlyCommand(_)))
+                .take(confirmed)
+            {
+                step.effect = StepEffect::ReadOnly;
             }
         }
-        Ok(Outcome::compare(&params.anchors, reading))
+        Ok(Outcome::compare(&params.anchors, reading, &prefix))
     }
 
     /// A deferred resume leaves an earlier question and its waiting run exactly where they were.
@@ -298,11 +344,12 @@ impl RecoveryDecisions {
         let run_id = live.run_id;
         let session_id = live.run.session_id;
         let _hold = self.runs.acquire(run_id).await;
-        let Some((provider, params)) = self.record_params(live).await? else {
+        let open = self.open_question(session_id, run_id).await?;
+        let Some((provider, params, prefix)) = self.record_params(live, open.as_ref()).await?
+        else {
             return Ok(false);
         };
-        let open = self.open_question(session_id, run_id).await?;
-        let mut outcome = self.compare(driver, &params).await?;
+        let mut outcome = self.compare(driver, &params, open.as_ref(), prefix).await?;
         let same_question = open.as_ref().is_some_and(|open| {
             outcome
                 .question
@@ -345,8 +392,11 @@ impl RecoveryDecisions {
                     .iter()
                     .map(|step| step.provider_id.clone()),
             );
+            let start = write.preceding_events.len();
             outcome.append_rows(&params, &provider, &mut write)?;
+            let mut end = write.preceding_events.len();
             if let Some(question) = outcome.question {
+                let provider_ahead = matches!(question, RunRecoveryQuestion::ProviderAhead { .. });
                 write.preceding_events.push(SessionEventDraft::of_session(
                     session_id,
                     &SessionEvent::AgentRunRecoveryRequested(AgentRunRecoveryRequestedPayload {
@@ -356,7 +406,12 @@ impl RecoveryDecisions {
                         question,
                     }),
                 )?);
+                if provider_ahead {
+                    // Only a pending provider question reopens the original comparison.
+                    end = write.preceding_events.len();
+                }
             }
+            link_import(&mut write.preceding_events[start..end], open.as_ref());
         }
         if halt && live.run.state != RunState::WaitingForInput {
             self.engine
@@ -389,4 +444,54 @@ impl RecoveryDecisions {
         }
         Ok(halt)
     }
+}
+
+// Only a leading sequence of reads can be added automatically. The lead's conversation
+// can span runs, and a repeated provider id cannot identify one interrupted action.
+fn command_prefix(
+    params: &ReadRecordParams,
+    reading: &RecordReading,
+) -> Vec<(ToolCallId, Arc<str>)> {
+    let mut calls = Vec::new();
+    if let Some(agreed) = &reading.agreed_anchor {
+        let mut owners = params
+            .anchors
+            .iter()
+            .filter(|anchor| &anchor.anchor == agreed);
+        if owners
+            .next()
+            .is_none_or(|anchor| anchor.run_id != params.run_id)
+            || owners.next().is_some()
+        {
+            return calls;
+        }
+    } else if params.subagent_id.is_none() {
+        return calls;
+    }
+    let mut seen = HashSet::new();
+    let repeated: HashSet<_> = reading
+        .provider_steps
+        .iter()
+        .map(|step| step.provider_id.as_str())
+        .filter(|id| !seen.insert(*id))
+        .collect();
+    for step in &reading.provider_steps {
+        if step.rows.is_empty() {
+            break;
+        }
+        if step.effect == StepEffect::ReadOnly {
+            continue;
+        }
+        let StepEffect::ReadOnlyCommand(line) = &step.effect else {
+            break;
+        };
+        if !step.is_opened_by_daemon_message || repeated.contains(step.provider_id.as_str()) {
+            break;
+        }
+        let Ok(call) = ToolCallId::new(step.provider_id.clone()) else {
+            break;
+        };
+        calls.push((call, Arc::clone(line)));
+    }
+    calls
 }

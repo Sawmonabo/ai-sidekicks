@@ -311,6 +311,10 @@ pub(crate) fn test_codex_service_dependencies(
     let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
     let link_folder = program_link_folder(&folder.join("data"));
     let exec_relay = Arc::new(CodexExecRelayDependencies {
+        shells: Arc::new(crate::shells::CodexShellLookup::new(
+            sidekicks_platforms::LoginEnvironment::fixed([]),
+        )),
+        lead_routes: Arc::new(|_, _| None),
         spawner: spawner.clone(),
         command_channel_root: command_channel_root(&folder.join("data")),
         caller_processes: Arc::new(

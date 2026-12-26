@@ -412,6 +412,7 @@ async fn open_window(
         .open_window(CommandWindowStart {
             session_id: request.session_id,
             apart_run: None,
+            executing_run_id: Some(request.run_id),
             command: request.command.clone(),
             tool_call_id: request.tool_call_id.clone(),
         })

@@ -37,7 +37,8 @@ static HOOK_TOOL_CALL_PREFIX: LazyLock<String> =
 /// The dispatch point every hooks entry one driver's spawns open answers its calls through.
 pub(crate) struct CodexHookTools {
     dispatch: CodexHookDispatch,
-    routes: Arc<CodexRunRoutes>,
+    /// The same conversation owns pre-tool admission and the executor's command window.
+    pub(crate) routes: Arc<CodexRunRoutes>,
 }
 
 /// One spawn's hooks entry, answering for the conversations of its session alone.

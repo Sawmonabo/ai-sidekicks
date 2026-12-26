@@ -353,6 +353,15 @@ impl CodexDriver {
         let command_channel_root = command_channel_root(&services.data_folder);
         let link_folder = program_link_folder(&services.data_folder);
         let exec_relay = Arc::new(CodexExecRelayDependencies {
+            shells: Arc::clone(&shells),
+            lead_routes: {
+                let link = Arc::clone(&link);
+                Arc::new(move |session_id, service| {
+                    let parts = link.parts()?;
+                    Arc::ptr_eq(service, &parts.views.service(session_id)?)
+                        .then(|| Arc::clone(&parts.run_routes))
+                })
+            },
             spawner: services.spawner.clone(),
             command_channel_root: command_channel_root.clone(),
             caller_processes: Arc::clone(&services.caller_processes),

@@ -230,15 +230,24 @@ async fn step_effect(
     shell_lines: &ShellLineReadingBound,
     shells: &Arc<[PathBuf]>,
 ) -> Result<StepEffect, DriverError> {
-    let reads = match item_type(item) {
+    Ok(match item_type(item) {
         Some(
             AGENT_MESSAGE_ITEM_TYPE
             | REASONING_ITEM_TYPE
             | PLAN_ITEM_TYPE
             | WEB_SEARCH_ITEM_TYPE
             | IMAGE_VIEW_ITEM_TYPE,
-        ) => true,
+        ) => StepEffect::ReadOnly,
         Some(COMMAND_EXECUTION_ITEM_TYPE) => {
+            // An in-progress item only has an invocation. Even if the executor has
+            // already closed its window, the provider has yet to record the result.
+            let status = item.get("status").and_then(Value::as_str);
+            if !status.is_some_and(|status| {
+                status == "completed"
+                    || crate::delivery::rows::CODEX_FAILED_ITEM_STATUSES.contains(&status)
+            }) {
+                return Ok(StepEffect::Unreadable);
+            }
             let Some(line) = item.get("command").and_then(Value::as_str) else {
                 return Ok(StepEffect::Unreadable);
             };
@@ -246,19 +255,21 @@ async fn step_effect(
             let shells = Arc::clone(shells);
             shell_lines
                 .read(line.len(), move |reader| {
-                    is_read_only_command(reader, &line, shells.as_ref())
+                    if is_read_only_command(reader, &line, shells.as_ref()) {
+                        // The relay captures the command inside a provider shell invocation.
+                        let command = sidekicks_policy::shell_commands::unwrap_shell_command_line(
+                            &line,
+                            shells.as_ref(),
+                        );
+                        StepEffect::ReadOnlyCommand(command.into())
+                    } else {
+                        StepEffect::Changes
+                    }
                 })
                 .await
                 .map_err(internal)?
         }
-        _ => false,
-    };
-    Ok(if !reads {
-        StepEffect::Changes
-    } else if item_type(item) == Some(COMMAND_EXECUTION_ITEM_TYPE) {
-        StepEffect::ReadOnlyCommand
-    } else {
-        StepEffect::ReadOnly
+        _ => StepEffect::Changes,
     })
 }
 

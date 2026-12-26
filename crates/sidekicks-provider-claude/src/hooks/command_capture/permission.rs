@@ -103,6 +103,7 @@ impl ClaudeCommandWindows {
         let ClaudeCommandWindowState::Noted {
             command: previous,
             is_background,
+            executing_run_id,
             ..
         } = &entry.state
         else {
@@ -112,8 +113,12 @@ impl ClaudeCommandWindows {
             return None;
         }
         let identity = Arc::new(());
-        let note =
-            ClaudeCommandWindowState::note(command, *is_background, Some(Arc::clone(&identity)));
+        let note = ClaudeCommandWindowState::note(
+            command,
+            *is_background,
+            *executing_run_id,
+            Some(Arc::clone(&identity)),
+        );
         Some(ClaudeCommandEdit {
             windows: self,
             key,

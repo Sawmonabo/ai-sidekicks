@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_platforms::WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN;
-use sidekicks_policy::shell_commands::PROVIDER_LINE_SHELLS;
+use sidekicks_policy::shell_commands::{PROVIDER_LINE_SHELLS, unwrap_shell_command_line};
 use sidekicks_provider::command::askpass::command_prompt_environment;
 use sidekicks_provider::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowId, CommandWindowOpenError, CommandWindowStart,
@@ -35,7 +35,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::exec_relay::executor::{CodexExecutor, RelayConnectionId, WatchedAnswer};
-use crate::exec_relay::{CodexExecRelay, RelayedCommand, forward};
+use crate::exec_relay::{CodexExecRelay, RelayedCommand, RelayedThread, forward};
 
 /// The wrapper's flags ahead of a relayed command's own words.
 const CONVERSATION_FLAG: &str = "--conversation";
@@ -62,6 +62,8 @@ pub(super) struct HeldStart {
 /// The start's task's side of a hold: the token a stop cancels, and the sender it drops once the
 /// hold settled, its window closed empty where it was stopped.
 pub(super) struct StartHold {
+    owner: RelayedThread,
+    service_start: u64,
     stopped: CancellationToken,
     settled: oneshot::Sender<()>,
 }
@@ -99,6 +101,7 @@ struct StartMessage {
 #[serde(rename_all = "camelCase")]
 struct StartMetadata {
     thread_id: Option<String>,
+    turn_id: Option<String>,
     tool_call_id: Option<String>,
 }
 
@@ -224,10 +227,11 @@ impl CodexExecRelay {
             return;
         };
         let started = self.relayed_start(&read);
-        let window_command = compose_window_command(&read.argv);
         if let Some(Value::Object(params)) = message.get_mut("params") {
             let is_wrapped = match &started {
-                Some((command, false)) => self.wrap_relayed_start(params, &executor, command).await,
+                Some((command, thread)) if !thread.is_side_question => {
+                    self.wrap_relayed_start(params, &executor, command).await
+                }
                 _ => false,
             };
             if !is_wrapped {
@@ -236,7 +240,7 @@ impl CodexExecRelay {
         }
         let call = read.metadata.and_then(|metadata| metadata.tool_call_id);
         let id = message.get("id").map(Value::to_string);
-        let Some((((command, _is_side_question), call), id)) = started.zip(call).zip(id) else {
+        let Some((((command, thread), call), id)) = started.zip(call).zip(id) else {
             let sent = forward(&executor, Value::Object(message).to_string());
             drop(executor);
             sent.await;
@@ -254,13 +258,29 @@ impl CodexExecRelay {
                 capture.expect("a capture held a start and stays registered"),
             )
         });
+        let service_start = command.service_start;
         self.record_command(call.clone(), command);
         let held_end = match held {
-            Some((StartHold { stopped, settled }, capture)) => {
+            Some((
+                StartHold {
+                    stopped,
+                    settled,
+                    owner,
+                    service_start: admitted,
+                },
+                capture,
+            )) => {
                 let start = CommandWindowStart {
                     session_id,
                     apart_run: None,
-                    command: window_command,
+                    // A delayed task must never adopt the next caller on a reused thread.
+                    executing_run_id: owner
+                        .executing_run_id
+                        .filter(|_| owner == thread && admitted == service_start),
+                    command: compose_window_command(
+                        &read.argv,
+                        &self.dependencies.shells.snapshot().line_shells,
+                    ),
                     tool_call_id: ToolCallId::new(call.clone())
                         .inspect_err(|error| {
                             tracing::warn!(
@@ -395,13 +415,19 @@ impl CodexExecRelay {
     ) -> Option<StartHold> {
         self.dependencies.command_capture.port()?;
         let read = serde_json::from_str::<StartMessage>(line).ok()?.params;
-        self.relayed_start(&read)?;
-        Some(self.hold_start(&read.process_id, connection))
+        let (command, owner) = self.relayed_start(&read)?;
+        Some(self.hold_start(&read.process_id, connection, owner, command.service_start))
     }
 
     // Holds the start of the relay's process `process_id`, which the connection `connection`
     // sent, answering the task's side of the hold.
-    fn hold_start(&self, process_id: &str, connection: RelayConnectionId) -> StartHold {
+    fn hold_start(
+        &self,
+        process_id: &str,
+        connection: RelayConnectionId,
+        owner: RelayedThread,
+        service_start: u64,
+    ) -> StartHold {
         let stopped = CancellationToken::new();
         let (settled, settling) = oneshot::channel();
         lock(&self.held_starts).insert(
@@ -412,7 +438,12 @@ impl CodexExecRelay {
                 settled: settling,
             },
         );
-        StartHold { stopped, settled }
+        StartHold {
+            stopped,
+            settled,
+            owner,
+            service_start,
+        }
     }
 
     // Opens `start`'s window on `capture` while the start of the relay's process `process_id`,
@@ -454,12 +485,13 @@ impl CodexExecRelay {
         }
     }
 
-    // The command a start a session's call made runs, and whether it is a side question's copy's;
+    // The command a start a session's call made runs and its admitted thread;
     // `None` for a start no call of a session's conversation made.
-    fn relayed_start(&self, read: &StartRead) -> Option<(RelayedCommand, bool)> {
+    fn relayed_start(&self, read: &StartRead) -> Option<(RelayedCommand, RelayedThread)> {
         let metadata = read.metadata.as_ref()?;
         metadata.tool_call_id.as_ref()?;
-        let thread = (self.thread_sessions)(metadata.thread_id.as_deref()?)?;
+        let thread =
+            (self.thread_sessions)(metadata.thread_id.as_deref()?, metadata.turn_id.as_deref())?;
         Some((
             RelayedCommand {
                 session_id: thread.session_id,
@@ -468,7 +500,7 @@ impl CodexExecRelay {
                 has_terminal: read.tty,
                 service_start: self.current_service_start(),
             },
-            thread.is_side_question,
+            thread,
         ))
     }
 
@@ -545,17 +577,13 @@ fn opened_window(
     }
 }
 
-// The command line a window names for the start's `words`: the line a shell Codex derives one
-// for runs, or else the words joined by spaces.
-fn compose_window_command(words: &[String]) -> String {
-    match words {
-        [shell, flag, line, ..]
-            if is_line_shell(shell) && (flag == LOGIN_LINE_FLAG || flag == LINE_FLAG) =>
-        {
-            line.clone()
-        }
-        _ => words.join(" "),
-    }
+// Interpret the original argv exactly as a stored provider command. The runtime
+// rewrite of login flags happens only on the executor's copy.
+fn compose_window_command(words: &[String], line_shells: &[impl AsRef<Path>]) -> String {
+    let Ok(command) = shlex::try_join(words.iter().map(String::as_str)) else {
+        return words.join(" ");
+    };
+    unwrap_shell_command_line(&command, line_shells).into_owned()
 }
 
 // Turns `[shell, "-lc", line, ...]` for a shell Codex derives a login line for, by file name, into

@@ -15,6 +15,7 @@ use futures::future::BoxFuture;
 use jiff::Timestamp;
 use rusqlite::Connection;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -73,8 +74,9 @@ pub(crate) mod test_fixture;
 /// The statements the command windows prepare on a pooled connection: the run's checkout, the
 /// session's working folder, its newest checkpoint, the session's
 /// current shadows, a window's shadows, the session's unused shadows, its folders on other volumes,
-/// the windows still open and the session's permission level.
-pub const COMMAND_WINDOWS_STATEMENT_CAPACITY: usize = 9;
+/// the windows still open, a tool call's comparison, a helper's parent and the session's
+/// permission level.
+pub const COMMAND_WINDOWS_STATEMENT_CAPACITY: usize = 11;
 
 /// What [`CommandWindows`] is built from.
 pub struct CommandWindowsDeps {
@@ -180,6 +182,7 @@ struct OpenWindow {
 struct BeforeCapture {
     tree: GitObjectId,
     evidence: FileEvidence,
+    comparison: Option<Sha256Hex>,
     shadows: Vec<PathBuf>,
     objects: CapturedCommit,
     has_unverified_paths: bool,
@@ -192,6 +195,7 @@ enum WindowPlace {
         run_id: RunId,
         checkpoint_id: SnapshotId,
         checkout: Box<RunCheckout>,
+        can_compare: bool,
     },
     Refused(CommandWindowRefusal),
 }
@@ -444,19 +448,21 @@ impl WindowRecorder {
     ) -> Result<CommandWindowId, CommandWindowOpenError> {
         let session_id = start.session_id;
         let apart_run = start.apart_run;
+        let caller = start.tool_call_id.as_ref().and(start.executing_run_id);
         let found = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                read_window_place(reader, session_id, apart_run)
+                read_window_place(reader, session_id, apart_run, caller)
             })
             .await;
-        let (checkpoint_id, mut checkout, run_id, main_checkout) = match found {
+        let (checkpoint_id, mut checkout, run_id, main_checkout, can_compare) = match found {
             Ok(WindowPlace::Found {
                 main_checkout,
                 checkpoint_id,
                 checkout,
                 run_id,
-            }) => (checkpoint_id, *checkout, run_id, main_checkout),
+                can_compare,
+            }) => (checkpoint_id, *checkout, run_id, main_checkout, can_compare),
             Ok(WindowPlace::Refused(refusal)) => {
                 return Err(CommandWindowOpenError::Refused(refusal));
             }
@@ -511,6 +517,7 @@ impl WindowRecorder {
             });
             BeforeCapture {
                 shadows: capture.shadow_paths(),
+                comparison: can_compare.then(|| capture.comparison_digest()).flatten(),
                 tree: capture.tree,
                 evidence: capture.evidence,
                 objects: capture.objects,
@@ -550,7 +557,7 @@ impl WindowRecorder {
         let found = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                read_window_place(reader, session_id, apart_run)
+                read_window_place(reader, session_id, apart_run, None)
             })
             .await;
         let checkpoint_id = match found {
@@ -737,24 +744,35 @@ fn read_window_place(
     reader: &Connection,
     session_id: SessionId,
     apart_run: Option<RunId>,
+    caller: Option<RunId>,
 ) -> Result<WindowPlace, WindowFailure> {
+    let snapshot = reader.unchecked_transaction()?;
     // Before the first checkpoint there is no coverage to lose.
     let Some(newest) = newest_checkpoint(reader, session_id)? else {
         return Ok(WindowPlace::Refused(CommandWindowRefusal::NoCheckpoint));
     };
     let checkpoint = newest.checkpoint;
     let run_id = apart_run.unwrap_or(checkpoint.run_id);
-    Ok(
-        match read_command_checkout(reader, session_id, RunContextKey::from(run_id))? {
-            Some(checkout) => WindowPlace::Found {
-                main_checkout: operations::main_checkout(reader, session_id, &checkout),
-                run_id,
-                checkpoint_id: checkpoint.checkpoint_id,
-                checkout: Box::new(checkout),
-            },
-            None => WindowPlace::Refused(CommandWindowRefusal::NoCheckout),
-        },
-    )
+    let Some(checkout) = read_command_checkout(reader, session_id, RunContextKey::from(run_id))?
+    else {
+        return Ok(WindowPlace::Refused(CommandWindowRefusal::NoCheckout));
+    };
+    // The checkpoint still owns the undo images. Missing evidence about a separate
+    // caller's checkout disables automatic recovery without losing those images.
+    let can_compare = caller.is_some_and(|caller| {
+        comparison::uses_checkout(reader, caller, run_id, &checkout)
+            .inspect_err(|error| tracing::warn!(%session_id, %error, "could not verify the caller's checkout"))
+            .unwrap_or(false)
+    });
+    let main_checkout = operations::main_checkout(reader, session_id, &checkout);
+    snapshot.commit()?;
+    Ok(WindowPlace::Found {
+        main_checkout,
+        run_id,
+        checkpoint_id: checkpoint.checkpoint_id,
+        checkout: Box::new(checkout),
+        can_compare,
+    })
 }
 
 // The opening of `window_id` under `checkpoint_id` for `start`'s command, with no before-capture.
@@ -766,6 +784,8 @@ fn bare_opening(
     CommandWindowOpening {
         window_id,
         checkpoint_id,
+        apart_run: start.apart_run,
+        executing_run_id: start.executing_run_id,
         tree_before: None,
         head_before: None,
         commit_before: None,
@@ -796,6 +816,7 @@ fn store_window_id(window: &PortWindowId) -> Option<CommandWindowId> {
 fn uncovered_closing(window_id: CommandWindowId, is_covered: bool) -> CommandWindowClosing {
     CommandWindowClosing {
         window_id,
+        comparison: None,
         tree_after: None,
         head_after: None,
         commit_after: None,

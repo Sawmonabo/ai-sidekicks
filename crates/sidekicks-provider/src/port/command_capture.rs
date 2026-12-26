@@ -28,6 +28,9 @@ pub struct CommandWindowStart {
     pub session_id: SessionId,
     /// The run whose process runs the command alone; `None` for the session's own process.
     pub apart_run: Option<RunId>,
+    /// The run that issued the call, even in a shared process. Unknown ownership
+    /// permits capturing undo images but never automatic recovery.
+    pub executing_run_id: Option<RunId>,
     /// The command line the provider gave.
     pub command: String,
     /// The provider's tool call that ran the command, `None` where the leg has none; the wrapper

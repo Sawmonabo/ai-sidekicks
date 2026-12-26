@@ -195,18 +195,18 @@ impl RunRecoveryAnswer<'_> {
         }
         let session_id = self.question.payload.session_id;
         if self.choice == RunRecoveryChoice::KeepProvider {
-            let (provider, params) = self
+            let (provider, params, prefix) = self
                 .service
-                .record_params(live)
+                .record_params(live, Some(&self.question))
                 .await?
                 .ok_or(RecoveryDecisionError::Stale)?;
-            if provider != self.question.payload.provider {
-                return Err(RecoveryDecisionError::Stale);
-            }
             let driver = providers
                 .lookup(&provider)
                 .map_err(|error| RecoveryDecisionError::Provider(Box::new(error)))?;
-            let outcome = self.service.compare(driver.as_ref(), &params).await?;
+            let outcome = self
+                .service
+                .compare(driver.as_ref(), &params, Some(&self.question), prefix)
+                .await?;
             if outcome.question.as_ref() != Some(&self.question.payload.question) {
                 return Err(RecoveryDecisionError::Stale);
             }
@@ -215,10 +215,17 @@ impl RunRecoveryAnswer<'_> {
                 .pop()
                 .expect("the settlement carries its answer");
             outcome.append_unseen(&params, &provider, &mut write)?;
-            write
-                .preceding_events
-                .extend(outcome.surplus.into_iter().flat_map(|step| step.rows));
+            // A repeated comparison can reveal a new read-only prefix. Keep the complete
+            // answer in provider order, including steps the first comparison did not see.
+            write.preceding_events.extend(
+                outcome
+                    .read_only
+                    .into_iter()
+                    .chain(outcome.surplus)
+                    .flat_map(|step| step.rows),
+            );
             write.preceding_events.push(resolved);
+            super::link_import(&mut write.preceding_events, Some(&self.question));
             if let Some(missing_turns) = outcome.missing_turns {
                 let mut payload = self.question.payload.clone();
                 payload.question = RunRecoveryQuestion::DaemonAhead { missing_turns };

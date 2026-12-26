@@ -343,6 +343,8 @@ fn uncaptured_window(
     CommandWindowOpening {
         window_id,
         checkpoint_id: checkpoint_id.clone(),
+        apart_run: None,
+        executing_run_id: None,
         tree_before: None,
         head_before: None,
         commit_before: None,

@@ -27,6 +27,7 @@ fn powershell_target(tool_use_id: &str) -> ClaudeCommandTarget {
         tool_use_id: tool_use_id.to_owned(),
         command: "Get-ChildItem".to_owned(),
         agent_id: None,
+        executing_run_id: None,
         leg: ClaudeCommandLeg::Hook,
     }
 }
@@ -115,6 +116,7 @@ fn shell_target(tool_use_id: &str, command: &str, is_background: bool) -> Claude
         tool_use_id: tool_use_id.to_owned(),
         command: command.to_owned(),
         agent_id: None,
+        executing_run_id: None,
         leg: ClaudeCommandLeg::Wrapper { is_background },
     }
 }
@@ -159,7 +161,9 @@ async fn a_wrapper_start_names_only_a_unique_call_of_its_line() {
     assert_eq!(windows.pair_started_wrapper(session_id, "ls"), None);
     assert_eq!(windows.pair_started_wrapper(session_id, "ls"), None);
     assert_eq!(
-        windows.pair_started_wrapper(session_id, "dir > /dev/null"),
+        windows
+            .pair_started_wrapper(session_id, "dir > /dev/null")
+            .map(|call| call.tool_call_id),
         call("toolu_3")
     );
 

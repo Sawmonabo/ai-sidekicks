@@ -21,7 +21,6 @@ use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureAfte
 use sidekicks_workspace::git::turn_snapshot::command_capture::before_images::BeforeImage;
 use sidekicks_workspace::git::turn_snapshot::command_capture::evidence::FileEvidence;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturedCommit;
-
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 
 use super::inspection::{Inspection, Report};
@@ -38,8 +37,8 @@ use crate::checkpoints::store::shadows::{
     unlink_window_shadows_statement, unused_shadows, window_shadows,
 };
 use crate::checkpoints::store::{
-    CheckpointVersion, CommandWindowClosing, CommandWindowId, close_command_window_statement,
-    insert_version_statement,
+    CheckpointVersion, CommandComparison, CommandWindowClosing, CommandWindowId,
+    close_command_window_statement, insert_version_statement,
 };
 
 /// What a before-image's copy kept.
@@ -111,6 +110,12 @@ impl WindowRecorder {
             recorder: &self,
             window_id,
         };
+        // A backstop can salvage undo images without knowing that the process has exited.
+        if end == CommandWindowEnd::Untold
+            && let Some(before) = &mut window.before
+        {
+            before.comparison = None;
+        }
         let session_id = window.session_id;
         let notices = match window.observed.take() {
             Some(observed) => self.operations.close(session_id, observed, end).await,
@@ -250,11 +255,14 @@ impl WindowRecorder {
         let closing: HashSet<_> = results.links.iter().copied().collect();
         linked.retain(|shadow| !closing.contains(&shadow.shadow_id));
         let checkout = &window.checkout;
-        if checkout.source != after.capture.source {
+        if !checkout.source.accepts(&after.capture.source, false) {
             return Err(WindowFailure::Path(std::io::Error::other(
                 "The command's checkout changed.",
             )));
         }
+        let comparison = before.comparison.as_ref().filter(|digest| {
+            after.changes.is_empty() && after.capture.comparison_digest().as_ref() == Some(*digest)
+        });
         let digests = self
             .after_digests(
                 checkout.place.as_ref(),
@@ -338,6 +346,7 @@ impl WindowRecorder {
             })
             .collect();
         incomplete |= failed_copy;
+        let unchanged = reading.versions.is_empty() && reading.unnamable.is_empty();
         statements.push(unlink_window_shadows_statement(window_id));
         let hold = self.shadow_lock.acquire(session_id).await;
         let written = match self
@@ -363,6 +372,12 @@ impl WindowRecorder {
                     head_after: after.capture.head.clone(),
                     commit_after: Some(after.capture.objects.commit().clone()),
                     is_covered: !incomplete,
+                    comparison: comparison
+                        .filter(|_| !incomplete && unchanged)
+                        .map(|digest| CommandComparison {
+                            checkout: checkout.clone(),
+                            digest: digest.clone(),
+                        }),
                 }));
                 self.writer
                     .write(statements)

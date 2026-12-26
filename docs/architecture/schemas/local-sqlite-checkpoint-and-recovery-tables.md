@@ -51,9 +51,18 @@ CREATE TABLE checkpoint_commands (
   covered        INTEGER CHECK(covered IN (0, 1)),
   command        TEXT NOT NULL,
   tool_call_id   TEXT,                          -- the provider's tool call, NULL when none ran it
+  apart_run_id   TEXT,                          -- NULL on the session's shared checkout
+  executing_run_id TEXT,                        -- the calling run, NULL when not established
+  -- Original checkout and digest in JSON. Only an exited tool call whose complete
+  -- captures agree can authorize automatic recovery.
+  comparison     TEXT,
   started_at     TEXT NOT NULL,
   ended_at       TEXT,
   CHECK((ended_at IS NULL) = (covered IS NULL)),
+  CHECK(comparison IS NULL OR (covered IS 1 AND tool_call_id IS NOT NULL
+        AND executing_run_id IS NOT NULL
+        AND tree_before IS NOT NULL AND tree_after IS NOT NULL AND commit_after IS NOT NULL
+        AND tree_before = tree_after AND head_before IS head_after)),
   CHECK((tree_before IS NULL) = (commit_before IS NULL)
         AND (commit_before IS NULL) = (git_common_dir IS NULL)
         AND (git_common_dir IS NULL) = (ignored_folders IS NULL)
@@ -61,6 +70,8 @@ CREATE TABLE checkpoint_commands (
 ) STRICT;
 
 CREATE INDEX idx_checkpoint_commands_checkpoint ON checkpoint_commands(checkpoint_id);
+CREATE INDEX idx_checkpoint_commands_call ON checkpoint_commands(tool_call_id)
+  WHERE tool_call_id IS NOT NULL;
 -- The windows a stop left open, which the next start settles.
 CREATE INDEX idx_checkpoint_commands_open ON checkpoint_commands(checkpoint_id)
   WHERE ended_at IS NULL;

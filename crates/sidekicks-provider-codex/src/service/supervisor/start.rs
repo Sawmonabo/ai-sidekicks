@@ -286,12 +286,28 @@ pub(crate) fn compose_exec_relay(service: &Arc<CodexService>) -> Arc<CodexExecRe
     let restarts = Arc::downgrade(service);
     CodexExecRelay::new(
         Arc::clone(&service.dependencies().exec_relay),
-        Arc::new(move |thread_id: &str| {
+        Arc::new(move |thread_id: &str, turn_id: Option<&str>| {
             let service = threads.upgrade()?;
-            let threads = service.lock_threads();
+            let (session_id, is_side_question) = {
+                let threads = service.lock_threads();
+                (
+                    *threads.session_for(thread_id)?,
+                    threads.is_side_question(thread_id),
+                )
+            };
+            let executing_run_id = if is_side_question {
+                None
+            } else {
+                let routes = match service.agent_hooks(thread_id) {
+                    Some(agent) => Some(Arc::clone(&agent.routes)),
+                    None => (service.dependencies().exec_relay.lead_routes)(session_id, &service),
+                };
+                routes.and_then(|routes| routes.command_run(session_id, thread_id, turn_id))
+            };
             Some(RelayedThread {
-                session_id: *threads.session_for(thread_id)?,
-                is_side_question: threads.is_side_question(thread_id),
+                session_id,
+                executing_run_id,
+                is_side_question,
             })
         }),
         Arc::new(move || {

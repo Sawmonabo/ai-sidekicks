@@ -53,16 +53,28 @@ pub struct ConversationAnchor {
 }
 
 /// What a step the provider's record holds past the agreed anchor did, as the daemon reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum StepEffect {
     /// It read and changed nothing.
     ReadOnly,
-    /// The command is read-only only if its working folder also matches the last capture.
-    ReadOnlyCommand,
+    /// The classified line must match both the command that ran and its checkout evidence.
+    ReadOnlyCommand(Arc<str>),
     /// It may have changed something.
     Changes,
     /// The record does not say enough to tell.
     Unreadable,
+}
+
+// Command arguments can include private data. Expose only the verdict in diagnostics.
+impl std::fmt::Debug for StepEffect {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::ReadOnly => "ReadOnly",
+            Self::ReadOnlyCommand(_) => "ReadOnlyCommand",
+            Self::Changes => "Changes",
+            Self::Unreadable => "Unreadable",
+        })
+    }
 }
 
 /// A step the provider's record holds past the agreed anchor.

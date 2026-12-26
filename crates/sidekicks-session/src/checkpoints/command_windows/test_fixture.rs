@@ -207,6 +207,7 @@ impl Fixture {
         CommandWindowStart {
             session_id: self.session_id,
             apart_run: None,
+            executing_run_id: None,
             command: "npm test".to_owned(),
             tool_call_id: None,
         }

@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::path_from_program_output;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -71,6 +73,22 @@ pub struct CommandCapture {
 }
 
 impl CommandCapture {
+    /// Compare the entire checkout, including permissions and original bytes hidden by Git
+    /// conversions. The evidence is bounded and sorted on the checkout's own filesystem.
+    pub fn comparison_digest(&self) -> Option<Sha256Hex> {
+        if !self.evidence.is_complete()
+            || !self.large_files.is_empty()
+            || !self.unread_paths.is_empty()
+            || !self.ignored_folders.is_empty()
+            || !self.skipped_embedded_repositories.is_empty()
+        {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&(&self.tree, &self.head, &self.evidence)).ok()?;
+        let digest = base16ct::lower::encode_string(&Sha256::digest(bytes));
+        Some(Sha256Hex::new(digest).expect("a lowercase SHA-256 digest"))
+    }
+
     /// Names tracked by shadows instead of regular file blobs.
     pub fn shadow_paths(&self) -> Vec<PathBuf> {
         self.large_files
