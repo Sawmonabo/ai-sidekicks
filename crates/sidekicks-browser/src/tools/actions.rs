@@ -8,6 +8,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::output::quoted;
+use super::{Admission, Cleanup};
 use crate::cdp::{Connection, Page, Result, field};
 
 const HIT_TARGET: &str = r"async function(){
@@ -62,13 +63,14 @@ static EDITING: LazyLock<Value> = LazyLock::new(|| {
     .expect("bundled editing commands")
 });
 
-struct Element {
+struct Element<'a> {
+    admission: &'a Admission<'a>,
     connection: Arc<Connection>,
     session: String,
     object: String,
 }
 
-impl Drop for Element {
+impl Drop for Element<'_> {
     fn drop(&mut self) {
         let connection = Arc::clone(&self.connection);
         let session = self.session.clone();
@@ -91,10 +93,14 @@ impl Drop for Element {
     }
 }
 
-impl Element {
-    async fn resolve(page: &Page, target: &str) -> Result<Self> {
-        let reference = page.resolve_selector(target).await?;
+impl<'a> Element<'a> {
+    async fn resolve(page: &Page, target: &str, admission: &'a Admission<'a>) -> Result<Self> {
+        let reference = page
+            .commands(Some(admission))
+            .resolve_selector(target)
+            .await?;
         Ok(Self {
+            admission,
             connection: Arc::clone(&page.connection),
             session: reference.session,
             object: reference.object_id,
@@ -102,17 +108,23 @@ impl Element {
     }
 
     async fn call(&self, page: &Page, function: &str, args: Value) -> Result<Value> {
-        let answer=page.connection.call(Some(&self.session),"Runtime.callFunctionOn",json!({
-            "objectId":self.object,"functionDeclaration":function,"arguments":[{"value":args}],
-            "returnByValue":true,"awaitPromise":true,"userGesture":true
-        })).await?;
+        let params = json!({
+            "objectId":self.object, "functionDeclaration":function, "arguments":[{"value":args}],
+            "returnByValue":true, "awaitPromise":true, "userGesture":true
+        });
+        let answer = page
+            .commands(Some(self.admission))
+            .call(Some(&self.session), "Runtime.callFunctionOn", params)
+            .await?;
         value(answer)
     }
 
     async fn point(&self, page: &Page) -> Result<Value> {
         let wait = async {
             for pause in [0, 20, 100, 100].into_iter().chain(std::iter::repeat(500)) {
-                tokio::time::sleep(Duration::from_millis(pause)).await;
+                self.admission
+                    .wait(tokio::time::sleep(Duration::from_millis(pause)))
+                    .await?;
                 let point = self.call(page, HIT_TARGET, Value::Null).await?;
                 if point.is_object() {
                     return Ok(point);
@@ -126,25 +138,45 @@ impl Element {
     }
 
     async fn send(&self, page: &Page, method: &str, params: Value) -> Result<()> {
-        page.connection
+        page.commands(Some(self.admission))
             .call(Some(&self.session), method, params)
             .await?;
         Ok(())
     }
 
-    async fn mouse(
+    async fn move_mouse(
         &self,
         page: &Page,
         point: &Value,
-        kind: &str,
+        dragging: bool,
+        modifiers: u8,
+    ) -> Result<()> {
+        let button = if dragging { "left" } else { "none" };
+        self.send(
+            page,
+            "Input.dispatchMouseEvent",
+            mouse_event(point, "mouseMoved", button, 0, modifiers),
+        )
+        .await
+    }
+
+    async fn press(
+        &self,
+        page: &Page,
+        point: &Value,
         button: &str,
         count: u8,
         modifiers: u8,
-    ) -> Result<()> {
-        self.send(page,"Input.dispatchMouseEvent",json!({"type":kind,"x":point["x"],"y":point["y"],
-            "button":button,"clickCount":count,"modifiers":modifiers,
-            "buttons":if kind=="mouseReleased" || button=="none"{0}else{match button{"right"=>2,"middle"=>4,_=>1}}
-        })).await
+    ) -> Result<Cleanup> {
+        Cleanup::with_release(
+            page,
+            &self.session,
+            "Input.dispatchMouseEvent",
+            mouse_event(point, "mousePressed", button, count, modifiers),
+            mouse_event(point, "mouseReleased", button, count, modifiers),
+            self.admission,
+        )
+        .await
     }
 
     async fn click(&self, page: &Page, point: &Value, args: &Value) -> Result<()> {
@@ -156,12 +188,11 @@ impl Element {
             .flatten()
             .filter_map(Value::as_str)
             .fold(0, |bits, key| bits | modifier(key));
-        self.mouse(page, point, "mouseMoved", "none", 0, modifiers)
-            .await?;
+        self.move_mouse(page, point, false, modifiers).await?;
         for press in 1..=count {
-            self.mouse(page, point, "mousePressed", button, press, modifiers)
-                .await?;
-            self.mouse(page, point, "mouseReleased", button, press, modifiers)
+            self.press(page, point, button, press, modifiers)
+                .await?
+                .finish()
                 .await?;
         }
         Ok(())
@@ -170,7 +201,7 @@ impl Element {
     async fn fill(&self, page: &Page, text: &str) -> Result<()> {
         if self.call(page, FILL, json!(text)).await? == true {
             if text.is_empty() {
-                key(page, "Backspace").await?;
+                key(page, "Backspace", self.admission).await?;
             } else {
                 self.send(page, "Input.insertText", json!({"text":text}))
                     .await?;
@@ -178,6 +209,17 @@ impl Element {
         }
         Ok(())
     }
+}
+
+fn mouse_event(point: &Value, kind: &str, button: &str, count: u8, modifiers: u8) -> Value {
+    let buttons = match (kind, button) {
+        ("mouseReleased", _) | (_, "none") => 0,
+        (_, "right") => 2,
+        (_, "middle") => 4,
+        _ => 1,
+    };
+    json!({"type":kind,"x":point["x"],"y":point["y"],
+        "button":button,"clickCount":count,"modifiers":modifiers,"buttons":buttons})
 }
 
 fn value(mut reply: Value) -> Result<Value> {
@@ -192,15 +234,22 @@ fn value(mut reply: Value) -> Result<Value> {
     Ok(reply["result"]["value"].take())
 }
 
-pub(super) async fn bounds(page: &Page, target: &str) -> Result<Value> {
-    let point = Element::resolve(page, target).await?.point(page).await?;
+pub(super) async fn bounds(page: &Page, target: &str, admission: &Admission<'_>) -> Result<Value> {
+    let point = Element::resolve(page, target, admission)
+        .await?
+        .point(page)
+        .await?;
     Ok(json!({"x":point["left"],"y":point["top"],"width":point["width"],"height":point["height"]}))
 }
 
-pub(super) async fn evaluate(page: &Page, args: &Value) -> Result<String> {
+pub(super) async fn evaluate(
+    page: &Page,
+    args: &Value,
+    admission: &Admission<'_>,
+) -> Result<String> {
     let function = field(args, "function")?;
     let result = if let Some(target) = args["target"].as_str() {
-        Element::resolve(page, target)
+        Element::resolve(page, target, admission)
             .await?
             .call(
                 page,
@@ -210,18 +259,19 @@ pub(super) async fn evaluate(page: &Page, args: &Value) -> Result<String> {
             .await?
     } else {
         value(
-            page.send(
-                "Runtime.evaluate",
-                json!({"expression":format!("({function})()"),
+            page.commands(Some(admission))
+                .send(
+                    "Runtime.evaluate",
+                    json!({"expression":format!("({function})()"),
             "userGesture":true,"awaitPromise":true,"returnByValue":true}),
-            )
-            .await?,
+                )
+                .await?,
         )?
     };
     Ok(serde_json::to_string_pretty(&result)?)
 }
 
-pub(super) async fn find(page: &Page, args: &Value) -> Result<String> {
+pub(super) async fn find(page: &crate::cdp::Commands<'_>, args: &Value) -> Result<String> {
     let expression = if let Some(regex) = args["regex"].as_str() {
         Regex::new(regex)?
     } else {
@@ -256,7 +306,7 @@ fn modifier(key: &str) -> u8 {
     }
 }
 
-async fn key(page: &Page, chord: &str) -> Result<()> {
+async fn key(page: &Page, chord: &str, admission: &Admission<'_>) -> Result<()> {
     let (prefix, key) = chord
         .rsplit_once('+')
         .filter(|(_, key)| !key.is_empty())
@@ -273,7 +323,9 @@ async fn key(page: &Page, chord: &str) -> Result<()> {
         if key.chars().count() != 1 {
             return Err(format!("Unknown key '{key}'.").into());
         }
-        page.send("Input.insertText", json!({"text":key})).await?;
+        page.commands(Some(admission))
+            .send("Input.insertText", json!({"text":key}))
+            .await?;
         return Ok(());
     };
     let character = if modifiers & SHIFT != 0 {
@@ -305,18 +357,27 @@ async fn key(page: &Page, chord: &str) -> Result<()> {
             json!([commands])
         };
     }
-    page.send("Input.dispatchKeyEvent", params.clone()).await?;
+    let press = params.clone();
     params["type"] = "keyUp".into();
     params["text"] = "".into();
     params["commands"] = json!([]);
-    page.send("Input.dispatchKeyEvent", params).await?;
+    let release = Cleanup::with_release(
+        page,
+        &page.session,
+        "Input.dispatchKeyEvent",
+        press,
+        params,
+        admission,
+    )
+    .await?;
+    release.finish().await?;
     Ok(())
 }
 
-async fn field_value(page: &Page, args: &Value) -> Result<String> {
+async fn field_value(page: &Page, args: &Value, admission: &Admission<'_>) -> Result<String> {
     let target = field(args, "target")?;
-    let locator = page.locator(target).await?;
-    let element = Element::resolve(page, target).await?;
+    let locator = page.commands(Some(admission)).locator(target).await?;
+    let element = Element::resolve(page, target, admission).await?;
     let point = element.point(page).await?;
     let text = field(args, "value")?;
     let action = match field(args, "type")? {
@@ -347,9 +408,11 @@ async fn field_value(page: &Page, args: &Value) -> Result<String> {
     Ok(format!("await page.{locator}.{action};"))
 }
 
-async fn wait(page: &Page, args: &Value) -> Result<String> {
+async fn wait(page: &Page, args: &Value, admission: &Admission<'_>) -> Result<String> {
     if let Some(seconds) = args["time"].as_f64() {
-        tokio::time::sleep(Duration::try_from_secs_f64(seconds)?).await;
+        admission
+            .wait(tokio::time::sleep(Duration::try_from_secs_f64(seconds)?))
+            .await?;
     }
     for (name, visible) in [("text", true), ("textGone", false)] {
         if let Some(text) = args[name].as_str() {
@@ -357,6 +420,7 @@ async fn wait(page: &Page, args: &Value) -> Result<String> {
             let expression = format!("document.body.innerText.includes({value})");
             loop {
                 let reply = page
+                    .commands(Some(admission))
                     .send(
                         "Runtime.evaluate",
                         json!({"expression":expression,"returnByValue":true}),
@@ -365,7 +429,9 @@ async fn wait(page: &Page, args: &Value) -> Result<String> {
                 if reply["result"]["value"].as_bool() == Some(visible) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                admission
+                    .wait(tokio::time::sleep(Duration::from_millis(100)))
+                    .await?;
             }
         }
     }
@@ -380,25 +446,28 @@ pub(super) async fn perform(
     name: &str,
     args: &Value,
     paths: &[String],
+    admission: &Admission<'_>,
 ) -> Result<String> {
     match name {
-        "browser_wait_for" => return wait(page, args).await,
+        "browser_wait_for" => return wait(page, args, admission).await,
         "browser_resize" => {
             let (width, height) = (
                 args["width"].as_u64().ok_or("Width must be positive.")?,
                 args["height"].as_u64().ok_or("Height must be positive.")?,
             );
-            page.send(
-                "Emulation.setDeviceMetricsOverride",
-                json!({"width":width,"height":height,"mobile":false,"deviceScaleFactor":1}),
-            )
-            .await?;
+            page.commands(Some(admission))
+                .send(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({"width":width,"height":height,"mobile":false,"deviceScaleFactor":1}),
+                )
+                .await?;
             return Ok(format!(
                 "await page.setViewportSize({{ width: {width}, height: {height} }});"
             ));
         }
         "browser_handle_dialog" => {
-            page.send("Page.handleJavaScriptDialog", args.clone())
+            page.commands(Some(admission))
+                .send("Page.handleJavaScriptDialog", args.clone())
                 .await?;
             return Ok(format!(
                 "await dialog.{}();",
@@ -422,20 +491,22 @@ pub(super) async fn perform(
                     .map(|value| json!({"name":name,"value":value.as_str().unwrap_or_default()}))
             })
             .collect::<Vec<_>>();
-            page.send(
-                "Emulation.setEmulatedMedia",
-                json!({"media":args["media"].as_str().unwrap_or_default(),"features":features}),
-            )
-            .await?;
+            page.commands(Some(admission))
+                .send(
+                    "Emulation.setEmulatedMedia",
+                    json!({"media":args["media"].as_str().unwrap_or_default(),"features":features}),
+                )
+                .await?;
             return Ok(format!("await page.emulateMedia({args});"));
         }
         "browser_file_upload" => {
             let chooser = page.events().chooser()?;
-            page.send(
-                "DOM.setFileInputFiles",
-                json!({"files":paths,"backendNodeId":chooser["backendNodeId"]}),
-            )
-            .await?;
+            page.commands(Some(admission))
+                .send(
+                    "DOM.setFileInputFiles",
+                    json!({"files":paths,"backendNodeId":chooser["backendNodeId"]}),
+                )
+                .await?;
             return Ok(format!(
                 "await fileChooser.setFiles({});",
                 serde_json::to_string(paths)?
@@ -444,13 +515,13 @@ pub(super) async fn perform(
         "browser_fill_form" => {
             let mut code = Vec::new();
             for item in args["fields"].as_array().into_iter().flatten() {
-                code.push(field_value(page, item).await?);
+                code.push(field_value(page, item, admission).await?);
             }
             return Ok(code.join("\n"));
         }
         "browser_press_key" => {
             let chord = field(args, "key")?;
-            key(page, chord).await?;
+            key(page, chord, admission).await?;
             return Ok(format!("await page.keyboard.press({});", quoted(chord)));
         }
         _ => {}
@@ -463,14 +534,12 @@ pub(super) async fn perform(
             "target"
         },
     )?;
-    let locator = page.locator(target).await?;
-    let element = Element::resolve(page, target).await?;
+    let locator = page.commands(Some(admission)).locator(target).await?;
+    let element = Element::resolve(page, target, admission).await?;
     let point = element.point(page).await?;
     let action = match name {
         "browser_hover" => {
-            element
-                .mouse(page, &point, "mouseMoved", "none", 0, 0)
-                .await?;
+            element.move_mouse(page, &point, false, 0).await?;
             "hover()".to_owned()
         }
         "browser_click" => {
@@ -492,13 +561,13 @@ pub(super) async fn perform(
                     .call(page, "function(){ this.focus(); }", Value::Null)
                     .await?;
                 for character in text.chars() {
-                    key(page, &character.to_string()).await?;
+                    key(page, &character.to_string(), admission).await?;
                 }
             } else {
                 element.fill(page, text).await?;
             }
             if args["submit"] == true {
-                key(page, "Enter").await?;
+                key(page, "Enter", admission).await?;
             }
             format!("fill({})", quoted(text))
         }
@@ -509,37 +578,46 @@ pub(super) async fn perform(
                 .flatten()
                 .map(|(mime, value)| json!({"mimeType":mime,"data":value}))
                 .collect::<Vec<_>>();
-            for phase in ["dragEnter", "dragOver", "drop"] {
+            let event = |phase: &str| {
+                json!({"type":phase, "x":point["x"], "y":point["y"],
+                "data":{"items":items,"files":paths,"dragOperationsMask":1}})
+            };
+            let mut cancel = Cleanup::with_release(
+                page,
+                &element.session,
+                "Input.dispatchDragEvent",
+                event("dragEnter"),
+                json!({"type":"dragCancel","x":point["x"],"y":point["y"],
+                    "data":{"items":[],"dragOperationsMask":0}}),
+                admission,
+            )
+            .await?;
+            let result = async {
                 element
-                    .send(
-                        page,
-                        "Input.dispatchDragEvent",
-                        json!({"type":phase,"x":point["x"],"y":point["y"],
-                    "data":{"items":items,"files":paths,"dragOperationsMask":1}}),
-                    )
+                    .send(page, "Input.dispatchDragEvent", event("dragOver"))
                     .await?;
+                cancel.end(event("drop"), Some(admission)).await
             }
+            .await;
+            cancel.finish().await?;
+            result?;
             "drop()".to_owned()
         }
         "browser_drag" => {
             let end = field(args, "endTarget")?;
-            let destination = Element::resolve(page, end).await?;
+            let destination = Element::resolve(page, end, admission).await?;
             let to = destination.point(page).await?;
-            element
-                .mouse(page, &point, "mouseMoved", "none", 0, 0)
-                .await?;
-            element
-                .mouse(page, &point, "mousePressed", "left", 1, 0)
-                .await?;
-            destination
-                .mouse(page, &to, "mouseMoved", "left", 0, 0)
-                .await?;
-            destination
-                .mouse(page, &to, "mouseMoved", "left", 0, 0)
-                .await?;
-            destination
-                .mouse(page, &to, "mouseReleased", "left", 1, 0)
-                .await?;
+            element.move_mouse(page, &point, false, 0).await?;
+            let mut release = element.press(page, &point, "left", 1, 0).await?;
+            let result = async {
+                destination.move_mouse(page, &to, true, 0).await?;
+                release.session.clone_from(&destination.session);
+                release.parameters = Some(mouse_event(&to, "mouseReleased", "left", 1, 0));
+                destination.move_mouse(page, &to, true, 0).await
+            }
+            .await;
+            release.finish().await?;
+            result?;
             format!("dragTo(page.locator({}))", quoted(end))
         }
         _ => return Err(format!("No such browser tool: {name}.").into()),

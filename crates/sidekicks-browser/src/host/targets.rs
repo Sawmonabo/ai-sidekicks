@@ -1,0 +1,263 @@
+//! Attach and verify a browser target before exposing it to another tool call.
+
+use std::sync::Arc;
+
+use serde_json::json;
+use sidekicks_contracts::preview::page::{PreviewPage, PreviewPageId, PreviewPageRequest};
+use sidekicks_std::mutex_lock::lock;
+use tokio::time::Instant;
+use url::Url;
+
+use super::{Browser, LivePages};
+use crate::cdp::{Page, Result, field};
+use crate::page_link::PageLink;
+use crate::pages::{self, LivePage, Refusal, Session};
+use crate::tools::{Admission, Expired};
+
+/// Only a newly created target belongs to this operation on failure.
+pub(super) struct Prepared {
+    /// Also used by navigation while this target is still private.
+    pub(super) view: LivePage,
+    changes: tokio::sync::watch::Receiver<()>,
+    rejoined: bool,
+}
+
+impl<L: PageLink + 'static> Browser<L> {
+    /// Restore a released tab while holding the calling session's command lock.
+    pub(crate) async fn ensure<'a>(
+        &self,
+        session: &Arc<Session>,
+        live: &'a mut LivePages,
+        tab: &PreviewPage,
+        pin: Option<bool>,
+        navigating: bool,
+        admission: Option<&Admission<'_>>,
+    ) -> Result<&'a Page> {
+        let prepared = self
+            .prepare(session, live, tab, pin, navigating, admission)
+            .await?;
+        self.publish(session, live, &tab.page_id, prepared)
+    }
+
+    /// Keep an opening target private through any remaining admission waits.
+    pub(super) async fn prepare(
+        &self,
+        session: &Arc<Session>,
+        live: &mut LivePages,
+        tab: &PreviewPage,
+        pin: Option<bool>,
+        navigating: bool,
+        admission: Option<&Admission<'_>>,
+    ) -> Result<Option<Prepared>> {
+        let id = &tab.page_id;
+        let owner = self.inner.relay.link.transport_id();
+        let lifetime = self.inner.relay.link.page_lifetime(owner)?;
+        let sandboxed = pin
+            .or_else(|| live.get(id).map(|page| page.sandboxed))
+            .unwrap_or_else(|| self.inner.browsers.sandboxed());
+        let background = if owner.is_none() {
+            Some(
+                self.inner
+                    .browsers
+                    .connection(sandboxed, Some(session.id))
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let request = PreviewPageRequest {
+            session_id: session.id,
+            page_id: id.clone(),
+        };
+        if let Some(view) = live.get(id)
+            && (view.owner != owner
+                || view.page.connection.closed()
+                || background
+                    .as_ref()
+                    .is_some_and(|connection| !Arc::ptr_eq(connection, &view.page.connection)))
+        {
+            if admission.is_some() {
+                return Err(Expired.into());
+            }
+            self.dispose(&request, view, None).await?;
+            live.remove(id);
+        }
+        if live.contains_key(id) {
+            return Ok(None);
+        }
+        let restoring = if navigating || tab.address.as_str() == "about:blank" {
+            None
+        } else {
+            Some(
+                self.destination(
+                    session,
+                    pages::address(tab.address.as_str())?,
+                    tab.dev_server_port,
+                    false,
+                )
+                .await?,
+            )
+        };
+        let (page, rejoined) = if let Some(owner) = owner {
+            self.desktop(owner).await?;
+            self.inner.relay.open(owner, &request, admission).await?
+        } else {
+            let connection = background.expect("a background browser");
+            let reply = connection
+                .call_checked(
+                    None,
+                    "Target.createTarget",
+                    json!({"url":"about:blank"}),
+                    admission,
+                    || {},
+                )
+                .await?;
+            let target = field(&reply, "targetId")?.to_owned();
+            (connection.attach(target).await?, false)
+        };
+        let prepared = Prepared {
+            changes: page.changes(),
+            view: LivePage {
+                page,
+                owner,
+                sandboxed,
+                touched: Instant::now(),
+            },
+            rejoined,
+        };
+        let ready = async {
+            let page = &prepared.view.page;
+            page.own_downloads(session);
+            self.tool_events(session, page, lifetime).await?;
+            if let Some(destination) = restoring.as_ref()
+                && (!rejoined || destination.url.as_str() != tab.address.as_str())
+            {
+                destination
+                    .navigate(&page.commands(admission), "load")
+                    .await?;
+            }
+            if !navigating && let Some(admission) = admission {
+                admission.restored(page);
+                let (history, current) = page
+                    .commands(Some(admission))
+                    .navigation_history(None)
+                    .await?;
+                let address = Url::parse(field(&history["entries"][current], "url")?)?;
+                if pages::public_address(address)? != tab.address {
+                    return Err(Expired.into());
+                }
+                admission.check()?;
+            }
+            Ok::<(), sidekicks_workflow::engine::ports::PortError>(())
+        }
+        .await;
+        if let Err(error) = ready {
+            self.discard(session, id, Some(prepared)).await;
+            return Err(error);
+        }
+        if let Some(destination) = restoring {
+            destination.keep(session, id, &self.inner.discovery);
+        }
+        Ok(Some(prepared))
+    }
+
+    /// Make this target visible only after successful preparation.
+    pub(super) fn publish<'a>(
+        &self,
+        session: &Arc<Session>,
+        live: &'a mut LivePages,
+        id: &PreviewPageId,
+        prepared: Option<Prepared>,
+    ) -> Result<&'a Page> {
+        if let Some(prepared) = prepared {
+            let page = &prepared.view.page;
+            self.observe(session, id, page, prepared.changes);
+            {
+                let mut documents = lock(&session.documents);
+                documents.retain(|_, events| events.strong_count() > 0);
+                documents.insert(id.clone(), Arc::downgrade(page.events()));
+            }
+            if prepared.view.owner.is_none() {
+                self.inner.release.wake();
+            }
+            live.insert(id.clone(), prepared.view);
+        }
+        let view = live.get_mut(id).ok_or(Refusal::NoPage)?;
+        view.touched = Instant::now();
+        Ok(&view.page)
+    }
+
+    /// A canceled preparation must not close an existing desktop view.
+    pub(super) async fn discard(
+        &self,
+        session: &Session,
+        id: &PreviewPageId,
+        prepared: Option<Prepared>,
+    ) {
+        if let Some(prepared) = prepared
+            && !prepared.rejoined
+        {
+            let request = PreviewPageRequest {
+                session_id: session.id,
+                page_id: id.clone(),
+            };
+            if let Err(error) = self.dispose(&request, &prepared.view, None).await {
+                tracing::warn!(
+                    error = error.as_ref(),
+                    "Couldn't close a prepared browser tab"
+                );
+            }
+        }
+    }
+
+    /// A previous host's handle can remain after its pending calls expire.
+    /// Only the old handle is retired, under the same lock as replacement.
+    pub(crate) async fn retire_stale(
+        &self,
+        session: &Session,
+        live: &mut LivePages,
+        id: &PreviewPageId,
+    ) -> Result<()> {
+        if let Some(view) = live.get(id)
+            && !view.page.events().available()
+        {
+            let request = PreviewPageRequest {
+                session_id: session.id,
+                page_id: id.clone(),
+            };
+            self.dispose(&request, view, None).await?;
+            live.remove(id);
+        }
+        Ok(())
+    }
+
+    /// Closes a live target only through the host it came from.
+    pub(crate) async fn dispose(
+        &self,
+        request: &PreviewPageRequest,
+        view: &LivePage,
+        admission: Option<&Admission<'_>>,
+    ) -> Result<()> {
+        if let Some(owner) = view.owner {
+            if !view.page.connection.closed() && Some(owner) == self.inner.relay.link.transport_id()
+            {
+                self.inner
+                    .relay
+                    .close(owner, request, admission, Some(&view.page.target))
+                    .await?;
+            }
+        } else if !view.page.connection.closed() {
+            view.page
+                .connection
+                .call_checked(
+                    None,
+                    "Target.closeTarget",
+                    json!({"targetId":view.page.target}),
+                    admission,
+                    || {},
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}

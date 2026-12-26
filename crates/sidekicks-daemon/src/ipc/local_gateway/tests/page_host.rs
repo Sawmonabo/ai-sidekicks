@@ -123,7 +123,7 @@ async fn a_second_page_host_is_refused_while_the_first_holds_the_role_and_taken_
     let lifetime = harness
         .services
         .page_host
-        .page_lifetime(first.transport.0)
+        .page_lifetime(Some(first.transport.0))
         .expect("the first connection holds the page host");
     assert!(!lifetime.is_cancelled());
     let mut second = harness.connect(1 << 20);

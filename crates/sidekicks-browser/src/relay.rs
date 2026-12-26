@@ -11,8 +11,9 @@ use sidekicks_contracts::preview::page_host::{
 };
 use sidekicks_std::mutex_lock::lock;
 
-use crate::cdp::{Connection, Page, Result};
+use crate::cdp::{Connection, Dispatch, Page, Result};
 use crate::page_link::{PageLink, PageLinkError};
+use crate::tools::Admission;
 
 struct NativeView {
     owner: u64,
@@ -113,6 +114,7 @@ impl<L: PageLink + 'static> Relay<L> {
         &self,
         owner: u64,
         request: &PreviewPageRequest,
+        admission: Option<&Admission<'_>>,
     ) -> Result<(Page, bool)> {
         let id = request.page_id.clone();
         let existing = lock(&self.views)
@@ -123,7 +125,15 @@ impl<L: PageLink + 'static> Relay<L> {
         let target = if let Some(target) = existing {
             target
         } else {
-            let answer = self.link.call::<PreviewPageViewOpen>(request).await?;
+            let dispatch = Dispatch::new(admission);
+            let answer = dispatch
+                .submit(self.link.call_checked::<PreviewPageViewOpen>(request, || {
+                    if self.link.transport_id() != Some(owner) {
+                        return Err(PageLinkError::ConnectionClosed.into());
+                    }
+                    dispatch.accept()
+                }))
+                .await?;
             if answer.page_id != id {
                 return Err("The desktop returned the wrong page.".into());
             }
@@ -133,22 +143,24 @@ impl<L: PageLink + 'static> Relay<L> {
         };
         let link = Arc::clone(&self.link);
         let connection = Connection::new(
-            Box::new(move |message| {
+            Box::new(move |message, check| {
                 let link = Arc::clone(&link);
                 let page_id = id.clone();
                 Box::pin(async move {
-                    if link.transport_id() != Some(owner) {
-                        return Err(PageLinkError::ConnectionClosed.into());
-                    }
-                    link.call::<PreviewPageDebuggerSend>(&PreviewPageDebuggerMessageRequest {
-                        page_id,
-                        message,
-                    })
+                    link.call_checked::<PreviewPageDebuggerSend>(
+                        &PreviewPageDebuggerMessageRequest { page_id, message },
+                        || {
+                            if link.transport_id() != Some(owner) {
+                                return Err(PageLinkError::ConnectionClosed.into());
+                            }
+                            check()
+                        },
+                    )
                     .await?;
                     Ok(())
                 })
             }),
-            self.link.page_lifetime(owner)?,
+            self.link.page_lifetime(Some(owner))?,
         );
         {
             let mut views = lock(&self.views);
@@ -162,9 +174,37 @@ impl<L: PageLink + 'static> Relay<L> {
     }
 
     /// Removes a native target after its view has closed.
-    pub(crate) async fn close(&self, request: &PreviewPageRequest) -> Result<()> {
-        self.link.call::<PreviewPageViewClose>(request).await?;
-        lock(&self.views).remove(&request.page_id);
+    pub(crate) async fn close(
+        &self,
+        owner: u64,
+        request: &PreviewPageRequest,
+        admission: Option<&Admission<'_>>,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        let target = lock(&self.views)
+            .get(&request.page_id)
+            .map(|view| view.target.clone());
+        if expected.is_some() && expected != target.as_deref() {
+            return Err(PageLinkError::ConnectionClosed.into());
+        }
+        let same = |view: Option<&NativeView>| {
+            view.map(|view| (view.owner, &view.target)) == target.as_ref().map(|id| (owner, id))
+        };
+        let dispatch = Dispatch::new(admission);
+        dispatch
+            .submit(self.link.call_checked::<PreviewPageViewClose>(request, || {
+                if self.link.transport_id() != Some(owner)
+                    || !same(lock(&self.views).get(&request.page_id))
+                {
+                    return Err(PageLinkError::ConnectionClosed.into());
+                }
+                dispatch.accept()
+            }))
+            .await?;
+        let mut views = lock(&self.views);
+        if same(views.get(&request.page_id)) {
+            views.remove(&request.page_id);
+        }
         Ok(())
     }
 }

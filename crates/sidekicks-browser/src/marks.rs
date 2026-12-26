@@ -88,9 +88,9 @@ impl<L: PageLink + 'static> Browser<L> {
         let frame = session.list();
         let at = pages::index(&frame, &request.page_id)?;
         let page = self
-            .ensure(&session, &mut live, &frame.pages[at], None, false)
+            .ensure(&session, &mut live, &frame.pages[at], None, false, None)
             .await?;
-        let tree = page.snapshot_boxes().await?;
+        let tree = page.commands(None).snapshot_boxes().await?;
         let mut elements = Vec::new();
         collect_elements(&tree, &mut elements, 0., 0.)?;
         // A restarted browser must not match a generation minted before the restart.

@@ -9,6 +9,7 @@ use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared, select};
 use serde_json::{Map, Value};
 use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::preview::page::PreviewPageId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -27,6 +28,8 @@ use crate::run::posture::PendingToolAccess;
 pub struct CallbackToolStanding {
     /// The level at which the provider covered this call, if known.
     pub provider_level: Option<PermissionLevel>,
+    /// The live document or registration covered by the browser approval.
+    pub browser_target: Option<BrowserTarget>,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     withdrawal: CancellationToken,
     request_lost: CancellationToken,
@@ -47,6 +50,7 @@ impl CallbackToolStanding {
     ) -> Self {
         Self {
             provider_level,
+            browser_target: None,
             current: Arc::new(current),
             withdrawal: CancellationToken::new(),
             request_lost: CancellationToken::new(),
@@ -104,7 +108,7 @@ impl CallbackToolStanding {
     }
 
     /// Stop admitting new effects on route loss without withdrawing an accepted call.
-    async fn until_lost(&self) {
+    pub async fn until_lost(&self) {
         if self.is_current() {
             tokio::select! {
                 biased;
@@ -213,6 +217,15 @@ impl CallbackWrite {
             standing.finish_lost_wait();
         }
     }
+}
+
+/// The tab and subject selected before the browser approval wait.
+#[derive(Clone)]
+pub struct BrowserTarget {
+    /// Original tab, if the action selected one.
+    pub page_id: Option<PreviewPageId>,
+    /// Approval identity for that exact document or dynamic registration.
+    pub identity: uuid::Uuid,
 }
 
 /// How the current conversation admitted a browser call.

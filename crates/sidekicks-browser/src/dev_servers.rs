@@ -27,7 +27,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
-use crate::cdp::{Page, Result};
+use crate::cdp::{Commands, Result};
 use crate::host::Browser;
 use crate::page_link::PageLink;
 use crate::pages::Session;
@@ -528,7 +528,7 @@ impl Destination {
     }
 
     /// A guest address with no listener gets a retryable failed tab without a Windows dial.
-    pub(crate) async fn navigate(&self, page: &Page, wait: &str) -> Result<()> {
+    pub(crate) async fn navigate(&self, page: &Commands<'_>, wait: &str) -> Result<()> {
         if self.unreachable {
             return Err("The dev server is no longer listening.".into());
         }

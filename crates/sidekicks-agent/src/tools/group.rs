@@ -4,7 +4,7 @@
 
 use futures::future::BoxFuture;
 use garde::Validate;
-use rmcp::model::JsonObject;
+use rmcp::model::{CallToolRequestParams, JsonObject};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -16,6 +16,7 @@ use sidekicks_contracts::wire::attachment::check_received;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::agent_tools::{AgentToolChanges, AgentToolLongCall};
+use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{ToolDescription, ask, remind, send, start, stop, wait};
@@ -74,13 +75,15 @@ pub trait BrowserTools: Send + Sync {
         changes: AgentToolChanges,
     ) -> BoxFuture<'_, Result<Vec<rmcp::model::Tool>, CallbackToolPortError>>;
 
-    /// Checks the session's current page without recreating the listing on every call.
-    fn has_tool<'a>(
+    /// Bind a listed call to the selected page before approval. An absent tool
+    /// returns None and a failed page lookup returns its error.
+    fn admit<'a>(
         &'a self,
         session: SessionId,
         changes: AgentToolChanges,
-        name: &'a str,
-    ) -> BoxFuture<'a, Result<bool, CallbackToolPortError>>;
+        request: &'a CallToolRequestParams,
+        standing: CallbackToolStanding,
+    ) -> BoxFuture<'a, Result<Option<CallbackToolStanding>, CallbackToolPortError>>;
 }
 
 /// A group of agent tools a session is offered together.

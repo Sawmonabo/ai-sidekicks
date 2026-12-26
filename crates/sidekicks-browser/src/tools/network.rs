@@ -8,8 +8,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sidekicks_std::mutex_lock::lock;
 
-use crate::cdp::{Page, Result, field};
-use crate::pages::Session;
+use crate::cdp::{Commands, Page, Result, field};
+use crate::host::LivePages;
 
 /// Network emulation and routes last requested by the agent for one session.
 #[derive(Default)]
@@ -80,32 +80,42 @@ impl Settings {
             intercept(page, true).await?;
         }
         if self.offline.load(Ordering::Acquire) {
-            connect(page, true).await?;
+            connect(&page.commands(None), true).await?;
         }
         Ok(())
     }
 
     pub(super) async fn change(
         &self,
-        session: &Session,
+        live: &LivePages,
         name: &str,
         args: &Value,
+        admission: &super::Admission<'_>,
     ) -> Result<String> {
-        let live = session.live.lock().await;
         if name == "browser_network_state_set" {
             let offline = args["state"] == "offline";
+            // The first admitted command owns applying the same setting to
+            // every page. Without a live tab, the setting itself is the effect.
+            let mut pending = Some(admission);
             for view in live.values() {
-                connect(&view.page, offline).await?;
+                connect(&view.page.commands(pending.take()), offline).await?;
+            }
+            if let Some(admission) = pending {
+                admission.check()?;
             }
             self.offline.store(offline, Ordering::Release);
             return Ok(format!("Network state set to {}", field(args, "state")?));
         }
+        let new_route = (name == "browser_route")
+            .then(|| Route::parse(args))
+            .transpose()?;
         let (before, after) = {
             let mut routes = lock(&self.routes);
+            admission.check()?;
             let before = !routes.is_empty();
-            match name {
-                "browser_route" => routes.push(Route::parse(args)?),
-                "browser_unroute" => routes.retain(|route| {
+            match new_route {
+                Some(route) => routes.push(route),
+                None if name == "browser_unroute" => routes.retain(|route| {
                     args["pattern"]
                         .as_str()
                         .is_some_and(|pattern| route.pattern != pattern)
@@ -129,7 +139,7 @@ impl Settings {
     }
 }
 
-async fn connect(page: &Page, offline: bool) -> Result<()> {
+async fn connect(page: &Commands<'_>, offline: bool) -> Result<()> {
     page.send(
         "Network.emulateNetworkConditions",
         json!({"offline":offline,

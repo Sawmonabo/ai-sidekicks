@@ -6,16 +6,85 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rmcp::model::Tool;
 use serde_json::{Value, json};
+use sidekicks_contracts::preview::page::{PreviewAddress, PreviewPage, PreviewPageLoadState};
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, watch};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use uuid::Uuid;
 
 use super::network::Settings;
 use crate::cdp::{Connection, Page, Result, field};
+use crate::pages::public_address;
 
 const RECORD_LIMIT: usize = 500;
 const TEXT_LIMIT: usize = 4096;
 
+// A debugger can still show its previous document after the directory has
+// committed a new destination. Keep the observed address with the approval nonce.
+struct MainFrame {
+    id: Option<String>,
+    address: Option<PreviewAddress>,
+    identity: Uuid,
+}
+
+impl MainFrame {
+    fn observed(id: &str, frame: &Value) -> Self {
+        Self {
+            id: Some(id.to_owned()),
+            address: displayed_address(frame),
+            identity: mint_uuid_v7(),
+        }
+    }
+}
+
+fn displayed_address(frame: &Value) -> Option<PreviewAddress> {
+    // Page.Frame reports the fragment separately. Same-document navigation
+    // reports the full URL. Both use the page directory's credential removal.
+    let mut url = Url::parse(frame["url"].as_str()?).ok()?;
+    if let Some(fragment) = frame["urlFragment"].as_str() {
+        url.set_fragment(Some(fragment.strip_prefix('#')?));
+    }
+    public_address(url).ok()
+}
+
+/// The selected document and the debugger that can still speak for it.
+#[derive(Clone)]
+pub(super) struct Document {
+    version: watch::Receiver<MainFrame>,
+    closed: CancellationToken,
+}
+
+impl Document {
+    pub(super) fn identity(&self) -> Uuid {
+        self.version.borrow().identity
+    }
+
+    // A released tab can be selected before restoration. Once attached, the
+    // selected document must show the committed address, including redirects.
+    pub(super) fn ready(tab: &PreviewPage, document: Option<&Self>) -> bool {
+        matches!(tab.load_state, PreviewPageLoadState::Loaded {})
+            && document.is_none_or(|document| {
+                document.version.borrow().address.as_ref() == Some(&tab.address)
+                    && document.current()
+            })
+    }
+
+    pub(super) fn current(&self) -> bool {
+        !self.closed.is_cancelled() && matches!(self.version.has_changed(), Ok(false))
+    }
+
+    pub(super) async fn changed(&mut self) {
+        tokio::select! {
+            _ = self.version.changed() => {}
+            () = self.closed.cancelled() => {}
+        }
+    }
+}
+
 struct Observers {
+    host: CancellationToken,
     settings: Arc<Settings>,
     changed: Box<dyn Fn() + Send + Sync>,
 }
@@ -23,10 +92,12 @@ struct Observers {
 /// One page's bounded record of console, dialog, network and dynamic tool events.
 pub(crate) struct Events {
     connection: Weak<Connection>,
+    closed: CancellationToken,
     session: String,
     observers: OnceLock<Observers>,
     paused: Arc<Semaphore>,
-    tools: Mutex<BTreeMap<String, Value>>,
+    tools: Mutex<BTreeMap<String, watch::Sender<(Uuid, Value)>>>,
+    document: watch::Sender<MainFrame>,
     replies: broadcast::Sender<Value>,
     console: Mutex<VecDeque<(String, String)>>,
     requests: Mutex<VecDeque<Request>>,
@@ -46,13 +117,20 @@ struct Request {
 
 impl Events {
     /// A weak connection keeps an ended target from holding its browser open.
-    pub(crate) fn new(connection: Weak<Connection>, session: String) -> Self {
+    pub(crate) fn new(connection: &Arc<Connection>, session: String) -> Self {
         Self {
-            connection,
+            connection: Arc::downgrade(connection),
+            closed: connection.lifetime(),
             session,
             observers: OnceLock::new(),
             paused: Arc::new(Semaphore::new(128)),
             tools: Mutex::default(),
+            document: watch::channel(MainFrame {
+                id: None,
+                address: None,
+                identity: mint_uuid_v7(),
+            })
+            .0,
             replies: broadcast::channel(8).0,
             console: Mutex::default(),
             requests: Mutex::default(),
@@ -62,9 +140,39 @@ impl Events {
     }
 
     /// Associates network rules and the tool-list signal with the owning session.
-    pub(super) fn bind(&self, settings: Arc<Settings>, changed: Box<dyn Fn() + Send + Sync>) {
-        self.observers
-            .get_or_init(|| Observers { settings, changed });
+    pub(super) fn bind(
+        &self,
+        host: CancellationToken,
+        settings: Arc<Settings>,
+        changed: Box<dyn Fn() + Send + Sync>,
+    ) {
+        self.observers.get_or_init(|| Observers {
+            host,
+            settings,
+            changed,
+        });
+    }
+
+    /// Seed a rejoined or new debugger from the frame tree. Refuse a missing frame ID.
+    pub(crate) fn initial_frame(&self, frame: &Value) -> Result<()> {
+        let id = field(frame, "id")?;
+        self.document.send_if_modified(|current| {
+            if current.id.is_some() {
+                return false;
+            }
+            *current = MainFrame::observed(id, frame);
+            true
+        });
+        Ok(())
+    }
+
+    /// A dead debugger or superseded browser does not offer any current page tools.
+    pub(crate) fn available(&self) -> bool {
+        !self.closed.is_cancelled()
+            && self
+                .observers
+                .get()
+                .is_some_and(|bound| !bound.host.is_cancelled())
     }
 
     /// Records a single debugger event, without waiting on a command.
@@ -76,11 +184,15 @@ impl Events {
                     for tool in params["tools"].as_array().into_iter().flatten() {
                         let name = field(tool, "name")?;
                         if method == "WebMCP.toolsAdded" {
-                            tools.insert(name.to_owned(), tool.clone());
-                        } else if tools
-                            .get(name)
-                            .is_some_and(|kept| kept["toolId"] == tool["toolId"])
-                        {
+                            // Replacing this registration closes its pending admissions.
+                            tools.insert(
+                                name.to_owned(),
+                                watch::channel((mint_uuid_v7(), tool.clone())).0,
+                            );
+                        } else if tools.get(name).is_some_and(|kept| {
+                            let kept = &kept.borrow().1;
+                            kept["frameId"] == tool["frameId"] && kept["toolId"] == tool["toolId"]
+                        }) {
                             tools.remove(name);
                         }
                     }
@@ -97,14 +209,30 @@ impl Events {
             "Page.fileChooserOpened" => *lock(&self.chooser) = Some(params),
             "Page.frameNavigated" if params["frame"].get("parentId").is_none() => {
                 *lock(&self.chooser) = None;
-                let previous = std::mem::take(&mut *lock(&self.tools));
-                if !previous.is_empty()
-                    && let Some(session) = self.observers.get()
-                {
-                    (session.changed)();
-                }
                 lock(&self.console).clear();
+                let frame = &params["frame"];
+                self.forget_document(field(frame, "id")?, Some(frame));
             }
+            "Page.navigatedWithinDocument" => {
+                // History API and fragment changes precede the serialized history refresh.
+                // Keep registrations but a new approval must cover the changed URL.
+                let frame = field(&params, "frameId")?;
+                let tools = lock(&self.tools);
+                let main = self.document.send_if_modified(|current| {
+                    if current.id.as_deref() != Some(frame) {
+                        return false;
+                    }
+                    *current = MainFrame::observed(frame, &params);
+                    true
+                });
+                for tool in tools.values() {
+                    if main || tool.borrow().1["frameId"] == frame {
+                        tool.send_modify(|(identity, _)| *identity = mint_uuid_v7());
+                    }
+                }
+            }
+            "Page.frameNavigated" => self.forget_document(field(&params["frame"], "id")?, None),
+            "Page.frameDetached" => self.forget_document(field(&params, "frameId")?, None),
             "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
                 let mut console = lock(&self.console);
                 if console.len() == RECORD_LIMIT {
@@ -195,14 +323,39 @@ impl Events {
         Ok(())
     }
 
-    pub(super) fn has_tool(&self, name: &str) -> bool {
-        lock(&self.tools).contains_key(name)
+    fn forget_document(&self, id: &str, main: Option<&Value>) {
+        let changed = {
+            let mut tools = lock(&self.tools);
+            let before = tools.len();
+            if let Some(frame) = main {
+                self.document.send_replace(MainFrame::observed(id, frame));
+                tools.clear();
+            } else {
+                tools.retain(|_, tool| tool.borrow().1["frameId"] != id);
+            }
+            tools.len() != before
+        };
+        if changed && let Some(session) = self.observers.get() {
+            (session.changed)();
+        }
+    }
+
+    pub(super) fn document(&self) -> Document {
+        Document {
+            version: self.document.subscribe(),
+            closed: self.closed.clone(),
+        }
+    }
+
+    pub(super) fn registration(&self, name: &str) -> Option<watch::Receiver<(Uuid, Value)>> {
+        lock(&self.tools).get(name).map(watch::Sender::subscribe)
     }
 
     pub(super) fn tools(&self) -> Vec<Tool> {
         lock(&self.tools)
             .values()
             .filter_map(|entry| {
+                let entry = &entry.borrow().1;
                 let name = entry["name"].as_str()?;
                 let schema = entry["inputSchema"]
                     .as_object()
@@ -219,19 +372,31 @@ impl Events {
             .collect()
     }
 
-    pub(super) async fn invoke(&self, page: &Page, name: &str, input: &Value) -> Result<String> {
-        let tool = lock(&self.tools)
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("Page tool '{name}' is no longer available."))?;
-        let mut params = json!({"frameId":tool["frameId"],"input":input});
-        if tool["toolId"].is_string() {
-            params["toolId"] = tool["toolId"].clone();
-        } else {
-            params["toolName"] = name.into();
-        }
+    pub(super) async fn invoke(
+        &self,
+        page: &Page,
+        name: &str,
+        input: &Value,
+        admission: &super::Admission<'_>,
+    ) -> Result<String> {
+        let registration = self.registration(name).ok_or(super::Expired)?;
+        let params = {
+            let tool = &registration.borrow().1;
+            let mut params = json!({"frameId":field(tool, "frameId")?, "input":input});
+            if tool.get("toolId").is_some() {
+                params["toolId"] = field(tool, "toolId")?.into();
+            } else {
+                // The bundled browser accepts a frame and name only. Never retry
+                // an ID-based call by name after a registration changes.
+                params["toolName"] = name.into();
+            }
+            params
+        };
         let mut replies = self.replies.subscribe();
-        let invocation = page.send("WebMCP.invokeTool", params).await?;
+        let invocation = page
+            .commands(Some(admission))
+            .send("WebMCP.invokeTool", params)
+            .await?;
         let id = field(&invocation, "invocationId")?;
         let cleanup =
             super::Cleanup::new(page, "WebMCP.cancelInvocation", json!({"invocationId":id}));
@@ -312,7 +477,12 @@ impl Events {
             .join("\n"))
     }
 
-    pub(super) async fn request(&self, page: &Page, args: &Value) -> Result<String> {
+    pub(super) async fn request(
+        &self,
+        page: &Page,
+        args: &Value,
+        admission: &super::Admission<'_>,
+    ) -> Result<String> {
         let index = usize::try_from(
             args["index"]
                 .as_u64()
@@ -339,7 +509,10 @@ impl Events {
             Some("response-body") => ("Network.getResponseBody", "body"),
             _ => return Ok(summary),
         };
-        let reply = page.send(method, json!({"requestId":id})).await?;
+        let reply = page
+            .commands(Some(admission))
+            .send(method, json!({"requestId":id}))
+            .await?;
         Ok(field(&reply, key)?.to_owned())
     }
 }

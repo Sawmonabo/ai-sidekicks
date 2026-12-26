@@ -127,7 +127,12 @@ impl Output {
         Ok(())
     }
 
-    pub(super) async fn snapshot(&mut self, page: &Page, args: &Value, inline: bool) -> Result<()> {
+    pub(super) async fn snapshot(
+        &mut self,
+        page: &crate::cdp::Commands<'_>,
+        args: &Value,
+        inline: bool,
+    ) -> Result<()> {
         let text = if inline {
             page.snapshot_options(
                 args["target"].as_str(),
@@ -150,21 +155,32 @@ impl Output {
         Ok(())
     }
 
-    pub(super) async fn screenshot(&mut self, page: &Page, args: &Value) -> Result<()> {
+    pub(super) async fn screenshot(
+        &mut self,
+        page: &Page,
+        args: &Value,
+        admission: &super::Admission<'_>,
+    ) -> Result<()> {
         let kind = args["type"].as_str().unwrap_or("png");
         let full = args["fullPage"] == true;
         let mut command = json!({"format":kind,"fromSurface":true,"captureBeyondViewport":full});
         if let Some(target) = args["target"].as_str() {
-            let mut bounds = super::actions::bounds(page, target).await?;
+            let mut bounds = super::actions::bounds(page, target, admission).await?;
             bounds["scale"] = 1.into();
             command["clip"] = bounds;
         } else if full {
-            let metrics = page.send("Page.getLayoutMetrics", json!({})).await?;
+            let metrics = page
+                .commands(Some(admission))
+                .send("Page.getLayoutMetrics", json!({}))
+                .await?;
             let size = &metrics["cssContentSize"];
             command["clip"] =
                 json!({"x":0,"y":0,"width":size["width"],"height":size["height"],"scale":1});
         }
-        let screenshot = page.send("Page.captureScreenshot", command).await?;
+        let screenshot = page
+            .commands(Some(admission))
+            .send("Page.captureScreenshot", command)
+            .await?;
         let data = field(&screenshot, "data")?;
         let bytes = BASE64_STANDARD.decode(data)?;
         let path = self.save(args["filename"].as_str(), kind, &bytes).await?;

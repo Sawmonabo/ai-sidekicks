@@ -25,15 +25,17 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workflow::engine::ports::browser::{PageAction, WorkflowBrowser, WorkflowPage};
 use tokio::sync::watch;
-use tokio::time::Instant;
 use url::Url;
 
-use crate::cdp::{Page, Result, field};
+use crate::cdp::{Page, Result};
 use crate::dev_servers::{Discovery, Tracked, moved_from};
 use crate::headless::{Browsers, Launch};
 use crate::page_link::PageLink;
 use crate::pages::{self, LivePage, Refusal, Session, Store};
 use crate::relay::Relay;
+use crate::tools::Admission;
+
+mod targets;
 
 /// A machine's Preview pages and their native and headless hosts.
 pub struct Browser<L> {
@@ -67,7 +69,8 @@ impl<L> Clone for Browser<L> {
     }
 }
 
-type LivePages = HashMap<PreviewPageId, LivePage>;
+/// The page handles protected by the session's command lock.
+pub(crate) type LivePages = HashMap<PreviewPageId, LivePage>;
 
 /// Which caller owns a navigation and how it handles a failed page.
 #[derive(Clone, Copy)]
@@ -75,7 +78,7 @@ pub(crate) enum OpenPage<'a> {
     /// The pane displays a failed tab with its own retry action.
     Preview(Option<Port>),
     /// An agent waits for the load event and receives a navigation failure directly.
-    Tool,
+    Tool(&'a Admission<'a>),
     /// A workflow pins its sandbox and chooses the load milestone.
     Workflow {
         /// The navigation milestone requested by the step.
@@ -180,9 +183,12 @@ impl<L: PageLink + 'static> Browser<L> {
         let mut frame = session.list();
         let at = pages::index(&frame, page_id)?;
         let page = self
-            .ensure(&session, &mut live, &frame.pages[at], None, false)
+            .ensure(&session, &mut live, &frame.pages[at], None, false, None)
             .await?;
-        page.refresh(&mut frame.pages[at], None).await?;
+        self.selection_changed(session.id);
+        page.commands(None)
+            .refresh(&mut frame.pages[at], None)
+            .await?;
         self.inner.pages.save(&session, frame).await
     }
 
@@ -228,15 +234,29 @@ impl<L: PageLink + 'static> Browser<L> {
     }
 
     /// Adds an agent's empty tab, whose internal blank page is never taken as a user address.
-    pub(crate) async fn blank(&self, session: &Arc<Session>, id: PreviewPageId) -> Result<()> {
-        let mut live = session.live.lock().await;
+    pub(crate) async fn blank(
+        &self,
+        session: &Arc<Session>,
+        live: &mut LivePages,
+        id: PreviewPageId,
+        admission: &Admission<'_>,
+    ) -> Result<()> {
         let mut frame = session.list();
         let mut tab = pages::opening(id, Url::parse("about:blank")?)?;
         tab.load_state = PreviewPageLoadState::Loaded {};
-        self.ensure(session, &mut live, &tab, None, true).await?;
+        let prepared = self
+            .prepare(session, live, &tab, None, true, Some(admission))
+            .await?;
+        let id = tab.page_id.clone();
         frame.active_index = pages::active(Some(frame.pages.len()));
         frame.pages.push(tab);
-        self.inner.pages.save(session, frame).await
+        if let Err(error) = self.inner.pages.save(session, frame).await {
+            self.discard(session, &id, prepared).await;
+            return Err(error);
+        }
+        self.publish(session, live, &id, prepared)?;
+        self.selection_changed(session.id);
+        Ok(())
     }
 
     /// Reuses the named tab or opens it on this host.
@@ -247,19 +267,38 @@ impl<L: PageLink + 'static> Browser<L> {
         url: Url,
         source: OpenPage<'_>,
     ) -> Result<PreviewPage> {
-        let (wait, sandboxed, server) = match source {
-            OpenPage::Preview(server) => ("load", None, server),
-            OpenPage::Tool => ("load", None, None),
-            OpenPage::Workflow { wait, sandboxed } => (wait, Some(sandboxed), None),
-        };
         let session = self.inner.pages.session(session_id).await?;
         let mut live = session.live.lock().await;
+        self.load_held(&session, &mut live, id, url, source).await
+    }
+
+    /// Load a page without relinquishing the approved tab selection.
+    pub(crate) async fn load_held(
+        &self,
+        session: &Arc<Session>,
+        live: &mut LivePages,
+        id: PreviewPageId,
+        url: Url,
+        source: OpenPage<'_>,
+    ) -> Result<PreviewPage> {
+        let (wait, sandboxed, server) = match source {
+            OpenPage::Preview(server) => ("load", None, server),
+            OpenPage::Tool(_) => ("load", None, None),
+            OpenPage::Workflow { wait, sandboxed } => (wait, Some(sandboxed), None),
+        };
         let mut frame = session.list();
         let destination = self
-            .destination(&session, url, server, server.is_some())
+            .destination(session, url, server, server.is_some())
             .await?;
+        let admission = if let OpenPage::Tool(admission) = source {
+            admission.check()?;
+            Some(admission)
+        } else {
+            None
+        };
         let mut opening = destination.opening(id.clone())?;
-        let at = if let Some(at) = frame.pages.iter().position(|page| page.page_id == id) {
+        let existing = frame.pages.iter().position(|page| page.page_id == id);
+        let at = if let Some(at) = existing {
             opening.zoom_factor = frame.pages[at].zoom_factor;
             frame.pages[at] = opening;
             at
@@ -268,17 +307,37 @@ impl<L: PageLink + 'static> Browser<L> {
             frame.pages.len() - 1
         };
         frame.active_index = pages::active(Some(at));
-        let page = self
-            .ensure(&session, &mut live, &frame.pages[at], sandboxed, true)
+        let prepared = self
+            .prepare(session, live, &frame.pages[at], sandboxed, true, admission)
             .await?;
-        destination.keep(&session, &id, &self.inner.discovery);
-        self.inner.pages.save(&session, frame.clone()).await?;
+        if let Some(admission) = admission
+            && let Err(expired) = admission.check()
+        {
+            self.discard(session, &id, prepared).await;
+            return Err(expired);
+        }
+        destination.keep(session, &id, &self.inner.discovery);
+        if let Err(error) = self.inner.pages.save(session, frame.clone()).await {
+            self.discard(session, &id, prepared).await;
+            return Err(error);
+        }
         self.selection_changed(session.id);
-        let navigation = destination.navigate(page, wait).await;
-        let result = page
+        let view = prepared
+            .as_ref()
+            .map(|prepared| &prepared.view)
+            .or_else(|| live.get(&id))
+            .ok_or(Refusal::NoPage)?;
+        let commands = view.page.commands(None);
+        let navigation = destination.navigate(&commands, wait).await;
+        let result = commands
             .finish_navigation(&mut frame.pages[at], navigation, None)
             .await;
-        self.inner.pages.save(&session, frame).await?;
+        if result.is_err() && admission.is_some() {
+            self.discard(session, &id, prepared).await;
+        } else {
+            self.publish(session, live, &id, prepared)?;
+        }
+        self.inner.pages.save(session, frame).await?;
         if let Err(error) = result {
             if !matches!(source, OpenPage::Preview(_)) {
                 return Err(error);
@@ -295,19 +354,34 @@ impl<L: PageLink + 'static> Browser<L> {
     ) -> Result<PreviewPageActivateResponse> {
         let session = self.inner.pages.session(request.session_id).await?;
         let mut live = session.live.lock().await;
+        self.activate_held(&session, &mut live, request, None).await
+    }
+
+    /// Select the tab named under the same command lock.
+    pub(crate) async fn activate_held(
+        &self,
+        session: &Arc<Session>,
+        live: &mut LivePages,
+        request: PreviewPageRequest,
+        admission: Option<&Admission<'_>>,
+    ) -> Result<PreviewPageActivateResponse> {
         let mut frame = session.list();
         let at = pages::index(&frame, &request.page_id)?;
         let page = self
-            .ensure(&session, &mut live, &frame.pages[at], None, false)
+            .ensure(session, live, &frame.pages[at], None, false, admission)
             .await?;
-        page.send("Page.bringToFront", json!({})).await?;
+        page.commands(admission)
+            .send("Page.bringToFront", json!({}))
+            .await?;
         if frame.pages[at].released
             || !matches!(frame.pages[at].load_state, PreviewPageLoadState::Failed {})
         {
-            page.refresh(&mut frame.pages[at], None).await?;
+            page.commands(None)
+                .refresh(&mut frame.pages[at], None)
+                .await?;
         }
         frame.active_index = pages::active(Some(at));
-        self.inner.pages.save(&session, frame).await?;
+        self.inner.pages.save(session, frame).await?;
         self.selection_changed(session.id);
         Ok(PreviewPageActivateResponse {
             active_page_id: request.page_id,
@@ -327,6 +401,19 @@ impl<L: PageLink + 'static> Browser<L> {
     ) -> Result<PreviewPageCloseResponse> {
         let session = self.inner.pages.session(request.session_id).await?;
         let mut live = session.live.lock().await;
+        self.close_tab_held(&session, &mut live, request, stopped, None)
+            .await
+    }
+
+    /// Close the tab named under the same command lock.
+    pub(crate) async fn close_tab_held(
+        &self,
+        session: &Arc<Session>,
+        live: &mut LivePages,
+        request: PreviewPageRequest,
+        stopped: Option<Tracked>,
+        admission: Option<&Admission<'_>>,
+    ) -> Result<PreviewPageCloseResponse> {
         let mut frame = session.list();
         let at = pages::index(&frame, &request.page_id)?;
         if stopped.is_some_and(|endpoint| !session.servers.stopped(&frame.pages[at], endpoint)) {
@@ -334,15 +421,34 @@ impl<L: PageLink + 'static> Browser<L> {
                 closed: BoolLiteral,
             });
         }
+        let owner = self.inner.relay.link.transport_id();
+        if admission.is_some()
+            && live
+                .get(&request.page_id)
+                .is_some_and(|view| view.owner != owner || view.page.connection.closed())
+        {
+            return Err(crate::tools::Expired.into());
+        }
+        let mut pending = admission;
         if let Some(view) = live
             .get(&request.page_id)
             .filter(|view| view.owner.is_none())
         {
-            self.dispose(&request, view).await?;
+            self.dispose(&request, view, pending.take()).await?;
         }
         // A surviving desktop view can rejoin before its old session handle is replaced.
-        if self.inner.relay.link.transport_id().is_some() {
-            self.inner.relay.close(&request).await?;
+        if let Some(owner) = owner {
+            let target = live
+                .get(&request.page_id)
+                .filter(|view| view.owner == Some(owner))
+                .map(|view| view.page.target.as_str());
+            self.inner
+                .relay
+                .close(owner, &request, pending.take(), target)
+                .await?;
+        }
+        if let Some(admission) = pending {
+            admission.check()?;
         }
         live.remove(&request.page_id);
         frame.pages.remove(at);
@@ -355,7 +461,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 index.min(last)
             })
         }));
-        self.inner.pages.save(&session, frame).await?;
+        self.inner.pages.save(session, frame).await?;
         self.selection_changed(session.id);
         Ok(PreviewPageCloseResponse {
             closed: BoolLiteral,
@@ -399,6 +505,17 @@ impl<L: PageLink + 'static> Browser<L> {
     ) -> Result<PreviewPageNavigateResponse> {
         let session = self.inner.pages.session(request.session_id).await?;
         let mut live = session.live.lock().await;
+        self.navigate_held(&session, &mut live, request, None).await
+    }
+
+    /// Keep the same selected tab through history and address resolution.
+    pub(crate) async fn navigate_held(
+        &self,
+        session: &Arc<Session>,
+        live: &mut LivePages,
+        request: PreviewPageNavigateRequest,
+        admission: Option<&Admission<'_>>,
+    ) -> Result<PreviewPageNavigateResponse> {
         let mut frame = session.list();
         let at = pages::index(&frame, &request.page_id)?;
         let current = &frame.pages[at];
@@ -421,16 +538,19 @@ impl<L: PageLink + 'static> Browser<L> {
             | PreviewNavigationTarget::Reload {} => None,
         };
         let page = self
-            .ensure(&session, &mut live, current, None, requested.is_some())
+            .ensure(session, live, current, None, requested.is_some(), admission)
             .await?;
         let target = match &request.to {
             PreviewNavigationTarget::Back {} | PreviewNavigationTarget::Forward {} => {
+                if let Some(admission) = admission {
+                    admission.check_document(page, current)?;
+                }
                 let offset = if matches!(request.to, PreviewNavigationTarget::Back {}) {
                     -1
                 } else {
                     1
                 };
-                let (id, url, port) = page.history(offset).await?;
+                let (id, url, port) = page.commands(admission).history(offset).await?;
                 history = Some(id);
                 Some((url, port))
             }
@@ -439,12 +559,17 @@ impl<L: PageLink + 'static> Browser<L> {
             }
         };
         if let Some((url, port)) = target {
-            let destination = self.destination(&session, url.clone(), port, false).await?;
+            let destination = self.destination(session, url.clone(), port, false).await?;
+            if let Some(admission) = admission {
+                admission.check()?;
+            }
             let mut opening = destination.opening(request.page_id.clone())?;
             opening.zoom_factor = current.zoom_factor;
             frame.pages[at] = opening;
-            destination.keep(&session, &request.page_id, &self.inner.discovery);
-            self.inner.pages.save(&session, frame.clone()).await?;
+            destination.keep(session, &request.page_id, &self.inner.discovery);
+            self.inner.pages.save(session, frame.clone()).await?;
+            self.selection_changed(session.id);
+            let page = page.commands(None);
             let expected = history.filter(|_| destination.reaches(&url));
             let navigation = if let Some(id) = expected {
                 page.send("Page.navigateToHistoryEntry", json!({"entryId":id}))
@@ -453,16 +578,18 @@ impl<L: PageLink + 'static> Browser<L> {
             } else if reload && destination.reaches(&url) {
                 page.send("Page.reload", json!({})).await.map(|_| ())
             } else {
-                destination.navigate(page, "load").await
+                destination.navigate(&page, "load").await
             };
             let result = page
                 .finish_navigation(&mut frame.pages[at], navigation, expected)
                 .await;
-            self.inner.pages.save(&session, frame).await?;
+            self.inner.pages.save(session, frame).await?;
             result?;
         } else {
-            page.refresh(&mut frame.pages[at], None).await?;
-            self.inner.pages.save(&session, frame).await?;
+            page.commands(None)
+                .refresh(&mut frame.pages[at], None)
+                .await?;
+            self.inner.pages.save(session, frame).await?;
         }
         let tab = &session.list().pages[at];
         let answer = PreviewPageNavigateResponse {
@@ -492,137 +619,27 @@ impl<L: PageLink + 'static> Browser<L> {
         })
     }
 
-    /// Restores a released tab while holding the calling session’s command lock.
-    pub(crate) async fn ensure<'a>(
+    fn observe(
         &self,
         session: &Arc<Session>,
-        live: &'a mut LivePages,
-        tab: &PreviewPage,
-        pin: Option<bool>,
-        navigating: bool,
-    ) -> Result<&'a Page> {
-        let id = &tab.page_id;
-        let owner = self.inner.relay.link.transport_id();
-        let sandboxed = pin
-            .or_else(|| live.get(id).map(|page| page.sandboxed))
-            .unwrap_or_else(|| self.inner.browsers.sandboxed());
-        let background = if owner.is_none() {
-            Some(
-                self.inner
-                    .browsers
-                    .connection(sandboxed, Some(session.id))
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let request = PreviewPageRequest {
-            session_id: session.id,
-            page_id: id.clone(),
-        };
-        if let Some(view) = live.get(id)
-            && (view.owner != owner
-                || view.page.connection.closed()
-                || background
-                    .as_ref()
-                    .is_some_and(|connection| !Arc::ptr_eq(connection, &view.page.connection)))
-        {
-            self.dispose(&request, view).await?;
-            live.remove(id);
-        }
-        if !live.contains_key(id) {
-            let restoring = if navigating || tab.address.as_str() == "about:blank" {
-                None
-            } else {
-                Some(
-                    self.destination(
-                        session,
-                        pages::address(tab.address.as_str())?,
-                        tab.dev_server_port,
-                        false,
-                    )
-                    .await?,
-                )
-            };
-            let (page, rejoined) = if let Some(owner) = owner {
-                self.desktop(owner).await?;
-                self.inner.relay.open(owner, &request).await?
-            } else {
-                let connection = background.expect("a background browser");
-                let reply = connection
-                    .call(None, "Target.createTarget", json!({"url":"about:blank"}))
-                    .await?;
-                let target = field(&reply, "targetId")?.to_owned();
-                (connection.attach(target).await?, false)
-            };
-            page.own_downloads(session);
-            self.tool_events(session, &page).await?;
-            self.observe(session, id, &page);
-            live.insert(
-                id.clone(),
-                LivePage {
-                    page,
-                    owner,
-                    sandboxed,
-                    touched: Instant::now(),
-                },
-            );
-            if owner.is_none() {
-                self.inner.release.wake();
-            }
-            if let Some(destination) = restoring {
-                if (!rejoined || destination.url.as_str() != tab.address.as_str())
-                    && let Err(error) = destination.navigate(&live[id].page, "load").await
-                {
-                    self.dispose(&request, &live[id]).await?;
-                    live.remove(id);
-                    return Err(error);
-                }
-                destination.keep(session, id, &self.inner.discovery);
-            }
-        }
-        let view = live.get_mut(id).ok_or(Refusal::NoPage)?;
-        view.touched = Instant::now();
-        Ok(&view.page)
-    }
-
-    /// Closes a live target only through the host it came from.
-    pub(crate) async fn dispose(
-        &self,
-        request: &PreviewPageRequest,
-        view: &LivePage,
-    ) -> Result<()> {
-        if let Some(owner) = view.owner {
-            if !view.page.connection.closed() && Some(owner) == self.inner.relay.link.transport_id()
-            {
-                self.inner.relay.close(request).await?;
-            }
-        } else if !view.page.connection.closed() {
-            view.page
-                .connection
-                .call(
-                    None,
-                    "Target.closeTarget",
-                    json!({"targetId":view.page.target}),
-                )
-                .await?;
-        }
-        Ok(())
-    }
-
-    fn observe(&self, session: &Arc<Session>, id: &PreviewPageId, page: &Page) {
+        id: &PreviewPageId,
+        page: &Page,
+        mut changes: watch::Receiver<()>,
+    ) {
         let runtime = Arc::downgrade(&self.inner);
         let session = Arc::downgrade(session);
         let id = id.clone();
-        let target = page.target.clone();
-        let mut changes = page.changes();
+        let events = Arc::downgrade(page.events());
         tokio::spawn(async move {
             while changes.changed().await.is_ok() {
                 let (Some(runtime), Some(session)) = (runtime.upgrade(), session.upgrade()) else {
                     break;
                 };
                 let live = session.live.lock().await;
-                let Some(view) = live.get(&id).filter(|view| view.page.target == target) else {
+                let Some(view) = live
+                    .get(&id)
+                    .filter(|view| events.ptr_eq(&Arc::downgrade(view.page.events())))
+                else {
                     break;
                 };
                 changes.borrow_and_update();
@@ -633,7 +650,12 @@ impl<L: PageLink + 'static> Browser<L> {
                 if matches!(frame.pages[at].load_state, PreviewPageLoadState::Failed {}) {
                     continue;
                 }
-                if let Err(error) = view.page.refresh(&mut frame.pages[at], None).await {
+                if let Err(error) = view
+                    .page
+                    .commands(None)
+                    .refresh(&mut frame.pages[at], None)
+                    .await
+                {
                     tracing::debug!(error = error.as_ref(), "Couldn't read the changed page");
                     continue;
                 }
@@ -697,6 +719,7 @@ impl<L: PageLink + 'static> RunPage<L> {
                 &frame.pages[at],
                 Some(self.sandboxed),
                 false,
+                None,
             )
             .await?;
         operation(page).await

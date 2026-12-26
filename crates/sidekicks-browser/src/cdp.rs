@@ -2,7 +2,7 @@
 //! command's result or dropping a caller cannot stop any other page.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -15,14 +15,62 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::tools::{Admission, Expired};
+
 /// A browser operation can fail at either host, in transit or in the page itself.
 pub type Result<T> = std::result::Result<T, sidekicks_workflow::engine::ports::PortError>;
 const PIPE_MESSAGE_LIMIT: usize = 100 * 1024 * 1024;
 /// Upper bound for a debugger operation and its completion event.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 type Reply = std::result::Result<Box<RawValue>, String>;
+type BeforeSend<'a> = Box<dyn FnOnce() -> Result<()> + Send + 'a>;
 /// Sends one complete debugger message, without its transport framing.
-pub(crate) type SendFrame = dyn Fn(String) -> BoxFuture<'static, Result<()>> + Send + Sync;
+pub(crate) type SendFrame =
+    dyn for<'a> Fn(String, BeforeSend<'a>) -> BoxFuture<'a, Result<()>> + Send + Sync;
+
+/// Only waits for capacity are cancelable. An accepted command still owns its reply.
+pub(crate) struct Dispatch<'a> {
+    admission: Option<&'a Admission<'a>>,
+    accepted: AtomicBool,
+}
+
+impl<'a> Dispatch<'a> {
+    /// The local handoff of one command on either browser transport.
+    pub(crate) fn new(admission: Option<&'a Admission<'a>>) -> Self {
+        Self {
+            admission,
+            accepted: AtomicBool::new(false),
+        }
+    }
+
+    /// Called once at the writer, after every capacity wait.
+    pub(crate) fn accept(&self) -> Result<()> {
+        if let Some(admission) = self.admission {
+            admission.check()?;
+            self.accepted.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Wake a blocked sender on revocation, retaining a request already queued.
+    pub(crate) async fn submit<T, E>(
+        &self,
+        request: impl Future<Output = std::result::Result<T, E>>,
+    ) -> Result<T>
+    where
+        E: Into<sidekicks_workflow::engine::ports::PortError>,
+    {
+        tokio::pin!(request);
+        if let Some(admission) = self.admission {
+            match admission.wait(&mut request).await {
+                Ok(result) => return result.map_err(Into::into),
+                Err(_) if !self.accepted.load(Ordering::Acquire) => return Err(Expired.into()),
+                Err(_) => {}
+            }
+        }
+        request.await.map_err(Into::into)
+    }
+}
 
 #[derive(Default)]
 struct Routing {
@@ -59,7 +107,7 @@ impl Drop for Connection {
 
 struct Signals {
     snapshots: crate::snapshot::Snapshots,
-    events: crate::tools::events::Events,
+    events: Arc<crate::tools::events::Events>,
     loads: watch::Sender<VecDeque<Load>>,
     changed: watch::Sender<()>,
 }
@@ -240,13 +288,16 @@ impl Connection {
     pub(crate) fn pipe(reader: PipeChildReader, mut writer: PipeChildWriter) -> Arc<Self> {
         let (outbound, mut messages) = mpsc::channel::<String>(8);
         let connection = Self::new(
-            Box::new(move |message| {
+            Box::new(move |message, check| {
                 let outbound = outbound.clone();
                 Box::pin(async move {
-                    outbound
-                        .send(message)
+                    let slot = outbound
+                        .reserve()
                         .await
-                        .map_err(|_closed| "The browser closed.".into())
+                        .map_err(|_closed| "The browser closed.")?;
+                    check()?;
+                    slot.send(message);
+                    Ok(())
                 })
             }),
             CancellationToken::new(),
@@ -292,6 +343,11 @@ impl Connection {
         self.routing.receive(message.as_bytes())
     }
 
+    /// Wake pending approvals and waits when this debugger leaves.
+    pub(crate) fn lifetime(&self) -> CancellationToken {
+        self.routing.closed.child_token()
+    }
+
     /// Whether the underlying process or debugger has disconnected.
     pub(crate) fn closed(&self) -> bool {
         self.routing.closed.is_cancelled()
@@ -304,6 +360,21 @@ impl Connection {
         method: &str,
         params: Value,
     ) -> Result<Value> {
+        self.call_checked(session, method, params, None, || {})
+            .await
+    }
+
+    /// Check a delayed tool immediately before submitting its command to the debugger.
+    /// Propagate refusal without enqueueing anything.
+    pub(crate) async fn call_checked(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        admission: Option<&Admission<'_>>,
+        accepted: impl FnOnce() + Send,
+    ) -> Result<Value> {
+        let dispatch = Dispatch::new(admission);
         let call = async {
             let _permit = self.available.acquire().await?;
             let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -321,14 +392,30 @@ impl Connection {
                 id,
                 routing: &self.routing,
             };
-            (self.write)(message).await?;
+            (self.write)(
+                message,
+                Box::new(|| {
+                    if self.closed() {
+                        return Err("The browser closed.".into());
+                    }
+                    dispatch.accept()?;
+                    accepted();
+                    Ok(())
+                }),
+            )
+            .await?;
             let raw = receiver.await.map_err(|_closed| "The browser closed.")??;
             Ok::<_, sidekicks_workflow::engine::ports::PortError>(serde_json::from_str(raw.get())?)
         };
-        tokio::time::timeout(CALL_TIMEOUT, self.routing.closed.run_until_cancelled(call))
-            .await
-            .map_err(|_elapsed| "The browser didn't answer in time.")?
-            .ok_or("The browser closed.")?
+        tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.routing
+                .closed
+                .run_until_cancelled(dispatch.submit(call)),
+        )
+        .await
+        .map_err(|_elapsed| "The browser didn't answer in time.")?
+        .ok_or("The browser closed.")?
     }
 
     /// Attaches only to the target the host created for this page.
@@ -343,7 +430,7 @@ impl Connection {
         let session = field(&answer, "sessionId")?.to_owned();
         let load = Arc::new(Signals {
             snapshots: crate::snapshot::Snapshots::default(),
-            events: crate::tools::events::Events::new(Arc::downgrade(self), session.clone()),
+            events: Arc::new(crate::tools::events::Events::new(self, session.clone())),
             loads: watch::channel(VecDeque::new()).0,
             changed: watch::channel(()).0,
         });
@@ -358,7 +445,7 @@ impl Connection {
         page.send("Page.enable", json!({})).await?;
         page.send("Page.setLifecycleEventsEnabled", json!({"enabled":true}))
             .await?;
-        page.prepare_snapshots().await?;
+        page.commands(None).prepare_snapshots().await?;
         Ok(page)
     }
 }
@@ -438,7 +525,7 @@ impl Page {
     }
 
     /// A bounded history of agent-visible events for this page.
-    pub(crate) fn events(&self) -> &crate::tools::events::Events {
+    pub(crate) fn events(&self) -> &Arc<crate::tools::events::Events> {
         &self.load.events
     }
 
@@ -452,6 +539,47 @@ impl Page {
         self.connection
             .call(Some(&self.session), method, params)
             .await
+    }
+
+    /// Borrow this target for a checked series of nested reads or commands.
+    pub(crate) fn commands<'a>(&'a self, admission: Option<&'a Admission<'a>>) -> Commands<'a> {
+        Commands {
+            page: self,
+            admission,
+        }
+    }
+}
+
+/// The original page's command channel with the caller's dispatch check.
+pub(crate) struct Commands<'a> {
+    page: &'a Page,
+    admission: Option<&'a Admission<'a>>,
+}
+
+impl std::ops::Deref for Commands<'_> {
+    type Target = Page;
+
+    fn deref(&self) -> &Page {
+        self.page
+    }
+}
+
+impl Commands<'_> {
+    /// Send to a top-level or child-frame debugger after checking the original page.
+    pub(crate) async fn call(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        self.connection
+            .call_checked(session, method, params, self.admission, || {})
+            .await
+    }
+
+    /// Send to the top-level session on the selected page.
+    pub(crate) async fn send(&self, method: &str, params: Value) -> Result<Value> {
+        self.call(Some(&self.session), method, params).await
     }
 
     /// Chromium can acknowledge a navigation while its old document is already inactive.

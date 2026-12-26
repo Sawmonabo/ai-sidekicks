@@ -3,17 +3,17 @@
 use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
-use rmcp::model::Tool;
+use rmcp::model::{CallToolRequestParams, Tool};
 use sidekicks_agent::tools::group::{BrowserTools, ToolGroupLoading};
 use sidekicks_browser::host::Browser;
-use sidekicks_browser::tools::{BROWSER_LIST_PAGE_TOOLS, PageTools};
-use sidekicks_contracts::callback_tool::BROWSER_CALL_PAGE_TOOL;
+use sidekicks_browser::tools::{Admission, PageTools, ToolTarget, is_stand_in};
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::agent_tools::AgentToolChanges;
 use sidekicks_provider::driver::callback_tool::{
-    BrowserToolCall, CallbackToolInvocation, CallbackToolResult,
+    BrowserTarget, BrowserToolCall, CallbackToolInvocation, CallbackToolResult,
+    CallbackToolStanding,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -39,10 +39,6 @@ pub(crate) static BROWSER_TOOLS: LazyLock<Vec<SessionCallbackTool>> = LazyLock::
         })
         .collect()
 });
-
-fn is_stand_in(name: &str) -> bool {
-    matches!(name, BROWSER_LIST_PAGE_TOOLS | BROWSER_CALL_PAGE_TOOL)
-}
 
 /// A provider that lists live page tools has no use for their stand-ins.
 pub(crate) fn offered_browser_tools(
@@ -75,18 +71,46 @@ impl BrowserTools for SessionBrowser {
         Box::pin(self.0.list_tools(session, page_tools(changes)))
     }
 
-    fn has_tool<'a>(
+    fn admit<'a>(
         &'a self,
         session: SessionId,
         changes: AgentToolChanges,
-        name: &'a str,
-    ) -> BoxFuture<'a, Result<bool, CallbackToolPortError>> {
-        Box::pin(self.0.has_tool(session, page_tools(changes), name))
+        request: &'a CallToolRequestParams,
+        standing: CallbackToolStanding,
+    ) -> BoxFuture<'a, Result<Option<CallbackToolStanding>, CallbackToolPortError>> {
+        Box::pin(async move {
+            let selected = self
+                .0
+                .select_tool(
+                    session,
+                    page_tools(changes),
+                    &request.name,
+                    request.arguments.as_ref(),
+                )
+                .await?;
+            let selected = match selected {
+                None => return Ok(None),
+                Some(ToolTarget::Session) => return Ok(Some(standing)),
+                Some(ToolTarget::Page(selected)) => selected,
+            };
+            let original = selected.clone();
+            let mut standing = standing;
+            standing.browser_target = Some(BrowserTarget {
+                identity: selected.identity(),
+                page_id: selected.page_id().cloned(),
+            });
+            Ok(Some(
+                standing
+                    .requiring(move || original.is_current())
+                    .until(selected.until_changed()),
+            ))
+        })
     }
 }
 
 impl SessionBrowser {
-    /// Runs an admitted call with its MCP reply intact and cancels it if the client vanishes.
+    /// A disconnected waiter can prevent a new action. The browser keeps ownership
+    /// of input already dispatched, including the corresponding release.
     pub(super) async fn call(
         &self,
         invocation: CallbackToolInvocation,
@@ -98,16 +122,41 @@ impl SessionBrowser {
         };
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
-        let reply = self
-            .0
-            .call_tool(
+        let Some(standing) = invocation.standing else {
+            return CallbackToolResult::expired();
+        };
+        let browser = Arc::clone(&self.0);
+        let result = tokio::spawn(async move {
+            let current = || standing.is_current();
+            let action = browser.call_tool(
                 invocation.session_id,
                 mode,
                 invocation.tool_name.as_str(),
                 invocation.arguments,
-                cancel,
-            )
-            .await;
-        CallbackToolResult::Mcp(Box::new(reply))
+                Admission::new(
+                    standing.browser_target.as_ref().and_then(|target| {
+                        target.page_id.as_ref().map(|page| (page, target.identity))
+                    }),
+                    &cancel,
+                    &current,
+                ),
+            );
+            tokio::pin!(action);
+            tokio::select! {
+                result = &mut action => result,
+                () = standing.until_lost() => {
+                    cancel.cancel();
+                    action.await
+                }
+            }
+        })
+        .await;
+        match result {
+            Ok(Some(reply)) => CallbackToolResult::Mcp(Box::new(reply)),
+            Ok(None) => CallbackToolResult::expired(),
+            Err(error) => CallbackToolResult::Failed {
+                error: Some(error.to_string()),
+            },
+        }
     }
 }

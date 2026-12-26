@@ -10,22 +10,27 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
-use crate::saves::output_folder;
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::callback_tool::BROWSER_CALL_PAGE_TOOL;
 use sidekicks_contracts::preview::page::{
-    PreviewNavigationTarget, PreviewPage, PreviewPageNavigateRequest, PreviewPageRequest,
+    PreviewAddress, PreviewNavigationTarget, PreviewPage, PreviewPageId, PreviewPageListFrame,
+    PreviewPageNavigateRequest, PreviewPageRequest,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workspace::working_folder::read_working_folder;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::cdp::{Connection, Page, Result, field};
-use crate::host::{Browser, OpenPage};
+use crate::host::{Browser, LivePages, OpenPage};
 use crate::page_link::PageLink;
 use crate::pages::{self, Session};
+use crate::saves::output_folder;
 use output::Output;
 
 /// Reads the current page's own tools even if it registered them during the turn.
@@ -40,6 +45,37 @@ struct Cleanup {
 }
 
 impl Cleanup {
+    // A refused press or debugger override sends no release. Once admitted,
+    // the matching release remains owed even if the answer never arrives.
+    async fn with_release(
+        page: &Page,
+        session: &str,
+        method: &'static str,
+        press: Value,
+        release: Value,
+        admission: &Admission<'_>,
+    ) -> Result<Cleanup> {
+        let mut cleanup = None;
+        let result = page
+            .connection
+            .call_checked(Some(session), method, press, Some(admission), || {
+                cleanup = Some(Cleanup {
+                    connection: Arc::clone(&page.connection),
+                    session: session.to_owned(),
+                    method,
+                    parameters: Some(release),
+                });
+            })
+            .await;
+        if let Err(error) = result {
+            if let Some(guard) = cleanup {
+                guard.finish().await?;
+            }
+            return Err(error);
+        }
+        Ok(cleanup.expect("an accepted change owns its release"))
+    }
+
     fn new(page: &Page, method: &'static str, params: Value) -> Self {
         Self {
             connection: Arc::clone(&page.connection),
@@ -51,6 +87,25 @@ impl Cleanup {
 
     fn complete(mut self) {
         self.parameters = None;
+    }
+
+    // An accepted drop finishes the drag. A refused drop still owes dragCancel.
+    async fn end(&mut self, params: Value, admission: Option<&Admission<'_>>) -> Result<()> {
+        self.connection
+            .call_checked(Some(&self.session), self.method, params, admission, || {
+                self.parameters = None;
+            })
+            .await?;
+        Ok(())
+    }
+
+    // An explicit failure settles its release before giving up the page lock.
+    // Drop only has to recover an abandoned future or unsubmitted release.
+    async fn finish(mut self) -> Result<()> {
+        if let Some(params) = self.parameters.clone() {
+            self.end(params, None).await?;
+        }
+        Ok(())
     }
 }
 
@@ -79,6 +134,168 @@ pub enum PageTools {
     Direct,
     /// Tool definitions are fixed for the duration of the turn.
     StandIns,
+}
+
+/// The browser resource a tool would act on.
+pub enum ToolTarget {
+    /// Network settings and tab creation or listing do not target an existing page.
+    Session,
+    /// Keep the original page until dispatch.
+    Page(ToolSelection),
+}
+
+/// A call's page and, for WebMCP, the registration offered before approval.
+/// Receivers expire with the document or registration, even on same-name replacement.
+#[derive(Clone)]
+pub struct ToolSelection {
+    pages: watch::Receiver<PreviewPageListFrame>,
+    index: Option<i64>,
+    selected: Option<(PreviewPageId, PreviewAddress)>,
+    host: CancellationToken,
+    needs_document: bool,
+    document: Option<events::Document>,
+    registration: Option<watch::Receiver<(Uuid, Value)>>,
+}
+
+impl ToolSelection {
+    /// Preserve the tab selected by the original index, including an absent tab.
+    pub fn page_id(&self) -> Option<&PreviewPageId> {
+        self.selected.as_ref().map(|(id, _)| id)
+    }
+
+    /// Only the very same live registration or document can recover an approval.
+    /// A released tab has no such proof, so each selection gets its own nonce.
+    pub fn identity(&self) -> Uuid {
+        self.registration
+            .as_ref()
+            .map(|held| held.borrow().0)
+            .or_else(|| self.document.as_ref().map(events::Document::identity))
+            .unwrap_or_else(mint_uuid_v7)
+    }
+
+    /// Compare the original tab and document without taking the command lock.
+    pub fn is_current(&self) -> bool {
+        let frame = self.pages.borrow();
+        let page = selected(&frame, self.index);
+        let ready = if self.needs_document {
+            page.is_some_and(|tab| events::Document::ready(tab, self.document.as_ref()))
+        } else {
+            self.document.as_ref().is_none_or(events::Document::current)
+        };
+        self.selected.as_ref().map(|(id, address)| (id, address))
+            == page.map(|page| (&page.page_id, &page.address))
+            && !self.host.is_cancelled()
+            && ready
+            && self
+                .registration
+                .as_ref()
+                .is_none_or(|held| matches!(held.has_changed(), Ok(false)))
+    }
+
+    /// Wake a pending approval on a relevant change. Unrelated tab updates
+    /// and title or zoom changes leave the original selection valid.
+    pub async fn until_changed(mut self) {
+        async fn changed<T>(held: &mut Option<watch::Receiver<T>>) {
+            if let Some(held) = held {
+                let _ = held.changed().await;
+            } else {
+                std::future::pending().await
+            }
+        }
+        while self.is_current() {
+            tokio::select! {
+                result = self.pages.changed() => if result.is_err() { break; },
+                () = self.host.cancelled() => break,
+                () = async {
+                    if let Some(document) = self.document.as_mut() {
+                        document.changed().await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => break,
+                () = changed(&mut self.registration) => break,
+            }
+        }
+    }
+}
+
+/// The original caller, grant or selected target expired before dispatch.
+#[derive(Debug, thiserror::Error)]
+#[error("The browser call lost its original target or permission.")]
+pub(crate) struct Expired;
+
+// The native relay carries an admission error as the page link error's source.
+fn expired(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<Expired>() || error.source().is_some_and(|source| source.is::<Expired>())
+}
+
+/// The approved caller and page checked at each independent dispatch.
+pub struct Admission<'a> {
+    target: Option<(&'a PreviewPageId, Uuid)>,
+    restored: OnceLock<events::Document>,
+    current: &'a (dyn Fn() -> bool + Send + Sync),
+    cancel: &'a CancellationToken,
+}
+
+impl<'a> Admission<'a> {
+    /// Keep the callback's original target and authority until actual dispatch.
+    pub fn new(
+        target: Option<(&'a PreviewPageId, Uuid)>,
+        cancel: &'a CancellationToken,
+        current: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> Self {
+        Self {
+            target,
+            cancel,
+            current,
+            restored: OnceLock::new(),
+        }
+    }
+
+    /// Bind a restored page before verifying its actual address.
+    pub(crate) fn restored(&self, page: &Page) {
+        self.restored.get_or_init(|| page.events().document());
+    }
+
+    /// Check the original grant and the actual attached frame before using the
+    /// document or its history. Keep this same frame through later dispatches.
+    pub(crate) fn check_document(&self, page: &Page, tab: &PreviewPage) -> Result<()> {
+        self.restored(page);
+        self.check()?;
+        if !events::Document::ready(tab, self.restored.get()) {
+            return Err(Expired.into());
+        }
+        Ok(())
+    }
+
+    /// Wake an unaccepted wait when this caller loses authority.
+    pub(crate) async fn wait<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
+        let waiting = self.cancel.run_until_cancelled(wait);
+        let result = if let Some(document) = self.restored.get() {
+            let mut document = document.clone();
+            tokio::select! {
+                result = waiting => result,
+                _ = document.changed() => None,
+            }
+        } else {
+            waiting.await
+        };
+        result.ok_or_else(|| Expired.into())
+    }
+
+    /// Refuse a new effect after withdrawal or a change of target.
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.cancel.is_cancelled()
+            || !(self.current)()
+            || self
+                .restored
+                .get()
+                .is_some_and(|document| !document.current())
+        {
+            return Err(Expired.into());
+        }
+        Ok(())
+    }
 }
 
 struct Builtin {
@@ -137,27 +354,61 @@ impl AgentTools {
     }
 }
 
-fn page_tools(page: &Page) -> Vec<Tool> {
-    page.events()
-        .tools()
+fn page_tool(name: &str) -> bool {
+    name != "browser_run_code_unsafe" && !builtins().any(|tool| tool.name == name)
+}
+
+fn page_tools(page: &Page, tab: &PreviewPage) -> Vec<Tool> {
+    let events = page.events();
+    let document = events.document();
+    let tools = events.tools();
+    if !events.available() || !events::Document::ready(tab, Some(&document)) {
+        return Vec::new();
+    }
+    tools
         .into_iter()
-        .filter(|tool| {
-            tool.name != "browser_run_code_unsafe"
-                && !TOOLS.iter().any(|builtin| builtin.tool.name == tool.name)
-        })
+        .filter(|tool| page_tool(&tool.name))
         .collect()
 }
 
-fn fixed(name: &str) -> bool {
+fn network_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "browser_route" | "browser_unroute" | "browser_route_list" | "browser_network_state_set"
+    )
+}
+
+/// The discovery substitutes used when the provider cannot re-list page tools.
+pub fn is_stand_in(name: &str) -> bool {
     matches!(name, BROWSER_LIST_PAGE_TOOLS | BROWSER_CALL_PAGE_TOOL)
 }
 
-fn current(session: &Session) -> Option<PreviewPage> {
-    let frame = session.updates.borrow();
+fn tab_index(index: Option<&Value>) -> Result<Option<i64>> {
+    let Some(index) = index else {
+        return Ok(None);
+    };
+    let Some(index) = index
+        .as_i64()
+        .or_else(|| {
+            index
+                .as_f64()
+                .and_then(|value| value.to_string().parse().ok())
+        })
+        .filter(|index| *index >= 0)
+    else {
+        return Err("Invalid tab index.".into());
+    };
+    Ok(Some(index))
+}
+
+fn selected(frame: &PreviewPageListFrame, index: Option<i64>) -> Option<&PreviewPage> {
     frame
         .pages
-        .get(usize::try_from(frame.active_index.get()).ok()?)
-        .cloned()
+        .get(usize::try_from(index.unwrap_or(frame.active_index.get())).ok()?)
+}
+
+fn current(session: &Session) -> Option<PreviewPage> {
+    selected(&session.updates.borrow(), None).cloned()
 }
 
 impl<L: PageLink + 'static> Browser<L> {
@@ -167,10 +418,16 @@ impl<L: PageLink + 'static> Browser<L> {
     }
 
     /// Attaches this page’s current session routes and dynamic-tool signal.
-    pub(crate) async fn tool_events(&self, session: &Arc<Session>, page: &Page) -> Result<()> {
+    pub(crate) async fn tool_events(
+        &self,
+        session: &Arc<Session>,
+        page: &Page,
+        host: CancellationToken,
+    ) -> Result<()> {
         let weak = Arc::downgrade(&self.inner);
         let id = session.id;
         page.events().bind(
+            host,
             Arc::clone(&session.network),
             Box::new(move || {
                 if let Some(runtime) = weak.upgrade()
@@ -198,28 +455,84 @@ impl<L: PageLink + 'static> Browser<L> {
         }
     }
 
-    /// Resolves the grant for a name without cloning the static schemas or re-reading the DOM.
-    pub async fn has_tool(&self, id: SessionId, mode: PageTools, name: &str) -> Result<bool> {
-        if name == "browser_run_code_unsafe" {
-            return Ok(false);
+    /// Bind approval to the tab and registration named at resolution. Session-wide
+    /// actions need only their caller. Absent tools return None. Failed reads propagate.
+    pub async fn select_tool(
+        &self,
+        id: SessionId,
+        mode: PageTools,
+        name: &str,
+        args: Option<&Map<String, Value>>,
+    ) -> Result<Option<ToolTarget>> {
+        let argument = |key: &str| args.and_then(|args| args.get(key));
+        let builtin = builtins().any(|tool| tool.name == name);
+        if name == "browser_run_code_unsafe"
+            || (builtin && is_stand_in(name) && mode != PageTools::StandIns)
+            || (!builtin && mode == PageTools::StandIns)
+        {
+            return Ok(None);
         }
-        if builtins().any(|tool| tool.name == name) {
-            return Ok(mode == PageTools::StandIns || !fixed(name));
+        let index = if matches!(name, "browser_tabs" | "browser_close") {
+            tab_index(argument("index"))?
+        } else {
+            None
+        };
+        if network_tool(name)
+            || (name == "browser_tabs"
+                && matches!(
+                    argument("action").and_then(Value::as_str),
+                    Some("new" | "list")
+                ))
+        {
+            return Ok(Some(ToolTarget::Session));
         }
-        if mode == PageTools::StandIns {
-            return Ok(false);
-        }
+        let dynamic = if name == BROWSER_CALL_PAGE_TOOL {
+            argument("name").and_then(Value::as_str)
+        } else {
+            (!builtin).then_some(name)
+        };
         let session = self.inner.pages.session(id).await?;
-        let live = session.live.lock().await;
-        Ok(current(&session)
-            .and_then(|tab| live.get(&tab.page_id))
-            .is_some_and(|view| view.page.events().has_tool(name)))
+        let pages = session.updates.subscribe();
+        let tab = selected(&pages.borrow(), index)
+            .map(|page| (page.page_id.clone(), page.address.clone()));
+        let link = &self.inner.relay.link;
+        let host = link.page_lifetime(link.transport_id())?;
+        let events = tab
+            .as_ref()
+            .and_then(|(id, _)| lock(&session.documents).get(id)?.upgrade())
+            .filter(|events| events.available());
+        let registration = if let Some(name) = dynamic {
+            if !page_tool(name) {
+                return Ok(None);
+            }
+            let Some(registration) = events.as_ref().and_then(|events| events.registration(name))
+            else {
+                return Ok(None);
+            };
+            Some(registration)
+        } else {
+            None
+        };
+        let selection = ToolSelection {
+            // A failed page can still be closed or navigated to an explicit URL.
+            needs_document: !matches!(name, "browser_tabs" | "browser_close" | "browser_navigate"),
+            pages,
+            host,
+            index,
+            selected: tab,
+            document: events.map(|events| events.document()),
+            registration,
+        };
+        if dynamic.is_some() && !selection.is_current() {
+            return Ok(None);
+        }
+        Ok(Some(ToolTarget::Page(selection)))
     }
 
     /// Lists the built-ins and, where supported, the active page's dynamic tools.
     pub async fn list_tools(&self, session: SessionId, mode: PageTools) -> Result<Vec<Tool>> {
         let mut tools: Vec<_> = builtins()
-            .filter(|tool| mode == PageTools::StandIns || !fixed(tool.name.as_ref()))
+            .filter(|tool| mode == PageTools::StandIns || !is_stand_in(tool.name.as_ref()))
             .cloned()
             .collect();
         if mode == PageTools::Direct {
@@ -228,21 +541,22 @@ impl<L: PageLink + 'static> Browser<L> {
             if let Some(tab) = current(&session)
                 && let Some(view) = live.get(&tab.page_id)
             {
-                tools.extend(page_tools(&view.page));
+                tools.extend(page_tools(&view.page, &tab));
             }
         }
         Ok(tools)
     }
 
-    /// Runs an approved tool with the request's cancellation and a bounded wait.
+    /// Run an approved tool with its original target and a bounded wait. An expired
+    /// admission returns None. Browser failures keep their MCP error result.
     pub async fn call_tool(
         &self,
         session: SessionId,
         mode: PageTools,
         name: &str,
         arguments: Map<String, Value>,
-        cancel: CancellationToken,
-    ) -> CallToolResult {
+        admission: Admission<'_>,
+    ) -> Option<CallToolResult> {
         let timeout = if name == "browser_wait_for" {
             arguments
                 .get("time")
@@ -253,15 +567,16 @@ impl<L: PageLink + 'static> Browser<L> {
         } else {
             Duration::from_secs(60)
         };
-        let execute = self.execute(session, mode, name, Value::Object(arguments));
-        let message = match tokio::time::timeout(timeout, cancel.run_until_cancelled(execute)).await
-        {
-            Ok(Some(Ok(content))) => return CallToolResult::success(content),
-            Ok(Some(Err(error))) => error.to_string(),
-            Ok(None) => "The browser call was canceled.".to_owned(),
+        let execute = self.execute(session, mode, name, Value::Object(arguments), &admission);
+        let message = match tokio::time::timeout(timeout, execute).await {
+            Ok(Ok(content)) => return Some(CallToolResult::success(content)),
+            Ok(Err(error)) if expired(error.as_ref()) => return None,
+            Ok(Err(error)) => error.to_string(),
             Err(_) => "The browser call timed out.".to_owned(),
         };
-        CallToolResult::error(vec![ContentBlock::text(format!("### Error\n{message}"))])
+        Some(CallToolResult::error(vec![ContentBlock::text(format!(
+            "### Error\n{message}"
+        ))]))
     }
 
     async fn execute(
@@ -270,10 +585,11 @@ impl<L: PageLink + 'static> Browser<L> {
         mode: PageTools,
         name: &str,
         args: Value,
+        admission: &Admission<'_>,
     ) -> Result<Vec<ContentBlock>> {
         let builtin = TOOLS.iter().find(|builtin| builtin.tool.name == name);
         if let Some(builtin) = builtin {
-            if fixed(name) && mode != PageTools::StandIns {
+            if is_stand_in(name) && mode != PageTools::StandIns {
                 return Err("No such browser tool.".into());
             }
             if let Err(error) = builtin.check.validate(&args) {
@@ -284,57 +600,95 @@ impl<L: PageLink + 'static> Browser<L> {
         }
 
         let session = self.inner.pages.session(id).await?;
+        let mut live = admission.wait(session.live.lock()).await?;
+        admission.check()?;
+        if let Some((tab, _)) = admission.target {
+            self.retire_stale(&session, &mut live, tab).await?;
+            admission.check()?;
+        }
+        // A formerly released tab could have acquired a new document during
+        // approval. Only this call's own restore may supply its missing handle.
+        if builtin.is_some()
+            && name != BROWSER_CALL_PAGE_TOOL
+            && let Some((tab, target)) = admission.target
+            && let Some(view) = live.get(tab)
+            && view.page.events().document().identity() != target
+        {
+            return Err(Expired.into());
+        }
         let mut output = Output::new(output_folder(&self.inner.tools.data_folder, id));
-        if matches!(
-            name,
-            "browser_route"
-                | "browser_unroute"
-                | "browser_route_list"
-                | "browser_network_state_set"
-        ) {
-            output.result(session.network.change(&session, name, &args).await?);
+        if network_tool(name) {
+            output.result(
+                session
+                    .network
+                    .change(&live, name, &args, admission)
+                    .await?,
+            );
             return Ok(output.finish());
         }
         if name == "browser_tabs" || name == "browser_close" {
-            self.tabs(&session, name, &args).await?;
+            self.tabs(&session, &mut live, name, &args, admission)
+                .await?;
             output.tabs(&session);
             return Ok(output.finish());
         }
         if name == "browser_navigate" {
             let url = pages::address(field(&args, "url")?)?;
             let page_id = current(&session).map_or_else(pages::new_id, |tab| tab.page_id);
-            let loaded = self.load(id, page_id, url, OpenPage::Tool).await?;
+            let loaded = self
+                .load_held(&session, &mut live, page_id, url, OpenPage::Tool(admission))
+                .await?;
             output.code(format_args!(
                 "await page.goto({});",
                 output::quoted(loaded.address.as_str())
             ));
         } else if name == "browser_navigate_back" {
             let tab = current(&session).ok_or("No page is open.")?;
-            self.navigate(PreviewPageNavigateRequest {
-                session_id: id,
-                page_id: tab.page_id,
-                to: PreviewNavigationTarget::Back {},
-            })
+            self.navigate_held(
+                &session,
+                &mut live,
+                PreviewPageNavigateRequest {
+                    session_id: id,
+                    page_id: tab.page_id,
+                    to: PreviewNavigationTarget::Back {},
+                },
+                Some(admission),
+            )
             .await?;
             output.code("await page.goBack();");
         }
-        let mut live = session.live.lock().await;
         let mut tab = current(&session).ok_or("No page is open. Open a web address first.")?;
-        let page = self.ensure(&session, &mut live, &tab, None, false).await?;
+        // A completed navigation owns its title and address. Its old approval
+        // does not entitle us to inspect the contents of a new document.
+        if matches!(name, "browser_navigate" | "browser_navigate_back")
+            && admission.check().is_err()
+        {
+            output.page(&tab);
+            return Ok(output.finish());
+        }
+        let page = self
+            .ensure(&session, &mut live, &tab, None, false, Some(admission))
+            .await?;
+        if let Err(expired) = admission.check_document(page, &tab) {
+            if output.acted() {
+                output.page(&tab);
+                return Ok(output.finish());
+            }
+            return Err(expired);
+        }
         let events = page.events();
         match name {
             BROWSER_LIST_PAGE_TOOLS => {
-                output.result(serde_json::to_string_pretty(&page_tools(page))?);
+                output.result(serde_json::to_string_pretty(&page_tools(page, &tab))?);
             }
             BROWSER_CALL_PAGE_TOOL => {
                 let name = field(&args, "name")?;
                 let input = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                if !page_tools(page).iter().any(|tool| tool.name == name) {
-                    return Err(format!("Page tool '{name}' is no longer available.").into());
-                }
-                output.result(events.invoke(page, name, &input).await?);
+                output.result(events.invoke(page, name, &input, admission).await?);
             }
-            _ if builtin.is_none() => output.result(events.invoke(page, name, &args).await?),
+            _ if builtin.is_none() => {
+                output.result(events.invoke(page, name, &args, admission).await?)
+            }
             "browser_console_messages" => {
                 output
                     .text_or_file(&args, events.messages(field(&args, "level")?))
@@ -345,18 +699,21 @@ impl<L: PageLink + 'static> Browser<L> {
             }
             "browser_network_request" => {
                 output
-                    .text_or_file(&args, events.request(page, &args).await?)
+                    .text_or_file(&args, events.request(page, &args, admission).await?)
                     .await?;
             }
-            "browser_take_screenshot" => output.screenshot(page, &args).await?,
+            "browser_take_screenshot" => output.screenshot(page, &args, admission).await?,
             "browser_evaluate" => {
                 output
-                    .text_or_file(&args, actions::evaluate(page, &args).await?)
+                    .text_or_file(&args, actions::evaluate(page, &args, admission).await?)
                     .await?;
             }
             "browser_find" => {
                 output
-                    .text_or_file(&args, actions::find(page, &args).await?)
+                    .text_or_file(
+                        &args,
+                        actions::find(&page.commands(Some(admission)), &args).await?,
+                    )
                     .await?;
             }
             "browser_snapshot" | "browser_navigate" | "browser_navigate_back" => {}
@@ -366,45 +723,54 @@ impl<L: PageLink + 'static> Browser<L> {
                 } else {
                     Vec::new()
                 };
+                admission.check()?;
                 let intercept = if name == "browser_click" {
-                    let guard = Cleanup::new(
-                        page,
-                        "Page.setInterceptFileChooserDialog",
-                        json!({"enabled":false}),
-                    );
-                    page.send(
-                        "Page.setInterceptFileChooserDialog",
-                        json!({"enabled":true}),
+                    Some(
+                        Cleanup::with_release(
+                            page,
+                            &page.session,
+                            "Page.setInterceptFileChooserDialog",
+                            json!({"enabled":true}),
+                            json!({"enabled":false}),
+                            admission,
+                        )
+                        .await?,
                     )
-                    .await?;
-                    Some(guard)
                 } else {
                     None
                 };
-                let action = actions::perform(page, name, &args, &paths).await;
+                let action = actions::perform(page, name, &args, &paths, admission).await;
                 if let Some(guard) = intercept {
-                    page.send(
-                        "Page.setInterceptFileChooserDialog",
-                        json!({"enabled":false}),
-                    )
-                    .await?;
-                    guard.complete();
+                    guard.finish().await?;
                 }
                 output.code(action?);
             }
         }
         if name == "browser_snapshot" || output.acted() {
-            if output.acted() {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+            let read = async {
+                if output.acted() {
+                    admission
+                        .wait(tokio::time::sleep(Duration::from_millis(500)))
+                        .await?;
+                }
+                admission.check()?;
+                if let Some(modal) = events.modal() {
+                    output.modal(&modal);
+                } else {
+                    let commands = page.commands(Some(admission));
+                    commands.refresh(&mut tab, None).await?;
+                    output.page(&tab);
+                    output
+                        .snapshot(&commands, &args, name == "browser_snapshot")
+                        .await?;
+                }
+                Ok::<_, sidekicks_workflow::engine::ports::PortError>(())
             }
-            if let Some(modal) = events.modal() {
-                output.modal(&modal);
-            } else {
-                page.refresh(&mut tab, None).await?;
-                output.page(&tab);
-                output
-                    .snapshot(page, &args, name == "browser_snapshot")
-                    .await?;
+            .await;
+            if let Err(error) = read
+                && (!output.acted() || !expired(error.as_ref()))
+            {
+                return Err(error);
             }
         }
         for path in session.saved.take() {
@@ -442,7 +808,14 @@ impl<L: PageLink + 'static> Browser<L> {
         Ok(files)
     }
 
-    async fn tabs(&self, session: &Arc<Session>, name: &str, args: &Value) -> Result<()> {
+    async fn tabs(
+        &self,
+        session: &Arc<Session>,
+        live: &mut LivePages,
+        name: &str,
+        args: &Value,
+        admission: &Admission<'_>,
+    ) -> Result<()> {
         let action = if name == "browser_close" {
             "close"
         } else {
@@ -453,29 +826,31 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         if action == "new" {
             if let Some(url) = args["url"].as_str() {
-                self.load(
-                    session.id,
+                self.load_held(
+                    session,
+                    live,
                     pages::new_id(),
                     pages::address(url)?,
-                    OpenPage::Tool,
+                    OpenPage::Tool(admission),
                 )
                 .await?;
             } else {
-                self.blank(session, pages::new_id()).await?;
+                self.blank(session, live, pages::new_id(), admission)
+                    .await?;
             }
             return Ok(());
         }
-        let frame = session.list();
-        let at = usize::try_from(args["index"].as_i64().unwrap_or(frame.active_index.get()))?;
-        let tab = frame.pages.get(at).ok_or("No page at that index.")?;
+        let (tab, _) = admission.target.ok_or("No page at that index.")?;
         let request = PreviewPageRequest {
             session_id: session.id,
-            page_id: tab.page_id.clone(),
+            page_id: tab.clone(),
         };
         if action == "close" {
-            self.close(request).await?;
+            self.close_tab_held(session, live, request, None, Some(admission))
+                .await?;
         } else {
-            self.activate(request).await?;
+            self.activate_held(session, live, request, Some(admission))
+                .await?;
         }
         Ok(())
     }

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
-use crate::cdp::{Page, Result, field};
+use crate::cdp::{Commands, Result, field};
 use crate::marks::FrozenPage;
 
 const INJECTED: &str = include_str!("../../sidekicks-daemon/js/dist/playwright/injectedScript.js");
@@ -212,7 +212,7 @@ impl Snapshots {
     }
 }
 
-impl Page {
+impl Commands<'_> {
     /// New documents get their own utility world before site scripts execute.
     pub(crate) async fn prepare_snapshots(&self) -> Result<()> {
         self.prepare_session(&self.session).await
@@ -220,27 +220,25 @@ impl Page {
 
     async fn prepare_session(&self, session: &str) -> Result<()> {
         if session != self.session {
-            self.connection
-                .call(Some(session), "Page.enable", json!({}))
-                .await?;
+            self.call(Some(session), "Page.enable", json!({})).await?;
         }
-        self.connection
-            .call(
-                Some(session),
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({"source":"","worldName":WORLD}),
-            )
-            .await?;
+        self.call(
+            Some(session),
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source":"","worldName":WORLD}),
+        )
+        .await?;
         let result = self
-            .connection
             .call(Some(session), "Page.getFrameTree", json!({}))
             .await?;
+        if session == self.session {
+            self.events().initial_frame(&result["frameTree"]["frame"])?;
+        }
         let mut ids = Vec::new();
         lock(&self.snapshots().frames).existing(&result["frameTree"], session, &mut ids);
-        self.connection
-            .call(Some(session), "Runtime.enable", json!({}))
+        self.call(Some(session), "Runtime.enable", json!({}))
             .await?;
-        self.connection.call(Some(session),"Target.setAutoAttach",json!({
+        self.call(Some(session),"Target.setAutoAttach",json!({
             "autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe"}]
         })).await?;
         lock(&self.snapshots().frames)
@@ -366,7 +364,6 @@ impl Page {
             .element(parent, &format!("aria-ref={reference}"))
             .await?;
         let describe = self
-            .connection
             .call(
                 Some(&element.session),
                 "DOM.describeNode",
@@ -411,7 +408,6 @@ impl Page {
         )
         .await??;
         let reply = self
-            .connection
             .call(
                 Some(&session),
                 "Runtime.evaluate",
@@ -490,7 +486,7 @@ impl Page {
         argument: Value,
         by_value: bool,
     ) -> Result<Value> {
-        let mut result=self.connection.call(Some(&script.session),"Runtime.callFunctionOn",json!({
+        let mut result=self.call(Some(&script.session),"Runtime.callFunctionOn",json!({
             "objectId":script.object_id,"objectGroup":"sidekicks-action","functionDeclaration":function,
             "arguments":[{"value":argument}],"returnByValue":by_value
         })).await?;

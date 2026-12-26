@@ -176,19 +176,23 @@ impl AgentToolServer {
                 }
             }
         }
-        let browser = match tool {
-            Some(_) => None,
+        let (browser, standing) = match tool {
+            Some(_) => (None, caller.standing),
             None => {
-                let browser = context
+                let (browser, standing) = context
                     .ct
-                    .run_until_cancelled(self.resolve_browser_call(route, &request.name))
+                    .run_until_cancelled(self.resolve_browser_call(
+                        route,
+                        &request,
+                        caller.standing,
+                    ))
                     .await
                     .ok_or_else(canceled)??;
-                if !caller.standing.is_current() {
+                if !standing.is_current() {
                     return Err(not_admitted());
                 }
                 route.check()?;
-                Some(browser)
+                (Some(browser), standing)
             }
         };
         let tool_name = FreeFormText::new(request.name.to_string())
@@ -216,8 +220,7 @@ impl AgentToolServer {
             None => {
                 let entry = Arc::downgrade(&route.entry);
                 let server = route.path.server_name.clone();
-                let mut standing = caller
-                    .standing
+                let mut standing = standing
                     .with_caller(
                         lifetime.withdrawal.clone(),
                         lifetime.disconnected.clone(),

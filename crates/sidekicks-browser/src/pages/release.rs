@@ -148,7 +148,7 @@ impl<L: PageLink + 'static> Browser<L> {
             session_id: session.id,
             page_id: candidate.id.clone(),
         };
-        self.dispose(&request, view).await?;
+        self.dispose(&request, view, None).await?;
         live.remove(&candidate.id);
         frame.pages[at].released = true;
         self.inner.pages.save(session, frame).await?;

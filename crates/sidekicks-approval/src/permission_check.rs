@@ -410,7 +410,15 @@ impl PermissionCheck {
             tool_server: None,
             requested_by: None,
             tool_call_id: Some(invocation.tool_call_id.clone()),
-            input_digest: digest_call_input(tool_name, Value::Object(invocation.arguments.clone())),
+            input_digest: digest_call_input(
+                tool_name,
+                match &standing.browser_target {
+                    Some(target) => {
+                        serde_json::json!([target.identity.to_string(), invocation.arguments])
+                    }
+                    None => Value::Object(invocation.arguments.clone()),
+                },
+            ),
         })
         .await
     }
@@ -644,21 +652,41 @@ impl PermissionCheck {
             return Ok(None);
         }
         let approvals = &self.deps.approvals;
-        let is_same_call = |card: &StoredApprovalRequest| {
+        let browser = ask
+            .standing
+            .as_ref()
+            .is_some_and(|standing| standing.browser_target.is_some());
+        let is_same_action = |card: &StoredApprovalRequest| {
             card.ask_id.is_none()
-                && card.input_digest == ask.input_digest
                 && card.resource_descriptor.action.as_ref() == Some(&ask.action)
                 && card.resource_descriptor.tool_server == ask.tool_server
+        };
+        let is_same_call = |card: &StoredApprovalRequest| {
+            is_same_action(card)
+                && card.input_digest == ask.input_digest
+                && (!browser || ask.input_digest.is_some())
         };
         let pending = approvals
             .read_pending_call_requests(run_id, ask.tool_call_id.clone(), ask.input_digest.clone())
             .await?;
-        for card in pending.into_iter().filter(is_same_call) {
+        for card in pending.into_iter().filter(is_same_action) {
             let approval_request_id = card.approval_request_id;
             let key = RaisedCardKey {
                 run_id: Some(run_id),
                 approval_request_id,
             };
+            if !is_same_call(&card) {
+                // A disconnected browser card cannot follow a replacement document.
+                // Retire only an unclaimed wait for this exact provider call.
+                if browser
+                    && ask.tool_call_id.is_some()
+                    && card.tool_call_id == ask.tool_call_id
+                    && let Ok(_wait) = approvals.arm_card(key, None)
+                {
+                    approvals.withdraw(approval_request_id).await?;
+                }
+                continue;
+            }
             let settled = match approvals.arm_card(key, ask.standing.clone()) {
                 Ok(settled) => settled,
                 // A digest can also identify a separate call. Only an exact

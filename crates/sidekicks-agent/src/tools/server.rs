@@ -29,12 +29,13 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
+use sidekicks_contracts::callback_tool::BROWSER_CALL_PAGE_TOOL;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
-use sidekicks_provider::driver::callback_tool::BrowserToolCall;
+use sidekicks_provider::driver::callback_tool::{BrowserToolCall, CallbackToolStanding};
 use sidekicks_provider::driver::native_helpers::{AGENT_RUN, WORKFLOW_TOOL};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::tool_server_route::{FrontedConnection, ToolServerConversation};
@@ -376,8 +377,10 @@ impl AgentToolServer {
     async fn resolve_browser_call(
         &self,
         route: &AdmittedRoute,
-        name: &str,
-    ) -> Result<BrowserToolCall, McpError> {
+        request: &CallToolRequestParams,
+        standing: CallbackToolStanding,
+    ) -> Result<(BrowserToolCall, CallbackToolStanding), McpError> {
+        let name = request.name.as_ref();
         let group = self
             .browser_group(route)
             .ok_or_else(|| no_such_tool(name))?;
@@ -385,15 +388,27 @@ impl AgentToolServer {
             .browser_call(route, name, group)
             .ok_or_else(|| no_such_tool(name))?;
         group
-            .has_tool(
+            .admit(
                 route.path.session_id,
                 route.descriptor.agent_tool_changes,
-                name,
+                request,
+                standing,
             )
             .await
             .map_err(|error| McpError::internal_error(error.to_string(), None))?
-            .then_some(call)
-            .ok_or_else(|| no_such_tool(name))
+            .map(|standing| (call, standing))
+            .ok_or_else(|| {
+                if name == BROWSER_CALL_PAGE_TOOL
+                    && let Some(tool) = request
+                        .arguments
+                        .as_ref()
+                        .and_then(|args| args.get("name"))
+                        .and_then(Value::as_str)
+                {
+                    return no_such_tool(tool);
+                }
+                no_such_tool(name)
+            })
     }
 }
 

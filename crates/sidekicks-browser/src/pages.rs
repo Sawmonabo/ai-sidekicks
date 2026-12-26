@@ -6,7 +6,7 @@ pub mod schema;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::json;
 use sidekicks_contracts::preview::page::{
@@ -25,7 +25,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
 use tokio::time::Instant;
 use url::Url;
 
-use crate::cdp::{Page, Result, field};
+use crate::cdp::{Commands, Page, Result, field};
 
 /// Mints the identifier shared by a new tab and its debugger.
 pub(crate) fn new_id() -> PreviewPageId {
@@ -76,6 +76,9 @@ pub(crate) struct Session {
     pub(crate) id: SessionId,
     /// Newest list committed to the database.
     pub(crate) updates: watch::Sender<PreviewPageListFrame>,
+    /// Observe live documents before waiting for the command lock. Only the page
+    /// owns its events, so dropping a debugger retires its pending selections.
+    pub(crate) documents: Mutex<HashMap<PreviewPageId, Weak<crate::tools::events::Events>>>,
     /// Serializes changes to this session and protects page handles across commands.
     pub(crate) live: AsyncMutex<HashMap<PreviewPageId, LivePage>>,
 }
@@ -177,6 +180,7 @@ impl Store {
             network: Arc::default(),
             id,
             updates: watch::channel(frame).0,
+            documents: Mutex::default(),
             live: AsyncMutex::default(),
         }))
     }
@@ -299,7 +303,8 @@ pub(crate) fn location(current: &PreviewPage, text: &str) -> Result<(Url, Option
     Ok((url, original))
 }
 
-fn public_address(mut url: Url) -> Result<PreviewAddress> {
+/// The address shared by the tab and debugger, refusing invalid or oversized URLs.
+pub(crate) fn public_address(mut url: Url) -> Result<PreviewAddress> {
     // Credentials may be part of a typed address. Never keep them in the page directory.
     if url.as_str() == "about:blank" {
         return Ok(PreviewAddress::new(url.into()).expect("a blank page"));
@@ -349,7 +354,9 @@ impl Page {
         origins.dedup();
         Ok(origins)
     }
+}
 
+impl Commands<'_> {
     /// Reads Chromium's own entry id and the guest port that served it, if any.
     pub(crate) async fn history(&self, offset: isize) -> Result<(i64, Url, Option<Port>)> {
         let (history, current) = self.navigation_history(None).await?;

@@ -10,8 +10,8 @@ pub trait PageLink: Send + Sync {
     /// The current page-host connection. A replacement must never receive the previous host's calls.
     fn transport_id(&self) -> Option<u64>;
 
-    /// A child token canceled when the named desktop gives up its role.
-    fn page_lifetime(&self, owner: u64) -> Result<CancellationToken, PageLinkError>;
+    /// Canceled when the selected desktop or the unclaimed headless interval ends.
+    fn page_lifetime(&self, owner: Option<u64>) -> Result<CancellationToken, PageLinkError>;
 
     /// Sends `M` with `params` to the connection holding the page-host role and reads its answer
     /// to `M`'s contract. Fails when no connection holds the role, the connection closes before
@@ -19,6 +19,18 @@ pub trait PageLink: Send + Sync {
     fn call<M>(
         &self,
         params: &M::Params,
+    ) -> impl Future<Output = Result<M::Result, PageLinkError>> + Send
+    where
+        M: Method + 'static,
+    {
+        self.call_checked::<M>(params, || Ok(()))
+    }
+
+    /// Recheck the original owner and caller after waiting for a connection slot.
+    fn call_checked<M>(
+        &self,
+        params: &M::Params,
+        check: impl FnOnce() -> crate::cdp::Result<()> + Send,
     ) -> impl Future<Output = Result<M::Result, PageLinkError>> + Send
     where
         M: Method + 'static;

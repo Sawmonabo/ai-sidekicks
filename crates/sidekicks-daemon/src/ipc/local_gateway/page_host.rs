@@ -25,13 +25,26 @@ use super::outbound::{OutboundCallError, OutboundCalls};
 /// negotiated session token. A provider hook cannot take this role.
 #[derive(Default)]
 pub(crate) struct PageHostRole {
-    holder: Mutex<Option<PageHostHolder>>,
+    state: Mutex<PageHost>,
+}
+
+#[derive(Default)]
+struct PageHost {
+    holder: Option<PageHostHolder>,
+    lifetime: CancellationToken,
+}
+
+impl PageHost {
+    // A page selected while no desktop was connected has an owner too.
+    fn replace(&mut self, holder: Option<PageHostHolder>) {
+        std::mem::take(&mut self.lifetime).cancel();
+        self.holder = holder;
+    }
 }
 
 /// The connection holding the role and its outbound calls.
 struct PageHostHolder {
     transport: TransportId,
-    closed: CancellationToken,
     calls: Arc<OutboundCalls>,
     /// The connection's claiming calls still running.
     claims_running: usize,
@@ -39,9 +52,9 @@ struct PageHostHolder {
     has_claim_succeeded: bool,
 }
 
-impl Drop for PageHostHolder {
+impl Drop for PageHost {
     fn drop(&mut self) {
-        self.closed.cancel();
+        self.lifetime.cancel();
     }
 }
 
@@ -54,8 +67,8 @@ impl PageHostRole {
         transport: TransportId,
         calls: &Arc<OutboundCalls>,
     ) -> Result<(), DomainError> {
-        let mut holder = lock(&self.holder);
-        match holder.as_mut() {
+        let mut state = lock(&self.state);
+        match state.holder.as_mut() {
             Some(held) if held.transport != transport => Err(DomainError::new(
                 "Another connection holds the page host",
                 RefusalCode::PreviewPageHostAlreadyHeld,
@@ -65,13 +78,12 @@ impl PageHostRole {
                 Ok(())
             }
             None => {
-                *holder = Some(PageHostHolder {
+                state.replace(Some(PageHostHolder {
                     transport,
-                    closed: CancellationToken::new(),
                     calls: Arc::clone(calls),
                     claims_running: 1,
                     has_claim_succeeded: false,
-                });
+                }));
                 Ok(())
             }
         }
@@ -80,62 +92,80 @@ impl PageHostRole {
     /// Settles one of `transport`'s claims as its call answers: the role is given back only when
     /// the last running claim failed and none of the connection's claims succeeded.
     pub(crate) fn settle_claim(&self, transport: TransportId, is_success: bool) {
-        let mut holder = lock(&self.holder);
-        let Some(held) = holder.as_mut().filter(|held| held.transport == transport) else {
+        let mut state = lock(&self.state);
+        let Some(held) = state
+            .holder
+            .as_mut()
+            .filter(|held| held.transport == transport)
+        else {
             return;
         };
         held.claims_running = held.claims_running.saturating_sub(1);
         held.has_claim_succeeded |= is_success;
         if held.claims_running == 0 && !held.has_claim_succeeded {
-            *holder = None;
+            state.replace(None);
         }
     }
 
     /// Ends the role if `transport` holds it; its connection's close runs it.
     pub(crate) fn release(&self, transport: TransportId) {
-        let mut holder = lock(&self.holder);
-        if holder
+        let mut state = lock(&self.state);
+        if state
+            .holder
             .as_ref()
             .is_some_and(|held| held.transport == transport)
         {
-            *holder = None;
+            state.replace(None);
         }
     }
 }
 
 impl PageLink for PageHostRole {
     fn transport_id(&self) -> Option<u64> {
-        lock(&self.holder).as_ref().map(|held| held.transport.0)
-    }
-
-    fn page_lifetime(&self, owner: u64) -> Result<CancellationToken, PageLinkError> {
-        lock(&self.holder)
+        lock(&self.state)
+            .holder
             .as_ref()
-            .filter(|held| held.transport.0 == owner)
-            .map(|held| held.closed.child_token())
-            .ok_or(PageLinkError::ConnectionClosed)
+            .map(|held| held.transport.0)
     }
 
-    fn call<M>(
+    fn page_lifetime(&self, owner: Option<u64>) -> Result<CancellationToken, PageLinkError> {
+        let state = lock(&self.state);
+        if state.holder.as_ref().map(|held| held.transport.0) != owner {
+            return Err(PageLinkError::ConnectionClosed);
+        }
+        Ok(state.lifetime.child_token())
+    }
+
+    fn call_checked<M>(
         &self,
         params: &M::Params,
+        check: impl FnOnce() -> sidekicks_browser::cdp::Result<()> + Send,
     ) -> impl Future<Output = Result<M::Result, PageLinkError>> + Send
     where
         M: Method + 'static,
     {
-        let calls = lock(&self.holder)
-            .as_ref()
-            .map(|held| Arc::clone(&held.calls));
+        let calls = {
+            let state = lock(&self.state);
+            state
+                .holder
+                .as_ref()
+                .map(|held| (Arc::clone(&held.calls), state.lifetime.child_token()))
+        };
         let written = attachment::write(params).and_then(|(json, attachments)| {
             let json = String::from_utf8(json).expect("serde_json writes UTF-8");
             Ok((RawValue::from_string(json)?, attachments))
         });
         async move {
-            let calls = calls.ok_or(PageLinkError::NoPageHost)?;
+            let (calls, closed) = calls.ok_or(PageLinkError::NoPageHost)?;
             let (params, attachments) =
                 written.map_err(|error| PageLinkError::Message(Box::new(error)))?;
             let answer = calls
-                .call(M::DESCRIPTOR.method, params, attachments)
+                .call(M::DESCRIPTOR.method, params, attachments, || {
+                    if closed.is_cancelled() {
+                        return Err(OutboundCallError::ConnectionClosed);
+                    }
+                    check().map_err(OutboundCallError::Refused)
+                })
                 .await
                 .map_err(|error| match error {
                     OutboundCallError::ConnectionClosed => PageLinkError::ConnectionClosed,
@@ -143,6 +173,7 @@ impl PageLink for PageHostRole {
                         code: answered.data.map(|data| data.refusal),
                         message: answered.message,
                     },
+                    OutboundCallError::Refused(error) => PageLinkError::Message(error),
                     OutboundCallError::Encode(encode) => PageLinkError::Message(Box::new(encode)),
                 })?;
             // Main is another process: its answer is held to the method's contract here.

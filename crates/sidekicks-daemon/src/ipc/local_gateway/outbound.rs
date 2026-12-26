@@ -37,6 +37,9 @@ pub(crate) enum OutboundCallError {
     /// The client answered with an error.
     #[error("the client answered with an error: {}", .0.message)]
     Answered(JsonRpcError),
+    /// The caller withdrew the request while waiting for a free slot.
+    #[error(transparent)]
+    Refused(Box<dyn std::error::Error + Send + Sync>),
     /// The request could not be written for the wire.
     #[error(transparent)]
     Encode(#[from] MessageEncodeError),
@@ -84,6 +87,7 @@ impl OutboundCalls {
         method: &str,
         params: Box<RawValue>,
         attachments: Vec<Bytes>,
+        check: impl FnOnce() -> Result<(), OutboundCallError> + Send,
     ) -> Result<OutboundResult, OutboundCallError> {
         let Ok(_in_flight) = Arc::clone(&self.in_flight).acquire_owned().await else {
             return Err(OutboundCallError::ConnectionClosed);
@@ -105,8 +109,9 @@ impl OutboundCalls {
             params: Some(params),
             protocol_version: None,
         };
-        self.outbox
-            .push_reply(encode_message(&request, attachments)?, None, None);
+        let message = encode_message(&request, attachments)?;
+        check()?;
+        self.outbox.push_reply(message, None, None);
         let answer = receiver.await;
         drop(entry);
         match answer {

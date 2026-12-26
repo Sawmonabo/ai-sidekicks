@@ -64,14 +64,15 @@ impl Inspector {
             page_id: PreviewPageId::new(format!("storage-{}", mint_uuid_v7()))
                 .expect("a storage page"),
         };
-        let (page, _) = browser.inner.relay.open(owner, &request).await?;
+        let (page, _) = browser.inner.relay.open(owner, &request, None).await?;
         let browser = browser.clone();
         let inspector = Self {
             page,
             close: Some(Box::new(move || {
                 tokio::spawn(async move {
                     if browser.inner.relay.link.transport_id() == Some(owner)
-                        && let Err(error) = browser.inner.relay.close(&request).await
+                        && let Err(error) =
+                            browser.inner.relay.close(owner, &request, None, None).await
                     {
                         tracing::warn!(
                             error = error.as_ref(),
@@ -102,7 +103,10 @@ impl Inspector {
     }
 
     async fn storage(&self, origin: &str, restore: Option<Value>) -> Result<Value> {
-        self.page.navigate(origin, "domcontentloaded").await?;
+        self.page
+            .commands(None)
+            .navigate(origin, "domcontentloaded")
+            .await?;
         let expression = format!(
             "async function(state){{ const script={STORAGE}; return state===null ?
             await script.collect({{indexedDB:true,opfs:false}}) : await script.restore(state); }}"
