@@ -9,21 +9,212 @@ use std::mem;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_provider::port::run_host::{
+    LowerCreditModel, LowerCreditModelOffer, RunHost, RunHostError,
+};
 use sidekicks_provider::port::usage_sink::{ProviderQuotaWindow, UsageSink};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{ACCOUNT_RATE_LIMITS_READ_METHOD, GetAccountRateLimitsParams};
-use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
+use crate::auth_status::{
+    CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account_state, read_codex_auth_mode,
+};
+use crate::capabilities::{LOWER_CREDIT_MODEL, read_lower_credit_model};
+use crate::config_read::OPENAI_PROVIDER_ID;
+use crate::delivery::frames::CodexTurnMove;
+use crate::service::command::catalog::CatalogLogin;
 use crate::service::supervisor::{CodexService, CodexServiceId};
+use crate::session::calls::{SettledTurnSelection, call_codex_session};
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
+use crate::session::state::CodexSessionRecord;
+use crate::transport::connection::{
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, read_codex_object,
+};
 use crate::usage_limit_signal::{
     CodexRateLimitObservation, observe_codex_rate_limit_read, read_codex_epoch_seconds,
 };
+
+/// Offer a lower-credit model after the lead rests. The engine checks the run and dismissals
+/// before issuing any request, off the session's task so another turn need never wait for it.
+pub(crate) fn offer_lower_credit_model(
+    record: &CodexSessionRecord,
+    ended: &CodexTurnMove,
+    engine: &Arc<dyn RunHost>,
+) {
+    let service = &record.service;
+    let account = &record.provider_account_id;
+    if record.thread_settings.agent.is_some()
+        || record.needs_turn_repair()
+        || matches!(
+            record.thread_settings.model.as_str(),
+            LOWER_CREDIT_MODEL | "gpt-reserve"
+        )
+    {
+        return;
+    }
+    let Some(login) = service.lower_credit_login(account, &record.thread_settings.model) else {
+        return;
+    };
+    if !uses_openai_quota(service, &record.thread_id)
+        || service.account_timeline().uses_plan(account) == Some(false)
+    {
+        return;
+    }
+    let Some(selection) = record.settled_selection().filter(|selection| {
+        selection.turn_id == ended.turn_id && selection.binding_id == ended.binding_id
+    }) else {
+        return;
+    };
+    let Ok(current_model) = ProviderToken::new(selection.model.clone()) else {
+        return;
+    };
+    let Ok(connection) = service.connection() else {
+        return;
+    };
+    let Ok(catalog) = CatalogLogin::capture(service, &connection) else {
+        return;
+    };
+    let lookup = Arc::new(LowerCreditLookup {
+        service: Arc::clone(service),
+        connection,
+        account: account.clone(),
+        thread_id: record.thread_id.clone(),
+        selection,
+        login,
+        catalog,
+    });
+    let guard = Arc::clone(&lookup);
+    let inbound = record.inbound.clone();
+    let offer = LowerCreditModelOffer {
+        session_id: record.session_id,
+        run_id: ended.run_id,
+        binding_id: ended.binding_id.clone(),
+        provider_account_id: account.clone(),
+        current_model,
+        is_current: Arc::new(move || guard.is_current()),
+        lookup: Box::pin(async move { lookup.read(inbound).await }),
+    };
+    let engine = Arc::clone(engine);
+    service.dependencies().tasks.spawn(async move {
+        if let Err(error) = engine.offer_lower_credit_model(offer).await {
+            tracing::debug!(
+                error = &*error as &(dyn std::error::Error + 'static),
+                "could not offer a lower-credit Codex model"
+            );
+        }
+    });
+}
+
+fn uses_openai_quota(service: &CodexService, thread_id: &str) -> bool {
+    service.is_serving()
+        && !service.is_coming_back()
+        && service.dependencies().switching.held_login().is_none()
+        && service.thread_model_provider(thread_id).as_deref() == Some(OPENAI_PROVIDER_ID)
+}
+
+// Everything needed to rule out a stale answer, even after another turn on this same service.
+struct LowerCreditLookup {
+    service: Arc<CodexService>,
+    connection: Arc<CodexAppServerConnection>,
+    account: ProviderAccountId,
+    thread_id: String,
+    selection: SettledTurnSelection,
+    login: Arc<CancellationToken>,
+    catalog: CatalogLogin,
+}
+
+impl LowerCreditLookup {
+    fn is_current(&self) -> bool {
+        !self.login.is_cancelled()
+            && !self.catalog.payment.is_cancelled()
+            && uses_openai_quota(&self.service, &self.thread_id)
+            && self
+                .service
+                .serves_account_on(&self.account, &self.connection)
+            && self
+                .service
+                .lower_credit_login(&self.account, &self.selection.model)
+                .is_some_and(|current| Arc::ptr_eq(&current, &self.login))
+    }
+
+    async fn read(
+        &self,
+        inbound: CodexSessionInboundSender,
+    ) -> Result<Option<LowerCreditModel>, RunHostError> {
+        let service = &self.service;
+        if !self.is_current() {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + CODEX_REQUEST_TIMEOUT;
+        let credential_generation = timeout_at(
+            deadline,
+            self.catalog
+                .verified_generation(service, &self.account, &self.login),
+        )
+        .await??;
+        // The writer checks this login and the shared deadline before each send. Once queued,
+        // let it finish flushing even if the offer loses its payer or expires in the meantime.
+        let target = self
+            .catalog
+            .read_selected(service, &self.connection, deadline, async |requests| {
+                if !self.is_current() {
+                    return Ok(None);
+                }
+                let (CodexAccountReading::SignedIn { kind, .. }, Some(true)) =
+                    read_codex_account_state(requests, CODEX_ACCOUNT_READ_TIMEOUT).await?
+                else {
+                    return Ok(None);
+                };
+                if read_codex_auth_mode(&kind) != ProviderAuthMode::OauthSubscription
+                    || !self.is_current()
+                {
+                    return Ok(None);
+                }
+                read_lower_credit_model(requests).await
+            })
+            .await?;
+        let Some((model, default_effort)) = target else {
+            return Ok(None);
+        };
+        if Instant::now() >= deadline || !self.is_current() {
+            return Ok(None);
+        }
+        let current = timeout_at(
+            deadline,
+            call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+                thread_id: None,
+                reply,
+            }),
+        )
+        .await??;
+        self.catalog.verify(service)?;
+        if current.needs_repair
+            || current.is_turn_in_flight
+            || current.thread_id != self.thread_id
+            || current.provider_account_id != self.account
+            || current.settled_selection.as_ref() != Some(&self.selection)
+            || !Arc::ptr_eq(&current.service, service)
+            || !Arc::ptr_eq(&current.connection?, &self.connection)
+            || !self.is_current()
+        {
+            return Ok(None);
+        }
+        Ok(Some(LowerCreditModel {
+            credential_generation,
+            model_id: model.id,
+            display_name: model.name,
+            default_effort,
+        }))
+    }
+}
 
 /// Reads an account's rate-limit readings and records the windows that moved. A clone records
 /// through the same memory of what was recorded, so a window one clone recorded is not recorded

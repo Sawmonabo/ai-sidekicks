@@ -8,6 +8,7 @@ use sidekicks_contracts::event::usage::UsageContextWindowUpdatedPayload;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::events::RunStateChangeState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
@@ -23,8 +24,9 @@ use sidekicks_provider::run::turn_end::ProviderTurnEnd;
 use sidekicks_provider::usage_delta_accountant::{MeteredUsageDelta, WindowTelemetry};
 
 use crate::app_server_protocol::{HOOK_COMPLETED_METHOD, THREAD_TOKEN_USAGE_UPDATED_METHOD};
-use crate::delivery::frames::{CodexFrameDelivery, find_turn_run_id};
+use crate::delivery::frames::{CodexFrameDelivery, CodexTurnEnding, find_turn_run_id};
 use crate::notification_routing::{CodexContextWindowReading, CodexRoutedFrames};
+use crate::rate_limits::offer_lower_credit_model;
 use crate::run::control::CodexRunControl;
 use crate::run::routes::CodexRunRoutes;
 use crate::run::steer::{remember_codex_prompt_hook_run, take_blocked_codex_steers};
@@ -130,7 +132,7 @@ pub(crate) async fn apply_codex_routed_frames(
                 listener.continue_given_back(session_id, lead_run_id, &hand);
             }
         }
-        for ended in dispatch.turns_ended {
+        for mut ended in dispatch.turns_ended {
             // Before the queue registers its intake there is no queue to tell.
             let steers = take_blocked_codex_steers(record, &ended.turn_id, ended.ending);
             let refusals = intake.ports.message_refused.port();
@@ -166,7 +168,7 @@ pub(crate) async fn apply_codex_routed_frames(
                     listener.message_given_back(session_id, &message_id.to_string());
                 }
             }
-            if let Some(turn_end) = ended.turn_end {
+            if let Some(turn_end) = ended.turn_end.take() {
                 record_turn_end(intake.engine.as_ref(), ended.run_id, turn_end).await;
             }
             // After the turn's end, whoever wrote it, so each notice always follows that end.
@@ -174,6 +176,8 @@ pub(crate) async fn apply_codex_routed_frames(
                 post_blocked_steered_words(intake, record, ended.run_id, words).await;
             }
             // By turn id, never run id, so a stale end cannot retire a newer turn.
+            let live = ended.ending == CodexTurnEnding::Live
+                && record.active_turn_run(&ended.turn_id) == Some(ended.run_id);
             intake.run_routes.retire_turn_route(record, &ended.turn_id);
             record.forget_interrupted_run(&ended.turn_id);
             let idle = crate::hooks::agents::AgentHookTarget::on(record, None);
@@ -184,10 +188,21 @@ pub(crate) async fn apply_codex_routed_frames(
                 .observe_turn_ended(record, &ended.turn_id)
                 .await;
             intake.config_forks.note_turn_settled(record);
-            if !record.is_turn_in_flight(None)
-                && let Some(hook) = idle
-            {
-                hook.notify_idle(ended.run_id, ended.binding_id);
+            if !record.is_turn_in_flight(None) {
+                if live
+                    && dispatch.run_moves.iter().any(|change| {
+                        change.run_id == ended.run_id
+                            && matches!(
+                                change.to,
+                                RunStateChangeState::Completed | RunStateChangeState::Failed
+                            )
+                    })
+                {
+                    offer_lower_credit_model(record, &ended, intake.engine);
+                }
+                if let Some(hook) = idle {
+                    hook.notify_idle(ended.run_id, ended.binding_id);
+                }
             }
         }
     }

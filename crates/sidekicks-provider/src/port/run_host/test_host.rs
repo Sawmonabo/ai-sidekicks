@@ -28,7 +28,9 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::driver::test_registry::new_run_id;
 use crate::port::inbound_dispatch::InboundDispatch;
-use crate::port::run_host::{DaemonTurnHeld, RunHost, RunHostError};
+use crate::port::run_host::{
+    DaemonTurnHeld, LowerCreditModel, LowerCreditModelOffer, RunHost, RunHostError,
+};
 use crate::run::delivery::{
     InboundDelivery, InboundOutcome, LateAppendableRow, MachineScopedRow, RunSetupRefusal,
     SessionScopedRow, UnstampedRow,
@@ -94,6 +96,8 @@ pub enum EngineCall {
     CountStep(RunId),
     /// A turn's end that moves no run.
     RecordTurnEnd(RunId, TurnOutcome),
+    /// A lower-credit model offered on a settled run.
+    OfferLowerCreditModel(RunId, LowerCreditModel),
     /// A turn's end the daemon wrote with no provider frame, by the turn's number.
     RecordDaemonTurnEnd(RunId, SafeInt<1>, TurnOutcome),
     /// A turn the daemon or the provider started itself, as the minted run.
@@ -149,6 +153,7 @@ impl RecordingRunEngine {
                 EngineCall::StartTurn(..)
                 | EngineCall::CountStep(_)
                 | EngineCall::RecordTurnEnd(..)
+                | EngineCall::OfferLowerCreditModel(..)
                 | EngineCall::RecordDaemonTurnEnd(..)
                 | EngineCall::StartDaemonTurn(_)
                 | EngineCall::EndTurnOnProcessExit(_)
@@ -196,6 +201,7 @@ impl RecordingRunEngine {
             | EngineCall::StartTurn(..)
             | EngineCall::CountStep(_)
             | EngineCall::RecordTurnEnd(..)
+            | EngineCall::OfferLowerCreditModel(..)
             | EngineCall::RecordDaemonTurnEnd(..)
             | EngineCall::EndTurnOnProcessExit(_)
             | EngineCall::EndTurnOnClose(_)
@@ -400,6 +406,21 @@ impl RunHost for RecordingRunEngine {
         _state: ProviderOutputSpeedState,
     ) -> BoxFuture<'_, Result<(), RunHostError>> {
         async { Ok(()) }.boxed()
+    }
+
+    fn offer_lower_credit_model(
+        &self,
+        offer: LowerCreditModelOffer,
+    ) -> BoxFuture<'_, Result<(), RunHostError>> {
+        async move {
+            if let Some(model) = offer.lookup.await?
+                && (offer.is_current)()
+            {
+                self.record(EngineCall::OfferLowerCreditModel(offer.run_id, model));
+            }
+            Ok(())
+        }
+        .boxed()
     }
 
     fn start_daemon_turn(

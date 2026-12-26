@@ -14,7 +14,7 @@ use sidekicks_provider::lenient_json::read_lenient;
 use crate::app_server_protocol::{ACCOUNT_READ_METHOD, GetAccountParams};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::transport::connection::{CodexAppServerConnection, CodexRequests, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
 /// How long an account read after a sign-in or beside a limits read waits: it reads the home's
@@ -94,11 +94,11 @@ pub(crate) async fn read_codex_account(
 
 /// Read the account and whether the default provider requires OpenAI authentication.
 /// Fails as the request does. A missing or malformed requirement stays unknown.
-pub(crate) async fn read_codex_account_state(
-    connection: &CodexAppServerConnection,
+pub(crate) async fn read_codex_account_state<'a>(
+    connection: impl Into<CodexRequests<'a>>,
     timeout: Duration,
 ) -> Result<(CodexAccountReading, Option<bool>), CodexError> {
-    let reply = request_account(connection, false, timeout).await?;
+    let reply = request_account(connection.into(), false, timeout).await?;
     let Some(reply) = read_codex_object::<AccountReadReply>(reply.get()) else {
         return Ok((CodexAccountReading::Unreadable, None));
     };
@@ -129,7 +129,7 @@ pub(crate) async fn renew_codex_sign_in(
     connection: &CodexAppServerConnection,
     timeout: Duration,
 ) -> Result<(), CodexError> {
-    request_account(connection, true, timeout).await?;
+    request_account(connection.into(), true, timeout).await?;
     Ok(())
 }
 
@@ -167,7 +167,7 @@ pub(crate) async fn classify_codex_resume_recovery_condition(
 // so only the renewer, under the home's hold, asks for one, and a read that only checks never ends
 // the sign-in it checks.
 async fn request_account(
-    connection: &CodexAppServerConnection,
+    connection: CodexRequests<'_>,
     refresh_token: bool,
     timeout: Duration,
 ) -> Result<Box<RawValue>, CodexError> {

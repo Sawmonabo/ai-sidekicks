@@ -4,10 +4,14 @@
 //! closed, a session's stored leg, and whether a run reached its token limit.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -25,6 +29,38 @@ pub mod test_host;
 
 /// A failure the run engine reports to a driver, kept whole.
 pub type RunHostError = Box<dyn Error + Send + Sync>;
+
+/// A provider's suggestion for an idle lead. Check the session and dismissals before looking up
+/// the target, then check the binding, account, generation and model again before posting.
+pub struct LowerCreditModelOffer {
+    /// The lead's session.
+    pub session_id: SessionId,
+    /// The run whose turn ended.
+    pub run_id: RunId,
+    /// The conversation the turn ran on.
+    pub binding_id: RuntimeBindingId,
+    /// The payer whose ordinary usage approached a limit.
+    pub provider_account_id: ProviderAccountId,
+    /// The model in use when the turn ended.
+    pub current_model: ProviderToken,
+    /// Recheck the original provider, login and allowance after waiting to append the row.
+    pub is_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Reads the eligible target on the same login, returning none if it is no longer applicable.
+    pub lookup: BoxFuture<'static, Result<Option<LowerCreditModel>, RunHostError>>,
+}
+
+/// A visible model suggested by the provider for lower credit usage on the original login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LowerCreditModel {
+    /// The login the catalog and limits belong to.
+    pub credential_generation: CredentialGeneration,
+    /// The model to select if the person accepts.
+    pub model_id: ProviderToken,
+    /// The model's name in this catalog.
+    pub display_name: ProviderToken,
+    /// The model's own default reasoning effort.
+    pub default_effort: ProviderToken,
+}
 
 /// The refusal of a daemon turn on a session whose turn is held for another of its runs.
 #[derive(Debug, thiserror::Error)]
@@ -137,6 +173,12 @@ pub trait RunHost: Send + Sync {
         session_id: SessionId,
         run_id: RunId,
         state: ProviderOutputSpeedState,
+    ) -> BoxFuture<'_, Result<(), RunHostError>>;
+
+    /// Offers a lower-credit model once after a turn. Fails on a lookup or storage error.
+    fn offer_lower_credit_model(
+        &self,
+        offer: LowerCreditModelOffer,
     ) -> BoxFuture<'_, Result<(), RunHostError>>;
 
     /// Starts a turn the daemon or its provider starts on a session itself, as the session's own

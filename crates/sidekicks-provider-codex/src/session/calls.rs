@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
 use sidekicks_provider::driver::session_control::SelectedModel;
@@ -77,6 +78,8 @@ pub(crate) struct CodexSessionReading {
     pub(crate) connection: Result<Arc<CodexAppServerConnection>, CodexError>,
     /// The session's conversation.
     pub(crate) thread_id: String,
+    /// Which settled turn and selection an outstanding catalog read still applies to.
+    pub(crate) settled_selection: Option<SettledTurnSelection>,
     /// A goal cannot start on this conversation until its pending settings are repaired.
     pub(crate) needs_repair: bool,
     /// Whether a turn runs, starts or still ends, so a turn the daemon starts would fold into it.
@@ -90,6 +93,28 @@ pub(crate) struct CodexSessionReading {
     pub(crate) execution_posture: ExecutionPosture,
     /// The account the session's process was admitted against.
     pub(crate) provider_account_id: ProviderAccountId,
+}
+
+/// A selection can change on the same thread, even between two turns of one run.
+#[derive(PartialEq, Eq)]
+pub(crate) struct SettledTurnSelection {
+    /// The last turn whose completion the session received.
+    pub(crate) turn_id: String,
+    /// The conversation holding the selection.
+    pub(crate) binding_id: RuntimeBindingId,
+    /// The model currently selected on the thread.
+    pub(crate) model: String,
+}
+
+impl CodexSessionRecord {
+    /// The latest turn and model on a bound conversation that has received a turn end.
+    pub(crate) fn settled_selection(&self) -> Option<SettledTurnSelection> {
+        Some(SettledTurnSelection {
+            turn_id: self.settled_turn_ids.back()?.clone(),
+            binding_id: self.binding_id.clone()?,
+            model: self.thread_settings.model.clone(),
+        })
+    }
 }
 
 /// Runs `call` on the session's task, answering on the call's own reply, and settles the waits
@@ -557,6 +582,7 @@ fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> C
         service: Arc::clone(&record.service),
         connection: record.service.connection(),
         thread_id: record.thread_id.clone(),
+        settled_selection: record.settled_selection(),
         needs_repair: record.needs_turn_repair(),
         is_turn_in_flight: record.is_turn_in_flight(None),
         live_turn_runs: record

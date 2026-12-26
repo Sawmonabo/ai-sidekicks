@@ -14,7 +14,9 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::mutex_lock::lock;
+use tokio_util::sync::CancellationToken;
 
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::supervisor::CodexService;
 use crate::transport::connection::CodexAnswerHook;
 use crate::usage_limit_signal::{
@@ -27,6 +29,8 @@ use crate::usage_limit_signal::{
 #[derive(Default)]
 pub(super) struct CodexRateLimitReadings {
     observation: CodexRateLimitObservation,
+    // A browser login can replace the credential without changing the account id.
+    credential: Option<Arc<CatalogCredential>>,
     // Raised at each change, on the reader, so its order is the frames' order.
     arrival: u64,
     // The account a switch left and its readings as the switch found them; one switch's worth.
@@ -50,10 +54,31 @@ pub(crate) struct CodexRateLimitReading {
 }
 
 impl CodexRateLimitReadings {
+    fn select_login(&mut self, service: &CodexService) {
+        let Some(account) = service.provider_account_id() else {
+            return;
+        };
+        if self
+            .credential
+            .as_ref()
+            .is_some_and(|login| login.available(service, &account))
+        {
+            return;
+        }
+        let selected = CatalogCredential::for_account(service, &account)
+            .filter(|login| login.available(service, &account));
+        if self.credential.is_some() || selected.is_some() {
+            self.reads_out.clear();
+            self.observation = CodexRateLimitObservation::default();
+            self.credential = selected;
+        }
+    }
+
     /// Merges a pushed `account/rateLimits/updated` into the readings, and into what each read
     /// still out lays over its answer, or drops every such read where it is a hard stop; answers
     /// whether the readings changed.
-    pub(super) fn merge_update(&mut self, update: &Value) -> bool {
+    pub(super) fn merge_update(&mut self, service: &CodexService, update: &Value) -> bool {
+        self.select_login(service);
         if is_codex_hard_stop(update) {
             self.reads_out.clear();
         } else {
@@ -104,6 +129,7 @@ impl CodexRateLimitReadings {
     // still out: each was sent on the account left, so its answer never lands on the new one's.
     fn restart(&mut self, left: Option<ProviderAccountId>) {
         let observation = mem::take(&mut self.observation);
+        self.credential = None;
         self.left = left.map(|left| (left, observation));
         self.reads_out.clear();
         self.arrival += 1;
@@ -111,6 +137,22 @@ impl CodexRateLimitReadings {
 }
 
 impl CodexService {
+    /// The original login's withdrawal token, only while this payer's ordinary usage merits
+    /// a lower-credit offer. Never consult an account the service has already left.
+    pub(crate) fn lower_credit_login(
+        &self,
+        account: &ProviderAccountId,
+        selected_model: &str,
+    ) -> Option<Arc<CancellationToken>> {
+        let routing = self.lock_routing();
+        let readings = &routing.rate_limits;
+        let login = readings.credential.as_ref()?;
+        (self.provider_account_id().as_ref() == Some(account)
+            && login.available(self, account)
+            && readings.observation.approaching_limit(selected_model))
+        .then(|| Arc::clone(&login.active))
+    }
+
     /// The readings with the account they are read under and their arrival, taken together, so a
     /// switch landing between two reads never pairs one account with the other's readings.
     pub(crate) fn rate_limit_reading(&self) -> CodexRateLimitReading {
@@ -124,7 +166,7 @@ impl CodexService {
 
     /// The readings a frame of a conversation on `provider_account_id`'s account reads: the ones
     /// the last switch left while it left that account, since a frame queued before the switch
-    /// landed belongs to it, and the service's own otherwise.
+    /// landed belongs to it. After a second switch the older frame has no matching readings.
     pub(crate) fn rate_limit_observation_of(
         &self,
         provider_account_id: &ProviderAccountId,
@@ -133,6 +175,9 @@ impl CodexService {
         let readings = &routing.rate_limits;
         match &readings.left {
             Some((left, observation)) if left == provider_account_id => observation.clone(),
+            Some(_) if self.provider_account_id().as_ref() != Some(provider_account_id) => {
+                CodexRateLimitObservation::default()
+            }
             Some(_) | None => readings.observation.clone(),
         }
     }
@@ -143,7 +188,11 @@ impl CodexService {
     /// after it was taken first; a push after the answer is merged over it. An answer that cannot
     /// be read changes nothing.
     pub(crate) fn rate_limit_read_hook(&self) -> CodexAnswerHook {
-        let sent = self.lock_routing().rate_limits.send_read();
+        let sent = {
+            let mut routing = self.lock_routing();
+            routing.rate_limits.select_login(self);
+            routing.rate_limits.send_read()
+        };
         let routing = Arc::clone(&self.routing);
         Box::new(move |answer: Option<&RawValue>| {
             let reply = answer.and_then(|reply| serde_json::from_str::<Value>(reply.get()).ok());

@@ -13,6 +13,7 @@ use serde_json::json;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -118,6 +119,7 @@ fn build_test_engine(
         providers: Arc::new(providers),
         plan_holds,
         held_choice_answers: Arc::new(HeldChoiceAnswers::default()),
+        live_settings: tokio::sync::watch::channel(MachineSettings::default()).1,
         machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
             .expect("the test names a device"),
     };

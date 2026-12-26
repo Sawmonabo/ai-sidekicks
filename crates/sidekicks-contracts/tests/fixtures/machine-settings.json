@@ -51,6 +51,7 @@
     "keepAccountsFresh": true,
     "startUsageWindowsAutomatically": true,
     "wakeForWindowStart": false,
+    "lowerCreditModelDismissed": false,
     "keepCrashReports": true,
     "editorId": null,
     "providerSettings": {},

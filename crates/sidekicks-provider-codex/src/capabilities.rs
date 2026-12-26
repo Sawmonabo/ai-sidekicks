@@ -31,6 +31,7 @@ use super::output_speed::{FLEX, ULTRAFAST};
 use super::tools::codex_tool_metadata;
 use super::transport::connection::{CodexPageCursors, CodexRequests};
 use crate::app_server_protocol::{MODEL_LIST_METHOD, ModelListParams};
+use crate::config_read::OPENAI_PROVIDER_ID;
 
 /// The capability contract's version, which the writer compares to see a change; it moves
 /// whenever the shape of what this driver declares changes.
@@ -42,6 +43,9 @@ const CODEX_MODEL_CATALOG_MAX_PAGES: usize = 20;
 
 /// The most rows a catalog read keeps across its pages.
 const CODEX_MODEL_CATALOG_MAX_ROWS: usize = 1000;
+
+/// Codex names its lower-credit suggestion in the client, separately from automatic fallback.
+pub(crate) const LOWER_CREDIT_MODEL: &str = "gpt-6-luna";
 
 /// One catalog model text: an id, a name, a tier id or an effort.
 type CatalogText = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
@@ -70,6 +74,7 @@ struct CodexModelCatalogReader {
     // When resolving a pick, read its effort on the same page as the model.
     selected_model: Option<CatalogText>,
     selected_effort: Option<CatalogText>,
+    selected_visible: bool,
     programs: Option<crate::daybreak::Programs>,
     seen_ids: HashSet<String>,
     seen_cursors: CodexPageCursors,
@@ -186,6 +191,24 @@ pub(crate) async fn read_codex_turn_catalog<'a>(
     }
     let read = read_catalog(connection.into(), selected, provider).await?;
     Ok((read.models, read.programs))
+}
+
+/// Resolve Codex's suggested model and its own effort on the same visible row. A missing
+/// or incomplete choice suppresses the offer. Fails if the catalog read fails.
+pub(crate) async fn read_lower_credit_model(
+    connection: CodexRequests<'_>,
+) -> Result<Option<(ProviderModel, CatalogText)>, DriverError> {
+    let target = CatalogText::new(LOWER_CREDIT_MODEL.to_owned())
+        .expect("the built-in model slug fits the provider token");
+    let catalog = read_catalog(connection, Some(target), Some(OPENAI_PROVIDER_ID)).await?;
+    if !catalog.selected_visible {
+        return Ok(None);
+    }
+    Ok(catalog
+        .models
+        .into_iter()
+        .find(|row| row.id.as_str() == LOWER_CREDIT_MODEL)
+        .zip(catalog.selected_effort))
 }
 
 async fn read_catalog(
@@ -322,6 +345,8 @@ impl CodexModelCatalogReader {
             self.programs = crate::daybreak::Programs::read(row);
             self.selected_model = Some(id.clone());
             self.selected_effort = read_catalog_text(row, "defaultReasoningEffort");
+            self.selected_visible = row.get("hidden") == Some(&Value::Bool(false))
+                && read_non_empty_string(row, "model") == Some(id.as_str());
         }
         self.models.push(ProviderModel {
             id,
@@ -500,6 +525,7 @@ impl Default for CodexModelCatalogReader {
             models: Vec::new(),
             selected_model: None,
             selected_effort: None,
+            selected_visible: false,
             programs: None,
             seen_ids: HashSet::new(),
             seen_cursors: CodexPageCursors::default(),

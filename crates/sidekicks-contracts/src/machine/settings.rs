@@ -1,12 +1,6 @@
-//! The machine's settings file and the three service methods that read, write and stream it.
-//!
-//! The service alone writes `<home>/.ai-sidekicks/machine-settings.json`. Clients write through
-//! `machine.settings.update` or `provider.update` and read through `machine.settings.read` and
-//! `machine.settings.subscribe`. The desktop's main process may also read the file directly before
-//! the service first answers. Missing keys take the same defaults for every reader.
-//!
-//! The environment-name rule lives here too: the service checks a row's name against it before
-//! saving, beside the names each provider's driver declares it sets.
+//! Machine settings and their read, update and subscription methods. Only the service writes
+//! `<home>/.ai-sidekicks/machine-settings.json`. Desktop startup can read it directly.
+//! Missing keys take the same defaults for every reader.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -515,6 +509,8 @@ pub struct MachineSettings {
     pub start_usage_windows_automatically: bool,
     /// Wake this computer for a reset while automatic window starts are on.
     pub wake_for_window_start: bool,
+    /// Hide lower-credit model suggestions across sessions and sign-ins.
+    pub lower_credit_model_dismissed: bool,
     /// `Keep crash reports`.
     pub keep_crash_reports: bool,
     /// `Editor that opens files`; `null` is `System default`.
@@ -591,6 +587,7 @@ impl Default for MachineSettings {
             keep_accounts_fresh: true,
             start_usage_windows_automatically: true,
             wake_for_window_start: false,
+            lower_credit_model_dismissed: false,
             keep_crash_reports: true,
             editor_id: None,
             provider_settings: Record::default(),
@@ -669,6 +666,8 @@ pub enum MachineSettingsChange {
     StartUsageWindowsAutomatically(bool),
     /// Wake this computer for a reset.
     WakeForWindowStart(bool),
+    /// Hide or allow lower-credit model suggestions across the app.
+    LowerCreditModelDismissed(bool),
     /// `Keep crash reports`.
     KeepCrashReports(bool),
     /// `Editor that opens files`.

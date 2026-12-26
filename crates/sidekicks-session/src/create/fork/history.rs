@@ -19,6 +19,7 @@ use sidekicks_contracts::run::events::{
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_contracts::wire::True;
@@ -221,6 +222,15 @@ impl Prefix {
         let parent = envelope.session_id;
         envelope.session_id = self.session_id;
         let mut event = SessionEvent::from_payload(kind, &envelope.payload)?;
+        if let SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+            SessionNotice::LowerCreditModelOffered {
+                inherited_from_parent,
+                ..
+            },
+        )) = &mut event
+        {
+            *inherited_from_parent = Some(True::default());
+        }
         if let SessionEvent::AgentProviderBindingChanged(changed) = &mut event {
             // The copy has its own lead selection. Helpers still replay their own switches.
             if self

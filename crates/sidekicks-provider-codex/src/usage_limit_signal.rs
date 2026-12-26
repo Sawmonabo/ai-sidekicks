@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
+use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::provider::driver::usage_limit::{
     ProviderUsageLimitCause, ProviderUsageLimitResetBoundary, ProviderUsageLimitSignal,
 };
@@ -40,6 +42,8 @@ const CODEX_DEFAULT_LIMIT_ID: &str = "codex";
 struct CodexLimitWindows {
     primary: Option<Value>,
     secondary: Option<Value>,
+    has_credits: Option<bool>,
+    spend_control_reached: Option<bool>,
 }
 
 /// The account's one reached mark: the `rateLimitReachedType` last stated, and the limit whose
@@ -50,6 +54,103 @@ struct CodexRateLimitReached {
     limit_id: String,
 }
 
+// Only keep the models a presentable account banner covers. Copy, actions and destinations
+// are untrusted and need not survive the read to decide the lower-credit suggestion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodexBanner {
+    // Keep a withdrawal in the overlay even if later pushes return to the original mark.
+    Withdrawn,
+    Account,
+    Model(ProviderToken),
+    Fallback {
+        blocked: String,
+        replacements: Vec<String>,
+    },
+}
+
+impl CodexBanner {
+    fn read(raw: &Value) -> Option<Self> {
+        let banner = raw.as_object()?;
+        let kind = banner.get("banner_type")?.as_str()?;
+        let title = banner.get("title")?.as_str()?;
+        let description = banner.get("description")?.as_str()?;
+        let actions = banner.get("ctas")?.as_array()?;
+        let replacements = match banner.get("fallback_model_slugs") {
+            Some(slugs) => slugs.as_array()?.as_slice(),
+            None => &[],
+        };
+        if title.len() > 1024
+            || title.trim().is_empty()
+            || title.lines().count() > 3
+            || description.len() > 4096
+            || description.lines().count() > 12
+            || actions.len() > 8
+            || actions.iter().any(|cta| {
+                cta.get("action").and_then(Value::as_str).is_none()
+                    || cta.get("label").and_then(Value::as_str).is_none()
+            })
+            || read_present_member(banner, "reset_at").is_some_and(|at| !at.is_i64())
+            || read_present_member(banner, "request_url").is_some_and(|url| !url.is_string())
+            || banner
+                .get("presentation")
+                .is_some_and(|mode| !matches!(mode.as_str(), Some("inline" | "dismissible")))
+            || replacements.len() > 16
+        {
+            return None;
+        }
+        let valid_slug = |value: &Value| {
+            value.as_str().is_some_and(|slug| {
+                slug.len() <= 256 && !slug.trim().is_empty() && !slug.chars().any(char::is_control)
+            })
+        };
+        let blocked = read_present_member(banner, "blocked_model_slug");
+        let model = read_present_member(banner, "model_slug");
+        if blocked.is_some_and(|slug| !valid_slug(slug))
+            || !replacements.iter().all(valid_slug)
+            || model.is_some_and(|slug| !slug.is_string())
+        {
+            return None;
+        }
+        if kind == "luna_reserve" {
+            return Some(Self::Account);
+        }
+        if let Some(blocked) = blocked
+            && !replacements.is_empty()
+        {
+            return Some(Self::Fallback {
+                blocked: blocked.as_str()?.to_owned(),
+                replacements: replacements
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            });
+        }
+        let Some(model) = model else {
+            return Some(Self::Account);
+        };
+        // The native model_slug is unbounded. A longer ID cannot match any selected model.
+        let model = model.as_str()?;
+        if model.chars().nth(PROVIDER_WIRE_TOKEN_MAX_LEN).is_some() {
+            return None;
+        }
+        ProviderToken::new(model.to_owned()).ok().map(Self::Model)
+    }
+
+    fn applies_to(&self, selected: &str) -> bool {
+        match self {
+            Self::Withdrawn => false,
+            Self::Account => true,
+            Self::Model(model) => model.as_str() == selected,
+            // A fallback notice describes the accepted replacement, never the pending move.
+            Self::Fallback {
+                blocked,
+                replacements,
+            } => blocked != selected && replacements.iter().any(|name| name == selected),
+        }
+    }
+}
+
 /// What the account's rate-limit readings say so far: each limit's windows, kept per `limitId` and
 /// never merged across limits, and the one reached mark. A complete read replaces it whole; a
 /// push, which is sparse, is merged member by member into its own limit.
@@ -57,9 +158,38 @@ struct CodexRateLimitReached {
 pub(crate) struct CodexRateLimitObservation {
     windows_by_limit_id: BTreeMap<String, CodexLimitWindows>,
     reached: Option<CodexRateLimitReached>,
+    banner: Option<CodexBanner>,
 }
 
 impl CodexRateLimitObservation {
+    /// Whether the ordinary allowance warrants checking for a lower-credit model. Only Codex's
+    /// own bucket can trigger the suggestion. A backend notice takes precedence.
+    pub(crate) fn approaching_limit(&self, selected_model: &str) -> bool {
+        let Some(windows) = self.windows_by_limit_id.get(CODEX_DEFAULT_LIMIT_ID) else {
+            return false;
+        };
+        let blocked = windows.spend_control_reached == Some(true)
+            || self
+                .reached
+                .as_ref()
+                .is_some_and(|mark| mark.reached_type.as_str().is_some_and(is_workspace_stop));
+        !self
+            .banner
+            .as_ref()
+            .is_some_and(|banner| banner.applies_to(selected_model))
+            && (blocked || windows.has_credits != Some(true))
+            && windows
+                .primary
+                .iter()
+                .chain(&windows.secondary)
+                .any(|window| {
+                    window
+                        .get("usedPercent")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|used| used >= 90.0)
+                })
+    }
+
     /// Each window read, with the limit it belongs to and whether it sits in the limit's secondary
     /// slot: a limit's primary window, then its secondary one, limits in id order.
     pub(crate) fn windows(&self) -> impl Iterator<Item = (&str, bool, &Value)> {
@@ -92,10 +222,29 @@ impl CodexRateLimitObservation {
             if let Some(secondary) = &pushed_windows.secondary {
                 windows.secondary = Some(secondary.clone());
             }
+            windows.has_credits = pushed_windows.has_credits.or(windows.has_credits);
+            windows.spend_control_reached = pushed_windows
+                .spend_control_reached
+                .or(windows.spend_control_reached);
         }
         if let Some(reached) = &pushed.reached {
-            self.reached = Some(reached.clone());
+            self.record_reached(reached.clone());
         }
+        if matches!(pushed.banner, Some(CodexBanner::Withdrawn)) {
+            self.banner = Some(CodexBanner::Withdrawn);
+        }
+    }
+
+    // A different explicit cause makes the old remedy stale. Sparse omissions have no effect.
+    fn record_reached(&mut self, reached: CodexRateLimitReached) {
+        if self
+            .reached
+            .as_ref()
+            .is_some_and(|previous| previous.reached_type != reached.reached_type)
+        {
+            self.banner = Some(CodexBanner::Withdrawn);
+        }
+        self.reached = Some(reached);
     }
 }
 
@@ -107,10 +256,14 @@ pub(crate) fn is_codex_hard_stop(update: &Value) -> bool {
     };
     let is_hard_reached = read_present_member(snapshot, "rateLimitReachedType")
         .and_then(Value::as_str)
-        .is_some_and(|reached_type| CODEX_HARD_STOP_REACHED_TYPES.contains(&reached_type));
+        .is_some_and(is_workspace_stop);
     is_hard_reached
         || read_present_member(snapshot, "spendControlReached").and_then(Value::as_bool)
             == Some(true)
+}
+
+fn is_workspace_stop(reached_type: &str) -> bool {
+    CODEX_HARD_STOP_REACHED_TYPES.contains(&reached_type)
 }
 
 /// `resetsAt` read as seconds since the epoch, as Codex documents it (read as milliseconds, every
@@ -144,6 +297,9 @@ pub(crate) fn observe_codex_rate_limit_read(reply: &Value) -> CodexRateLimitObse
     } else if let Some(snapshot) = reply.get("rateLimits").and_then(Value::as_object) {
         merge_codex_rate_limit_snapshot(&mut observation, read_codex_limit_id(snapshot), snapshot);
     }
+    // The complete reply's banner belongs to the whole set of buckets. Subsequent pushes
+    // can withdraw it, including those laid back over the reply while the read was out.
+    observation.banner = reply.get("rateLimitUpsell").and_then(CodexBanner::read);
     observation
 }
 
@@ -207,9 +363,12 @@ fn read_codex_limit_id(snapshot: &Map<String, Value>) -> String {
 /// was there.
 fn merge_codex_rate_limit_snapshot(
     observation: &mut CodexRateLimitObservation,
-    limit_id: String,
+    mut limit_id: String,
     snapshot: &Map<String, Value>,
 ) {
+    if limit_id.eq_ignore_ascii_case(CODEX_DEFAULT_LIMIT_ID) {
+        limit_id.make_ascii_lowercase();
+    }
     let windows = observation
         .windows_by_limit_id
         .entry(limit_id.clone())
@@ -220,8 +379,17 @@ fn merge_codex_rate_limit_snapshot(
     if let Some(secondary) = read_present_member(snapshot, "secondary") {
         windows.secondary = Some(secondary.clone());
     }
+    if let Some(credits) = read_present_member(snapshot, "credits") {
+        let has_credits = credits.get("hasCredits").and_then(Value::as_bool);
+        let unlimited = credits.get("unlimited").and_then(Value::as_bool);
+        // A malformed credit report cannot establish that the account is out of credits.
+        windows.has_credits = Some((has_credits, unlimited) != (Some(false), Some(false)));
+    }
+    if let Some(reached) = snapshot.get("spendControlReached").and_then(Value::as_bool) {
+        windows.spend_control_reached = Some(reached);
+    }
     if let Some(reached_type) = read_present_member(snapshot, "rateLimitReachedType") {
-        observation.reached = Some(CodexRateLimitReached {
+        observation.record_reached(CodexRateLimitReached {
             reached_type: reached_type.clone(),
             limit_id,
         });

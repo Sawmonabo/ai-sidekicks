@@ -674,6 +674,9 @@ fn apply_change(
             settings.start_usage_windows_automatically = value;
         }
         MachineSettingsChange::WakeForWindowStart(value) => settings.wake_for_window_start = value,
+        MachineSettingsChange::LowerCreditModelDismissed(value) => {
+            settings.lower_credit_model_dismissed = value;
+        }
         MachineSettingsChange::KeepAwakeWhileAgentWorks(value) => {
             settings.keep_awake_while_agent_works = value;
         }

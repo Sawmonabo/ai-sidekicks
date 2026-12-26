@@ -27,7 +27,11 @@ use crate::service::process::LaunchFolders;
 use crate::service::registry::PurgeSelection;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
+
+// Synchronous admission for a request on a service whose login can change in place.
+type HoldPayer<'a> = &'a (dyn Fn() -> Result<CodexTurnLease, CodexError> + Sync);
 
 /// Check withdrawal and the selected directories until the socket queues the request.
 #[derive(Clone, Copy)]
@@ -52,6 +56,7 @@ pub(super) enum Selection<'a> {
     Pass {
         folders: Option<&'a LaunchFolders>,
         deadline: Instant,
+        payer: Option<HoldPayer<'a>>,
         hook: Option<&'a HookDispatch>,
         window: Option<&'a WindowTurnReceipt>,
     },
@@ -186,12 +191,30 @@ impl<'a> CodexRequests<'a> {
                 selection: Some(Selection::Pass {
                     folders,
                     deadline,
+                    payer: None,
                     hook: None,
                     window: None,
                 }),
                 on_queued: None,
             }),
         }
+    }
+
+    /// Reject a changed payer immediately before each queue attempt.
+    /// Fails if the request does not have a guarded selection.
+    pub(crate) fn for_payer(mut self, hold: HoldPayer<'a>) -> Result<Self, CodexError> {
+        let Some(Dispatch::Guarded {
+            selection: Some(Selection::Pass { payer, .. }),
+            ..
+        }) = &mut self.dispatch
+        else {
+            return Err(CodexError::Transport {
+                detail: "The Codex request has no payer selection.".to_owned(),
+                cause: None,
+            });
+        };
+        *payer = Some(hold);
+        Ok(self)
     }
 
     /// A hook's source conversation can change independently of the selected account.
@@ -245,8 +268,20 @@ impl<'a> CodexRequests<'a> {
         method: &str,
         params: &(impl Serialize + Sync),
     ) -> Result<Box<RawValue>, CodexError> {
+        self.request_within(method, params, CODEX_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Keep this selection through dispatch and let the transport bound the write and reply.
+    /// Fails as [`CodexAppServerConnection::request_within`] does.
+    pub(crate) async fn request_within(
+        self,
+        method: &str,
+        params: &(impl Serialize + Sync),
+        timeout: Duration,
+    ) -> Result<Box<RawValue>, CodexError> {
         self.connection
-            .request_hooked(method, params, CODEX_REQUEST_TIMEOUT, None, self.dispatch)
+            .request_hooked(method, params, timeout, None, self.dispatch)
             .await
     }
 }
@@ -387,6 +422,9 @@ impl ConnectionShared {
             // A replacement reserves its delivery under this same lock. Check and poll as
             // one operation, never holding the lock while a slow flush is pending.
             let write = poll_fn(|context| {
+                // Acquire after any folder wait, before the connection lock the payer check
+                // also takes. Drop after the lock, even on Pending. A flush holds no lease.
+                let _payer;
                 // Check after acquiring the writer and again if the sink could not
                 // queue the frame. Never block the reader during a directory lookup.
                 if !delivery.queued.load(Ordering::Relaxed)
@@ -403,6 +441,15 @@ impl ConnectionShared {
                     checking = None;
                     if let Err(error) = result {
                         return Poll::Ready(Some(Err(error)));
+                    }
+                    if let Selection::Pass {
+                        payer: Some(hold), ..
+                    } = selection
+                    {
+                        _payer = match hold() {
+                            Ok(lease) => lease,
+                            Err(error) => return Poll::Ready(Some(Err(error))),
+                        };
                     }
                 }
                 let mut state = self.lock_state();

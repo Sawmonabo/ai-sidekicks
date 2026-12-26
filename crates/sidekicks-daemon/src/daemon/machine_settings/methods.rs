@@ -105,6 +105,7 @@ pub(crate) fn register_machine_settings_methods(
                     }
                     MachineSettingsChange::UpdatesAutomatic(_)
                     | MachineSettingsChange::ProviderUpdatesAutomatic(_)
+                    | MachineSettingsChange::LowerCreditModelDismissed(_)
                     | MachineSettingsChange::KeepCrashReports(_)
                     | MachineSettingsChange::EditorId(_)
                     | MachineSettingsChange::CommandApprovals(_)

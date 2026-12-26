@@ -16,7 +16,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::run_control::DaemonTurnBindingError;
-use sidekicks_provider::port::run_host::{AgentRounds, DaemonTurnHeld, RunHost, RunHostError};
+use sidekicks_provider::port::run_host::{
+    AgentRounds, DaemonTurnHeld, LowerCreditModelOffer, RunHost, RunHostError,
+};
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_provider::run::state_entry::ProviderProcessExit;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, StartedTurn, TurnOutcome};
@@ -30,6 +32,13 @@ use crate::run::refusals::RunRefusal;
 use crate::run::stored_leg::{read_agent_leg, read_lead_leg};
 
 impl RunHost for RunEngine {
+    fn offer_lower_credit_model(
+        &self,
+        offer: LowerCreditModelOffer,
+    ) -> BoxFuture<'_, Result<(), RunHostError>> {
+        self.post_lower_credit_model(offer).boxed()
+    }
+
     fn start_turn(
         &self,
         run_id: RunId,

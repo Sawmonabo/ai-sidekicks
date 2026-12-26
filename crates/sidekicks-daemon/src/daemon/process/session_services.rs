@@ -1,10 +1,5 @@
-//! The session services the daemon's start builds once: the run engine with the approval side its
-//! setup gate comes from, the pauses, the run queue and the interventions that close the engine's
-//! cycles, the sessions' reads and stores, the self-naming, the questions and plans, a chat's file
-//! versions, the code highlighter and the terminals, and what the drivers report to: the turn and
-//! context readings, the usage record, the running commands, the idle sleep and the MCP status. The
-//! follows the attachments start, and the idle sleep, begin once the start's recovery pass has
-//! settled the runs.
+//! Build the run engine, its approval gates, session services and driver reporting ports once.
+//! Attachment followers and idle sleep begin after recovery has settled the runs.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -455,7 +450,7 @@ pub(crate) fn build_session_services(
         providers: Arc::clone(&providers),
         machine,
         shell_lines,
-        live_settings,
+        live_settings: live_settings.clone(),
         background_work,
         postures: Arc::clone(&execution_postures),
         authorizer,
@@ -491,6 +486,7 @@ pub(crate) fn build_session_services(
                 plan_holds,
                 held_choice_answers: Arc::clone(&held_choice_answers),
                 machine_device_id: machine_device_id.clone(),
+                live_settings,
             },
             engine.clone(),
         );

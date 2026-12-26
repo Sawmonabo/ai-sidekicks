@@ -1,20 +1,13 @@
-//! The run engine: every run state change goes through it, each checked against the table and
-//! written with the run's row, and each terminal followed by the terminal hooks of the setup gates.
-//! It also starts the runs of the turns the daemon starts on a session itself and of a provider's
-//! own subagents, continues an interrupted run on its next turn, resumes a paused run once its
-//! driver took the resume, numbers and ends each turn, counts a turn's steps against its step
-//! bound, stops a run at a limit, records the markers a provider reports on a live run, tells a
-//! session when its provider reports a different speed from the one requested, and re-arms
-//! and finalizes the live runs a restart's resume found again, moves a lead a failed continue
-//! left `running` back to `paused`, records an undo's confirmed cut as the run's rollback, holding
-//! back a turn opening that meets an undo's write in progress, and moves a child run under the run
-//! whose call started it.
+//! The run engine checks each state change against the transition table, writes it with the run's
+//! row and calls the setup gates' terminal hooks after each end. It numbers turns, enforces limits,
+//! handles provider reports and coordinates starts, recovery, resumes and rollbacks.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::events::{
@@ -49,7 +42,7 @@ use sidekicks_store::events::session::appender::{
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::run_setup_gates::{RunSetupGate, RunSetupGates};
-use tokio::sync::{SetOnce, SetOnceError};
+use tokio::sync::{SetOnce, SetOnceError, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -79,6 +72,7 @@ mod host;
 mod interrupt_hands;
 mod limits;
 mod live;
+mod lower_credit;
 mod model_reroute;
 mod parent_correction;
 mod provider_started;
@@ -112,8 +106,9 @@ pub(crate) mod usage_tallies;
 /// helper was dispatched beneath, a turn start's reads of the message that opened it and of where
 /// its run stands (the run's rollbacks, and its turn starts and steers), a late row's reads of
 /// the tool call it closes, of its run's superseded turns and of its binding, and a session-long
-/// reroute's read of the session's lead and the last goal of an addressed agent.
-pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 39 + RUN_AGENT_STATEMENT_CAPACITY;
+/// reroute's read of the session's lead and the last goal of an addressed agent. Model offers
+/// also read the account, turn end, idle lead, open turn and payer.
+pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 44 + RUN_AGENT_STATEMENT_CAPACITY;
 
 // Reads of a live run before a guarded append gives up on a run that keeps moving under it.
 const LIVE_APPEND_ATTEMPTS: usize = 3;
@@ -166,6 +161,8 @@ pub struct RunEngineDeps {
     pub held_choice_answers: Arc<HeldChoiceAnswers>,
     /// The machine's device, the actor of a lead's model move a provider's reroute makes.
     pub machine_device_id: DeviceId,
+    /// The current app-wide preference for provider suggestions.
+    pub live_settings: watch::Receiver<MachineSettings>,
 }
 
 // An interrupt that waits before it is routed: for a continue to settle, or for a start past its
@@ -197,6 +194,7 @@ pub struct RunEngine {
     plan_holds: Arc<dyn PlanHolds>,
     held_choice_answers: Arc<HeldChoiceAnswers>,
     machine_device_id: DeviceId,
+    live_settings: watch::Receiver<MachineSettings>,
     // The interventions service, which carries out the interrupt of each limit stop. It holds the
     // engine, so the engine holds it weakly.
     limit_interrupter: SetOnce<Weak<dyn LimitInterrupter>>,
@@ -236,6 +234,7 @@ impl RunEngine {
             plan_holds,
             held_choice_answers,
             machine_device_id,
+            live_settings,
         } = deps;
         let appender = Arc::new(SessionEventAppender::new(
             event_log,
@@ -254,6 +253,7 @@ impl RunEngine {
             plan_holds,
             held_choice_answers,
             machine_device_id,
+            live_settings,
             limit_interrupter: SetOnce::new(),
             interrupt_queue: SetOnce::new(),
             session_postures: SetOnce::new(),

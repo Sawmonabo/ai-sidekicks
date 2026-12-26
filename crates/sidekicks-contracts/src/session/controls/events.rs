@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::definition::AgentId;
+use crate::agent::definition::binding::ProviderToken;
 use crate::approval::{ApprovalCategory, RememberedScope};
 use crate::command::ExitCode;
 use crate::error::ERROR_MESSAGE_MAX_LEN;
@@ -21,6 +22,7 @@ use crate::provider::driver::methods::{PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WI
 use crate::provider::driver::output_speed::ProviderOutputSpeedLevel;
 use crate::provider::id::ProviderId;
 use crate::provider::settings::ProviderVersion;
+use crate::release_manifest::Sha256Hex;
 use crate::run::id::RunId;
 use crate::session::controls::methods::{
     PermissionLevel, SessionMode, SessionReviewTarget, SideQuestionId, SideQuestionText,
@@ -30,6 +32,7 @@ use crate::session::id::SessionId;
 use crate::turn::ProviderTurnId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::web_address::HttpsAddress;
+use crate::wire::True;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::text::{ComposedText, FreeFormText, NonEmptyText};
@@ -235,7 +238,7 @@ pub enum MainCheckoutOperation {
     Revert,
 }
 
-/// Every `session.notice.posted` kind but `settingsIgnored`, each drawn as one plain sentence. A
+/// Every `session.notice.posted` kind but `settingsIgnored`. A
 /// crash loop names exactly one of the exit code and the signal its process ended on, and the
 /// failure of its last restart where no ending was read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -454,6 +457,29 @@ pub enum SessionNotice {
         #[schemars(with = "bool")]
         is_end_unread: Option<bool>,
     },
+    /// A lower-cost model the provider offered after the lead's turn ended.
+    LowerCreditModelOffered {
+        /// The session receiving the suggestion.
+        session_id: SessionId,
+        /// The lead run whose turn ended.
+        run_id: RunId,
+        /// The provider's target model.
+        model_id: ProviderToken,
+        /// The name in the provider's model list.
+        display_name: ProviderToken,
+        /// The target model's default reasoning effort.
+        default_effort: ProviderToken,
+        /// Identifies the original lead revision and payer without disclosing account details.
+        source_digest: Sha256Hex,
+        /// A fork preserves this row only as history. Its lead can receive its own offer.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        inherited_from_parent: Option<True>,
+    },
     /// The provider declared a different speed from the one requested for this run.
     OutputSpeedUnavailable {
         /// The session.
@@ -622,6 +648,7 @@ impl SessionNotice {
             | Self::LevelMoved { .. }
             | Self::ProviderUpdated { .. }
             | Self::ProviderRestarted { .. }
+            | Self::LowerCreditModelOffered { .. }
             | Self::OutputSpeedUnavailable { .. }
             | Self::SteeredWordsBlocked { .. }
             | Self::ProviderMissing { .. }
@@ -636,9 +663,8 @@ impl SessionNotice {
     }
 }
 
-/// The `session.notice.posted` payload. Its kinds are a closed set, each drawn as one plain
-/// sentence; `settingsIgnored` takes one shape per kind of report: a file and a line, or a file and
-/// a key, each where known.
+/// The `session.notice.posted` payload. A `settingsIgnored` report names a file and either a line
+/// or a key, each where known.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 #[garde(allow_unvalidated)]

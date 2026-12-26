@@ -8,11 +8,12 @@ use sidekicks_contracts::provider::account::record::{CredentialGeneration, Provi
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::installation::CommandTarget;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_std::keyed_lock::KeyHold;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{changed_command_home, read_home_model_catalog, resolve_command_home};
-use crate::service::home::CodexServiceKind;
+use super::{CommandHome, changed_command_home, read_home_model_catalog, resolve_command_home};
+use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{LaunchFolders, ServiceLaunchCheck};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
@@ -78,6 +79,14 @@ impl CatalogCredential {
         if service.uses_handed_login() {
             return None;
         }
+        Self::for_account(service, account)
+    }
+
+    /// Bind account readings to the same login lifetime as all catalog pages.
+    pub(in crate::service) fn for_account(
+        service: &CodexService,
+        account: &ProviderAccountId,
+    ) -> Option<Arc<Self>> {
         let deps = service.dependencies();
         let admission = deps.admit_command(account).ok()?;
         deps.switching
@@ -93,7 +102,12 @@ impl CatalogCredential {
             .is_some_and(|account| self.available(service, account))
     }
 
-    fn available(&self, service: &CodexService, account: &ProviderAccountId) -> bool {
+    /// Whether this registration can still identify the account's original sign-in.
+    pub(in crate::service) fn available(
+        &self,
+        service: &CodexService,
+        account: &ProviderAccountId,
+    ) -> bool {
         !self.active.is_cancelled()
             && service
                 .dependencies()
@@ -106,7 +120,7 @@ impl CatalogCredential {
         &self,
         service: &CodexService,
         account: &ProviderAccountId,
-    ) -> Result<(), CodexError> {
+    ) -> Result<CredentialGeneration, CodexError> {
         let current = service.dependencies().switching.generation(account).await?;
         if self.generation.get_or_init(|| current) != &current {
             self.active.cancel();
@@ -114,7 +128,7 @@ impl CatalogCredential {
         if !self.available(service, account) {
             return Err(changed_command_home());
         }
-        Ok(())
+        Ok(current)
     }
 }
 
@@ -136,7 +150,8 @@ pub(crate) struct CatalogLogin {
 }
 
 impl CatalogLogin {
-    fn capture(
+    /// Pin this dial and its payer before any wait. Fails if the service lost its admission.
+    pub(crate) fn capture(
         service: &CodexService,
         connection: &CodexAppServerConnection,
     ) -> Result<Self, CodexError> {
@@ -196,6 +211,86 @@ impl CatalogLogin {
             && self.owner == CodexCatalogOwner::of(service)
     }
 
+    /// Check the generation before reading on the login that supplied the allowance.
+    /// Fails if either the payer or the login has changed or cannot be verified.
+    pub(crate) async fn verified_generation(
+        &self,
+        service: &CodexService,
+        account: &ProviderAccountId,
+        original: &Arc<CancellationToken>,
+    ) -> Result<CredentialGeneration, CodexError> {
+        let login = self.credential.as_ref().ok_or_else(changed_command_home)?;
+        if !self.home_verified
+            || !self.owner.belongs_to(account)
+            || !Arc::ptr_eq(&login.active, original)
+        {
+            return Err(changed_command_home());
+        }
+        let generation = if self.handed {
+            // A browser sign-in may have replaced the registered workspace while a service
+            // still carries its previous login. Resolve only the folders, without launching
+            // a command or preparing a temporary database.
+            let (_hold, generation) = self.hold_account(service, account).await?;
+            let home = CommandHome::for_payer(service, Some(account)).await?;
+            self.verify_workspace(service, &home).await?;
+            generation
+        } else {
+            login.verify(service, account).await?
+        };
+        self.verify(service)?;
+        Ok(generation)
+    }
+
+    async fn hold_account<'service>(
+        &self,
+        service: &'service CodexService,
+        account: &ProviderAccountId,
+    ) -> Result<(KeyHold<'service, ProviderAccountId>, CredentialGeneration), CodexError> {
+        let homes = service
+            .dependencies()
+            .account_home_lock
+            .require_port()
+            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+        let hold = homes.hold(account.clone()).await;
+        let generation = self
+            .credential
+            .as_ref()
+            .ok_or_else(changed_command_home)?
+            .verify(service, account)
+            .await?;
+        self.verify(service)?;
+        Ok((hold, generation))
+    }
+
+    // Compare the currently handed tokens under the home hold. A normal refresh updates the
+    // hand in place, so it need not retain the token that was current when the turn began.
+    async fn verify_workspace(
+        &self,
+        service: &CodexService,
+        home: &CommandHome,
+    ) -> Result<(), CodexError> {
+        if !self.handed {
+            return Ok(());
+        }
+        let CodexHomeKind::Account(account) = &home.target.kind else {
+            return Err(changed_command_home());
+        };
+        let Some(LaunchFolders::Account(folders, _)) = home.check.as_ref().map(|c| &c.folders)
+        else {
+            return Err(changed_command_home());
+        };
+        if !self.owner.belongs_to(account)
+            || !service
+                .dependencies()
+                .switching
+                .matches_workspace(account, folders)
+                .await?
+        {
+            return Err(changed_command_home());
+        }
+        Ok(())
+    }
+
     /// Only augmentation needs the separate credential-home reader.
     fn can_read_home(&self, service: &CodexService) -> bool {
         match &self.owner {
@@ -251,19 +346,60 @@ impl CatalogLogin {
             && let Some(credential) = &login.credential
         {
             login.home_verified = credential.verify(service, account).await.is_ok();
-            login.verify(service)?;
         }
-        let guards = login.guards(true);
+        let result = login
+            .read_selected(
+                service,
+                connection,
+                Instant::now() + CODEX_REQUEST_TIMEOUT,
+                read,
+            )
+            .await?;
+        Ok((login, result))
+    }
+
+    /// Use the original login's guards for every request, even after a wait for admission.
+    /// Fails on replacement or read failure. The deadline bounds queueing only.
+    pub(crate) async fn read_selected<T>(
+        &self,
+        service: &CodexService,
+        connection: &CodexAppServerConnection,
+        deadline: Instant,
+        read: impl AsyncFnOnce(CodexRequests<'_>) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
+        self.verify(service)?;
+        if !std::ptr::eq(service.connection()?.as_ref(), connection) {
+            return Err(changed_command_home().into());
+        }
+        let guards = self.guards(true);
         let check = service.launch_check();
         let requests = CodexRequests::selected(
             connection,
             &guards,
             check.as_ref().map(|check| &check.folders),
-            Instant::now() + CODEX_REQUEST_TIMEOUT,
+            deadline,
         );
+        // A hand can be changing before its reply withdraws the old payment. Let an
+        // outstanding switch win without holding it behind a catalog page or an answer.
+        let hold = || {
+            let CodexCatalogOwner::Account(account, _) = &self.owner else {
+                return Err(changed_command_home());
+            };
+            service.check_selected_home()?;
+            let lease = service.hold_existing_payer(account, connection)?;
+            if service.dependencies().switching.held_login().is_some() {
+                return Err(changed_command_home());
+            }
+            Ok(lease)
+        };
+        let requests = if self.handed {
+            requests.for_payer(&hold)?
+        } else {
+            requests
+        };
         let result = read(requests).await?;
-        login.verify(service)?;
-        Ok((login, result))
+        self.verify(service)?;
+        Ok(result)
     }
 
     /// A picker or draft may outlive its temporary service, never a revoked registration,
@@ -434,17 +570,7 @@ impl CatalogSelection {
             CodexCatalogOwner::Home(_) => None,
         };
         let _hold = if let Some(account) = provider_account_id {
-            let homes = dependencies
-                .account_home_lock
-                .require_port()
-                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
-            let hold = homes.hold(account.clone()).await;
-            self.login
-                .credential
-                .as_ref()
-                .ok_or_else(changed_command_home)?
-                .verify(service, account)
-                .await?;
+            let (hold, _) = self.login.hold_account(service, account).await?;
             Some(hold)
         } else {
             None
@@ -454,21 +580,7 @@ impl CatalogSelection {
             self.bind(check, true);
         }
         let result = async {
-            if self.login.handed {
-                let account = provider_account_id.ok_or_else(changed_command_home)?;
-                let Some(LaunchFolders::Account(folders, _)) =
-                    home.check.as_ref().map(|c| &c.folders)
-                else {
-                    return Err(changed_command_home());
-                };
-                if !dependencies
-                    .switching
-                    .matches_workspace(account, folders)
-                    .await?
-                {
-                    return Err(changed_command_home());
-                }
-            }
+            self.login.verify_workspace(service, &home).await?;
             let executable = home
                 .executable(dependencies, dependencies.guest.as_ref())
                 .await
