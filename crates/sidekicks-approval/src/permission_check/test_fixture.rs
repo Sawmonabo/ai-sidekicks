@@ -11,8 +11,6 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::BackgroundWorkForms;
-#[cfg(test)]
-use sidekicks_provider::driver::session_control::RevokeRuleParams;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_std::mutex_lock::lock;
@@ -23,6 +21,8 @@ use sidekicks_store::machine::local::LocalMachine;
 use sidekicks_store::machine::registry::{MACHINE_REGISTRY_STATEMENT_CAPACITY, MachineRegistry};
 
 use super::{PermissionCheck, PermissionCheckDeps};
+#[cfg(test)]
+use crate::rules::ProviderRuleChange;
 use crate::rules::{APPROVAL_RULES_STATEMENT_CAPACITY, ApprovalRules};
 use crate::service::ApprovalService;
 use crate::store::APPROVAL_REQUEST_READER_STATEMENT_CAPACITY;
@@ -44,7 +44,7 @@ pub struct TestPermissionCheck {
     pub(super) postures: Arc<ExecutionPostureService>,
     /// Every rule the rules handed a provider to take out of force, oldest first.
     #[cfg(test)]
-    pub(super) provider_rule_calls: Arc<Mutex<Vec<RevokeRuleParams>>>,
+    pub(super) provider_rule_calls: Arc<Mutex<Vec<ProviderRuleChange>>>,
 }
 
 /// The rules and the check over the database at `path`, recording through `events` and `writer`,

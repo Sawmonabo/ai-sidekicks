@@ -354,17 +354,11 @@ impl CodexDriver {
         .boxed()
     }
 
-    /// Takes a revoked project rule out of every rule file Codex loads for the project folder on
-    /// the account home the session runs on, the folders read from Codex's own `config/read` on
-    /// the live conversation's service, else on the stored leg's account's service as
-    /// `read_on_account_home` holds one. A rule the session made needs nothing here: the call
-    /// checks read each revocation at the next call it covers. A session that never ran has no
-    /// home to read. Fails as the stored leg cannot be read, as the service cannot be held or its
-    /// read fails, and as a file cannot be edited.
+    /// Edit the project's files using the grant's original account, even if the
+    /// session switched providers or no lead remains. Fails if the account or
+    /// its configuration cannot be resolved, or the file cannot be edited.
     pub(crate) async fn revoke_rule(&self, params: RevokeRuleParams) -> Result<(), DriverError> {
-        let Some(project_folder) = &params.project_folder else {
-            return Ok(());
-        };
+        let project_folder = &params.project_folder;
         let rule = &params.rule;
         let read = |service: Arc<CodexService>| async move {
             let connection = service.connection()?;
@@ -390,13 +384,9 @@ impl CodexDriver {
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))
         };
-        if let Some(conversation) = self.sessions.views.conversation(params.session_id) {
-            return read(conversation.service).await;
-        }
-        let Some(leg) = self.read_session_leg(params.session_id).await? else {
-            return Ok(());
-        };
-        let account = &leg.spawn_config.provider_account_id;
+        let account = params.provider_account_id.as_ref().ok_or_else(|| {
+            DriverError::Internal("the project rule has no original account".into())
+        })?;
         let guest = self
             .registry
             .session_guest(params.session_id, account)

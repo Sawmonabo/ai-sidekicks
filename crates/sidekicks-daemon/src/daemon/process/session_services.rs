@@ -455,7 +455,6 @@ pub(crate) fn build_session_services(
         postures: Arc::clone(&execution_postures),
         authorizer,
         git: git.clone(),
-        read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
     };
     let open_sessions = OpenSessions::new(&followers);
     let turn_readings = Arc::new(TurnReadings::new(Arc::clone(&reads), &open_sessions));

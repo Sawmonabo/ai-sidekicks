@@ -63,7 +63,6 @@ use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::errors::ClaudeSessionError;
 use crate::session::idle_sleep::ClaudeIdleSleep;
-use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -253,7 +252,6 @@ impl ClaudeInboundRequests {
     pub(crate) async fn respond(
         &self,
         live: &LiveClaudeSession,
-        slots: &ClaudeSessionSlots,
         run_id: RunId,
         key: &str,
         response: ProviderRequestAnswer,
@@ -349,7 +347,7 @@ impl ClaudeInboundRequests {
         }
         self.dependencies
             .answer_rules
-            .keep(live, &made_rule, slots)
+            .keep(live, &made_rule)
             .await
             .map_err(|error: ClaudeAnswerRuleError| ProviderRuleNotKeptError {
                 source: Box::new(error),

@@ -10,12 +10,15 @@ use sidekicks_contracts::approval::{
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::destructive_git::covers_destructive_git;
+use sidekicks_provider::driver::session_control::RevokedRule;
 use sidekicks_provider::port::permission_ask::{ProviderAnswerRule, ProviderAskAction};
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
+use super::provider::finish_changes;
 use super::{
-    ApprovalRuleError, ApprovalRules, KeptRule, RuleRow, RuleWriteHold, SELECT_RULES_IN_FORCE_SQL,
-    kept_rule_of, provider_rule, read_rule, revoked_payload, rule_id_of, rule_over,
+    ApprovalRuleError, ApprovalRules, RuleRow, RuleWriteHold, SELECT_RULES_IN_FORCE_SQL,
+    provider_rule, read_rule, revoked_payload, revoked_rule_of, rule_id_of, rule_over,
 };
 use crate::ask_description::rule_action;
 use crate::store::{StoredApprovalRequest, remembered_scope_statement};
@@ -49,7 +52,7 @@ impl RuleWriteHold<'_> {
             .rules
             .read_rule_rows(&SELECT_RULES_IN_FORCE_SQL, session_id)
             .await?;
-        rows.retain(|row| !row.is_daemon_kept);
+        rows.retain(|row| row.provider_run.is_some());
         let rule_id = rule_id_of(request_id);
         let Some(original) = rows.iter().find(|row| row.rule_id == rule_id) else {
             return Ok(false);
@@ -166,37 +169,59 @@ impl ApprovalRules {
         let replaced_rows = match record.await {
             Ok(rows) => rows,
             Err(failure) => {
-                return Err(self
-                    .take_back_unrecorded(
-                        &hold,
-                        match made.rule.kind {
-                            RememberedScopeKind::Project => &made.project_sessions,
-                            RememberedScopeKind::Session => slice::from_ref(&request.session_id),
-                        },
-                        &KeptRule {
-                            rule: made.rule.clone(),
-                            category: request.category,
-                        },
-                        failure,
-                    )
-                    .await);
+                // Files may predate this answer. Restore the committed permissions
+                // without deleting an entry of uncertain origin.
+                let cleanup = if covers_destructive_git(&made.rule) {
+                    Vec::new()
+                } else {
+                    let reached = match made.rule.kind {
+                        RememberedScopeKind::Project => made.project_sessions.as_slice(),
+                        RememberedScopeKind::Session => slice::from_ref(&request.session_id),
+                    };
+                    let revoked = RevokedRule {
+                        rule: made.rule.clone(),
+                        category: request.category,
+                    };
+                    self.refresh_sessions(&hold, reached, Some(&revoked)).await
+                };
+                return Err(ApprovalRuleError::NotRecorded(Box::new(
+                    CleanupFailures::new(failure, cleanup, "recording the rule"),
+                )));
             }
         };
-        let mut replaced = Vec::with_capacity(replaced_rows.len());
+        let mut failures = Vec::new();
+        let mut revoked = None;
         for row in replaced_rows {
-            let replaced_rule = kept_rule_of(&row);
-            // Repeating a prefix grant can leave the existing line in place. Revoking that
-            // line here would also take the newly recorded grant out of the project file.
-            if replaced_rule.rule != made.rule {
-                self.remove_from_project_files(&hold, row.session_id, &replaced_rule)
-                    .await?;
+            let old = revoked_rule_of(&row);
+            // A repeated grant can reuse the old line. Removing it here would
+            // also take the new grant out of the file.
+            let repeated_by = request.holder.run_id().filter(|_| old.rule == made.rule);
+            if let Err(error) = self
+                .remove_from_project_files(&hold, &row, &old, repeated_by)
+                .await
+            {
+                failures.push(error);
+                continue;
             }
             let payload = revoked_payload(&row, InvalidationTrigger::Explicit, Some(request));
-            self.record_revoked(&hold, payload).await?;
-            replaced.push(replaced_rule);
+            match self.record_revoked(&hold, payload).await {
+                Ok(_) if !covers_destructive_git(&old.rule) => revoked = Some(old),
+                Ok(_) => {}
+                Err(error) => failures.push(error),
+            }
         }
-        self.hand_out_rules(&hold, request.session_id, &replaced)
-            .await
+        // The new record stands even if an old one could not be retired. Send the
+        // final rules once, attributing a launch-held deny to its actual revoke.
+        if (revoked.is_some()
+            || (made.rule.kind == RememberedScopeKind::Project
+                && !covers_destructive_git(&made.rule)))
+            && let Err(error) = self
+                .refresh_after_change(&hold, request.session_id, made.rule.kind, revoked)
+                .await
+        {
+            failures.push(error);
+        }
+        finish_changes(failures)
     }
 
     async fn replaced_rules(
@@ -217,7 +242,7 @@ impl ApprovalRules {
         Ok(rules
             .into_iter()
             .filter(|row| {
-                row.is_daemon_kept == request.ask_id.is_none()
+                row.provider_run.is_none() == request.ask_id.is_none()
                     && row.remembered_scope.kind == scope.kind
                     && row.action == action
                     && row.command_rule.as_ref().map(std::mem::discriminant)

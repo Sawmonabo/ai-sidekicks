@@ -645,6 +645,17 @@ impl<Parts> AgentRuns<Parts> {
         }
     }
 
+    /// Snapshot each independent conversation of one session once. Several runs
+    /// can share one process. Callers can do I/O after the route lock is released.
+    pub fn session_parts(&self, session_id: SessionId) -> Vec<Arc<Parts>> {
+        lock(&self.routes)
+            .agents
+            .values()
+            .filter(|live| live.session_id == session_id)
+            .map(|live| Arc::clone(&live.parts))
+            .collect()
+    }
+
     /// Every run still bound, for shutdown.
     pub fn bound_runs(&self) -> Vec<RunId> {
         lock(&self.routes).runs.keys().copied().collect()

@@ -76,10 +76,10 @@ use crate::driver::session_control::{
     DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
     ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
-    ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionAccountPin, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
-    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
-    UpdateSessionModeParams,
+    ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams, ResumeSessionParams,
+    RevokeRuleParams, SessionAccountPin, SessionGoalParams, SettleHeldToolCallsParams,
+    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use crate::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -417,10 +417,13 @@ pub trait ProviderDriver:
         params: UpdatePermissionLevelParams,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
-    /// Takes a revoked rule out of force where its provider keeps it, before it resolves; a
-    /// session that is not live reads its rules again when it opens. An inspection returns whether
-    /// the project file holds the rule, and all other operations return false.
+    /// Edit or inspect one project file on the provider that wrote it. Only inspection
+    /// returns whether the file holds the rule.
     fn revoke_rule(&self, params: RevokeRuleParams) -> BoxFuture<'_, Result<bool, DriverError>>;
+
+    /// Read this session's recorded rules again for any live process. Sessions at rest
+    /// pick up the changes on launch.
+    fn refresh_rules(&self, params: RefreshRulesParams) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Starts a session whose provider process ended and stayed down and resumes it as
     /// `resume_session` does; where one process serves several sessions, it restarts that process

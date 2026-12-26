@@ -20,6 +20,7 @@ use sidekicks_provider::driver::contract::{ServiceWake, SessionLaunch};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::pricing::live::LivePricing;
+use sidekicks_std::keyed_lock::read_write::KeyedReadWriteLock;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::program_link_folder;
 use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
@@ -135,6 +136,8 @@ pub(crate) struct ClaudeDriver {
     pub(crate) project_servers: Arc<ClaudeProjectServers>,
     /// Independent conversations selected by a run or its binding.
     pub(crate) agents: Arc<AgentRuns<ClaudeSessionParts>>,
+    // Joins first launches to the snapshot of processes that need new permissions.
+    agent_openings: KeyedReadWriteLock<SessionId>,
     parts: Arc<OnceLock<Arc<ClaudeSessionParts>>>,
 }
 
@@ -358,6 +361,7 @@ impl ClaudeDriver {
             command_windows,
             sandbox: sandbox::Sandboxes::new(Arc::clone(&services.child_records)),
             agents,
+            agent_openings: KeyedReadWriteLock::new(),
             parts,
         }
     }

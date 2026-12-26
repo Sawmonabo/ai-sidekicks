@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
-use sidekicks_contracts::approval::ApprovalCategory;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
@@ -43,7 +42,6 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_policy::ask_rule::ProviderAskRule;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -59,6 +57,7 @@ mod fork;
 mod held_calls;
 pub mod held_run_continue;
 mod permission_check;
+mod rules;
 mod starting_level;
 mod subagent_policy;
 
@@ -66,6 +65,7 @@ pub use self::effort::RequestedEffort;
 pub use self::fork::{ForkSessionParams, MoveSessionToForkParams, MoveSessionToForkResult};
 pub use self::held_calls::{HeldCallsSettle, SettleHeldToolCallsParams};
 pub use self::permission_check::{PermissionCheck, SelectedModel};
+pub use self::rules::{RefreshRulesParams, RevokeRuleParams, RevokedRule, RuleFileChange};
 pub use self::starting_level::{StartingLevel, StartingLevelParams};
 pub use self::subagent_policy::{SubagentDefinition, SubagentPolicy};
 
@@ -398,36 +398,6 @@ pub struct UpdatePermissionLevelParams {
     pub is_provider_reported: bool,
     /// The authority for Reviewed or the process reporting its own change.
     pub check: Option<PermissionCheck>,
-}
-
-/// Which part of a project rule edit the driver should perform.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RuleFileChange {
-    /// An explicit revoke from the provider's editable rule files.
-    Revoke,
-    /// Whether the provider still keeps the recorded entry in this project's file.
-    InspectKept,
-    /// Take the recorded entry out of the file the provider wrote.
-    RemoveKept,
-    /// Restore a previously present entry after a failed removal.
-    RestoreKept,
-}
-
-/// Params of `revoke_rule`: a revoked rule taken out of force at one session's provider, out of
-/// the project's rule file in `project_folder` when one is given, else out of the session's own
-/// rules, which the provider reads again.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RevokeRuleParams {
-    /// The session.
-    pub session_id: SessionId,
-    /// The revoked rule.
-    pub rule: ProviderAskRule,
-    /// What the revoked rule was about, as the daemon's record of it holds.
-    pub category: ApprovalCategory,
-    /// The operation on a project file, ignored for a live permission refresh.
-    pub file_change: RuleFileChange,
-    /// The working folder whose project rule file holds it, for a project rule.
-    pub project_folder: Option<PathBuf>,
 }
 
 /// The provider's reply to one addressed goal command.

@@ -91,7 +91,10 @@ impl ClaudeDriver {
             .spawn_contexts
             .require_port()
             .map_err(internal)?;
-        self.agents
+        let mut opening = None;
+        let publication = &mut opening;
+        let result = self
+            .agents
             .open(params, resolver, |agent, start, existing| async move {
                 let parts = if let Some(parts) = existing {
                     // An interrupt can settle the run before its turn releases the process.
@@ -112,6 +115,9 @@ impl ClaudeDriver {
                     }
                     parts
                 } else {
+                    // Until open publishes these new slots a live refresh cannot see
+                    // their process. Existing slots are already visible during resume.
+                    *publication = Some(self.agent_openings.read(session_id).await);
                     let ports = &self.sources.ports;
                     Arc::new(self.compose(
                         ports.run_engine.require_port().map_err(internal)?,
@@ -163,7 +169,9 @@ impl ClaudeDriver {
                 };
                 Ok((parts, handle))
             })
-            .await
+            .await;
+        drop(opening);
+        result
     }
 
     /// The process hosting this agent's conversation, absent once it ends.

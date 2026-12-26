@@ -1,60 +1,27 @@
 //! A session's level and mode moves reached through the driver: the person's own and one that
 //! follows a mode Claude Code reported running.
 
-use std::error::Error;
 use std::sync::Arc;
 
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::session_control::UpdatePermissionLevelParams;
 use sidekicks_provider::driver::test_registry::new_run_id;
-use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
-use sidekicks_provider::port::session_rules::{SessionRuleCheck, SessionRulePort};
 use sidekicks_provider::run::posture::{RunDelivery, compose_execution_posture};
 use sidekicks_workspace::run_setup_gates::{RunSetupContext, RunSetupGate};
 
+use super::RecordedRule;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::scripted::channel::{ScriptedAnswer, ScriptedChannel};
 use crate::session::scripted::driver::ScriptedDriver;
 use crate::session::scripted::{hand_scripted_frame, scripted_posture, settle};
 use crate::spawn::legs::assert_claude_session_realization;
-
-// A file change the person allowed on a card for the session, outside its working folder.
-struct OutsideFileAllow;
-
-impl SessionRulePort for OutsideFileAllow {
-    fn read_session_rules(
-        &self,
-        _session_id: SessionId,
-    ) -> BoxFuture<'_, Result<Vec<ProviderAskRule>, Box<dyn Error + Send + Sync>>> {
-        let rule = ProviderAskRule {
-            command_patterns: Vec::new(),
-            kind: RememberedScopeKind::Session,
-            sense: RememberedRuleSense::Allow,
-            action: ToolCallActionKind::FileChange,
-            subject: "/elsewhere/notes.md".to_owned(),
-        };
-        async move { Ok(vec![rule]) }.boxed()
-    }
-
-    fn check_rule(
-        &self,
-        _session_id: SessionId,
-        _action: ProviderAskAction,
-        _mcp_tool: Option<McpToolAsk>,
-    ) -> BoxFuture<'_, Result<SessionRuleCheck, Box<dyn Error + Send + Sync>>> {
-        async { Ok(SessionRuleCheck::Continue) }.boxed()
-    }
-}
 
 // A reported Sandboxed level moved through the driver sends no mode, fails the sandbox closed and
 // takes the report as the mode the process runs; where the sandbox cannot start it also tells the
@@ -119,7 +86,13 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
             .services
             .ports
             .session_rules
-            .register(Arc::new(OutsideFileAllow))
+            .register(Arc::new(RecordedRule(ProviderAskRule {
+                command_patterns: Vec::new(),
+                kind: RememberedScopeKind::Session,
+                sense: RememberedRuleSense::Allow,
+                action: ToolCallActionKind::FileChange,
+                subject: "/elsewhere/notes.md".to_owned(),
+            })))
             .is_ok()
     );
     let sent_before = channel.control_requests().len();

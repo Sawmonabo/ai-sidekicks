@@ -21,7 +21,6 @@
 //!   in the same write. No provider holds it.
 
 use std::path::PathBuf;
-use std::slice;
 use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
@@ -38,6 +37,7 @@ use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::repo::mount::WorkspaceState;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
@@ -47,7 +47,7 @@ use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
+use sidekicks_provider::driver::session_control::{RefreshRulesParams, RevokedRule};
 use sidekicks_provider::port::permission_ask::{CommandRuleOffer, ProviderAskAction};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -74,6 +74,7 @@ use crate::refusals::{
 use crate::store::StoredApprovalRequest;
 
 mod driver_reads;
+mod provider;
 mod remember;
 mod server_removal;
 pub mod session_end;
@@ -91,7 +92,8 @@ const RULE_SELECT_LIST_SQL: &str = "remembered.session_id,
        request.ask_id IS NULL AS is_daemon_kept,
        json_extract(request.resource_descriptor, '$.toolServer') AS tool_server,
        json_extract(request.resource_descriptor, '$.toolName') AS delivered_name,
-       json_extract(request.resource_descriptor, '$.commandRule') AS command_rule";
+       json_extract(request.resource_descriptor, '$.commandRule') AS command_rule,
+       request.run_id";
 
 // A rule whose ask's row still stands, names the action the rule covers, and whose event lies
 // outside every range its session skipped as damaged.
@@ -204,10 +206,30 @@ static SELECT_PROJECT_FOLDERS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Takes a revoked rule out of force at the provider of one session, through its driver's
-/// `revoke_rule`; the daemon's start supplies it. Fails with the driver's own error.
-pub type RevokeAtProvider =
-    Box<dyn Fn(RevokeRuleParams) -> BoxFuture<'static, Result<(), DriverError>> + Send + Sync>;
+/// Project files belong to the provider of the original ask. A live refresh
+/// reaches every provider serving the affected session, even after a switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProviderRuleChange {
+    /// Remove a recorded rule from the file its provider wrote.
+    Remove {
+        /// The approval's run, whose provider remains bound across lead changes.
+        run_id: RunId,
+        /// The session whose project files hold this rule.
+        session_id: SessionId,
+        /// The rule in that provider's spelling.
+        rule: ProviderAskRule,
+        /// The project folders in which to remove it.
+        folders: Vec<PathBuf>,
+        /// A grant with the same spelling can reuse the line on the same provider.
+        repeated_by: Option<RunId>,
+    },
+    /// Refresh a session from the committed rules.
+    Refresh(RefreshRulesParams),
+}
+
+/// Routes one rule change through the daemon's registered drivers.
+pub type ChangeProviderRules =
+    Box<dyn Fn(ProviderRuleChange) -> BoxFuture<'static, Result<(), DriverError>> + Send + Sync>;
 
 /// Why a rule could not be read, recorded or revoked.
 #[derive(Debug, thiserror::Error)]
@@ -237,6 +259,18 @@ pub enum ApprovalRuleError {
     /// The reading of the ask's command line did not finish.
     #[error("the ask's command line was not read")]
     LineReading(#[from] JoinError),
+    /// The committed rules could not be applied to this session.
+    #[error("session {session_id} could not refresh its permissions: {source}")]
+    Refresh {
+        /// The affected session.
+        session_id: SessionId,
+        /// Why its provider failed.
+        #[source]
+        source: DriverError,
+    },
+    /// A committed change failed to propagate, with any other failures.
+    #[error(transparent)]
+    Update(Box<CleanupFailures<ApprovalRuleError>>),
     /// Recording failed, with any failures while restoring the live permissions.
     #[error(transparent)]
     NotRecorded(Box<CleanupFailures<ApprovalRuleError>>),
@@ -246,16 +280,8 @@ pub enum ApprovalRuleError {
 /// sessions of the project whose providers read their rules again once the purge has run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithdrawnProjectRules {
-    rules: Vec<KeptRule>,
+    rules: Vec<RevokedRule>,
     other_sessions: Vec<SessionId>,
-}
-
-// A rule as its provider keeps it, and what the daemon's record says it is about, which a revoke
-// hands the provider so it can report the rule as the rule list shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct KeptRule {
-    rule: ProviderAskRule,
-    category: ApprovalCategory,
 }
 
 /// One rule in force as the log holds it, with the action kind its ask's row names and whether the
@@ -269,7 +295,7 @@ struct RuleRow {
     category: ApprovalCategory,
     scope: ApprovalScope,
     granted_at: WireInstant,
-    is_daemon_kept: bool,
+    provider_run: Option<RunId>,
     // The call's binding and the exact spelling its provider uses in a rule file or hook.
     tool_server: Option<McpServerBindingRef>,
     delivered_name: Option<String>,
@@ -291,8 +317,8 @@ pub struct ApprovalRules {
     events: Arc<SessionEventAppender>,
     /// The machine whose providers keep the rules made here.
     machine_id: MachineId,
-    /// Takes a revoked rule out of force at one session's provider.
-    revoke_at_provider: RevokeAtProvider,
+    /// Applies file changes and refreshes each affected live session.
+    change_provider_rules: ChangeProviderRules,
     /// The daemon-wide bound an ask's command line is read under.
     shell_lines: Arc<ShellLineReadingBound>,
     /// Held by every rule write, so they land one at a time.
@@ -303,20 +329,20 @@ pub struct ApprovalRules {
 
 impl ApprovalRules {
     /// The rules of `machine_id`'s providers, read through `reads`, recorded through `events`,
-    /// taken out of force through `revoke_at_provider`, an ask's command line read under
+    /// taken out of force through `change_provider_rules`, an ask's command line read under
     /// `shell_lines`; no session's rules end until [`ApprovalRules::start`].
     pub fn new(
         reads: Arc<DatabaseReadPool>,
         events: Arc<SessionEventAppender>,
         machine_id: MachineId,
-        revoke_at_provider: RevokeAtProvider,
+        change_provider_rules: ChangeProviderRules,
         shell_lines: Arc<ShellLineReadingBound>,
     ) -> Self {
         Self {
             reads,
             events,
             machine_id,
-            revoke_at_provider,
+            change_provider_rules,
             shell_lines,
             rule_writes: KeyedLock::new(),
             closed_sessions: PendingSessions::default(),
@@ -338,7 +364,7 @@ impl ApprovalRules {
         let mut in_force = self
             .read_rule_rows(&SELECT_RULES_IN_FORCE_SQL, session_id)
             .await?;
-        in_force.retain(|row| row.is_daemon_kept == is_daemon_kept);
+        in_force.retain(|row| row.provider_run.is_none() == is_daemon_kept);
         Ok(rule_over(&in_force, action, subject, tool_server).map(provider_rule_of))
     }
 
@@ -356,7 +382,7 @@ impl ApprovalRules {
         Ok(rows
             .iter()
             .filter(|row| {
-                !row.is_daemon_kept
+                row.provider_run.is_some()
                     && row.action == ToolCallActionKind::Command
                     && row.remembered_scope.sense == RememberedRuleSense::Allow
             })
@@ -443,7 +469,7 @@ impl ApprovalRules {
     /// keeps alone is only recorded revoked. Refuses `approval.rule.notFound` for a rule never
     /// made, `approval.rule.alreadyRevoked` for one no longer in force, and
     /// `approval.rule.notKept` when a provider could not take a project rule out of a rule file,
-    /// the rule left in force and nothing recorded. Fails with [`ApprovalRuleError::Provider`]
+    /// the rule left in force and nothing recorded. Fails with [`ApprovalRuleError::Update`]
     /// when a provider could not read a session's rules again once the revoke was recorded.
     pub async fn revoke(
         &self,
@@ -459,8 +485,8 @@ impl ApprovalRules {
         if !is_in_force {
             return Err(approval_rule_already_revoked(rule_id).into());
         }
-        let rule = kept_rule_of(&row);
-        self.remove_from_project_files(&hold, row.session_id, &rule)
+        let rule = revoked_rule_of(&row);
+        self.remove_from_project_files(&hold, &row, &rule, None)
             .await
             .map_err(|failure| match failure {
                 ApprovalRuleError::Provider(cause) => {
@@ -473,12 +499,14 @@ impl ApprovalRules {
                 | ApprovalRuleError::Draft(_)
                 | ApprovalRuleError::Append(_)
                 | ApprovalRuleError::LineReading(_)
+                | ApprovalRuleError::Refresh { .. }
+                | ApprovalRuleError::Update(_)
                 | ApprovalRuleError::NotRecorded(_)) => unchanged,
             })?;
         let payload = revoked_payload(&row, InvalidationTrigger::Explicit, None);
         let revoked_at = self.record_revoked(&hold, payload).await?;
-        if !row.is_daemon_kept {
-            self.hand_out_rules(&hold, row.session_id, slice::from_ref(&rule))
+        if row.provider_run.is_some() && !covers_destructive_git(&rule.rule) {
+            self.refresh_after_change(&hold, row.session_id, rule.rule.kind, Some(rule))
                 .await?;
         }
         Ok(ApprovalRuleRevokeResponse {
@@ -486,124 +514,6 @@ impl ApprovalRules {
             revoked_at,
             invalidation_trigger: ExplicitInvalidation::Value,
         })
-    }
-
-    /// Takes the project rules `session_id` made out of every working folder of its project before
-    /// its purge, and answers what [`ApprovalRules::hand_out_after_purge`] gives each other
-    /// session of the project once the purge has deleted the rules' records. Fails as a read or a
-    /// removal fails.
-    pub async fn withdraw_project_rules(
-        &self,
-        session_id: SessionId,
-    ) -> Result<WithdrawnProjectRules, ApprovalRuleError> {
-        let hold = self.hold_write().await;
-        let own = self
-            .read_rule_rows(&SELECT_OWN_RULES_SQL, session_id)
-            .await?;
-        let rules: Vec<KeptRule> = own
-            .iter()
-            .filter(|row| is_project_rule(row))
-            .map(kept_rule_of)
-            .filter(|kept| !covers_destructive_git(&kept.rule))
-            .collect();
-        for rule in &rules {
-            self.remove_from_project_files(&hold, session_id, rule)
-                .await?;
-        }
-        let other_sessions = self
-            .read_project_sessions(session_id)
-            .await?
-            .into_iter()
-            .filter(|id| *id != session_id)
-            .collect();
-        Ok(WithdrawnProjectRules {
-            rules,
-            other_sessions,
-        })
-    }
-
-    /// Hands each other session of a purged session's project its rules again, each provider
-    /// reading them without the withdrawn ones. Fails with the first provider's failure.
-    pub async fn hand_out_after_purge(
-        &self,
-        withdrawn: WithdrawnProjectRules,
-    ) -> Result<(), ApprovalRuleError> {
-        for other_session_id in withdrawn.other_sessions {
-            for rule in &withdrawn.rules {
-                self.revoke_at(other_session_id, rule, None).await?;
-            }
-        }
-        Ok(())
-    }
-
-    // Hands every session `rules` reached from `session_id` its rules again, each provider reading
-    // them without the ones no longer in force.
-    async fn hand_out_rules(
-        &self,
-        _hold: &RuleWriteHold<'_>,
-        session_id: SessionId,
-        rules: &[KeptRule],
-    ) -> Result<(), ApprovalRuleError> {
-        for rule in rules
-            .iter()
-            .filter(|rule| !covers_destructive_git(&rule.rule))
-        {
-            let reached = match rule.rule.kind {
-                RememberedScopeKind::Project => self.read_project_sessions(session_id).await?,
-                RememberedScopeKind::Session => vec![session_id],
-            };
-            for reached_session_id in reached {
-                self.revoke_at(reached_session_id, rule, None).await?;
-            }
-        }
-        Ok(())
-    }
-
-    // A project rule lives in the files of every working folder of its project, those of archived
-    // workspaces among them where the folder stayed; a session rule lives in no file.
-    async fn remove_from_project_files(
-        &self,
-        _hold: &RuleWriteHold<'_>,
-        maker_session_id: SessionId,
-        rule: &KeptRule,
-    ) -> Result<(), ApprovalRuleError> {
-        // Withheld grants never wrote a file. A matching line in one belongs to the person.
-        if covers_destructive_git(&rule.rule) {
-            return Ok(());
-        }
-        match rule.rule.kind {
-            RememberedScopeKind::Session => Ok(()),
-            RememberedScopeKind::Project => {
-                for folder in self.read_project_folders(maker_session_id, true).await? {
-                    self.revoke_at(maker_session_id, rule, Some(folder)).await?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    // Restore live permissions from the recorded rules. A value alone cannot prove a
-    // matching line in a project file came from this answer.
-    async fn take_back_unrecorded(
-        &self,
-        _hold: &RuleWriteHold<'_>,
-        reached: &[SessionId],
-        rule: &KeptRule,
-        record_failure: ApprovalRuleError,
-    ) -> ApprovalRuleError {
-        let mut take_back_failures = Vec::new();
-        if !covers_destructive_git(&rule.rule) {
-            for &session in reached {
-                if let Err(failure) = self.revoke_at(session, rule, None).await {
-                    take_back_failures.push(failure);
-                }
-            }
-        }
-        ApprovalRuleError::NotRecorded(Box::new(CleanupFailures::new(
-            record_failure,
-            take_back_failures,
-            "recording the rule",
-        )))
     }
 
     // Records one revoke and answers its instant.
@@ -620,23 +530,6 @@ impl ApprovalRules {
         };
         self.events.append(draft, linkage).await?;
         Ok(revoked_at)
-    }
-
-    async fn revoke_at(
-        &self,
-        session_id: SessionId,
-        rule: &KeptRule,
-        project_folder: Option<PathBuf>,
-    ) -> Result<(), ApprovalRuleError> {
-        (self.revoke_at_provider)(RevokeRuleParams {
-            file_change: RuleFileChange::Revoke,
-            session_id,
-            rule: rule.rule.clone(),
-            category: rule.category,
-            project_folder,
-        })
-        .await
-        .map_err(ApprovalRuleError::Provider)
     }
 
     async fn read_rule_rows(
@@ -695,6 +588,8 @@ impl From<ApprovalRuleError> for HandlerError {
             | ApprovalRuleError::Draft(_)
             | ApprovalRuleError::Append(_)
             | ApprovalRuleError::LineReading(_)
+            | ApprovalRuleError::Refresh { .. }
+            | ApprovalRuleError::Update(_)
             | ApprovalRuleError::NotRecorded(_)) => Self::Internal(Box::new(fault)),
         }
     }
@@ -778,8 +673,8 @@ fn provider_rule(
 }
 
 // `row`'s rule as its provider keeps it, with what the row says it is about.
-fn kept_rule_of(row: &RuleRow) -> KeptRule {
-    KeptRule {
+fn revoked_rule_of(row: &RuleRow) -> RevokedRule {
+    RevokedRule {
         rule: provider_rule_of(row),
         category: row.category,
     }
@@ -813,7 +708,7 @@ fn read_rule(
         .prepare_cached(&SELECT_RULE_SQL)?
         .query_row(
             named_params! { "@rule_id": rule_id.text().as_str() },
-            |row| Ok((rule_row_of(row)?, row.get::<_, bool>(11)?)),
+            |row| Ok((rule_row_of(row)?, row.get::<_, bool>(12)?)),
         )
         .optional()
 }
@@ -833,7 +728,11 @@ fn rule_row_of(row: &Row<'_>) -> rusqlite::Result<RuleRow> {
         category: text_column(row, 4, closed_word)?,
         scope: text_column(row, 5, ApprovalScope::new)?,
         granted_at: text_column(row, 6, WireInstant::try_from)?,
-        is_daemon_kept: row.get(7)?,
+        provider_run: if row.get::<_, bool>(7)? {
+            None
+        } else {
+            Some(text_column(row, 11, |text| RunId::new(&text))?)
+        },
         tool_server: optional_text_column(row, 8, |text| serde_json::from_str(&text))?,
         delivered_name: row.get(9)?,
         command_rule: optional_text_column(row, 10, |text| serde_json::from_str(&text))?,

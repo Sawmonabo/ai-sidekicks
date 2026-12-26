@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use futures::future::join_all;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
@@ -25,13 +26,14 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::driver::session_control::{
-    AnswerSessionCommandParams, ProviderCommandsListener, RevokeRuleParams, StartingLevel,
-    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
-    UpdateSessionModeParams, permission_level_not_offered,
+    AnswerSessionCommandParams, ProviderCommandsListener, RefreshRulesParams, RevokeRuleParams,
+    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    UpdatePermissionLevelParams, UpdateSessionModeParams, permission_level_not_offered,
 };
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::settle_all::settle_all;
 
-use super::{ClaudeDriver, internal};
+use super::{ClaudeDriver, ClaudeSessionParts, internal};
 use crate::DESCRIPTOR;
 use crate::capabilities::{CLAUDE_DEFAULT_MODEL_POINTER, resolve_claude_model_catalog};
 use crate::compaction::bound::change_claude_compaction_bound;
@@ -220,63 +222,112 @@ impl ClaudeDriver {
         }
     }
 
-    /// Takes a revoked rule out of force: with a project folder, a project rule out of that
-    /// folder's settings files, asked of the session that made it before the revoke is recorded;
-    /// without one, the rule out of the live process's permissions, resent from the rules in force
-    /// on the session, asked once the revoke is recorded of every session it reached, each of the
-    /// project's for a project rule. A session at rest reads its rules again when it opens, and a
-    /// relaunch is owed where the process holds the rule from its launch. Fails as the removal, the
-    /// rules' read or the resend fails.
+    /// Edit the project file in the place where this session runs. Fails if the
+    /// account home or settings cannot be read or the edit cannot be made.
     pub(crate) async fn revoke_rule(&self, params: RevokeRuleParams) -> Result<bool, DriverError> {
-        let parts = self.composed_parts();
-        let live = parts.and_then(|parts| parts.slots().live_session(params.session_id));
-        if let Some(project_folder) = &params.project_folder {
-            let guest = if let Some(live) = &live {
-                live.spawn_bound_legs.guest.clone()
-            } else {
-                self.sources.session_files_guest(params.session_id).await?
-            };
-            let edit = crate::session::rules::project::Edit::Revoke {
-                home_folder: guest
-                    .as_ref()
-                    .map_or(&self.sources.home_folder, |home| &home.user_home)
-                    .clone(),
-                project_folder: project_folder.clone(),
-                rule: params.rule,
-                change: params.file_change,
-            };
-            if let Some(guest) = guest {
-                return edit.send(&self.sources.spawner, &guest).await;
-            }
-            let repositories = self
-                .sources
-                .ports
-                .repositories
-                .require_port()
-                .map_err(internal)?;
-            return edit.apply(&**repositories).await.map_err(internal);
-        }
-        let Some(live) = live else {
-            return Ok(false);
+        let live = self
+            .composed_parts()
+            .and_then(|parts| parts.slots().live_session(params.session_id));
+        let guest = if let Some(live) = live {
+            live.spawn_bound_legs.guest.clone()
+        } else {
+            self.sources.session_files_guest(params.session_id).await?
         };
-        let turn = hold_claude_permission_sends(params.session_id).await;
-        // A different binding can still keep the same provider spelling in force.
-        let in_force =
-            read_claude_session_rules(&self.sources.ports.session_rules, params.session_id)
+        let edit = crate::session::rules::project::Edit::Revoke {
+            home_folder: guest
+                .as_ref()
+                .map_or(&self.sources.home_folder, |home| &home.user_home)
+                .clone(),
+            project_folder: params.project_folder,
+            rule: params.rule,
+            change: params.file_change,
+        };
+        if let Some(guest) = guest {
+            return edit.send(&self.sources.spawner, &guest).await;
+        }
+        let repositories = self
+            .sources
+            .ports
+            .repositories
+            .require_port()
+            .map_err(internal)?;
+        edit.apply(&**repositories).await.map_err(internal)
+    }
+
+    /// Apply the committed rules once per live conversation, including agents with
+    /// independent processes. Report failures only after every process has settled.
+    pub(crate) async fn refresh_rules(
+        &self,
+        params: RefreshRulesParams,
+    ) -> Result<(), DriverError> {
+        let agents = {
+            // First openings already using the old record publish before this read.
+            // No other launch or permission send waits for any of the I/O below.
+            let _published = self.agent_openings.write(params.session_id).await;
+            self.agents.session_parts(params.session_id)
+        };
+        let sends = self
+            .composed_parts()
+            .into_iter()
+            .chain(&agents)
+            .map(|parts| self.refresh_process(parts, &params));
+        settle_all(join_all(sends).await, "refreshing Claude Code permissions")
+            .map(|_| ())
+            .map_err(internal)
+    }
+
+    // Wait for slot transitions before taking the permission turn that adoption also
+    // needs. A failed resend requires a fresh launch before another turn can start.
+    async fn refresh_process(
+        &self,
+        parts: &ClaudeSessionParts,
+        params: &RefreshRulesParams,
+    ) -> Result<(), DriverError> {
+        let session_id = params.session_id;
+        let (live, turn) = loop {
+            let Some(live) = parts.slots().live_after_transitions(session_id).await else {
+                return Ok(());
+            };
+            let turn = hold_claude_permission_sends(session_id).await;
+            if parts.run_start.is_live(&live) {
+                break (live, turn);
+            }
+        };
+        let result = async {
+            let in_force = read_claude_session_rules(&self.sources.ports.session_rules, session_id)
                 .await
                 .map_err(DriverError::Internal)?;
-        let revoked = ClaudeRulesChange::RuleRevoked {
-            rule: &params.rule,
-            category: params.category,
-        };
-        let rules = live.spawn_bound_legs.path_rules();
-        resend_claude_permissions(&turn, &live, &in_force, &revoked, rules).await?;
-        drop(turn);
-        if let Some(parts) = parts {
-            parts.restarts.waiting_changes().report(&live).await;
-            parts.restarts.start_owed_relaunch(&live);
+            let change = match &params.revoked {
+                Some(revoked) => ClaudeRulesChange::RuleRevoked {
+                    rule: &revoked.rule,
+                    category: revoked.category,
+                },
+                None => ClaudeRulesChange::RuleKept,
+            };
+            resend_claude_permissions(
+                &turn,
+                &live,
+                &in_force,
+                &change,
+                live.spawn_bound_legs.path_rules(),
+            )
+            .await
+            .map_err(DriverError::from)
         }
-        Ok(false)
+        .await;
+        if let Err(error) = &result {
+            live.launch_held.require_relaunch_before_next_turn();
+            record_unheard_claude_failure(
+                DriverDiagnosticKind::ProjectRuleResendFailed,
+                session_id,
+                "applying recorded permissions to the session",
+                error,
+            );
+        }
+        drop(turn);
+        parts.restarts.waiting_changes().report(&live).await;
+        parts.restarts.start_owed_relaunch(&live);
+        result
     }
 
     /// The models Claude Code offers on the account the params name, else on the provider's

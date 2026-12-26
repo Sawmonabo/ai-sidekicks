@@ -11,9 +11,11 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::{
     ProviderRequestAnswer, RespondToRequestParams,
 };
+use sidekicks_provider::driver::session_control::RefreshRulesParams;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::port::permission_ask::{ProviderAnswerRule, ProviderPermissionAnswer};
 
+use super::RecordedRule;
 use crate::run::routes::ClaudeTurnOpener;
 use crate::session::rules::compose_claude_session_rule_lists;
 use crate::session::scripted::channel::ScriptedChannel;
@@ -106,6 +108,24 @@ async fn a_project_rule_kept_in_one_session_reaches_another_live_session_of_the_
         .await
         .expect("the answer goes and its rule is kept");
 
+    assert!(
+        fixture
+            .services
+            .ports
+            .session_rules
+            .register(Arc::new(RecordedRule(rule.clone())))
+            .is_ok()
+    );
+    for session_id in [asking, peer] {
+        fixture
+            .driver
+            .refresh_rules(RefreshRulesParams {
+                session_id,
+                revoked: None,
+            })
+            .await
+            .expect("the process reads the committed rules");
+    }
     let response = asking_channel
         .written_answer("ask")
         .expect("the answer went");

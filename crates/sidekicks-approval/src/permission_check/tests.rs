@@ -18,7 +18,6 @@ use sidekicks_policy::ask_rule::{CommandPattern, ProviderAskRule};
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::callback_tools::host::CallbackToolApprovalOutcome;
-use sidekicks_provider::driver::session_control::RevokeRuleParams;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::port::permission_ask::{
     CommandRuleOffer, CommandSyntax, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAsk,
@@ -34,7 +33,7 @@ use super::{
     PermissionCheck, PermissionCheckError, ProviderAskVerdict, ToolCallVerdict, card_input_digest,
 };
 use crate::request_create::{ApprovalRequestCreateRequest, ApprovalRequestOrigin};
-use crate::rules::ApprovalRules;
+use crate::rules::{ApprovalRules, ProviderRuleChange};
 use crate::service::tests::{ApprovalFixture, from_json, held_by_a_live_call};
 
 /// The approval fixture with the permission check and the rules over it.
@@ -50,7 +49,7 @@ pub(crate) struct CheckFixture {
     /// Each live run's posture, none until a test sets one.
     pub(crate) postures: Arc<ExecutionPostureService>,
     /// Every rule the rules handed a provider to take out of force, oldest first.
-    provider_rule_calls: Arc<Mutex<Vec<RevokeRuleParams>>>,
+    provider_rule_calls: Arc<Mutex<Vec<ProviderRuleChange>>>,
     /// The home for posture files.
     _home: TempDir,
 }
@@ -102,7 +101,7 @@ impl CheckFixture {
     }
 
     /// Every rule the rules handed a provider to take out of force, oldest first.
-    pub(crate) fn provider_rule_calls(&self) -> Vec<RevokeRuleParams> {
+    pub(crate) fn provider_rule_calls(&self) -> Vec<ProviderRuleChange> {
         lock(&self.provider_rule_calls).clone()
     }
 

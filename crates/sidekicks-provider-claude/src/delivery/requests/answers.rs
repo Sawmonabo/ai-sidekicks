@@ -9,7 +9,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::future::{join_all, try_join_all};
+use futures::future::try_join_all;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::approval::RememberedScopeKind;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
@@ -18,7 +18,6 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::destructive_git::covers_destructive_git;
-use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::question_answers::{
     QUESTION_UNSHOWN_REASON, read_question_answer_texts,
 };
@@ -31,7 +30,6 @@ use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
 
 use crate::hooks::pause::ClaudeHookAnswer;
-use crate::session::errors::record_unheard_claude_failure;
 use crate::session::permissions::{
     ClaudePermissionsError, hold_claude_permission_sends, keep_claude_rule_in_flag_settings,
     read_claude_session_rules,
@@ -39,7 +37,6 @@ use crate::session::permissions::{
 use crate::session::rules::{
     ClaudeProjectFolder, ClaudeRepository, ClaudeRulesError, compose_claude_project_allow_update,
 };
-use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
 use crate::session::waiting_changes::ClaudeWaitingChanges;
 
@@ -300,16 +297,13 @@ fn with_edited_action(
 }
 
 impl ClaudeAnswerRules {
-    /// Keeps the rule an answer made, once the answer went: a session rule by resending the live
-    /// session's permissions with it; a project rule in each of the project's working folders,
-    /// then in the permissions of every live process among `slots` of the project's sessions.
-    /// Fails as the rules in force cannot be read or the rule cannot be handed over or written; a
-    /// project rule's resend that fails is recorded against its session instead.
+    /// Keep a session rule in the process or a project rule in each working folder.
+    /// The approval writer refreshes live peers after the project record commits.
+    /// Fails on an unreadable rule, an unsuccessful send or a file edit.
     pub(crate) async fn keep(
         &self,
         live: &LiveClaudeSession,
         made: &ProviderAnswerRule,
-        slots: &ClaudeSessionSlots,
     ) -> Result<(), ClaudeAnswerRuleError> {
         if covers_destructive_git(&made.rule) {
             return Ok(());
@@ -332,25 +326,6 @@ impl ClaudeAnswerRules {
         } else {
             edit.apply(&**self.repositories.require_port()?).await?;
         }
-        // A Sandboxed session's commands take no host from a repository's settings file, so every
-        // live process of the project gets the rule in its flag settings too. The rule stands once
-        // its files hold it: a process that misses it is recorded, and takes it with its session's
-        // next send or launch.
-        let resends = made
-            .project_sessions
-            .iter()
-            .filter_map(|session_id| slots.live_session(*session_id))
-            .map(|project_live| async move {
-                if let Err(error) = self.keep_in_flag_settings(&project_live, &made.rule).await {
-                    record_unheard_claude_failure(
-                        DriverDiagnosticKind::ProjectRuleResendFailed,
-                        project_live.session_id,
-                        "handing the project rule to the session's process",
-                        &error,
-                    );
-                }
-            });
-        join_all(resends).await;
         Ok(())
     }
 

@@ -7,30 +7,35 @@
 use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
+use futures::future::join_all;
 use sidekicks_agent::tools::gate::gates_by_tool;
 use sidekicks_approval::callback_tool_approvals::CallbackToolApprovals;
 use sidekicks_approval::permission_asks::{PermissionAsks, PermissionAsksDeps};
 use sidekicks_approval::permission_check::{PermissionCheck, PermissionCheckDeps};
 use sidekicks_approval::reviewer_denials::ReviewerDenials;
 use sidekicks_approval::rules::session_end::SessionRuleEnding;
-use sidekicks_approval::rules::{ApprovalRules, RevokeAtProvider};
+use sidekicks_approval::rules::{ApprovalRules, ChangeProviderRules, ProviderRuleChange};
 use sidekicks_approval::run_blocking::{ApprovalRunEnd, ApprovalRunHolds, RunHoldFollowing};
 use sidekicks_approval::service::ApprovalService;
 use sidekicks_approval::service::session_sweep::ApprovalSweep;
-use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
 use sidekicks_provider::run::posture::ExecutionPostureService;
-use sidekicks_session::driver_resolution::read_session_driver;
+use sidekicks_provider::runtime_binding::store::read_binding;
 use sidekicks_session::run::engine::RunEngine;
-use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
+use sidekicks_session::run::read::read_run_provider;
+use sidekicks_std::settle_all::settle_all;
+use sidekicks_store::database::connection::read_pool::{
+    DatabaseReadError, DatabaseReadPool, ReadLength,
+};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
-use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_store::machine::local::LocalMachine;
 use sidekicks_store::machine::registry::MachineRegistry;
 use sidekicks_workspace::git::process::GitRunner;
@@ -66,8 +71,6 @@ pub(crate) struct ApprovalStart {
     pub(crate) authorizer: Arc<Authorizer>,
     /// The workspace port for looking up notes in the provider's execution place.
     pub(crate) git: GitRunner,
-    /// Where each damaged session's log stops being readable, for a session's driver read.
-    pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
 }
 
 /// The approval side, each part built once and shared by `Arc`.
@@ -92,17 +95,12 @@ pub(crate) struct Approvals {
     pub(crate) machines: Arc<MachineRegistry>,
 }
 
-// Why the driver of a session whose rule is revoked could not be read.
+// The original run's binding must be readable before editing its provider files.
 #[derive(Debug, thiserror::Error)]
-enum SessionDriverReadError {
-    // `session.notFound` or `provider.notFound`.
+enum RuleProviderReadError {
     #[error(transparent)]
-    Refused(#[from] DomainError),
-    // The read did not reach the database.
-    #[error("the session's provider could not be read")]
     Pool(#[from] DatabaseReadError),
-    // SQLite refused the read.
-    #[error("the session's provider could not be read")]
+    #[error(transparent)]
     Database(#[from] rusqlite::Error),
 }
 
@@ -130,11 +128,7 @@ pub(crate) fn build_approvals(engine: Weak<RunEngine>, deps: &ApprovalStart) -> 
         Arc::clone(&deps.reads),
         Arc::clone(&deps.events),
         deps.machine.machine_id.clone(),
-        revoke_at_session_provider(
-            Arc::clone(&deps.reads),
-            Arc::clone(&deps.providers),
-            Arc::clone(&deps.read_damaged_from_sequence),
-        ),
+        change_provider_rules(Arc::clone(&deps.reads), Arc::clone(&deps.providers)),
         Arc::clone(&deps.shell_lines),
     ));
     let machines = Arc::new(MachineRegistry::new(
@@ -229,33 +223,80 @@ impl ApprovalAttachments {
     }
 }
 
-// Takes a revoked rule out of force at the provider the session's lead runs on, read through
-// `reads` and found in `providers`, through its driver; a refusal of the read is the driver's
-// refusal, any other failure its own.
-fn revoke_at_session_provider(
+// A provider run's bindings all name the original driver. In contrast, the
+// current lead need not own that file or be the only process holding a rule.
+fn change_provider_rules(
     reads: Arc<DatabaseReadPool>,
     providers: Arc<ProviderRegistry>,
-    read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
-) -> RevokeAtProvider {
-    Box::new(move |params| {
+) -> ChangeProviderRules {
+    Box::new(move |change| {
         let reads = Arc::clone(&reads);
         let providers = Arc::clone(&providers);
-        let read_damaged_from_sequence = Arc::clone(&read_damaged_from_sequence);
         async move {
-            let (_provider, _account, driver) = read_session_driver::<SessionDriverReadError>(
-                &reads,
-                &providers,
-                &*read_damaged_from_sequence,
-                params.session_id,
-            )
-            .await
-            .map_err(|error| match error {
-                SessionDriverReadError::Refused(refusal) => DriverError::from(refusal),
-                other @ (SessionDriverReadError::Pool(_) | SessionDriverReadError::Database(_)) => {
-                    DriverError::Internal(Box::new(other))
+            match change {
+                ProviderRuleChange::Remove {
+                    run_id,
+                    session_id,
+                    rule,
+                    folders,
+                    repeated_by,
+                } => {
+                    let (provider, account, shared) = reads
+                        .read(
+                            ReadLength::Short,
+                            move |reader| -> Result<_, RuleProviderReadError> {
+                                let snapshot = reader.unchecked_transaction()?;
+                                let Some(owner) = read_run_provider(&snapshot, &run_id)? else {
+                                    return Ok(None);
+                                };
+                                let shared = match repeated_by {
+                                    Some(new_run) => {
+                                        let Some(new) = read_run_provider(&snapshot, &new_run)?
+                                        else {
+                                            return Ok(None);
+                                        };
+                                        owner.provider == new.provider
+                                    }
+                                    None => false,
+                                };
+                                let binding = read_binding(&snapshot, &owner.binding_id)?;
+                                snapshot.commit()?;
+                                Ok(binding.map(|leg| {
+                                    (owner.provider, leg.spawn_config.provider_account_id, shared)
+                                }))
+                            },
+                        )
+                        .await
+                        .map_err(|error| DriverError::Internal(Box::new(error)))?
+                        .ok_or_else(|| session_not_found(&session_id))?;
+                    if shared {
+                        return Ok(());
+                    }
+                    let driver = providers.lookup(&provider)?;
+                    for project_folder in folders {
+                        driver
+                            .revoke_rule(RevokeRuleParams {
+                                session_id,
+                                provider_account_id: Some(account.clone()),
+                                rule: rule.clone(),
+                                file_change: RuleFileChange::Revoke,
+                                project_folder,
+                            })
+                            .await?;
+                    }
+                    Ok(())
                 }
-            })?;
-            driver.revoke_rule(params).await.map(|_| ())
+                ProviderRuleChange::Refresh(params) => {
+                    // Only a driver with a live process actually sends. A session
+                    // without a current lead may still have a live peer.
+                    let sends = providers
+                        .drivers()
+                        .map(|(_, driver)| driver.refresh_rules(params.clone()));
+                    settle_all(join_all(sends).await, "applying session permissions")
+                        .map(|_| ())
+                        .map_err(|error| DriverError::Internal(Box::new(error)))
+                }
+            }
         }
         .boxed()
     })
@@ -265,43 +306,36 @@ fn revoke_at_session_provider(
 mod tests {
     use std::sync::Arc;
 
-    use sidekicks_contracts::approval::{
-        ApprovalCategory, RememberedRuleSense, RememberedScopeKind,
-    };
+    use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
-    use sidekicks_contracts::session::id::SessionId;
     use sidekicks_policy::ask_rule::ProviderAskRule;
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
-    use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
-    use sidekicks_provider::driver::test_registry::registry_of_first_provider;
+    use sidekicks_provider::driver::test_registry::{new_run_id, registry_of_first_provider};
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
     use sidekicks_store::events::log_service::test_fixture::open_log;
-    use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
-    use super::revoke_at_session_provider;
+    use super::{ProviderRuleChange, change_provider_rules};
     use crate::daemon::schema::schema_parts;
 
     // Killed by mapping the read's refusal to an internal failure, which the person would read as
     // a fault instead of the session being gone.
     #[tokio::test]
-    async fn a_revoke_for_a_session_with_no_lead_is_refused_session_not_found() {
+    async fn a_file_revoke_without_its_original_run_is_refused_session_not_found() {
         let database = TestDatabase::new(schema_parts());
         let _log = open_log(&database, None).await;
-        let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> =
-            Arc::new(|_: &SessionId| None::<i64>);
-        let revoke = revoke_at_session_provider(
+        let change = change_provider_rules(
             Arc::new(DatabaseReadPool::new(database.path(), 8)),
             Arc::new(registry_of_first_provider(Arc::new(
                 MockProviderDriver::new(),
             ))),
-            read_damaged_from_sequence,
         );
 
-        let revoked = revoke(RevokeRuleParams {
-            file_change: RuleFileChange::Revoke,
+        let revoked = change(ProviderRuleChange::Remove {
+            run_id: new_run_id(),
+            repeated_by: None,
             session_id: test_session_id(),
             rule: ProviderAskRule {
                 command_patterns: Vec::new(),
@@ -310,8 +344,7 @@ mod tests {
                 action: ToolCallActionKind::Command,
                 subject: "git status".to_owned(),
             },
-            category: ApprovalCategory::ToolExecution,
-            project_folder: None,
+            folders: vec!["/repos/app".into()],
         })
         .await;
 

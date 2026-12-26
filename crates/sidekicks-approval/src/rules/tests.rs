@@ -29,8 +29,8 @@ use sidekicks_store::events::session::insert::{SessionEventRow, monotonic_ns_now
 use sidekicks_workspace::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
 use super::{
-    APPROVAL_RULES_STATEMENT_CAPACITY, ApprovalRules, SELECT_RULES_IN_FORCE_SQL, provider_rule_of,
-    query_rule_rows, rule_over,
+    APPROVAL_RULES_STATEMENT_CAPACITY, ApprovalRules, ProviderRuleChange,
+    SELECT_RULES_IN_FORCE_SQL, provider_rule_of, query_rule_rows, rule_over,
 };
 use crate::request_create::{ApprovalRequestCreateRequest, ApprovalRequestOrigin};
 use crate::schema::schema_parts;
@@ -144,7 +144,7 @@ async fn a_revoke_answers_not_kept_only_while_the_rule_file_keeps_it(
         Arc::clone(&approvals.events),
         MachineId::new("machine".to_owned()).expect("the id is short"),
         Box::new(move |params| {
-            let is_rule_file = params.project_folder.is_some();
+            let is_rule_file = matches!(params, ProviderRuleChange::Remove { .. });
             let fails = failing.load(Ordering::SeqCst) && is_rule_file == fails_in_rule_file;
             async move {
                 if fails {

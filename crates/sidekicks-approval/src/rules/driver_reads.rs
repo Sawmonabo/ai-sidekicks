@@ -40,7 +40,7 @@ impl SessionRulePort for ApprovalRules {
                 .await?;
             Ok(in_force
                 .iter()
-                .filter(|row| !row.is_daemon_kept)
+                .filter(|row| row.provider_run.is_some())
                 .map(provider_rule_of)
                 .filter(|rule| !covers_destructive_git(rule))
                 .collect())
@@ -74,7 +74,9 @@ impl SessionRulePort for ApprovalRules {
                     snapshot.commit()?;
                     // The providers hold none of the rules the daemon keeps alone.
                     let provider_kept = |rows: Vec<RuleRow>| -> Vec<RuleRow> {
-                        rows.into_iter().filter(|row| !row.is_daemon_kept).collect()
+                        rows.into_iter()
+                            .filter(|row| row.provider_run.is_some())
+                            .collect()
                     };
                     Ok((provider_kept(in_force), provider_kept(revoked)))
                 })

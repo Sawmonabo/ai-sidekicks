@@ -213,7 +213,6 @@ async fn a_closed_tool_server_form_goes_back_as_its_bare_action(
         .requests
         .respond(
             &session.live,
-            &session.start.slots,
             taken[0].run_id,
             &taken[0].request_id,
             ProviderRequestAnswer::Question(QuestionReply::Close(close)),

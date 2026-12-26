@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::approval::{ApprovalCategory, RememberedRuleSense, RememberedScopeKind};
+use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::schema::schema_parts;
@@ -72,6 +72,7 @@ async fn a_revoke_leaves_the_same_command_in_the_account_home() {
         .revoke_rule(RevokeRuleParams {
             file_change: RuleFileChange::Revoke,
             session_id,
+            provider_account_id: Some(test_provider_account_id()),
             rule: ProviderAskRule {
                 command_patterns: Vec::new(),
                 kind: RememberedScopeKind::Project,
@@ -79,8 +80,7 @@ async fn a_revoke_leaves_the_same_command_in_the_account_home() {
                 action: ToolCallActionKind::Command,
                 subject: "cargo build".to_owned(),
             },
-            category: ApprovalCategory::ToolExecution,
-            project_folder: Some(project_folder),
+            project_folder,
         })
         .await;
 

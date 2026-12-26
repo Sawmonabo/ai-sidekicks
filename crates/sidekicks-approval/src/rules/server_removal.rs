@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::error::Error;
-use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
@@ -10,7 +9,6 @@ use sidekicks_contracts::approval::{InvalidationTrigger, RememberedRuleId};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_mcp::errors::McpRefusal;
 use sidekicks_mcp::mutation::service::{
@@ -20,15 +18,18 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::{
     ProviderRequestAnswer, RespondToRequestParams,
 };
-use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
+use sidekicks_provider::driver::session_control::{
+    RefreshRulesParams, RevokeRuleParams, RuleFileChange,
+};
 use sidekicks_provider::port::permission_ask::ProviderPermissionAnswer;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use super::{
-    NOT_REVOKED_SQL, RULE_SELECT_LIST_SQL, RULE_SOURCE_SQL, RuleRow, RuleWriteHold,
-    SELECT_RULES_IN_FORCE_SQL, is_project_rule, provider_rule_of, revoked_payload, rule_row_of,
+    ApprovalRuleError, NOT_REVOKED_SQL, RULE_SELECT_LIST_SQL, RULE_SOURCE_SQL, RuleRow,
+    RuleWriteHold, SELECT_RULES_IN_FORCE_SQL, is_project_rule, provider_rule_of, revoked_payload,
+    revoked_rule_of, rule_row_of,
 };
 use crate::permission_asks::{PermissionAsks, REMOVED_SERVER_REFUSAL};
 use crate::refusals::approval_rule_revoke_not_kept;
@@ -53,13 +54,12 @@ struct ServerRemoval<'a> {
     hold: RuleWriteHold<'a>,
     revocations: Vec<SessionEventDraft>,
     files: Vec<ProjectEntry>,
-    refresh: Vec<RevokeRuleParams>,
+    refresh: Vec<RefreshRulesParams>,
     refusals: Vec<(RunId, String)>,
 }
 
 struct ProjectEntry {
     id: RememberedRuleId,
-    folder: PathBuf,
     params: RevokeRuleParams,
 }
 
@@ -110,18 +110,16 @@ impl ServerRemoval<'_> {
             SessionEventDraft::new(payload, SessionEvent::ApprovalRuleRevoked)
                 .map_err(unavailable)?,
         );
-        if row.is_daemon_kept {
+        if row.provider_run.is_none() {
             return Ok(());
         }
-        let params = |session_id: SessionId| RevokeRuleParams {
+        let revoked = revoked_rule_of(row);
+        let refresh = |session_id| RefreshRulesParams {
             session_id,
-            rule: provider_rule_of(row),
-            category: row.category,
-            project_folder: None,
-            file_change: RuleFileChange::Revoke,
+            revoked: Some(revoked.clone()),
         };
         if !is_project_rule(row) {
-            self.refresh.push(params(row.session_id));
+            self.refresh.push(refresh(row.session_id));
             return Ok(());
         }
         let rules = self.hold.rules;
@@ -129,21 +127,20 @@ impl ServerRemoval<'_> {
             .read_project_sessions(row.session_id)
             .await
             .map_err(unavailable)?;
-        self.refresh.extend(reached.into_iter().map(params));
+        self.refresh.extend(reached.into_iter().map(refresh));
         // A single provider entry can stand for two scoped bindings in the same project.
-        let rule = provider_rule_of(row);
         let in_force = rules
             .read_rule_rows(&SELECT_RULES_IN_FORCE_SQL, row.session_id)
             .await
             .map_err(unavailable)?;
         if in_force.iter().any(|other| {
-            !other.is_daemon_kept
+            other.provider_run.is_some()
                 && other.tool_server.as_ref() != Some(binding)
                 && other
                     .tool_server
                     .as_ref()
                     .is_none_or(|server| server.provider() == binding.provider())
-                && provider_rule_of(other) == rule
+                && provider_rule_of(other) == revoked.rule
         }) {
             return Ok(());
         }
@@ -154,8 +151,13 @@ impl ServerRemoval<'_> {
         {
             self.files.push(ProjectEntry {
                 id: row.rule_id,
-                folder,
-                params: params(row.session_id),
+                params: RevokeRuleParams {
+                    session_id: row.session_id,
+                    provider_account_id: None,
+                    rule: revoked.rule.clone(),
+                    project_folder: folder,
+                    file_change: RuleFileChange::InspectKept,
+                },
             });
         }
         Ok(())
@@ -168,7 +170,6 @@ impl ServerRemoval<'_> {
     ) -> Result<bool, DomainError> {
         let params = RevokeRuleParams {
             file_change: change,
-            project_folder: Some(entry.folder.clone()),
             ..entry.params.clone()
         };
         self.driver
@@ -186,7 +187,7 @@ impl McpRuleRemoval for ServerRemoval<'_> {
                 if self.edit(entry, RuleFileChange::InspectKept).await? {
                     files.push(McpProjectRule {
                         rule_id: entry.id,
-                        folder: entry.folder.clone(),
+                        folder: entry.params.project_folder.clone(),
                     });
                 }
             }
@@ -214,7 +215,7 @@ impl McpRuleRemoval for ServerRemoval<'_> {
                 .collect();
             let mut failures = Vec::new();
             for entry in self.files.iter().rev() {
-                if present.contains(&(entry.id, &entry.folder))
+                if present.contains(&(entry.id, &entry.params.project_folder))
                     && let Err(error) = self.edit(entry, RuleFileChange::RestoreKept).await
                 {
                     failures.push(error);
@@ -251,11 +252,11 @@ impl McpRuleRemoval for ServerRemoval<'_> {
                     response: ProviderRequestAnswer::Permission(refusal),
                 };
                 if let Err(error) = self.driver.respond_to_request(params).await {
-                    failures.push(error);
+                    failures.push(ApprovalRuleError::Provider(error));
                 }
             }
             for params in &self.refresh {
-                if let Err(error) = self.driver.revoke_rule(params.clone()).await {
+                if let Err(error) = self.hold.rules.refresh_session(params.clone()).await {
                     failures.push(error);
                 }
             }

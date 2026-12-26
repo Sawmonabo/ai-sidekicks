@@ -78,10 +78,10 @@ use sidekicks_provider::driver::session_control::{
     DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
     ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
-    ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    RuleFileChange, SessionGoalAction, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
-    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
-    UpdateSessionModeParams,
+    ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams, ResumeSessionParams,
+    RevokeRuleParams, RuleFileChange, SessionGoalAction, SessionGoalParams,
+    SettleHeldToolCallsParams, StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -398,6 +398,12 @@ impl ProviderDriver for CodexDriver {
             Ok(false)
         }
         .boxed()
+    }
+
+    fn refresh_rules(&self, _params: RefreshRulesParams) -> BoxFuture<'_, Result<(), DriverError>> {
+        // A running Codex thread has no execpolicy reload. Its next permission request
+        // and pre-tool hook read the daemon's records. New threads load the file.
+        ready(Ok(())).boxed()
     }
 
     fn restart_session(

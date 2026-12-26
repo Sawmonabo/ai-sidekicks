@@ -77,9 +77,10 @@ use sidekicks_provider::driver::session_control::{
     DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
     ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
-    ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionGoalParams, SettleHeldToolCallsParams, StartingLevel, StartingLevelParams,
-    SubscribeProviderCommandsParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
+    ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams, ResumeSessionParams,
+    RevokeRuleParams, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -431,6 +432,10 @@ impl ProviderDriver for ClaudeDriver {
 
     fn revoke_rule(&self, params: RevokeRuleParams) -> BoxFuture<'_, Result<bool, DriverError>> {
         self.revoke_rule(params).boxed()
+    }
+
+    fn refresh_rules(&self, params: RefreshRulesParams) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.refresh_rules(params).boxed()
     }
 
     fn restart_session(
