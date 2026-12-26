@@ -2,15 +2,14 @@
 // since a file with no patch has nothing else to say it, and a tool call's patches split across
 // pages are joined whole.
 
-import type { GitDiffReadResponse } from "@ai-sidekicks/contracts/git/local";
 import { describe, expect, it } from "vitest";
 
 import { diffFileListReading } from "./file-entries.js";
 import { diffFileChangeNotes } from "./model.js";
-import { diffModelFromPatchList, diffModelFromRead } from "./read-model.js";
+import { diffModelFromPatchList, diffModelFromRead, type IndexedComparison } from "./read-model.js";
 import { DiffFlowRowsByFile } from "./rows/flow.js";
 
-const RESPONSE: GitDiffReadResponse = {
+const RESPONSE: IndexedComparison = {
   head: "feature",
   base: "main",
   files: [

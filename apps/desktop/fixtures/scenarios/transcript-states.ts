@@ -575,6 +575,13 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
       "— so the run groups and the seams all have something to render.",
     sessionId: SESSION_ID,
     startedAtIso: STARTED_AT_ISO,
+    comparison: {
+      select: () => ({
+        base: BRANCH,
+        head: "Working tree",
+        files: [{ kind: "modified", firstLine: 42, ...EDIT }],
+      }),
+    },
     openingNotices: [
       { stream: "project.subscribe", payloadAtOpen: () => ({ projects: [PROJECT] }) },
       {
@@ -655,14 +662,6 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
                 ? { paths: [{ path, additions, deletions }] }
                 : {}),
             };
-          },
-        },
-        {
-          call: "git.diff.read",
-          result: {
-            base: BRANCH,
-            head: "Working tree",
-            files: [{ kind: "modified", ...EDIT }],
           },
         },
         {

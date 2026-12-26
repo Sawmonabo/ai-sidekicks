@@ -24,6 +24,7 @@ import {
   PRESENCE_EVENT_STREAM,
   GIT_ACTION_STREAM,
   CHANGE_REQUEST_STREAM,
+  DIFF_STREAM,
   REVIEW_NOTE_STREAM,
   DATA_EXPORT_STREAM,
   RETENTION_STREAM,
@@ -161,6 +162,7 @@ export type MachineNoticeStreamName =
   | typeof PROJECT_LIST_STREAM
   | typeof GIT_ACTION_STREAM
   | typeof CHANGE_REQUEST_STREAM
+  | typeof DIFF_STREAM
   | typeof REVIEW_NOTE_STREAM
   | typeof RETENTION_STREAM
   | typeof DATA_EXPORT_STREAM
@@ -231,6 +233,7 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     [PROJECT_LIST_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
+    [DIFF_STREAM]: Object.freeze({ scope: "machine-notices" } satisfies SessionEventStream),
     [CHANGE_REQUEST_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),

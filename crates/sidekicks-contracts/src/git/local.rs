@@ -9,6 +9,7 @@ use crate::free_form_string::FilesystemPath;
 use crate::git::hosting::{ChangeRequestSummary, GitHostKind, ReviewSubmitVerdict};
 use crate::git::shared::{ChangeRequestNumber, GitRefName, GitShortObjectId, HostingAddress};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use crate::release_manifest::Sha256Hex;
 use crate::repo::git_reads::{
     GitDiffRange, GitObjectId, ProjectFileGap, ReviewCheckout, ReviewComparisonTag, ReviewFileOffer,
 };
@@ -21,11 +22,12 @@ use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::text::{FreeFormText, NonEmptyText, branded_text};
-use crate::workflow::definition::document::WorkflowNodeId;
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
-
+pub mod pages;
 pub mod summary;
+
+pub use pages::DiffFileStep;
 
 branded_text! {
     /// The id of one running or finished git act, which the daemon mints.
@@ -193,7 +195,7 @@ pub enum WorkflowRunSnapshotPoint {
     },
 }
 
-/// `git.diff.read`, one arm per comparison.
+/// `git.diff.subscribe`, one arm per comparison.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
     tag = "scope",
@@ -281,16 +283,6 @@ pub enum GitDiffReadRequest {
     },
 }
 
-/// The workflow step that changed a file, named as the run's pinned version names it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DiffFileStep {
-    /// The step's node.
-    pub node_id: WorkflowNodeId,
-    /// Its name.
-    pub node_name: NonEmptyText,
-}
-
 /// Declares [`DiffFile`]: each kind's own members, then the members every kind repeats.
 macro_rules! diff_file {
     ($($(#[doc = $doc:literal])+ $arm:ident { $($own:tt)* })+) => {
@@ -346,15 +338,22 @@ macro_rules! diff_file {
                 additions: SafeInt<0>,
                 /// Lines deleted.
                 deletions: SafeInt<0>,
-                /// The unified patch, absent when `binary` or `unreadable` says why no lines are
-                /// shown.
+                /// Size of the selected unified patch, absent for binary or unreadable files.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",
                     deserialize_with = "crate::wire::present"
                 )]
-                #[schemars(with = "String")]
-                patch: Option<String>,
+                #[schemars(with = "SafeInt<0>")]
+                patch_bytes: Option<SafeInt<0>>,
+                /// Digest of the original bytes, including headers and newline markers.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Sha256Hex")]
+                patch_digest: Option<Sha256Hex>,
                 /// The pinned source of unchanged lines in this file.
                 #[serde(
                     default,
@@ -476,12 +475,12 @@ pub struct DiffCommit {
     pub agent: Option<DiffCommitAgent>,
 }
 
-/// The `git.diff.read` result, always the whole diff: the daemon never cuts a patch at a size.
+/// The selected comparison. Its subscription holds every file until cancellation.
 /// `head` and `base` name the two ends. Branch and change request comparisons include commits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct GitDiffReadResponse {
+pub struct GitDiffFrame {
     /// Proof for a note in this exact comparison. Workflow snapshots do not offer notes.
     #[serde(
         default,
@@ -534,17 +533,16 @@ pub struct GitDiffReadResponse {
     )]
     #[schemars(with = "GitObjectId")]
     pub base_commit_id: Option<GitObjectId>,
-    /// The changed files.
-    pub files: Vec<DiffFile>,
-    /// The branch's commits.
+    /// Number of changed files.
+    pub file_count: SafeInt<0>,
+    /// Number of commits on a branch or change request.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "Vec<DiffCommit>")]
-    #[garde(dive)]
-    pub commits: Option<Vec<DiffCommit>>,
+    #[schemars(with = "SafeInt<0>")]
+    pub commit_count: Option<SafeInt<0>>,
 }
 
 /// The commit form. The subject has no length limit: its counter past 72 is a reading, never a
@@ -857,8 +855,7 @@ pub enum GitSettledPayload {
 /// The TypeScript module of what local git answers.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "git/local",
-    doc: "What local git answers: a branch's ship facts, the review pane's diff, the ship acts \
-          with their preview and progress, Generate, and the git.settled payload.",
+    doc: "Local Git facts, Review, ship actions, Generate and git.settled.",
     definitions: &[
         Definition::read::<GitActId>(),
         Definition::read::<PendingGitOperationKind>(),
@@ -874,7 +871,12 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DiffFile>(),
         Definition::read::<DiffCommitAgent>(),
         Definition::read::<DiffCommit>(),
-        Definition::read::<GitDiffReadResponse>(),
+        Definition::read::<GitDiffFrame>(),
+        Definition::read::<pages::DiffBand>(),
+        Definition::read::<pages::DiffBlock>(),
+        Definition::read::<pages::GitDiffWindow>(),
+        Definition::read::<pages::GitDiffPageRequest>(),
+        Definition::read::<pages::GitDiffPageResponse>(),
         Definition::read::<summary::GitDiffSummaryRequest>(),
         Definition::read::<summary::GitDiffPath>(),
         Definition::read::<summary::GitDiffSummaryResponse>(),
@@ -893,6 +895,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<GitChangeRequestTextGenerateResponse>(),
         Definition::read::<GitSettledPayload>(),
     ],
-    constants: &[],
+    constants: pages::TS_CONSTANTS,
     method_tables: &[],
 };

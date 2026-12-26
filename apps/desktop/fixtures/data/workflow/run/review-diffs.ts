@@ -3,12 +3,9 @@
 // run in the same checkout, and the waiting release run's comparison from its start to its approval
 // pause, which changed nothing. Any other comparison is left unscripted, so it refuses by name.
 
-import type {
-  GitDiffReadResponse,
-  WorkflowRunSnapshotPoint,
-} from "@ai-sidekicks/contracts/git/local";
+import type { WorkflowRunSnapshotPoint } from "@ai-sidekicks/contracts/git/local";
 import type { WorkflowNodeId } from "@ai-sidekicks/contracts/workflow/definition/document";
-import type { ScenarioReply } from "#renderer/services/daemon/scenario/reply.fixture.js";
+import type { ScenarioComparison } from "#fixtures/scenario.js";
 import { readMember, readString } from "../../requests.js";
 import { WORKFLOW_RUN_IDS } from "./records.js";
 
@@ -109,7 +106,7 @@ const PR_412_REVIEW_LINES: readonly string[] = [
 ];
 
 /** The finished digest run's comparison: two files its steps wrote, one edit made outside it. */
-const DIGEST_RUN_CHANGES: GitDiffReadResponse = {
+const DIGEST_RUN_CHANGES: ScenarioComparison = {
   base: "run start",
   head: "run end",
   files: [
@@ -162,18 +159,16 @@ const DIGEST_RUN_CHANGES: GitDiffReadResponse = {
 };
 
 /** The waiting release run's comparison up to its approval pause: nothing was written. */
-const RELEASE_RUN_UNTIL_PAUSE: GitDiffReadResponse = {
+const RELEASE_RUN_UNTIL_PAUSE: ScenarioComparison = {
   base: "run start",
   head: "approval pause 1",
   files: [],
 };
 
 /** The diff reads a workflow run's `Open in Review` makes, answered by run and snapshot points. */
-export const WORKFLOW_RUN_DIFF_REPLIES: readonly ScenarioReply[] = [
-  { call: "git.diff.read", afterMs: 120, resultFor: answerDiffRead },
-];
+export const WORKFLOW_RUN_COMPARISON = { afterMs: 120, select: answerDiffRead };
 
-function answerDiffRead(request: unknown): GitDiffReadResponse | undefined {
+function answerDiffRead(request: unknown): ScenarioComparison | undefined {
   if (readString(request, "scope") !== "workflowRun") {
     return undefined;
   }

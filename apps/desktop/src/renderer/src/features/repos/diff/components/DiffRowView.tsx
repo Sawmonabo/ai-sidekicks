@@ -1,4 +1,11 @@
-import { memo, useEffect, useLayoutEffect } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -8,13 +15,20 @@ import { pageKey, type GapPages, type GapPage, type GapRange } from "../gap-page
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { diffFileChangeNotes, diffFileUnshownReason, type DiffViewMode } from "../model.js";
-import type { DiffGapRow, DiffRow } from "../rows/model.js";
-import type { DiffRowIndex } from "../rows/flat-index.js";
+import {
+  type DiffFile,
+  diffFileChangeNotes,
+  diffFileUnshownReason,
+  type DiffViewMode,
+} from "../model.js";
+import type { DiffGapRow, DiffLineRow, DiffRow } from "../rows/model.js";
+import { DiffRowIndex } from "../rows/flat-index.js";
 import type { IntralineSegmentCache } from "../intraline/segment-cache.js";
 import type { DiffSyntax } from "../syntax.js";
 import type { ReviewAnnotations } from "../review.js";
 import type { useLineNotes } from "../hooks/useLineNotes.js";
+import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import { type HunkPages, WindowFailure } from "../hunk/pages.js";
 import { useIntralineLanding } from "../hooks/useIntralineLanding.js";
 import { LineNotes } from "./LineNotes.js";
 import { DiffFileHeader } from "./DiffFileHeader.js";
@@ -49,6 +63,7 @@ export type DiffRowLook =
       readonly screen: number;
       readonly windowStart: number;
       readonly announceGap: boolean;
+      readonly visible: boolean;
       readonly onDraftVisible?: ((visible: boolean) => void) | undefined;
       readonly onContextReady: (row: number, parts: number) => void;
       readonly reload?: (() => void) | undefined;
@@ -87,7 +102,10 @@ export const DiffRowView: React.MemoExoticComponent<
   const { row, index, rowIndex } = props;
   // A long pair's marks land after the row first draws; reading the landing re-renders this row
   // alone when they do.
-  const marks = props.intraline;
+  const marks =
+    row.kind === "line" && index.model.files[row.fileIndex]?.hunks[row.hunkIndex]?.pages
+      ? undefined
+      : props.intraline;
   useIntralineLanding(marks, row);
   // Only Review measures individual rows. The flow's outer transcript row owns this index.
   const rowProps: RowElementProps = {
@@ -158,7 +176,7 @@ export const DiffRowView: React.MemoExoticComponent<
 
   if (row.kind === "probe" || row.kind === "context") {
     if (props.look === "flow" || !props.pages) return <FlowSeparatorRow rowProps={rowProps} />;
-    const file = index.model.files[row.fileIndex];
+    const file = index.source.files[row.fileIndex];
     if (!file) return <FlowSeparatorRow rowProps={rowProps} />;
     const range = {
       file,
@@ -218,6 +236,19 @@ export const DiffRowView: React.MemoExoticComponent<
     );
   }
 
+  const selected = index.model.files[row.fileIndex];
+  const pages = row.source === "hunk-body" && selected?.hunks[row.hunkIndex]?.pages;
+  if (props.look === "review" && selected && pages) {
+    return (
+      <PatchRow
+        facts={props}
+        file={index.source.files[row.fileIndex] ?? selected}
+        pages={pages}
+        row={row}
+        rowProps={rowProps}
+      />
+    );
+  }
   const line = index.lineFor(row);
   const reading = marks?.readingFor(row, row.lineIndex) ?? line;
   const split = props.viewMode === "split";
@@ -334,6 +365,132 @@ export const DiffRowView: React.MemoExoticComponent<
   );
 });
 
+type ReviewFacts = DiffRowFacts & Extract<DiffRowLook, { look: "review" }>;
+type PatchWindow = { readonly index: DiffRowIndex; readonly row: DiffLineRow };
+
+/** A line and its partner share the ordinary row renderer, number columns and notes.
+ * The comparison holds only coordinates. Visible readers share a bounded text block. */
+function PatchRow({
+  facts,
+  file,
+  pages,
+  row,
+  rowProps,
+}: {
+  readonly facts: ReviewFacts;
+  readonly file: DiffFile;
+  readonly pages: HunkPages;
+  readonly row: DiffLineRow;
+  readonly rowProps: RowElementProps;
+}): React.JSX.Element {
+  const clock = useBridgeClock();
+  const [retry, setRetry] = useState(0);
+  const piece = row.piece ?? 0;
+  const key = JSON.stringify([row.lineIndex, piece, facts.viewMode, retry]);
+  const { value } = useSubjectRead<
+    PatchWindow | WindowFailure,
+    PatchWindow | WindowFailure | undefined
+  >(
+    pages,
+    key,
+    async (_key, signal) => {
+      try {
+        const { lines, row: body } = await pages.window(
+          row,
+          facts.viewMode,
+          facts.index.partnerFor(row),
+          signal,
+        );
+        const index = pages.project(
+          lines,
+          () =>
+            new DiffRowIndex({
+              baseRef: facts.index.model.baseRef,
+              headRef: facts.index.model.headRef,
+              checkout: facts.index.model.checkout,
+              files: [{ ...file, hunks: [{ header: "", precedingContext: [], lines }] }],
+            }),
+        );
+        return {
+          index,
+          row: {
+            kind: "line",
+            source: "hunk-body",
+            fileIndex: 0,
+            hunkIndex: 0,
+            ...body,
+          },
+        };
+      } catch (error) {
+        return error instanceof WindowFailure ? error : new WindowFailure(error);
+      }
+    },
+    { unsettled: () => undefined, settled: (loaded) => loaded },
+  );
+  const { onContextReady, rowIndex, visible } = facts;
+  const failure = value instanceof WindowFailure ? value : undefined;
+  const loaded = value instanceof WindowFailure ? undefined : value;
+  const subscribe = useCallback(
+    (changed: () => void) =>
+      failure?.watch(
+        visible ? rowIndex : undefined,
+        () => setRetry((current) => current + 1),
+        changed,
+      ) ?? (() => {}),
+    [failure, visible, rowIndex],
+  );
+  const first = useSyncExternalStore(subscribe, () => failure?.first);
+  useLayoutEffect(() => {
+    if (loaded) onContextReady(rowIndex, pages.pieceCount(row.lineIndex));
+  }, [loaded, onContextReady, rowIndex, pages, row.lineIndex]);
+  if (loaded) return <LoadedPatchRow facts={facts} file={file} value={loaded} piece={piece} />;
+  return (
+    <div {...rowProps} className="meridian-diff__row meridian-diff__row--gap">
+      <span role="cell">
+        {failure
+          ? first === rowIndex && (
+              <>
+                Couldn't load lines{" "}
+                <TryAgainButton
+                  onPress={() =>
+                    pages.source.lost.aborted && facts.reload ? facts.reload() : failure.retry()
+                  }
+                />
+              </>
+            )
+          : facts.announceGap && (
+              <LoadingNotice clock={clock} placement="inline" title="Loading lines…" />
+            )}
+      </span>
+    </div>
+  );
+}
+
+function LoadedPatchRow({
+  facts,
+  file,
+  value,
+  piece,
+}: {
+  readonly facts: ReviewFacts;
+  readonly file: DiffFile;
+  readonly value: PatchWindow;
+  readonly piece: number;
+}): React.JSX.Element {
+  const { index, row } = value;
+  const intraline = facts.intraline?.forWindow(index.model);
+  return (
+    <DiffRowView
+      {...facts}
+      editor={piece ? undefined : facts.editor}
+      index={index}
+      syntax={facts.syntax && { model: index.model, sources: facts.syntax.sources, selected: file }}
+      intraline={piece ? undefined : intraline}
+      row={row}
+    />
+  );
+}
+
 /** Every visible line subscribes to one shared page. Only its first visible row
  * draws the shared failure, and a retry replaces the whole page together. */
 function ContextRow({
@@ -342,7 +499,7 @@ function ContextRow({
   range,
   rowProps,
 }: {
-  readonly facts: DiffRowFacts & Extract<DiffRowLook, { look: "review" }>;
+  readonly facts: ReviewFacts;
   readonly pages: GapPages;
   readonly range: GapRange;
   readonly rowProps: RowElementProps;

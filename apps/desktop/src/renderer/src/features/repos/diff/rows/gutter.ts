@@ -17,6 +17,21 @@ export function diffGutterDigitCount(widestLineNumber: number): number {
 export function diffFileGutterDigitCount(file: DiffFile): number {
   let widestLineNumber = 0;
   for (const hunk of file.hunks) {
+    if (hunk.batch) {
+      widestLineNumber = Math.max(
+        widestLineNumber,
+        hunk.batch.band.oldEnd - 1,
+        hunk.batch.band.newEnd - 1,
+      );
+    }
+    if (hunk.pages) {
+      const { oldStart, newStart, oldLines, newLines } = hunk.pages.range;
+      widestLineNumber = Math.max(
+        widestLineNumber,
+        oldStart + oldLines - 1,
+        newStart + newLines - 1,
+      );
+    }
     for (const lines of [hunk.precedingContext, hunk.lines]) {
       for (const line of lines) {
         widestLineNumber = Math.max(

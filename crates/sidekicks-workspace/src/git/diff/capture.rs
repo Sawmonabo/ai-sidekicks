@@ -3,19 +3,29 @@
 
 use std::ops::Range;
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _};
+use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_contracts::review_note::ReviewNoteSide;
+use sidekicks_contracts::wire::integer::SafeInt;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 
+use super::layout::{Layout, LayoutIndex, Line, PatchPosition};
 use super::{DiffError, FilePatch, blob};
 use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitError, GitSpool, GitStorage};
 
-// The longest prefix inspected is "index " followed by two full SHA-256 IDs and a mode.
-const HEADER_PREFIX: usize = 160;
+const SECTION: &[u8] = b"diff --git ";
 
 /// One file's complete patch. A file Git could not read has no selected bytes.
 #[derive(Default)]
 pub struct Patch {
     selected: Option<GitStorage>,
+    /// Identity of the exact byte range addressed by the layout.
+    pub(super) digest: Option<Sha256Hex>,
     range: Range<usize>,
+    pub(super) index: Option<LayoutIndex>,
+    entries: Range<usize>,
+    restart: Option<usize>,
+    gaps: bool,
     /// Added hunk lines across this file's sections.
     pub(super) added: usize,
     /// Removed hunk lines across this file's sections.
@@ -23,6 +33,64 @@ pub struct Patch {
 }
 
 impl Patch {
+    pub(super) fn from_span(storage: GitStorage, span: Range<usize>) -> Self {
+        Self {
+            selected: Some(storage),
+            range: span,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn storage(&self) -> Option<&GitStorage> {
+        self.selected.as_ref()
+    }
+
+    /// Location of this file in its original comparison.
+    pub fn span(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    /// Resolve a note or publication coordinate against the checked comparison.
+    /// Only the matching block is read. A missing hunk returns no position.
+    pub async fn locate(
+        &self,
+        side: ReviewNoteSide,
+        line: SafeInt<1>,
+    ) -> Result<Option<PatchPosition>, DiffError> {
+        if self.entries.is_empty() {
+            return Ok(None);
+        }
+        let position = self
+            .index
+            .as_ref()
+            .ok_or(DiffError::Incomplete)?
+            .locate(self, self.entries.clone(), self.restart, side, line)
+            .await?;
+        // Whole additions, removals and type replacements have no omitted
+        // unchanged lines. In particular the empty side cannot supply a note.
+        Ok(position.filter(|position| self.gaps || position.excerpt.is_some()))
+    }
+
+    /// Length of this file's complete patch in the selected Git output.
+    pub fn len(&self) -> usize {
+        self.range.len()
+    }
+
+    /// Read one bounded window without loading the rest of the patch. Refuse offsets
+    /// outside this file and report any failure reading the selected storage.
+    pub async fn page(&self, offset: usize, length: usize) -> Result<Vec<u8>, DiffError> {
+        let selected = self.selected.as_ref().ok_or(DiffError::Incomplete)?;
+        if offset >= self.len() || length == 0 {
+            return Err(DiffError::Incomplete);
+        }
+        let start = self.range.start + offset;
+        let end = start
+            + length
+                .min(self.range.end - start)
+                .min(sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES);
+        Ok(selected.bytes(start..end).await?)
+    }
+
     /// Whether there are no bytes for this path.
     pub fn is_empty(&self) -> bool {
         self.range.is_empty()
@@ -55,92 +123,163 @@ impl Patch {
     }
 }
 
-/// Parse one finished selection. Reject missing records, missing sections and extra bytes.
-pub(super) async fn files(spool: GitSpool) -> Result<Vec<FilePatch>, DiffError> {
-    let selected = spool.finish().await?;
-    let length = selected.len();
-    if length == 0 {
-        return Ok(Vec::new());
+/// Consume the patch stream once, preserving the lookahead across raw record batches.
+pub(super) struct Sections {
+    input: Box<dyn AsyncBufRead + Send + Unpin>,
+    position: usize,
+    selected: GitStorage,
+    line: Line,
+    digest: Sha256,
+    layout: Layout,
+    file: usize,
+}
+
+impl Sections {
+    pub(super) fn new(
+        input: Box<dyn AsyncBufRead + Send + Unpin>,
+        position: usize,
+        selected: GitStorage,
+        index: GitSpool,
+    ) -> Result<Self, DiffError> {
+        Ok(Self {
+            layout: Layout::new(index, selected.index_budget())?,
+            file: 0,
+            input,
+            position,
+            selected,
+            line: Line::default(),
+            digest: Sha256::new(),
+        })
     }
-    let mut reader = Reader {
-        input: selected.clone().reader(),
-        position: 0,
-        length,
-    };
-    let mut files = Vec::new();
-    while reader.input.fill_buf().await?.starts_with(b":") {
-        let header = reader.field().await?;
-        let header = header.strip_prefix(':').ok_or(DiffError::Incomplete)?;
-        let mut parts = header.split(' ');
-        let mut next = || parts.next().ok_or(DiffError::Incomplete);
-        let old_mode = next()?;
-        let new_mode = next()?;
-        let old_blob_id = blob(next()?)?;
-        let new_blob_id = blob(next()?)?;
-        let status = next()?.bytes().next().ok_or(DiffError::Incomplete)?;
-        if !matches!(status, b'A' | b'D' | b'M' | b'R' | b'T') || parts.next().is_some() {
+
+    pub(super) async fn install(&mut self, files: &mut [FilePatch]) -> Result<(), DiffError> {
+        for file in files {
+            let ordinal = self.file;
+            self.file += 1;
+            if file.is_unreadable() {
+                continue;
+            }
+            if self.line.prefix().is_empty() {
+                self.advance(None).await?;
+            }
+            file.patch.range.start = self.line.start;
+            file.patch.entries.start = self.layout.begin_file(ordinal, self.line.start);
+            let sections = if file.status == b'T' { 2 } else { 1 };
+            let mut lookahead = Sha256::new();
+            for section in 0..sections {
+                if section != 0 {
+                    file.patch.restart = Some(self.layout.position());
+                }
+                if !self.line.prefix().starts_with(SECTION) {
+                    return Err(DiffError::Incomplete);
+                }
+                let mut header = true;
+                loop {
+                    self.advance((section + 1 == sections).then_some(&mut lookahead))
+                        .await?;
+                    let prefix = self.line.prefix();
+                    if self.line.start == self.selected.len() || prefix.starts_with(SECTION) {
+                        break;
+                    }
+                    if header {
+                        header = read_header(file, prefix)?;
+                    }
+                    if header || file.binary {
+                        continue;
+                    }
+                    if prefix.starts_with(b"@@ ") {
+                        self.layout.header(prefix).await?;
+                    } else {
+                        file.patch.added += usize::from(prefix.starts_with(b"+"));
+                        file.patch.removed += usize::from(prefix.starts_with(b"-"));
+                        self.layout.body(&mut self.line, self.position).await?;
+                    }
+                }
+                self.layout.finish_section().await?;
+            }
+            // A type change can reveal a binary post-image after an entire
+            // text deletion. Its provisional checkpoints have no visible patch.
+            if file.binary {
+                self.layout.discard(file.patch.entries.start).await?;
+            }
+            file.patch.entries.end = self.layout.position();
+            file.patch.gaps = file.has_context();
+            file.patch.range.end = self.line.start;
+            let digest = std::mem::replace(&mut self.digest, lookahead).finalize();
+            file.patch.digest = Some(
+                Sha256Hex::new(base16ct::lower::encode_string(&digest))
+                    .expect("a SHA-256 digest in lowercase hex"),
+            );
+            file.patch.selected = Some(self.selected.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finish(self) -> Result<LayoutIndex, DiffError> {
+        if self.line.start != self.selected.len() {
             return Err(DiffError::Incomplete);
         }
-        let old_path = if status == b'R' {
-            Some(reader.path().await?)
-        } else {
-            None
-        };
-        let path = reader.path().await?;
-        files.push(FilePatch {
-            path,
-            old_path,
-            patch: Patch::default(),
-            binary: false,
-            status,
-            regular: matches!(new_mode, "100644" | "100755"),
-            open_file: None,
-            mode_changed: !matches!(status, b'A' | b'D') && old_mode != new_mode,
-            old_blob_id,
-            new_blob_id,
-            unreadable: None,
-        });
+        self.layout.finish().await
     }
-    // Git can separate the raw listing from its first patch with one extra NUL.
-    if reader.input.fill_buf().await?.starts_with(b"\0") {
-        reader.input.consume(1);
-        reader.position += 1;
+
+    // A newline marker belongs to the preceding content. Read it together with
+    // that line so a literal CR before an artificial newline remains content.
+    async fn advance(&mut self, lookahead: Option<&mut Sha256>) -> Result<(), DiffError> {
+        self.line.reset(self.position);
+        if self.position == self.selected.len() {
+            return Ok(());
+        }
+        self.read_line(true, lookahead).await?;
+        let marker = self.line.is_body() && self.input.fill_buf().await?.starts_with(b"\\");
+        self.line.finish(marker);
+        if marker {
+            self.read_line(false, None).await?;
+        }
+        Ok(())
     }
-    let mut start = reader.position;
-    let mut prefix = Vec::with_capacity(HEADER_PREFIX);
-    reader.line(&mut prefix).await?;
-    for file in &mut files {
-        file.patch.range.start = start;
-        // A type change is a removal and an addition under a single raw record.
-        for _ in 0..if file.status == b'T' { 2 } else { 1 } {
-            if !prefix.starts_with(b"diff --git ") {
+
+    async fn read_line(
+        &mut self,
+        retain: bool,
+        mut lookahead: Option<&mut Sha256>,
+    ) -> Result<(), DiffError> {
+        loop {
+            let block = self.input.fill_buf().await?;
+            if block.is_empty() {
                 return Err(DiffError::Incomplete);
             }
-            let mut header = true;
-            loop {
-                start = reader.position;
-                reader.line(&mut prefix).await?;
-                // Hunk lines have a prefix and Git's binary encoding contains no spaces.
-                if start == length || prefix.starts_with(b"diff --git ") {
-                    break;
+            let newline = memchr::memchr(b'\n', block);
+            let length = newline.unwrap_or(block.len());
+            if retain {
+                self.line.push(&block[..length], &mut self.layout).await?;
+            }
+            let consumed = length + usize::from(newline.is_some());
+            // Only the header beyond the final section belongs to the next file.
+            // Wait for its prefix if a buffer split it, then hash the saved bytes too.
+            let prefix = self.line.prefix();
+            if let Some(next) = lookahead.as_deref_mut() {
+                if prefix.len() >= SECTION.len() || newline.is_some() {
+                    let digest = if prefix.starts_with(SECTION) {
+                        next
+                    } else {
+                        &mut self.digest
+                    };
+                    let prior = self.position - self.line.start;
+                    if prior != 0 && prior < SECTION.len() {
+                        digest.update(&prefix[..prior]);
+                    }
+                    digest.update(&block[..consumed]);
                 }
-                if header {
-                    header = read_header(file, &prefix)?;
-                } else if !file.binary {
-                    file.patch.added += usize::from(prefix.starts_with(b"+"));
-                    file.patch.removed += usize::from(prefix.starts_with(b"-"));
-                }
+            } else {
+                self.digest.update(&block[..consumed]);
+            }
+            self.input.consume(consumed);
+            self.position += consumed;
+            if newline.is_some() {
+                return Ok(());
             }
         }
-        file.patch.range.end = start;
     }
-    if start != length || files.is_empty() {
-        return Err(DiffError::Incomplete);
-    }
-    for file in &mut files {
-        file.patch.selected = Some(selected.clone());
-    }
-    Ok(files)
 }
 
 fn read_header(file: &mut FilePatch, line: &[u8]) -> Result<bool, DiffError> {
@@ -162,62 +301,4 @@ fn read_header(file: &mut FilePatch, line: &[u8]) -> Result<bool, DiffError> {
         file.new_blob_id = blob(new)?.or(file.new_blob_id.take());
     }
     Ok(true)
-}
-
-struct Reader<R> {
-    input: R,
-    position: usize,
-    length: usize,
-}
-
-impl<R: AsyncBufRead + Unpin> Reader<R> {
-    async fn path(&mut self) -> Result<String, DiffError> {
-        let path = self.field().await?;
-        if path.is_empty() {
-            return Err(DiffError::Incomplete);
-        }
-        Ok(path)
-    }
-
-    // Bound the complete raw catalog independently of the following patch contents.
-    async fn field(&mut self) -> Result<String, DiffError> {
-        let mut field = Vec::new();
-        let remaining = GIT_OUTPUT_MAX_BYTES - self.position;
-        let mut bounded = (&mut self.input).take(remaining as u64);
-        self.position += bounded.read_until(0, &mut field).await?;
-        if field.pop() != Some(0) {
-            if self.position == GIT_OUTPUT_MAX_BYTES {
-                return Err(GitError::OutputTooLarge {
-                    bound: GIT_OUTPUT_MAX_BYTES,
-                }
-                .into());
-            }
-            return Err(DiffError::Incomplete);
-        }
-        String::from_utf8(field).map_err(|error| DiffError::Encoding(error.utf8_error()))
-    }
-
-    // Advance over the complete line while retaining only enough to classify it.
-    async fn line(&mut self, prefix: &mut Vec<u8>) -> Result<(), DiffError> {
-        prefix.clear();
-        loop {
-            let block = self.input.fill_buf().await?;
-            if block.is_empty() {
-                return if self.position == self.length {
-                    Ok(())
-                } else {
-                    Err(DiffError::Incomplete)
-                };
-            }
-            let newline = memchr::memchr(b'\n', block);
-            let length = newline.unwrap_or(block.len());
-            prefix.extend_from_slice(&block[..length.min(HEADER_PREFIX - prefix.len())]);
-            let consumed = length + usize::from(newline.is_some());
-            self.input.consume(consumed);
-            self.position += consumed;
-            if newline.is_some() {
-                return Ok(());
-            }
-        }
-    }
 }

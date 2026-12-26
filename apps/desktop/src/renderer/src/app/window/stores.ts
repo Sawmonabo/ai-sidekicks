@@ -414,6 +414,7 @@ export class WindowStores {
         const detached = held.store.getState().detachedPane;
         if (sessionId && (!detached || detached.kind === "inspector"))
           this.#requests.retireInspector(sessionId);
+        held.store.getState().detachedReview?.releaseGit?.();
         held.stopHearingRoute();
         this.toasts.closeWindow(held.store);
         this.#heldByWindowId.delete(windowId);

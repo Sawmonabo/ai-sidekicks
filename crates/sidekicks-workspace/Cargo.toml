@@ -13,7 +13,6 @@ doctest = false
 [dependencies]
 base16ct.workspace = true
 bytes.workspace = true
-diffy.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 # Read repository remotes without launching git when a person opens the session menu.

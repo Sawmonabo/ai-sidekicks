@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { GitHostKind } from "@ai-sidekicks/contracts/git/hosting";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -13,6 +13,7 @@ import {
   type StatusPresentation,
 } from "../hosting-status.js";
 import { threadLine, type HostedReview, type ReviewLine } from "../review.js";
+import { useHunkLines } from "../hooks/useHunkWindows.js";
 import type { DiffModel } from "../model.js";
 import { CheckLog } from "./CheckLog.js";
 import { HostingLink } from "./HostingLink.js";
@@ -37,6 +38,8 @@ export function HostedRequest({
   const words = requestWords(kind);
   const summary = request.description?.split("\n", 1)[0];
   const unresolved = threads.filter((thread) => thread.state === "open").length;
+  const lines = useMemo(() => threads.map(threadLine), [threads]);
+  const anchors = useHunkLines(diff, lines);
   return (
     <>
       <div className="meridian-review__line">
@@ -125,19 +128,9 @@ export function HostedRequest({
       )}
       <details open={unresolved > 0}>
         <summary>Conversation · {unresolved} unresolved</summary>
-        {threads.map((thread) => {
-          const line = threadLine(thread);
-          const anchored =
-            line &&
-            diff?.files
-              .find((file) => file.path === line.path)
-              ?.hunks.some((hunk) =>
-                hunk.lines.some(
-                  (item) =>
-                    (line.side === "added" ? item.headLineNumber : item.baseLineNumber) ===
-                    line.line,
-                ),
-              );
+        {threads.map((thread, index) => {
+          const line = lines[index];
+          const anchored = anchors[index];
           return anchored && line ? (
             <div key={thread.threadId}>
               <button type="button" className="meridian-clickable-word" onClick={() => jump(line)}>

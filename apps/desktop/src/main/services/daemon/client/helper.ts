@@ -511,7 +511,7 @@ class ClientHelper {
     const { callId, method } = request;
     if (channel.calls.get(callId) !== held) return undefined;
     const failed = { kind: "call.failed", callId, message: NOT_ANSWERING_MESSAGE } as const;
-    if ("isClosed" in link || link !== this.#linkOutcome) {
+    if ("isClosed" in link || link !== this.#linkOutcome || !channel.admits(method, params)) {
       channel.settleCall(callId, held, failed);
       return failed;
     }
@@ -534,7 +534,7 @@ class ClientHelper {
       const { reply, error, unsentRefusal } = await outcome;
       if (channel.calls.get(callId) !== held) return undefined;
       delete held.addon;
-      if (held.canAbandon && link !== this.#linkOutcome) {
+      if ((held.canAbandon && link !== this.#linkOutcome) || !channel.admits(method, params)) {
         answer = failed;
       } else if (unsentRefusal !== undefined) {
         this.#logUnsent(method, describeRefusal(wireErrorOf(unsentRefusal)));
@@ -554,6 +554,7 @@ class ClientHelper {
     } finally {
       this.#activeAddonCallIds.delete(addonCallId);
     }
+    if (!channel.admits(method, params)) answer = failed;
     channel.settleCall(callId, held, answer);
     return answer;
   }
@@ -683,6 +684,7 @@ class ClientHelper {
         return;
       }
       held.addon = { client: link.client, streamId: opened.streamId };
+      held.acknowledge(opened.acknowledgment.json);
       if (method === TERMINAL_OUTPUT_STREAM) {
         // The addon opened the stream on params its contract admits, which name the shell.
         const shell = request.params as FollowedShell;
@@ -756,7 +758,7 @@ class ClientHelper {
     return false;
   }
 
-  /** Main's tokens for the paths in a stream frame or transcript page. */
+  /** Main's tokens for the paths in a stream frame or page. */
   async #mintEventPaths(
     windowId: number,
     method: string,
@@ -764,6 +766,8 @@ class ClientHelper {
     json: string,
     signal: AbortSignal,
   ): Promise<Readonly<Record<string, FilePathRef>>> {
+    const value = eventFileOffers(method, JSON.parse(json));
+    if (value === undefined) return {};
     const minted = await this.#askMain<"filePaths.minted">(
       {
         kind: "filePaths.mint",
@@ -771,7 +775,7 @@ class ClientHelper {
         windowId,
         method,
         params,
-        value: eventFileOffers(method, JSON.parse(json)),
+        value,
       },
       signal,
     );

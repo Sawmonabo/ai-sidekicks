@@ -19,12 +19,10 @@ use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
 
 use super::FilePatch;
+use super::catalog::BATCH_SIZE;
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::GitRunner;
 use crate::wsl::{self, Request, Work};
-
-// A batch of wire paths fits a distribution frame even with every character JSON-escaped.
-const BATCH_SIZE: usize = 256;
 
 /// An editor token follows edits. The reviewed text stays on its original revision.
 pub(crate) type CheckedOffer = (ReviewFileOffer, Sha256Hex);

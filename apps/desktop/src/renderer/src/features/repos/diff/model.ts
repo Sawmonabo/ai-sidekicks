@@ -7,9 +7,12 @@ import type {
   DiffFile as WireDiffFile,
   DiffCommit,
   DiffFileUnreadableReason,
-  GitDiffReadResponse,
+  GitDiffFrame,
 } from "@ai-sidekicks/contracts/git/local";
 
+import type { ReviewCommits } from "#renderer/store/session/composer-requests.js";
+import type { HunkBatch } from "./hunk/bands.js";
+import type { HunkPages } from "./hunk/pages.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
 
@@ -41,6 +44,8 @@ export interface DiffIntralineSegment {
 /** One line of one hunk. */
 export interface DiffLine {
   readonly kind: DiffLineKind;
+  /** Address of a piece whose repeated gutter numbers are suppressed. */
+  readonly continuation?: ContextStart & { readonly column: number };
   /** Line number in the base state. Absent on an inserted line. */
   readonly baseLineNumber?: number;
   /** Line number in the head state. Absent on a deleted line. */
@@ -74,6 +79,12 @@ export interface DiffHunk {
   /** The hidden context lines above this hunk, nearest-last. */
   readonly precedingContext: readonly DiffLine[];
   readonly lines: readonly DiffLine[];
+  /** Blocks of a comparison too large to hold as individual lines. */
+  readonly pages?: HunkPages;
+  /** Original hunk address, unchanged when adjacent summaries become readable. */
+  readonly ordinal?: number;
+  /** Consecutive complete hunks whose checkpoints share one visible read. */
+  readonly batch?: HunkBatch;
 }
 
 /**
@@ -127,21 +138,23 @@ export interface DiffFile {
    * where only part of it is drawn. Absent where the wire carried none.
    */
   readonly patch?: string;
+  /** Re-read a bounded whole patch only for the visible syntax pass. */
+  readonly syntaxHunks?: (signal: AbortSignal) => Promise<readonly DiffHunk[] | undefined>;
   readonly hunks: readonly DiffHunk[];
 }
 
 /** A whole diff, as the pane and the inline card render it. */
 export interface DiffModel {
   /** Proof of the exact comparison a note can be attached to. Never persisted. */
-  readonly comparisonTag?: GitDiffReadResponse["comparisonTag"];
+  readonly comparisonTag?: GitDiffFrame["comparisonTag"];
   /** The checkout that supplied this comparison, also required when opening a working file. */
-  readonly checkout?: GitDiffReadResponse["checkout"];
+  readonly checkout?: GitDiffFrame["checkout"];
   /** The reviewed tip and address stay with the patch through host updates. */
-  readonly headCommitId?: GitDiffReadResponse["headCommitId"];
-  readonly requestUrl?: GitDiffReadResponse["requestUrl"];
-  readonly requestBaseCommitId?: GitDiffReadResponse["requestBaseCommitId"];
+  readonly headCommitId?: GitDiffFrame["headCommitId"];
+  readonly requestUrl?: GitDiffFrame["requestUrl"];
+  readonly requestBaseCommitId?: GitDiffFrame["requestBaseCommitId"];
   readonly baseCommitId?: DiffCommit["commitId"] | undefined;
-  readonly commits?: readonly DiffCommit[] | undefined;
+  readonly commits?: ReviewCommits | undefined;
   readonly baseRef: string;
   readonly headRef: string;
   readonly files: readonly DiffFile[];
@@ -171,6 +184,23 @@ export function diffLineText(line: DiffLine): string {
     text += segment.text;
   }
   return text;
+}
+
+/** Check either side without loading line text to resolve a note or file press. */
+export function hasDiffLine(hunk: DiffHunk, side: DiffSide, line: number): boolean {
+  if (!hunk.pages && hunk.batch) {
+    const { band } = hunk.batch;
+    return side === "base"
+      ? line >= band.oldStart && line < band.oldEnd
+      : line >= band.newStart && line < band.newEnd;
+  }
+  if (!hunk.pages)
+    return hunk.lines.some(
+      (item) => (side === "head" ? item.headLineNumber : item.baseLineNumber) === line,
+    );
+  const range = hunk.pages.range;
+  const start = side === "head" ? range.newStart : range.oldStart;
+  return line >= start && line < start + (side === "head" ? range.newLines : range.oldLines);
 }
 
 /** Count all changed lines once across the files in a comparison or a tool call. */

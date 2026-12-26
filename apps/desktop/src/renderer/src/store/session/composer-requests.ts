@@ -8,7 +8,13 @@
 // until the person's next key or edit in its line or its next act.
 
 import type { FilePathRef } from "#shared/preload-api.js";
-import type { GitDiffReadResponse } from "@ai-sidekicks/contracts/git/local";
+import type {
+  DiffBlock,
+  DiffBand,
+  DiffCommit,
+  DiffFile,
+  GitDiffFrame,
+} from "@ai-sidekicks/contracts/git/local";
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import type { SessionRestoreResend } from "@ai-sidekicks/contracts/session/restore";
@@ -25,10 +31,52 @@ export type ReviewFile =
   | { readonly path: string; readonly changeOnly: true; readonly line?: never }
   | { readonly path: string; readonly changeOnly: false; readonly line?: number | undefined };
 
+/** A commit's first readable piece. Longer subjects stay with the selected comparison. */
+export type ReviewCommit = DiffCommit & { readonly subjectBytes?: number };
+
+/** Random access for the picker, scoped to this comparison's subscription. */
+export interface ReviewCommits {
+  readonly count: number;
+  readonly read: (
+    start: number,
+    count: number,
+    signal: AbortSignal,
+  ) => Promise<readonly ReviewCommit[]>;
+  readonly subject: (
+    index: number,
+    piece: number,
+    commit: ReviewCommit,
+    signal: AbortSignal,
+  ) => Promise<{ readonly text: string; readonly hasNext: boolean }>;
+}
+
+/** A selected comparison. The opening intent, restore or displayed pane owns it in turn. */
+export interface ReviewComparison extends GitDiffFrame {
+  readonly files: readonly DiffFile[];
+  readonly layout: readonly DiffBand[];
+  readonly blocks: (
+    start: number,
+    count: number,
+    signal: AbortSignal,
+  ) => Promise<readonly DiffBlock[]>;
+  readonly commits?: ReviewCommits;
+  /** The subscription ended unexpectedly. Explicit disposal does not report a loss. */
+  readonly lost: AbortSignal;
+  readonly bytes: (
+    file: number,
+    offset: number,
+    length: number,
+    signal: AbortSignal,
+  ) => Promise<Uint8Array>;
+  /** Move from the last owner's signal to the next, or to explicit disposal. */
+  readonly transfer: (signal?: AbortSignal) => void;
+  readonly release: () => void;
+}
+
 /** An explicit checkout comparison from the composer, the held notes, or an open request. */
 export type ReviewDestination =
   | {
-      readonly value: GitDiffReadResponse;
+      readonly value: ReviewComparison;
       readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
       readonly checkout?: ReviewCheckout;
       readonly file?: ReviewFile;
@@ -171,6 +219,7 @@ export class ComposerRequests {
   /** The session disappeared or its registry shut down. A view close alone never calls this. */
   public dispose(): void {
     this.#disposed = true;
+    this.discardReview();
     this.#draft?.dispose();
     this.#draft = undefined;
     for (const { answer } of this.#waitingHandBacks) answer(SESSION_GONE);
@@ -179,8 +228,23 @@ export class ComposerRequests {
 
   /** Hand the comparison or Notes tab that opened Review to the mounted or next pane. */
   public review(changes: ReviewDestination): void {
+    this.discardReview();
+    if (typeof changes === "object" && "value" in changes) {
+      if (this.#disposed) {
+        changes.value.release();
+        return;
+      }
+      changes.value.transfer();
+    }
     this.#review = changes;
     this.#reviewChanges.emit();
+  }
+
+  /** A newer press, failed open or session disposal releases an unclaimed selection. */
+  public discardReview(expected?: ReviewDestination): void {
+    if (expected !== undefined && this.#review !== expected) return;
+    const held = this.takeReview();
+    if (typeof held === "object" && "value" in held) held.value.release();
   }
 
   /** Consume the pending comparison exactly once, leaving reloads to ask the daemon. */

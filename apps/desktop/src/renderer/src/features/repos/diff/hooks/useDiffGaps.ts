@@ -73,10 +73,16 @@ export function useDiffGaps(
   }, [model, totals]);
   const [expansion, setExpansion] = useState<DiffGapExpansion>(() => visit?.gaps ?? new Map());
   useLayoutEffect(() => {
+    // An evicted batch still owns its expanded ranges. Only the mounted
+    // checkpoints can enumerate all of its keys.
+    if (model.files.some((file) => file.gap && file.hunks.some((hunk) => hunk.batch))) {
+      visit?.rememberGaps(expansion);
+      return;
+    }
     const retained = new Map([...expansion].filter(([key]) => active.has(key)));
     if (retained.size !== expansion.size) setExpansion(retained);
     visit?.rememberGaps(retained);
-  }, [visit, expansion, active]);
+  }, [visit, expansion, active, model]);
   const expand = useCallback((row: DiffGapRow, direction: "up" | "down" | number, step: number) => {
     setExpansion((current) => expandGap(current, row, direction, step));
   }, []);

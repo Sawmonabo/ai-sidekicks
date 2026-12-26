@@ -85,6 +85,9 @@ export const PROJECT_LIST_STREAM: Subscription<"project.subscribe"> = "project.s
 /** The complete command list for one Git action, including a retry. */
 export const GIT_ACTION_STREAM: Subscription<"git.action.subscribe"> = "git.action.subscribe";
 
+/** The immutable comparison whose patches this Review is paging. */
+export const DIFF_STREAM: Subscription<"git.diff.subscribe"> = "git.diff.subscribe";
+
 /** The branch's requests at the depth the open comparison needs. */
 export const CHANGE_REQUEST_STREAM: Subscription<"git.changeRequest.subscribe"> =
   "git.changeRequest.subscribe";
@@ -209,6 +212,7 @@ export type DaemonStream =
   | typeof WORKING_FOLDER_STREAM
   | typeof GIT_ACTION_STREAM
   | typeof CHANGE_REQUEST_STREAM
+  | typeof DIFF_STREAM
   | typeof REVIEW_NOTE_STREAM
   | typeof WORKTREE_SETUP_STREAM
   | typeof WORKTREE_COPY_STREAM

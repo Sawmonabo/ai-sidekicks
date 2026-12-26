@@ -18,6 +18,12 @@ export interface ComparedStates {
   readonly headRef: string;
 }
 
+/** Range counters shared by full patches and streamed Git windows. */
+export type HunkRange = Pick<
+  StructuredPatchHunk,
+  "oldStart" | "newStart" | "oldLines" | "newLines"
+>;
+
 /** The name a unified patch's headers give a side of a file when there is no file there. */
 const ABSENT_FILE_NAME = "/dev/null";
 
@@ -117,18 +123,7 @@ export function parseUnifiedPatch(patchText: string, comparedStates: ComparedSta
         const declared = hunkHeader(header);
         if (!declared) throw new Error("The patch declares fewer `@@` headers than parsed hunks.");
         cursor += 1 + hunk.lines.length;
-        // diff 9 can turn a missing single line into a zero-length range. A truncated
-        // patch must not look like a successful one-sided change.
-        if (
-          (hunk.oldLines === 0 && hunk.newLines === 0) ||
-          hunk.oldLines !== declared.oldLines ||
-          hunk.newLines !== declared.newLines ||
-          hunk.oldStart < oldEnd ||
-          hunk.newStart < newEnd ||
-          !Number.isSafeInteger(hunk.oldStart + hunk.oldLines) ||
-          !Number.isSafeInteger(hunk.newStart + hunk.newLines)
-        )
-          throw new Error("The patch has an invalid hunk range.");
+        checkHunk(hunk, declared, oldEnd, newEnd);
         oldEnd = hunk.oldStart + hunk.oldLines;
         newEnd = hunk.newStart + hunk.newLines;
         return {
@@ -146,6 +141,37 @@ export function parseUnifiedPatch(patchText: string, comparedStates: ComparedSta
     headRef: comparedStates.headRef,
     files,
   };
+}
+
+/** Parse just the numeric range of a Git header, including an empty side. */
+function hunkHeader(line: string): HunkRange | undefined {
+  const match = HUNK_HEADER_PATTERN.exec(line);
+  if (!match) return;
+  const oldLines = Number(match[2] ?? 1);
+  const newLines = Number(match[4] ?? 1);
+  // Match diff's adjustment of a zero-count range to the next actual line.
+  return {
+    oldStart: Number(match[1]) + Number(oldLines === 0),
+    newStart: Number(match[3]) + Number(newLines === 0),
+    oldLines,
+    newLines,
+  };
+}
+
+/** Refuse an incomplete, empty, overlapping or unsafe range in a complete patch. */
+function checkHunk(hunk: HunkRange, declared: HunkRange, oldEnd: number, newEnd: number): void {
+  // diff 9 can turn a missing single line into a zero-length range. A truncated
+  // patch must not look like a successful one-sided change.
+  if (
+    (hunk.oldLines === 0 && hunk.newLines === 0) ||
+    hunk.oldLines !== declared.oldLines ||
+    hunk.newLines !== declared.newLines ||
+    hunk.oldStart < oldEnd ||
+    hunk.newStart < newEnd ||
+    !Number.isSafeInteger(hunk.oldStart + hunk.oldLines) ||
+    !Number.isSafeInteger(hunk.newStart + hunk.newLines)
+  )
+    throw new Error("The patch has an invalid hunk range.");
 }
 
 /**
@@ -206,22 +232,6 @@ function* attemptFiles(
       yield { file: file ?? failedSection(part), section: part };
     }
   }
-}
-
-function hunkHeader(
-  line: string,
-): Pick<StructuredPatchHunk, "oldStart" | "newStart" | "oldLines" | "newLines"> | undefined {
-  const match = HUNK_HEADER_PATTERN.exec(line);
-  if (!match) return;
-  const oldLines = Number(match[2] ?? 1);
-  const newLines = Number(match[4] ?? 1);
-  // Match diff's adjustment of a zero-count range to the next actual line.
-  return {
-    oldStart: Number(match[1]) + Number(oldLines === 0),
-    newStart: Number(match[3]) + Number(newLines === 0),
-    oldLines,
-    newLines,
-  };
 }
 
 // Unlike a Git section header, a pair of plain file headers can be real hunk

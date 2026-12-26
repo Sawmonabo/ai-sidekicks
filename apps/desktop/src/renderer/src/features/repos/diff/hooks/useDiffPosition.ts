@@ -5,7 +5,7 @@ import { DIFF_VIEWPORT_FALLBACK_HEIGHT_PX } from "../measures.js";
 import { wideHashOf } from "#renderer/lib/text/hash.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import type { ReviewLayout, ReviewVisit } from "../history.js";
-import type { DiffRowIndex } from "../rows/flat-index.js";
+import { hunkOrdinal, type DiffRowIndex } from "../rows/flat-index.js";
 import type { DiffGapRow } from "../rows/model.js";
 import type { ReviewJump } from "./useDiffModelViewState.js";
 
@@ -41,9 +41,18 @@ export function useDiffPosition(
       ...(target && { line: target.side === "added" ? target.line : -target.line }),
     };
   }, [jump, visit]);
+  const [refined, setRefined] = useState<{
+    index: DiffRowIndex;
+    point: ReviewLayout;
+    row: number;
+  }>();
+  if (refined && (refined.index !== index || refined.point !== opening)) setRefined(undefined);
   const landing = useMemo(
-    () => restore(index, opening) ?? (jump ? 0 : undefined),
-    [index, opening, jump],
+    () =>
+      refined?.index === index && refined.point === opening
+        ? refined.row
+        : (restore(index, opening) ?? (jump ? 0 : undefined)),
+    [index, opening, jump, refined],
   );
   const targetRow = jump?.target && landing !== undefined ? index.rowAt(landing) : undefined;
   const body = targetRow?.kind === "file-header" ? undefined : targetRow;
@@ -123,7 +132,12 @@ export function useDiffPosition(
     // with new rows. Keep the first of those rows at the same screen offset.
     const stay =
       !openingJump && before?.index.model === index.model && typeof point["hunk"] === "number";
-    const row = openingJump ? landing : stay ? undefined : restore(index, point);
+    const projectionOnly =
+      before?.index.source === index.source &&
+      before.index.model !== index.model &&
+      before.index.rowCount === index.rowCount &&
+      !pending.current;
+    const row = openingJump ? landing : stay || projectionOnly ? undefined : restore(index, point);
     if (openingJump || before?.index !== index) pending.current = undefined;
     if (row !== undefined && (openingJump || before?.index !== index)) {
       const target = index.rowAt(row);
@@ -132,6 +146,18 @@ export function useDiffPosition(
         target?.kind === "gap" && typeof line === "number" ? index.reveal(target, line) : undefined;
       const waiting =
         target?.kind === "probe" ||
+        (target?.kind === "line" &&
+          Boolean(
+            index.model.files[target.fileIndex]?.hunks[target.hunkIndex]?.batch &&
+            !index.model.files[target.fileIndex]?.hunks[target.hunkIndex]?.pages,
+          )) ||
+        (target?.kind === "line" &&
+          typeof line === "number" &&
+          Boolean(
+            index.model.files[target.fileIndex]?.hunks[target.hunkIndex]?.pages?.mixed(
+              target.lineIndex,
+            ),
+          )) ||
         reveal !== undefined ||
         (target?.kind === "context" && typeof piece === "number" && piece > target.piece);
       position.current = point;
@@ -191,6 +217,7 @@ export function useDiffPosition(
   const settle = useCallback(
     (rendered?: number, parts?: number) => {
       const held = pending.current;
+      if (!held && rendered !== undefined) remember();
       if (
         !held ||
         moving() ||
@@ -199,12 +226,22 @@ export function useDiffPosition(
       )
         return;
       const row = index.rowAt(held.row);
+      if (row?.kind === "line" && typeof held.point["line"] === "number") {
+        const exact = restore(index, held.point);
+        if (exact !== undefined && exact > held.row) {
+          pending.current = { ...held, row: exact };
+          setRefined({ index, point: held.point, row: exact });
+          move({ row: exact, within: 0 });
+          return;
+        }
+      }
       const { within: offset, piece } = held.point;
       const measurement = virtualizer.measurementsCache[held.row - start];
       const element = measurement && virtualizer.elementsCache.get(measurement.key);
       if (!measurement || !element?.isConnected) return;
       const waiting =
         row?.kind === "probe" ||
+        (row?.kind === "line" && !element.classList.contains("meridian-diff__row--line")) ||
         (row?.kind === "gap" && typeof held.point["line"] === "number") ||
         (row?.kind === "context" &&
           (!element.classList.contains("meridian-diff__row--line") ||
@@ -228,7 +265,7 @@ export function useDiffPosition(
       virtualizer.scrollToOffset(measurement.start + clamped);
       position.current = positionOf(index, held.row, clamped);
     },
-    [index, virtualizer, start, moving, remember],
+    [index, virtualizer, start, moving, remember, move],
   );
   useLayoutEffect(() => settle());
   useLayoutEffect(() => () => visit?.rememberPosition(position.current), [visit]);
@@ -256,11 +293,22 @@ function positionOf(index: DiffRowIndex, first: number, offset: number): ReviewL
   const within = Math.max(0, Math.floor(offset));
   if (row.kind === "context") return { anchor, within, line: row.head, piece: row.piece };
   if (row.kind === "line") {
-    const line = index.pairedLineFor(row) ?? index.lineFor(row);
-    return { anchor, within, line: line.headLineNumber ?? -(line.baseLineNumber ?? 0) };
+    const line = index.signed(row);
+    if (!line) return { anchor, within, hunk: hunkOrdinal(file, row.hunkIndex) };
+    return {
+      anchor,
+      within,
+      ...(row.piece && { piece: row.piece }),
+      ...(line && { line }),
+    };
   }
   return "hunkIndex" in row
-    ? { anchor, within, hunk: row.hunkIndex, ...(row.kind === "gap" && { gapStart: row.start }) }
+    ? {
+        anchor,
+        within,
+        hunk: hunkOrdinal(file, row.hunkIndex),
+        ...(row.kind === "gap" && { gapStart: row.start }),
+      }
     : { anchor, within };
 }
 

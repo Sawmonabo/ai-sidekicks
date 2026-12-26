@@ -191,6 +191,7 @@ export function usePaneLayoutPersistence(options: PaneLayoutPersistenceOptions):
       unsubscribe();
       watchPlacement();
       stopWatching();
+      for (const pane of layout.snapshot().panes) pane.restoredReview?.releaseGit?.();
       restore.abandon();
     };
   }, [

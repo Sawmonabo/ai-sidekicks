@@ -9622,7 +9622,6 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "bytes",
- "diffy",
  "futures",
  "garde",
  "getrandom 0.4.3",
@@ -9844,7 +9843,6 @@ version = "0.0.0"
 dependencies = [
  "base16ct 1.0.0",
  "bytes",
- "diffy",
  "futures",
  "getrandom 0.4.3",
  "gix-config",

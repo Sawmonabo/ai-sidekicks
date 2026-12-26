@@ -315,6 +315,7 @@ export class PaneLayoutStore {
     restoredReview?: SessionPane["restoredReview"],
   ): void {
     const index = this.#pending.get(pane);
+    if (!present || index === undefined) restoredReview?.releaseGit?.();
     if (index === undefined) return;
     this.#pending.delete(pane);
     const panes = [...this.#state.panes];
@@ -346,6 +347,12 @@ export class PaneLayoutStore {
   }
 
   #commit(change: Partial<PaneLayoutState>): void {
+    if (change.panes) {
+      for (const { restoredReview } of this.#state.panes) {
+        if (restoredReview && !change.panes.some((pane) => pane.restoredReview === restoredReview))
+          restoredReview.releaseGit?.();
+      }
+    }
     this.#state = { ...this.#state, ...change, revision: this.#state.revision + 1 };
     this.#changes.emit(this.#state);
   }

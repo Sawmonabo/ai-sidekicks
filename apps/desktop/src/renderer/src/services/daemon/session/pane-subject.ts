@@ -11,6 +11,7 @@ import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js
 import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
 import { canRestoreSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
+import { readComparison } from "./comparison.js";
 import { callDaemon } from "../reply.js";
 import { followShellList } from "../terminal/list.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
@@ -74,6 +75,7 @@ export function watchPaneSubject(
       )
         return;
       round.settle(() => {
+        if (typeof present !== "boolean") present.keepGit?.();
         stop();
         if (typeof present === "boolean") decide(present);
         else decide(true, present);
@@ -191,7 +193,7 @@ async function hasContent(
         from: entity.from,
         to: entity.to,
       };
-      const reply = await callDaemon(bridge, "git.diff.read", comparison, { signal });
+      const reply = await readComparison(bridge, comparison, signal);
       if (reply.status === "served")
         return restoredComparison(bridge.transportReconnect.connection, comparison, reply);
       return reply.refusal.code === WORKFLOW_RUN_NOT_FOUND_CODE ? false : undefined;

@@ -22,6 +22,9 @@ import type { ReviewAnnotations } from "../review.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { ReviewSource, ReviewVisit } from "../history.js";
 import type { ReviewJump } from "../hooks/useDiffModelViewState.js";
+import { useHunkWindows } from "../hooks/useHunkWindows.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useDiffPosition } from "../hooks/useDiffPosition.js";
 import { useDiffGaps } from "../hooks/useDiffGaps.js";
 import { pageKey } from "../gap-pages.js";
@@ -67,6 +70,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
     return failed;
   });
 
+  const windows = useHunkWindows(props.model);
   const { expansion, expand, totals, pages } = useDiffGaps(
     props.model,
     props.visit,
@@ -79,15 +83,17 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   const index = useMemo(
     () =>
       new DiffRowIndex(
-        props.model,
+        windows.shown,
         expansion,
         props.viewMode,
         failedFiles,
         props.folded,
         pages ? totals : undefined,
         measurements,
+        props.model,
       ),
     [
+      windows.shown,
       props.model,
       expansion,
       totals,
@@ -222,14 +228,62 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
       );
       continue;
     }
-    const file = props.model.files[fileIndex];
+    const file = index.model.files[fileIndex];
+    const hunk = "hunkIndex" in row ? file?.hunks[row.hunkIndex] : undefined;
+    const batch = hunk?.batch;
+    if (batch) windows.visible.add(batch);
+    if (batch && !hunk.pages && row.kind === "line") {
+      const key = JSON.stringify([fileIndex, batch.band.hunk]);
+      const announce =
+        virtualRow.index >= (virtualizer.range?.startIndex ?? 0) && !announced.has(key);
+      if (announce) announced.add(key);
+      rows.push(
+        <div
+          key={virtualRow.key}
+          role="row"
+          aria-rowindex={rowIndex + 1}
+          data-index={virtualRow.index}
+          ref={measure}
+          className="meridian-diff__row meridian-diff__row--gap"
+        >
+          <span role="cell">
+            {announce &&
+              (windows.held.get(batch) === false ? (
+                <>
+                  {"Couldn't load lines "}
+                  <TryAgainButton
+                    onPress={() =>
+                      batch.source.lost.aborted && props.reload
+                        ? props.reload()
+                        : windows.retry(batch)
+                    }
+                  />
+                </>
+              ) : (
+                <LoadingNotice clock={clock} placement="inline" title="Loading lines…" />
+              ))}
+          </span>
+        </div>,
+      );
+      continue;
+    }
+    const original = index.source.files[fileIndex];
     const page =
-      row.kind === "context" && file
-        ? pageKey({ ...row, file, checkout: props.model.checkout })
-        : undefined;
+      row.kind === "context" && original
+        ? pageKey({ ...row, file: original, checkout: props.model.checkout })
+        : row.kind === "line" && file?.hunks[row.hunkIndex]?.pages
+          ? JSON.stringify([
+              fileIndex,
+              row.hunkIndex,
+              file.hunks[row.hunkIndex]?.pages?.notice(row.lineIndex, row.piece ?? 0),
+            ])
+          : undefined;
     const announceGap =
       !page || (virtualRow.index >= (virtualizer.range?.startIndex ?? 0) && !announced.has(page));
     if (page && announceGap) announced.add(page);
+    const visible =
+      virtualRow.index >= (virtualizer.range?.startIndex ?? 0) &&
+      virtualRow.index <= (virtualizer.range?.endIndex ?? -1);
     const total = file?.gap && totals.get(file.gap)?.total;
     const widest =
       total === undefined || !file?.tail ? 0 : total + Math.max(0, file.tail.base - file.tail.head);
@@ -246,12 +300,8 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         look="review"
         review={props.review}
         editor={props.editor}
-        onDraftVisible={
-          virtualRow.index >= (virtualizer.range?.startIndex ?? 0) &&
-          virtualRow.index <= (virtualizer.range?.endIndex ?? -1)
-            ? props.onDraftVisible
-            : undefined
-        }
+        visible={visible}
+        onDraftVisible={visible ? props.onDraftVisible : undefined}
         highlighted={destination === rowIndex}
         folded={props.folded?.has(index.model.files[row.fileIndex]?.path ?? "")}
         toggleFile={

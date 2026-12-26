@@ -1,10 +1,8 @@
 //! File counts and whole patches. Git names both ends in its NUL-delimited raw records and
 //! prints patches in that order. Paths need no unquoting and a patch remains usable as bytes.
 
-use std::ops::Range;
 use std::path::Path;
 
-use diffy::patch_set::{ParseOptions, PatchKind, PatchSet, PatchSetParseError};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::summary::{GitDiffPath, GitDiffSummaryResponse};
 use sidekicks_contracts::git::local::{DiffFile, DiffFileStep, DiffFileUnreadableReason};
@@ -19,11 +17,14 @@ use super::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
 pub mod branch;
 mod capture;
+pub mod catalog;
 pub mod document;
 pub mod editor;
+mod layout;
 pub mod working;
 
 pub use capture::Patch;
+pub use layout::PatchPosition;
 
 macro_rules! pinned_arguments {
     ($($arg:literal),+) => {
@@ -159,7 +160,7 @@ impl FilePatch {
 
     /// Attach attribution and issue a context read only for a text change with a regular
     /// post-image. A malformed path or a failure to bind the read fails the comparison.
-    pub async fn into_file(
+    pub fn into_file(
         self,
         newest_turn: Option<SafeInt<1>>,
         step: Option<DiffFileStep>,
@@ -167,21 +168,13 @@ impl FilePatch {
             &FilesystemPath,
             &GitObjectId,
         ) -> Result<Option<ProjectFileGap>, DiffError>,
-    ) -> Result<DiffFile, DiffError> {
+    ) -> Result<(DiffFile, Option<Patch>), DiffError> {
         let has_context = self.has_context();
         let path = FilesystemPath::new(self.path)?;
-        let (added, removed, patch) = if self.binary || self.unreadable.is_some() {
-            (0, 0, None)
-        } else {
-            let bytes = self.patch.bytes().await?;
-            (
-                self.patch.added,
-                self.patch.removed,
-                Some(String::from_utf8(bytes).unwrap_or_else(|error| {
-                    String::from_utf8_lossy(error.as_bytes()).into_owned()
-                })),
-            )
-        };
+        let patch = (!self.binary && self.unreadable.is_none()).then_some(self.patch);
+        let (added, removed) = patch
+            .as_ref()
+            .map_or((0, 0), |patch| (patch.added, patch.removed));
         // Unchanged lines are common to both sides. Use the destination even for a rename
         // so their numbering and the file in the working folder always agree.
         let gap = if has_context
@@ -203,7 +196,8 @@ impl FilePatch {
                     unreadable: self.unreadable,
                     additions: SafeInt::from_usize(added),
                     deletions: SafeInt::from_usize(removed),
-                    patch,
+                    patch_bytes: patch.as_ref().map(|patch| SafeInt::from_usize(patch.len())),
+                    patch_digest: patch.as_ref().and_then(|patch| patch.digest.clone()),
                     gap,
                     old_blob_id: self.old_blob_id,
                     new_blob_id: self.new_blob_id,
@@ -212,7 +206,7 @@ impl FilePatch {
                 }
             };
         }
-        Ok(match self.status {
+        let file = match self.status {
             b'A' => entry!(Added, None),
             b'D' => entry!(Deleted, None),
             b'R' => entry!(
@@ -220,27 +214,9 @@ impl FilePatch {
                 FilesystemPath::new(self.old_path.ok_or(DiffError::Incomplete)?)?
             ),
             _ => entry!(Modified, None),
-        })
+        };
+        Ok((file, patch))
     }
-}
-
-/// Parse all text sections for one selected path, in Git order. A type change
-/// has separate deletion and addition sections. Fail on any malformed section.
-pub fn text_sections(bytes: &[u8]) -> Result<Vec<diffy::Patch<'_, [u8]>>, PatchSetParseError> {
-    let mut sections = Vec::new();
-    for file in PatchSet::parse_bytes(bytes, ParseOptions::gitdiff()) {
-        if let PatchKind::Text(text) = file?.into_patch() {
-            sections.push(text);
-        }
-    }
-    Ok(sections)
-}
-
-/// One-based line cursors for a Git hunk side. An empty range names the line
-/// before the change, so the next unchanged line starts one later.
-pub fn hunk_lines(range: diffy::HunkRange) -> Range<usize> {
-    let start = range.start() + usize::from(range.is_empty());
-    start..start + range.len()
 }
 
 // Resolve history and read blobs under the same replacement policy as the patches.
@@ -362,6 +338,10 @@ impl Summary {
                 (added, deleted, record)
             }
         };
+        self.add(path, added, deleted)
+    }
+
+    fn add(&mut self, path: &str, added: u64, deleted: u64) -> Result<(), DiffError> {
         self.files = self.files.checked_add(1).ok_or(DiffError::Incomplete)?;
         self.additions = self
             .additions
@@ -381,24 +361,11 @@ impl Summary {
         Ok(())
     }
 
-    fn finish(mut self, unreadable: Vec<FilePatch>) -> Result<GitDiffSummaryResponse, DiffError> {
+    fn finish(self) -> Result<GitDiffSummaryResponse, DiffError> {
         if !matches!(self.next, StatField::Counts) {
             return Err(DiffError::Incomplete);
         }
-        let files = self
-            .files
-            .checked_add(SafeInt::from_usize(unreadable.len()).get())
-            .and_then(SafeInt::new)
-            .ok_or(DiffError::Incomplete)?;
-        if let Some(paths) = &mut self.paths {
-            for file in unreadable {
-                paths.push(GitDiffPath {
-                    path: FilesystemPath::new(file.path)?,
-                    additions: SafeInt::ZERO,
-                    deletions: SafeInt::ZERO,
-                });
-            }
-        }
+        let files = SafeInt::new(self.files).ok_or(DiffError::Incomplete)?;
         Ok(GitDiffSummaryResponse {
             checkout: None,
             paths: self.paths,
@@ -409,16 +376,6 @@ impl Summary {
     }
 }
 
-/// Capture and join Git's raw metadata and patch bytes. Fails on a Git, storage
-/// or decoding error, or when the two parts disagree.
-pub(crate) async fn files(
-    git: &GitRunner,
-    place: Option<&Place>,
-    call: GitCall,
-) -> Result<Vec<FilePatch>, DiffError> {
-    capture::files(git.spool(place, call).await?).await
-}
-
 /// Reads two Git revisions in one call. Dropping the future stops the read.
 pub async fn read_patches(
     git: &GitRunner,
@@ -427,7 +384,8 @@ pub async fn read_patches(
     from: &str,
     to: &str,
 ) -> Result<Vec<FilePatch>, DiffError> {
-    let mut arguments = background_read(folder, OPTIONS);
-    arguments.extend([from, to, "--"].map(std::ffi::OsString::from));
-    files(git, place, GitCall::read(arguments)).await
+    catalog::stream_patches(git, place, folder, from, to)
+        .await?
+        .collect()
+        .await
 }

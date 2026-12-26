@@ -37,7 +37,7 @@ const STORE: &str = "WITH RECURSIVE owners(id, child) AS (
   INSERT INTO workflow_step_files (workflow_run_id, workflow_version_id, node_id, changed_at, path)
     SELECT step.id, step.workflow_version_id, step.node_id, @at, path.value
       FROM step, json_each(@paths) AS path WHERE step.node_id IS NOT NULL
-  ON CONFLICT(workflow_run_id, changed_at, path) DO UPDATE SET
+  ON CONFLICT(workflow_run_id, path, changed_at) DO UPDATE SET
     workflow_version_id = excluded.workflow_version_id, node_id = excluded.node_id";
 
 /// Records one batch while the writer's step is on the run's current version.
@@ -65,19 +65,21 @@ pub(crate) async fn record_step_files(
     Ok(())
 }
 
-/// The latest step for each absolute checkout path after `from` and up to and including
-/// `through`. A missing endpoint leaves that end open. Names come from each step's pinned version.
+/// The latest step for each requested absolute checkout path after `from` and through
+/// `through`. Query and encoding errors propagate. Names come from each step's pinned version.
 pub fn read_step_files(
     connection: &Connection,
     run_id: WorkflowRunId,
-    from: Option<&WireInstant>,
-    through: Option<&WireInstant>,
+    from: &WireInstant,
+    through: &WireInstant,
+    paths: &[Option<PathBuf>],
 ) -> rusqlite::Result<HashMap<OsString, DiffFileStep>> {
     let mut statement = connection.prepare_cached(
         "WITH latest AS MATERIALIZED (
             SELECT path, node_id, workflow_version_id, MAX(changed_at)
               FROM workflow_step_files WHERE workflow_run_id = ?1
-               AND (?2 IS NULL OR changed_at > ?2) AND (?3 IS NULL OR changed_at <= ?3)
+               AND changed_at > ?2 AND changed_at <= ?3
+               AND path IN (SELECT value FROM json_each(?4))
              GROUP BY path
         )
         SELECT latest.path, latest.node_id, json_extract(node.value, '$.name')
@@ -89,8 +91,10 @@ pub fn read_step_files(
         .query_map(
             params![
                 run_id.text().as_str(),
-                from.map(WireInstant::as_str),
-                through.map(WireInstant::as_str)
+                from.as_str(),
+                through.as_str(),
+                serde_json::to_string(paths)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
             ],
             |row| {
                 Ok((

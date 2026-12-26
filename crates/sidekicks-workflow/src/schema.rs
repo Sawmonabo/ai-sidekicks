@@ -540,7 +540,7 @@ CREATE TABLE workflow_step_files (
   node_id             TEXT NOT NULL,
   changed_at          TEXT NOT NULL,
   path                TEXT NOT NULL,
-  PRIMARY KEY(workflow_run_id, changed_at, path)
+  PRIMARY KEY(workflow_run_id, path, changed_at)
 ) STRICT, WITHOUT ROWID;
 
 -- ---------------------------------------------------------------------------

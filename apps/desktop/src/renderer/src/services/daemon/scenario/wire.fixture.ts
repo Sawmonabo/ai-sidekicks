@@ -13,6 +13,13 @@
 // caller that does not hear it is handed the values at once.
 
 import { CURRENT_PROTOCOL_VERSION } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
+import type {
+  GitDiffPageRequest,
+  GitDiffPageResponse,
+  GitDiffReadRequest,
+} from "@ai-sidekicks/contracts/git/local";
+import type { ScenarioComparison } from "#fixtures/scenario.js";
+import { DIFF_STREAM } from "#shared/daemon/streams.js";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 import { FIXTURE_DEVICE_ID } from "#fixtures/data/this-device.js";
 import type {
@@ -30,7 +37,7 @@ import type {
   Unsubscribe,
 } from "#shared/preload-api.js";
 import type { ScenarioEngine } from "../engine.fixture.js";
-import { refuseAbsentCapability } from "../refusal.fixture.js";
+import { FixtureBridgeError, refuseAbsentCapability } from "../refusal.fixture.js";
 import { resolveScriptedReply } from "../scripted/reply.fixture.js";
 import { subscribeToScenario } from "./subscriptions.fixture.js";
 import {
@@ -69,6 +76,7 @@ const FIXTURE_SERVICE_STATE: MainProcessState = {
 
 /** The daemon namespace answered from one scenario's engine. */
 export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire {
+  const comparisons = new Map<SubscriptionId, ScenarioComparison>();
   return {
     // The scenario's untyped reply is cast to `DaemonResult<M>` here, the one place the fixture
     // claims a type.
@@ -76,6 +84,15 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
       method: MethodName,
       params: DaemonParams<MethodName>,
     ): Promise<ServedDaemonCall<DaemonResult<MethodName>>> => {
+      if (method === "git.diff.page") {
+        const request = params as GitDiffPageRequest;
+        return {
+          value: comparisonPage(
+            comparisons.get(request.subscriptionId),
+            request,
+          ) as DaemonResult<MethodName>,
+        };
+      }
       const logDerivedRead = LOG_DERIVED_READS.get(method);
       const reply =
         logDerivedRead !== undefined && scenarioEngine.replyFor(method) === undefined
@@ -101,8 +118,37 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
       // The delivery is untyped scenario data cast to the topic's payload; the app parses every
       // delivery at its own boundary, as it does the live bridge's. Only a shell's scrollback
       // carries bytes.
-      const follow = (): Unsubscribe =>
-        subscribeToScenario(
+      const subscriptionId = crypto.randomUUID() as SubscriptionId;
+      const follow = (): Unsubscribe => {
+        if (event === DIFF_STREAM) {
+          const comparison = scenarioEngine.scenario.comparison;
+          const selected = comparison?.select(params as GitDiffReadRequest);
+          if (!selected) {
+            onEnded?.({
+              reason: "failed",
+              message: "No comparison was scripted for this request.",
+            });
+            return () => undefined;
+          }
+          comparisons.set(subscriptionId, selected);
+          const { files, ...frame } = selected;
+          const deliver = (): void =>
+            handler({ ...frame, fileCount: files.length } as DaemonWirePayload<Topic>, []);
+          if (comparison?.afterMs) {
+            void scenarioEngine.holdReply(comparison.afterMs).then((outcome) => {
+              if (!comparisons.has(subscriptionId)) return;
+              if (outcome === "due") deliver();
+              else {
+                comparisons.delete(subscriptionId);
+                onEnded?.({ reason: "failed", message: "The comparison could not be delivered." });
+              }
+            });
+          } else deliver();
+          return () => {
+            comparisons.delete(subscriptionId);
+          };
+        }
+        return subscribeToScenario(
           scenarioEngine,
           event,
           params,
@@ -111,6 +157,7 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
           },
           onEnded,
         );
+      };
       if (onOpened === undefined) {
         return follow();
       }
@@ -120,7 +167,7 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
       let isOpen = true;
       queueMicrotask(() => {
         if (isOpen) {
-          onOpened(crypto.randomUUID() as SubscriptionId);
+          onOpened(subscriptionId);
         }
         if (isOpen) {
           unsubscribe = follow();
@@ -150,4 +197,87 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
       // A scenario's daemon always answers, so there is no service to start.
     },
   };
+}
+
+function comparisonPage(
+  selected: ScenarioComparison | undefined,
+  { window }: GitDiffPageRequest,
+): GitDiffPageResponse {
+  const encoder = new TextEncoder();
+  if (selected && window.kind === "files") {
+    return {
+      kind: "files",
+      files: selected.files
+        .slice(window.start)
+        .map(({ patch, firstLine: _firstLine, ...file }) => ({
+          ...file,
+          ...(patch !== undefined && { patchBytes: encoder.encode(patch).length }),
+        })),
+    };
+  }
+  if (selected && (window.kind === "layout" || window.kind === "blocks")) {
+    // Each scripted comparison has one hunk per changed file and a single
+    // change group. Its two path headers and range precede the signed body.
+    const blocks = selected.files.flatMap(
+      ({ patch, firstLine = 1, additions, deletions }, file) => {
+        if (!patch) return [];
+        const header = patch.split("\n", 3).join("\n") + "\n";
+        const body = patch.slice(header.length);
+        const lines = body.split("\n").length - 1;
+        return [
+          {
+            file,
+            offset: encoder.encode(header).length,
+            length: encoder.encode(body).length,
+            oldStart: firstLine,
+            newStart: firstLine,
+            oldLines: lines - additions,
+            newLines: lines - deletions,
+            lines,
+            split: lines - Math.min(additions, deletions),
+            hunk: true,
+            generated: false,
+            unterminated: false,
+          },
+        ];
+      },
+    );
+    if (window.kind === "blocks")
+      return { kind: "blocks", blocks: blocks.slice(window.start, window.start + window.count) };
+    return {
+      kind: "layout",
+      bands: blocks
+        .map((block, start) => ({
+          file: block.file,
+          start,
+          count: 1,
+          hunk: 0,
+          hunks: 1,
+          gaps: 0,
+          oldStart: block.oldStart,
+          newStart: block.newStart,
+          oldEnd: block.oldStart + block.oldLines,
+          newEnd: block.newStart + block.newLines,
+          unified: block.lines,
+          split: block.split,
+          pieces: [],
+          generated: false,
+          unterminated: false,
+        }))
+        .slice(window.start),
+    };
+  }
+  if (selected && window.kind === "patch") {
+    const patch = selected.files[window.file]?.patch;
+    if (patch !== undefined)
+      return {
+        kind: "patch",
+        data: encoder.encode(patch).slice(window.offset, window.offset + window.length),
+      };
+  }
+  throw new FixtureBridgeError(
+    "git.diff.page",
+    "reply-unscripted",
+    "This comparison page was not scripted.",
+  );
 }

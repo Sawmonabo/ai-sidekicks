@@ -78,7 +78,10 @@ export class SavedPanes {
           pane.address,
           (present, review) => {
             if (!present || restore(pane, review)) this.#forget(pane);
-            else retries.noteFailed(check);
+            else {
+              review?.releaseGit?.();
+              retries.noteFailed(check);
+            }
           },
         );
       };

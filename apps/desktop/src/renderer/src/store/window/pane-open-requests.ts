@@ -46,6 +46,7 @@ export interface PaneOpenRequest {
   readonly isCurrent?: () => boolean;
   /** Apply the press's side effects once its destination accepts it. */
   readonly onTake?: () => void;
+  readonly onDiscard?: () => void;
   readonly restoreFocus?: (() => void) | undefined;
   /** Only until the requested section or field mounts for this press. */
   readonly inspectorFocus?: InspectorFocus | undefined;
@@ -114,7 +115,7 @@ export class PaneOpenRequests {
     this.cancelFileOpen(request.sessionId);
     const held = this.#held.get(request.sessionId);
     if (held?.address.kind === "diff" || held?.address.kind === "file") {
-      this.#held.delete(request.sessionId);
+      this.discardRequest(held);
     }
     this.#waitingForReader.set(request.sessionId, request);
     this.#artifactRequests.emit(request);
@@ -156,6 +157,7 @@ export class PaneOpenRequests {
       this.cancelFileOpen(request.sessionId);
       this.#waitingForReader.delete(request.sessionId);
     }
+    if (held && held !== request) this.discardRequest(held);
     this.#held.set(request.sessionId, request);
     if (request.inspectorFocus && address.kind === "inspector")
       this.#inspectorFocus.set(sessionId, request);
@@ -169,7 +171,10 @@ export class PaneOpenRequests {
       return undefined;
     }
     this.#held.delete(sessionId);
-    if (held.isCurrent?.() === false) return undefined;
+    if (held.isCurrent?.() === false) {
+      held.onDiscard?.();
+      return undefined;
+    }
     held.onTake?.();
     return held;
   }
@@ -178,6 +183,7 @@ export class PaneOpenRequests {
   public discardRequest(request: PaneOpenRequest): void {
     if (this.#held.get(request.sessionId) !== request) return;
     this.#held.delete(request.sessionId);
+    request.onDiscard?.();
     if (this.#inspectorFocus.get(request.sessionId) === request)
       this.#inspectorFocus.delete(request.sessionId);
   }

@@ -1,17 +1,19 @@
 //! Stream listings by entry and blobs by block. A comparison needs exact byte
 //! ranges from a single Git read, so it streams to bounded anonymous storage.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::ops::Range;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::try_unfold;
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::wsl::WslStream;
@@ -23,10 +25,52 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite,
     AsyncWriteExt as _, BufReader,
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::io::StreamReader;
 
 use super::{GitCall, GitError, GitRunner, Snapshots, exited_failure};
+
+const GROUP_BYTES: usize = 16 * ARTIFACT_CHUNK_MAX_BYTES;
+// One full allowance in groups, with room for partial groups during replacement.
+const GROUP_LIMIT: usize = 2 * Snapshots::STORAGE_BYTES / GROUP_BYTES;
+const DIRECTORY_LIMIT: usize = Snapshots::STORAGE_BYTES / ARTIFACT_CHUNK_MAX_BYTES + GROUP_LIMIT;
+
+type BlockSlot = Mutex<Option<Block>>;
+
+/// Candidate blocks for Git output and its indexes. No selection, authority or file lives here.
+pub(in crate::git) struct SelectionBlocks {
+    entries: Mutex<HashMap<[u8; 32], Weak<BlockSlot>>>,
+    groups: Arc<Semaphore>,
+}
+
+impl Default for SelectionBlocks {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::default(),
+            groups: Arc::new(Semaphore::new(GROUP_LIMIT)),
+        }
+    }
+}
+
+impl SelectionBlocks {
+    // Only captures of the same candidate wait for its writer. Disk reads and writes
+    // never hold the directory lock. A failed writer leaves an empty slot.
+    fn candidate(&self, bytes: &[u8]) -> Arc<BlockSlot> {
+        let key: [u8; 32] = Sha256::digest(bytes).into();
+        let mut entries = lock(&self.entries);
+        if let Some(block) = entries.get(&key).and_then(Weak::upgrade) {
+            return block;
+        }
+        if entries.len() >= DIRECTORY_LIMIT {
+            entries.retain(|_, block| block.strong_count() > 0);
+        }
+        let slot = Arc::default();
+        if entries.len() < DIRECTORY_LIMIT {
+            entries.insert(key, Arc::downgrade(&slot));
+        }
+        slot
+    }
+}
 
 // A canceled operation can outlive its waiter. The last worker closes the same
 // handle before releasing its storage permits, even after a wall-clock timeout.
@@ -35,26 +79,194 @@ struct ChargedFile {
     storage: Option<OwnedSemaphorePermit>,
 }
 
+struct Group {
+    disk: Mutex<ChargedFile>,
+    _handle: OwnedSemaphorePermit,
+}
+
+struct Block {
+    group: Arc<Group>,
+    offset: usize,
+    length: usize,
+}
+
+impl Block {
+    fn read(&self, offset: usize, bytes: &mut [u8]) -> io::Result<()> {
+        let mut disk = lock(&self.group.disk);
+        disk.file
+            .seek(SeekFrom::Start((self.offset + offset) as u64))?;
+        disk.file.read_exact(bytes)
+    }
+
+    fn matches(&self, bytes: &[u8]) -> io::Result<bool> {
+        if bytes.len() != self.length {
+            return Ok(false);
+        }
+        let mut stored = vec![0; bytes.len()];
+        self.read(0, &mut stored)?;
+        Ok(stored == bytes)
+    }
+}
+
+struct Span {
+    end: usize,
+    block: Arc<BlockSlot>,
+}
+
+struct Tail {
+    group: Arc<Group>,
+    used: usize,
+    first_span: usize,
+}
+
+// A capture refers directly to its own ordered spans, never to a previous capture.
+#[derive(Default)]
+struct Capture {
+    spans: Vec<Span>,
+    tail: Option<Tail>,
+    index: Option<OwnedSemaphorePermit>,
+}
+
+impl Capture {
+    fn append(&mut self, cache: &Snapshots, bytes: &[u8], end: usize) -> io::Result<()> {
+        Snapshots::reserve_index(
+            &cache.index_budget(),
+            &mut self.index,
+            2 * (self.spans.len() + 1).max(4) * size_of::<Span>(),
+        )?;
+        let candidate = cache.selection_blocks.candidate(bytes);
+        let mut slot = lock(&candidate);
+        let block = match slot.as_ref() {
+            Some(existing) if existing.matches(bytes)? => Arc::clone(&candidate),
+            // A digest collision must neither use nor replace somebody else's data.
+            Some(_) => Arc::new(Mutex::new(Some(self.store(cache, bytes)?))),
+            None => {
+                *slot = Some(self.store(cache, bytes)?);
+                Arc::clone(&candidate)
+            }
+        };
+        drop(slot);
+        self.spans.push(Span { end, block });
+        Ok(())
+    }
+
+    fn store(&mut self, cache: &Snapshots, bytes: &[u8]) -> io::Result<Block> {
+        if self
+            .tail
+            .as_ref()
+            .is_none_or(|tail| tail.used + bytes.len() > GROUP_BYTES)
+        {
+            let handle = Arc::clone(&cache.selection_blocks.groups)
+                .try_acquire_owned()
+                .map_err(|_| io::ErrorKind::StorageFull)?;
+            let group = Group {
+                disk: Mutex::new(ChargedFile {
+                    file: tempfile::tempfile()?,
+                    storage: None,
+                }),
+                _handle: handle,
+            };
+            self.tail = Some(Tail {
+                group: Arc::new(group),
+                used: 0,
+                first_span: self.spans.len(),
+            });
+        }
+        let tail = self.tail.as_mut().expect("the current block has a group");
+        let offset = tail.used;
+        let mut disk = lock(&tail.group.disk);
+        cache.reserve_disk(&mut disk.storage, offset + bytes.len())?;
+        // A reader of a previous span can have moved this handle's cursor.
+        disk.file.seek(SeekFrom::Start(offset as u64))?;
+        disk.file.write_all(bytes)?;
+        tail.used += bytes.len();
+        Ok(Block {
+            group: Arc::clone(&tail.group),
+            offset,
+            length: bytes.len(),
+        })
+    }
+
+    fn rewind(&mut self, length: usize, mut buffer: Vec<u8>) -> io::Result<Vec<u8>> {
+        let keep = self.spans.partition_point(|span| span.end <= length);
+        let end = self.spans[..keep].last().map_or(0, |span| span.end);
+        // Rebuild the cut block at the same alignment as a fresh capture.
+        buffer.resize(length - end, 0);
+        self.read(end, &mut buffer)?;
+        self.spans.truncate(keep);
+        // Another capture can still read discarded spans. Never move a group's
+        // write cursor back, and drop the handle if none of its spans survive.
+        if self
+            .tail
+            .as_ref()
+            .is_some_and(|tail| tail.first_span >= keep)
+        {
+            self.tail = None;
+        }
+        Ok(buffer)
+    }
+
+    fn read(&self, mut start: usize, mut bytes: &mut [u8]) -> io::Result<()> {
+        let first = self.spans.partition_point(|span| span.end <= start);
+        for span in &self.spans[first..] {
+            if bytes.is_empty() {
+                break;
+            }
+            let slot = lock(&span.block);
+            let block = slot.as_ref().ok_or(io::ErrorKind::UnexpectedEof)?;
+            let remaining = span.end - start;
+            let (part, rest) = bytes.split_at_mut(remaining.min(bytes.len()));
+            block.read(block.length - remaining, part)?;
+            start += part.len();
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
+
+enum Disk {
+    Standalone(ChargedFile),
+    Selection(Capture),
+}
+
 /// Immutable Git output shared by the file ranges or an indexed blob.
 #[derive(Clone)]
 pub(in crate::git) struct GitStorage {
-    disk: Arc<Mutex<ChargedFile>>,
+    disk: Arc<Mutex<Disk>>,
+    index_budget: Arc<Semaphore>,
     length: usize,
 }
 
 impl GitStorage {
+    /// A patch offset belongs only to the selection that produced it, even with shared blocks.
+    pub(in crate::git) fn same_file(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.disk, &other.disk)
+    }
+
+    /// Live patch checkpoints and retained context indexes share this allocation.
+    pub(in crate::git) fn index_budget(&self) -> &Arc<Semaphore> {
+        &self.index_budget
+    }
+
     /// Exact size of this completed selection.
     pub(in crate::git) fn len(&self) -> usize {
         self.length
     }
 
-    /// Run a bounded read on the selected handle. A stalled worker retains the charge.
+    /// Run a bounded operation on a standalone file. A stalled worker retains the charge.
     pub(in crate::git) async fn read<T: Send + 'static>(
         &self,
         read: impl FnOnce(&mut File) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let disk = Arc::clone(&self.disk);
-        read_within_ceiling(&std::env::temp_dir(), move |_| read(&mut lock(&disk).file)).await
+        read_within_ceiling(&std::env::temp_dir(), move |_| match &mut *lock(&disk) {
+            Disk::Standalone(disk) => read(&mut disk.file),
+            Disk::Selection(_) => Err(io::ErrorKind::InvalidInput.into()),
+        })
+        .await
     }
 
     /// Read an exact byte range or fail on invalid offsets, short input or a stalled disk.
@@ -62,10 +274,16 @@ impl GitStorage {
         if range.start > range.end || range.end > self.length {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.read(move |file| {
-            file.seek(SeekFrom::Start(range.start as u64))?;
+        let disk = Arc::clone(&self.disk);
+        read_within_ceiling(&std::env::temp_dir(), move |_| {
             let mut bytes = vec![0; range.len()];
-            file.read_exact(&mut bytes)?;
+            match &mut *lock(&disk) {
+                Disk::Standalone(disk) => {
+                    disk.file.seek(SeekFrom::Start(range.start as u64))?;
+                    disk.file.read_exact(&mut bytes)?;
+                }
+                Disk::Selection(capture) => capture.read(range.start, &mut bytes)?,
+            }
             Ok(bytes)
         })
         .await
@@ -94,29 +312,79 @@ pub(in crate::git) struct GitSpool {
 }
 
 impl GitSpool {
-    async fn new(git: &GitRunner) -> Result<Self, GitError> {
-        let file = read_within_ceiling(&std::env::temp_dir(), |_| tempfile::tempfile())
-            .await
-            .map_err(GitError::Read)?;
+    /// Open an anonymous, charged output. Fail on a scratch disk or worker error.
+    pub(in crate::git) async fn new(git: &GitRunner) -> Result<Self, GitError> {
+        Self::open(Arc::clone(&git.snapshots), false).await
+    }
+
+    /// Start a selection stream whose completed blocks may be shared across live reads.
+    pub(in crate::git) async fn selection(git: &GitRunner) -> Result<Self, GitError> {
+        Self::open(Arc::clone(&git.snapshots), true).await
+    }
+
+    async fn open(cache: Arc<Snapshots>, shared: bool) -> Result<Self, GitError> {
+        let disk = if shared {
+            Disk::Selection(Capture::default())
+        } else {
+            let file = read_within_ceiling(&std::env::temp_dir(), |_| tempfile::tempfile())
+                .await
+                .map_err(GitError::Read)?;
+            Disk::Standalone(ChargedFile {
+                file,
+                storage: None,
+            })
+        };
         Ok(Self {
             stored: GitStorage {
-                disk: Arc::new(Mutex::new(ChargedFile {
-                    file,
-                    storage: None,
-                })),
+                disk: Arc::new(Mutex::new(disk)),
                 length: 0,
+                index_budget: cache.index_budget(),
             },
-            cache: Arc::clone(&git.snapshots),
+            cache,
             buffer: Vec::new(),
             pending: None,
         })
     }
 
-    /// Prepare a checked capture on the selected disk. Propagate scratch creation errors.
+    /// Seal the source and create its layout index under the same scratch allowance.
+    pub(in crate::git) async fn indexed(self) -> Result<(GitStorage, Self), GitError> {
+        let cache = Arc::clone(&self.cache);
+        Ok((
+            self.finish().await.map_err(GitError::Read)?,
+            Self::open(cache, true).await?,
+        ))
+    }
+
+    /// Discard provisional layout records without changing any shared blocks.
+    pub(in crate::git) async fn rewind(&mut self, length: usize) -> io::Result<()> {
+        if length > self.stored.length {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if self.pending.is_some() {
+            self.flush().await?;
+        }
+        let persisted = self.stored.length - self.buffer.len();
+        if length >= persisted {
+            self.buffer.truncate(length - persisted);
+        } else {
+            let disk = Arc::clone(&self.stored.disk);
+            let buffer = std::mem::take(&mut self.buffer);
+            self.buffer =
+                read_within_ceiling(&std::env::temp_dir(), move |_| match &mut *lock(&disk) {
+                    Disk::Selection(capture) => capture.rewind(length, buffer),
+                    Disk::Standalone(_) => Err(io::ErrorKind::InvalidInput.into()),
+                })
+                .await?;
+        }
+        self.stored.length = length;
+        Ok(())
+    }
+
+    /// Prepare a fresh Git selection. Allocate scratch only for its unmatched blocks.
     pub(in crate::git) async fn capture(
         git: &GitRunner,
     ) -> Result<(Self, GitRead<Self>), GitError> {
-        Ok((Self::new(git).await?, GitRead::Write(|state| state)))
+        Ok((Self::selection(git).await?, GitRead::Write(|state| state)))
     }
 
     /// Return the completed selection only after the last block reached the file.
@@ -148,7 +416,7 @@ impl GitSpool {
                 bound: Snapshots::STORAGE_BYTES,
             });
         }
-        let mut spool = Self::new(git).await?;
+        let mut spool = Self::selection(git).await?;
         // Keep filling a block across packet delays and flush at the declared end.
         let mut input = BufReader::new(stream.take(length));
         if tokio::io::copy_buf(&mut input, &mut spool)
@@ -174,6 +442,10 @@ impl AsyncWrite for GitSpool {
         let count = bytes
             .len()
             .min(ARTIFACT_CHUNK_MAX_BYTES - self.buffer.len());
+        // Shared physical blocks must not lift the logical limit on a Git stream.
+        if count > Snapshots::STORAGE_BYTES - self.stored.length {
+            return Poll::Ready(Err(io::ErrorKind::StorageFull.into()));
+        }
         self.buffer.extend_from_slice(&bytes[..count]);
         self.stored.length += count;
         Poll::Ready(Ok(count))
@@ -187,9 +459,15 @@ impl AsyncWrite for GitSpool {
             let cache = Arc::clone(&this.cache);
             this.pending = Some(Box::pin(async move {
                 read_within_ceiling(&std::env::temp_dir(), move |_| {
-                    let mut disk = lock(&stored.disk);
-                    cache.reserve_disk(&mut disk.storage, stored.length)?;
-                    disk.file.write_all(&bytes)?;
+                    match &mut *lock(&stored.disk) {
+                        Disk::Standalone(disk) => {
+                            cache.reserve_disk(&mut disk.storage, stored.length)?;
+                            disk.file.write_all(&bytes)?;
+                        }
+                        Disk::Selection(capture) => {
+                            capture.append(&cache, &bytes, stored.length)?
+                        }
+                    }
                     bytes.clear();
                     Ok(bytes)
                 })

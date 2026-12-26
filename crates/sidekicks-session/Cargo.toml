@@ -19,7 +19,6 @@ blake3.workspace = true
 # The web address's frozen bodies, and the wire message other crates' tests split into its
 # attachments.
 bytes.workspace = true
-diffy.workspace = true
 futures.workspace = true
 garde.workspace = true
 # The web address's signature: HMAC-SHA256 under a key minted from the system's random source.

@@ -35,6 +35,7 @@ export interface DiffSyntax {
   readonly model: DiffModel;
   readonly sources: SyntaxFiles;
   readonly context?: SyntaxContext;
+  readonly selected?: DiffFile;
 }
 
 /** Visible hunks and expanded context share one checked read and one parse per file side. */
@@ -50,7 +51,7 @@ export class SyntaxFiles {
   }
 
   /** An unchanged file retains its subscriptions even when a neighbor moves or changes. */
-  public forFile({ model, context }: DiffSyntax, index: number): FileSyntax | undefined {
+  public forFile({ model, context, selected }: DiffSyntax, index: number): FileSyntax | undefined {
     const file = model.files[index];
     if (!file) return;
     const key = syntaxFileKey(file, model.checkout);
@@ -58,7 +59,7 @@ export class SyntaxFiles {
     if (held?.key === key) return held.owner;
     const owner = new FileSyntax(this.#reader, file, {
       sources: this,
-      file: context?.file ?? file,
+      file: selected ?? context?.file ?? file,
       checkout: model.checkout,
       context,
       key,
@@ -105,11 +106,22 @@ export class SyntaxFiles {
     checkout: DiffModel["checkout"],
     signal: AbortSignal,
   ): Promise<FileSources | undefined> {
+    const paged = file.hunks.some((hunk) => hunk.pages || hunk.batch);
+    const whole = !paged || file.syntaxHunks !== undefined;
+    if (paged && file.syntaxHunks) {
+      const hunks = await file.syntaxHunks(signal);
+      if (!hunks || isReadAbandoned(signal)) return;
+      file = { ...file, hunks };
+    }
     if (file.gap && this.#readHead && file.gap.blobId === file.newBlobId) {
       const head = await this.#readHead(file, checkout, signal);
       if (!head || isReadAbandoned(signal)) return;
+      // A large deletion can leave a small, checked head. Only the reverse
+      // reconstruction needs the full patch.
+      if (!whole) return { head: head.lines, pieces: head.pieces };
       return checkedSources(file, head);
     }
+    if (!whole) return;
     // A whole creation or deletion already contains its only side. In particular,
     // a tool patch can contribute text, never permission to read a path.
     const added = file.change.kind === "added";
@@ -333,6 +345,10 @@ function fullLineStart(
 ): number | undefined {
   const range = block.context;
   if (!range) {
+    if (line.continuation) {
+      const start = color.starts[line.continuation[side] - 1];
+      return start === undefined ? undefined : start + line.continuation.column;
+    }
     const number = side === "head" ? line.headLineNumber : line.baseLineNumber;
     return number === undefined ? undefined : color.starts[number - 1];
   }

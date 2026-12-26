@@ -8,7 +8,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { ReviewDestination, ReviewFile } from "#renderer/store/session/composer-requests.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import { callDaemon } from "../reply.js";
+import { readComparison } from "./comparison.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
 import { readSessionWorkspace, type InspectedCheckout } from "./workspace.js";
 
@@ -31,6 +31,10 @@ export function showReview(
   frame.paneOpenRequests.request({
     sessionId: session.sessionId,
     address: { kind: "diff", entity: checkout },
+    ...(typeof destination === "object" &&
+      "value" in destination && {
+        onDiscard: () => session.composerRequests.discardReview(destination),
+      }),
     ...(press && { restoreFocus: press.restoreFocus, isCurrent: press.isCurrent, onTake: deliver }),
   });
 }
@@ -73,12 +77,7 @@ export async function openChanges(
   checked?: TranscriptFile,
 ): Promise<Refusal | undefined> {
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
-  const reply = await callDaemon(
-    bridge,
-    "git.diff.read",
-    { sessionId, scope: "changes", checkout },
-    { signal },
-  );
+  const reply = await readComparison(bridge, { sessionId, scope: "changes", checkout }, signal);
   if (isReadAbandoned(signal)) return;
   if (reply.status === "refused") return reply.refusal;
   let file: ReviewFile | undefined;
@@ -87,6 +86,7 @@ export async function openChanges(
   } else if (checked) {
     file = { path: checked.path, line: checked.line, changeOnly: false };
   } else if (changeCandidate !== undefined) {
+    reply.value.release();
     return unavailableFile();
   }
   showReview(

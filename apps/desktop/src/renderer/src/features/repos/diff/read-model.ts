@@ -1,12 +1,14 @@
-// The daemon's two diff reads as the model the views render. Review's read carries each file's
-// patch with its facts, so the path, kind, mode, binary, unreadable and step facts are taken from
-// the wire file, which states them for a file with no patch too, and only the hunks from its
-// parsed patch. A tool call's left-out patches come paged, a file's patch or raw text split where
-// a page ends, and each file names a move by its old path and says why it has no patch to draw.
-
+// Review indexes a pinned Git comparison. Tool patches still arrive as whole text
+// or raw fallback and never grant access to a file.
+import { HIGHLIGHT_SOURCE_MAX_BYTES } from "@ai-sidekicks/contracts/highlight";
+import { PAGE_MAX_BYTES } from "@ai-sidekicks/contracts/jsonrpc/page";
+import type { ReviewComparison } from "#renderer/store/session/composer-requests.js";
+import { readComparison } from "#renderer/services/daemon/session/comparison.js";
+import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
+import { indexPatch, PatchSource } from "./hunk/bands.js";
 import type {
   DiffFile as WireDiffFile,
-  GitDiffReadResponse,
+  GitDiffFrame,
   GitDiffReadRequest,
 } from "@ai-sidekicks/contracts/git/local";
 import type {
@@ -14,15 +16,139 @@ import type {
   TranscriptPatchListResponse,
 } from "@ai-sidekicks/contracts/transcript/operations";
 
-import type { FilePathRef } from "#shared/preload-api.js";
+import type { FilePathRef, ServedDaemonCall } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
-import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import {
+  type DaemonReply,
+  abandonedReadRefusal,
+  unwrapDaemonReply,
+} from "#renderer/services/daemon/reply.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import type { DiffFile, DiffFileChange, DiffModel } from "./model.js";
 import { parseFilePatch, unreadablePatch, type ComparedStates } from "./patch-parse.js";
+
+/** A complete catalog projected with bounded inline patches or indexes for the rest. */
+export interface IndexedComparison extends Omit<GitDiffFrame, "fileCount" | "commitCount"> {
+  readonly files: readonly IndexedFile[];
+  readonly commits?: ReviewComparison["commits"];
+}
+
+/** Keep the displayed selection alive until a replacement has been indexed successfully. */
+export class ComparisonPages {
+  #shown: ReviewComparison | undefined;
+
+  public get lost(): AbortSignal | undefined {
+    return this.#shown?.lost;
+  }
+
+  public release(): void {
+    this.#shown?.release();
+    this.#shown = undefined;
+  }
+
+  public async load(
+    bridge: PlatformBridge,
+    request: GitDiffReadRequest,
+    signal: AbortSignal,
+    supplied?: ServedDaemonCall<ReviewComparison>,
+    previous?: DiffModel,
+  ): Promise<DaemonReply<DiffModel>> {
+    const reply = supplied
+      ? { ...supplied, status: "served" as const }
+      : await readComparison(bridge, request, signal);
+    if (reply.status === "refused") return reply;
+    const comparison = reply.value;
+    comparison.transfer(signal);
+    try {
+      const files: IndexedFile[] = [];
+      const sameCheckout =
+        JSON.stringify(previous?.checkout) === JSON.stringify(comparison.checkout);
+      const held = new Map(previous?.files.map((file) => [file.path, file]));
+      const replacements: (() => void)[] = [];
+      let next = 0;
+      for (const [index, file] of comparison.files.entries()) {
+        const start = next;
+        while (comparison.layout[next]?.file === index) next++;
+        const length = file.patchBytes;
+        if (start === next || !length) {
+          files.push(file.additions || file.deletions ? { ...file, indexed: null } : file);
+          continue;
+        }
+        const bands = comparison.layout.slice(start, next);
+        const prior = held.get(file.path);
+        if (
+          prior &&
+          sameCheckout &&
+          file.oldBlobId === prior.oldBlobId &&
+          file.newBlobId === prior.newBlobId &&
+          JSON.stringify(prior.change) === JSON.stringify(changeOf(file)) &&
+          JSON.stringify(prior.gap) === JSON.stringify(file.gap)
+        ) {
+          const first = prior.hunks[0];
+          const replace = (first?.pages ?? first?.batch)?.source.replacement(
+            comparison,
+            index,
+            bands,
+          );
+          if (replace) {
+            replacements.push(replace);
+            files.push({
+              ...file,
+              ...(prior.gap && { gap: prior.gap }),
+              indexed: prior.hunks,
+              ...(prior.syntaxHunks && { syntaxHunks: prior.syntaxHunks }),
+            });
+            continue;
+          }
+        }
+        const source = new PatchSource(comparison, index, bands);
+        // Even an empty line needs a two-byte JSON separator (or the outer quotes).
+        // Skip reverse reconstruction if either side already exceeds that lower bound.
+        const fits =
+          length <= PAGE_MAX_BYTES &&
+          bands.every(
+            ({ oldEnd, newEnd }) =>
+              2 * (Math.max(oldEnd, newEnd) - 1) <= HIGHLIGHT_SOURCE_MAX_BYTES,
+          );
+        files.push({
+          ...file,
+          indexed: indexPatch(bands, source),
+          // A patch includes both sides, prefixes and headers. Bound the optional
+          // read by the transport page. The highlighter checks each side separately.
+          ...(fits && {
+            syntaxHunks: syntaxReader(source, file, length, {
+              headRef: comparison.head,
+              baseRef: comparison.base,
+            }),
+          }),
+        });
+      }
+      if (next !== comparison.layout.length || comparison.lost.aborted)
+        throw new Error("The comparison layout is unavailable.");
+      if (isReadAbandoned(signal)) throw new RefusalError(abandonedReadRefusal());
+      const model = diffModelFromRead({ ...comparison, files }, reply.fileRefs, previous);
+      for (const replace of replacements) replace();
+      this.release();
+      if (next || comparison.commits) {
+        comparison.transfer();
+        this.#shown = comparison;
+      } else comparison.release();
+      return { status: "served", value: model };
+    } catch (error) {
+      comparison.release();
+      return {
+        status: "refused",
+        refusal:
+          error instanceof RefusalError
+            ? error.refusal
+            : refuse("review", "git.readFailed", "Couldn't load changes"),
+      };
+    }
+  }
+}
 
 /** A comparison refreshed by the window that owns it. */
 export function createComparisonRead(
@@ -32,6 +158,7 @@ export function createComparisonRead(
   restoredReview?: RestoredReview,
 ): PushDrivenRead<DiffModel> {
   let previous: DiffModel | undefined;
+  const pages = new ComparisonPages();
   return new PushDrivenRead({
     clock,
     origin: "review",
@@ -39,20 +166,18 @@ export function createComparisonRead(
       const saved = reasons.includes("subscribe")
         ? restoredReview?.takeGit?.(bridge.transportReconnect.connection, request)
         : undefined;
-      const response =
-        saved?.value ??
-        unwrapDaemonReply(await callDaemon(bridge, "git.diff.read", request, { signal }));
-      const model = diffModelFromRead(response, undefined, previous);
+      const model = unwrapDaemonReply(await pages.load(bridge, request, signal, saved, previous));
       if (!isReadAbandoned(signal)) previous = model;
       return model;
     },
-    subscribe: () => () => undefined,
+    // The workflow reader owns reconnect and focus signals.
+    subscribe: () => () => pages.release(),
   });
 }
 
-/** The model one `git.diff.read` reply draws, its two ends named as the daemon named them. */
+/** Name both ends of the indexed comparison exactly as the daemon did. */
 export function diffModelFromRead(
-  response: GitDiffReadResponse,
+  response: IndexedComparison,
   fileRefs?: Readonly<Record<string, FilePathRef>>,
   previous?: DiffModel,
 ): DiffModel {
@@ -65,6 +190,8 @@ export function diffModelFromRead(
     // must replace its file, even when the displayed text is identical.
     if (
       file &&
+      (wire.indexed === file.hunks ||
+        (wire.indexed === undefined && !file.hunks[0]?.pages && !file.hunks[0]?.batch)) &&
       file.patch === wire.patch &&
       file.oldBlobId === wire.oldBlobId &&
       file.newBlobId === wire.newBlobId &&
@@ -79,7 +206,7 @@ export function diffModelFromRead(
       JSON.stringify(file.gap) === JSON.stringify(wire.gap)
     )
       return file.fileRef === fileRef ? file : { ...file, fileRef };
-    return { ...diffFileFromWire(wire, comparedStates), fileRef };
+    return { ...diffFileFromWire(wire, comparedStates, file), fileRef };
   });
   const model: DiffModel = {
     ...comparedStates,
@@ -104,7 +231,7 @@ export function diffModelFromRead(
     previous.requestBaseCommitId === model.requestBaseCommitId &&
     previous.comparisonTag === model.comparisonTag &&
     JSON.stringify(previous.checkout) === JSON.stringify(model.checkout) &&
-    JSON.stringify(previous.commits) === JSON.stringify(model.commits)
+    previous.commits === model.commits
   )
     return previous;
   return model;
@@ -125,7 +252,41 @@ export function diffModelFromPatchList(
   };
 }
 
-function diffFileFromWire(file: WireDiffFile, comparedStates: ComparedStates): DiffFile {
+type IndexedFile = WireDiffFile &
+  Pick<DiffFile, "syntaxHunks"> & {
+    readonly patch?: string;
+    readonly indexed?: DiffFile["hunks"] | null;
+  };
+
+function syntaxReader(
+  source: PatchSource,
+  file: WireDiffFile,
+  length: number,
+  compared: ComparedStates,
+): NonNullable<DiffFile["syntaxHunks"]> {
+  return async (signal) => {
+    try {
+      const bytes = await source.read(0, length, signal);
+      const parts = parseFilePatch(
+        new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes),
+        compared,
+      );
+      if (parts)
+        return contextRanges(
+          file,
+          parts.flatMap((part) => part.hunks),
+        ).hunks;
+    } catch {
+      return;
+    }
+  };
+}
+
+function diffFileFromWire(
+  file: IndexedFile,
+  comparedStates: ComparedStates,
+  previous?: DiffFile,
+): DiffFile {
   // Git can represent a change of type with two patches in one wire file.
   const parsed = file.patch ? parseFilePatch(file.patch, comparedStates) : [];
   return {
@@ -140,12 +301,23 @@ function diffFileFromWire(file: WireDiffFile, comparedStates: ComparedStates): D
     ...(file.unreadable === undefined ? {} : { unreadable: file.unreadable }),
     ...(file.step === undefined ? {} : { stepName: file.step.nodeName }),
     ...(file.patch === undefined ? {} : { patch: file.patch }),
-    ...(parsed === undefined
-      ? unreadablePatch(file.patch ?? "")
-      : contextRanges(
-          file,
-          parsed.flatMap((part) => part.hunks),
-        )),
+    ...(file.syntaxHunks && { syntaxHunks: file.syntaxHunks }),
+    ...(file.indexed === null
+      ? { hunks: [], patchUnavailable: { reason: "damaged" as const } }
+      : file.indexed !== undefined
+        ? previous && file.indexed === previous.hunks
+          ? {
+              hunks: previous.hunks,
+              ...(previous.gap && { gap: previous.gap }),
+              ...(previous.tail && { tail: previous.tail }),
+            }
+          : contextRanges(file, file.indexed)
+        : parsed === undefined
+          ? unreadablePatch(file.patch ?? "")
+          : contextRanges(
+              file,
+              parsed.flatMap((part) => part.hunks),
+            )),
   };
 }
 
@@ -161,12 +333,23 @@ function contextRanges(
   const indexed = hunks.map((hunk) => {
     const first = hunk.lines[0];
     const count =
-      first?.headLineNumber !== undefined
-        ? first.headLineNumber - head
-        : (first?.baseLineNumber ?? base) - base;
+      hunk.batch && !hunk.pages
+        ? hunk.batch.band.newStart - head
+        : hunk.pages
+          ? hunk.pages.range.newStart - head
+          : first?.headLineNumber !== undefined
+            ? first.headLineNumber - head
+            : (first?.baseLineNumber ?? base) - base;
     const gap = { base, head, count };
     head += count;
     base += count;
+    if (hunk.batch && !hunk.pages) {
+      head = hunk.batch.band.newEnd;
+      base = hunk.batch.band.oldEnd;
+    } else if (hunk.pages) {
+      head += hunk.pages.range.newLines;
+      base += hunk.pages.range.oldLines;
+    }
     for (const line of hunk.lines) {
       if (line.headLineNumber !== undefined) head += 1;
       if (line.baseLineNumber !== undefined) base += 1;

@@ -8,6 +8,7 @@
 // `services/daemon/scenario/reply.fixture.ts` owns how one reply settles. A scenario's script is
 // composed when it is first read, so a launch builds only the script it plays.
 
+import type { DiffFile, GitDiffFrame, GitDiffReadRequest } from "@ai-sidekicks/contracts/git/local";
 import type { UpdateState } from "#shared/preload-api.js";
 
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
@@ -40,6 +41,11 @@ export interface ScenarioShell {
   readonly scrollback: string;
 }
 
+/** The existing Git patch data behind a scenario's subscription and page replies. */
+export interface ScenarioComparison extends Omit<GitDiffFrame, "fileCount" | "commitCount"> {
+  readonly files: readonly (DiffFile & { readonly patch?: string; readonly firstLine?: number })[];
+}
+
 /** A scripted session: the beats it plays and the replies it answers with. */
 export interface Scenario {
   readonly id: string;
@@ -52,6 +58,10 @@ export interface Scenario {
   readonly replies: readonly ScenarioReply[];
   /** The frames streams open with, where the daemon sends one first. */
   readonly openingNotices?: readonly ScenarioOpeningNotice[];
+  readonly comparison?: {
+    readonly select: (request: GitDiffReadRequest) => ScenarioComparison | undefined;
+    readonly afterMs?: number;
+  };
   /** The session's shells, in tab order; a scenario with none lists nothing. */
   readonly shells?: readonly ScenarioShell[];
   /**

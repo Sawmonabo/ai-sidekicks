@@ -52,7 +52,10 @@ export const SCENARIO: Scenario = {
   beats: [],
   openingNotices: SESSION_LIST_OPENING_NOTICES,
   shells: TERMINAL_LEASE_SCENARIO.shells ?? [],
-  replies: TRANSCRIPT_STATES_SCENARIO.replies.filter((reply) => reply.call === "git.diff.read"),
+  replies: [],
+  ...(TRANSCRIPT_STATES_SCENARIO.comparison && {
+    comparison: TRANSCRIPT_STATES_SCENARIO.comparison,
+  }),
 };
 
 /** One session the session screen can be pointed at, with the store it renders. */

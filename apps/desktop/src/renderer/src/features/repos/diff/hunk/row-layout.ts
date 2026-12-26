@@ -1,11 +1,13 @@
 // Store maximal runs, so a whole-file replacement takes one span and a visible
 // split row can be paired without rebuilding or retaining its neighbors.
 
+import type { HunkPages } from "./pages.js";
 import type { DiffLine, DiffLineKind, DiffSide, DiffViewMode } from "../model.js";
 
 /** Which of a hunk body's lines one row addresses. The pairing, without the row. */
 export interface HunkBodyRow {
   readonly lineIndex: number;
+  readonly piece?: number;
   readonly pairedLineIndex?: number;
   /** In split view the two file endings share one note beneath the final affected row. */
   readonly missingNewline?: DiffSide | "both";
@@ -24,9 +26,11 @@ export type HunkBodyLayout =
 
 /** Cache immutable run boundaries through a resize, a fold and a neighboring edit. */
 export class HunkLayouts {
-  readonly #held = new WeakMap<readonly DiffLine[], HunkBodyLayout>();
+  readonly #held = new WeakMap<Body, HunkBodyLayout>();
+  readonly #split = new WeakMap<object, Continuations>();
+  readonly #unified = new WeakMap<object, Continuations>();
 
-  public for(lines: readonly DiffLine[], mode: DiffViewMode): HunkBodyLayout {
+  public for(lines: Body, mode: DiffViewMode): HunkBodyLayout {
     if (mode === "unified") return buildHunkBodyLayout(lines, mode);
     let paired = this.#held.get(lines);
     if (!paired) {
@@ -36,27 +40,36 @@ export class HunkLayouts {
     return paired;
   }
 
+  /** Numeric offsets stay proportional to oversized source lines. */
+  public extras(pages: HunkPages, mode: DiffViewMode): Continuations | undefined {
+    if (!pages.geometry.continuations) return;
+    const cache = mode === "split" ? this.#split : this.#unified;
+    let held = cache.get(pages.geometry);
+    if (!held) {
+      held = new Continuations(pages, this, mode);
+      cache.set(pages.geometry, held);
+    }
+    return held;
+  }
+
   /** A line maps to either its unified index or its paired row. */
-  public offset(
-    lines: readonly DiffLine[],
-    mode: DiffViewMode,
-    signedLine: number,
-  ): number | undefined {
+  public offset(lines: Body, mode: DiffViewMode, signedLine: number): number | undefined {
     const paired = this.for(lines, "split");
     if (paired.kind !== "paired") return;
     const runs = signedLine < 0 ? paired.base : paired.head;
     const number = Math.abs(signedLine);
     const run = preceding(runs, number, "number");
     if (!run || number >= run.number + run.length) return;
-    return (mode === "split" ? run.row : run.lineIndex) + number - run.number;
+    const local =
+      run.mixed && "mixed" in lines
+        ? lines.offset(run.lineIndex, mode, signedLine)
+        : number - run.number;
+    return (mode === "split" ? run.row : run.lineIndex) + local;
   }
 }
 
 /** Flatten a hunk into maximal context, insertion and positional replacement runs. */
-export function buildHunkBodyLayout(
-  lines: readonly DiffLine[],
-  viewMode: DiffViewMode,
-): HunkBodyLayout {
+export function buildHunkBodyLayout(lines: Body, viewMode: DiffViewMode): HunkBodyLayout {
   if (viewMode === "unified") return { kind: "identity", rowCount: lines.length };
   const runs: RowRun[] = [];
   const base: NumberedRun[] = [];
@@ -64,21 +77,44 @@ export function buildHunkBodyLayout(
   let row = 0;
   function numbered(side: DiffSide, lineIndex: number, length: number): void {
     if (!length) return;
-    const line = lines[lineIndex];
+    const line = lineAt(lines, lineIndex);
     const number = side === "base" ? line?.baseLineNumber : line?.headLineNumber;
     if (number !== undefined)
       (side === "base" ? base : head).push({ number, length, lineIndex, row });
   }
   walkHunkRuns(lines, {
     onLoneRun: (start, length) => {
+      const mixed = "mixed" in lines && lines.mixed(start);
+      if (mixed) {
+        base.push({
+          number: mixed.oldStart,
+          length: mixed.oldLines,
+          lineIndex: start,
+          row,
+          mixed: true,
+        });
+        head.push({
+          number: mixed.newStart,
+          length: mixed.newLines,
+          lineIndex: start,
+          row,
+          mixed: true,
+        });
+        runs.push({ row, start });
+        row += mixed.split;
+        return;
+      }
       const end = start + length - 1;
       numbered("base", start, length);
       numbered("head", start, length);
       runs.push({
         row,
         start,
-        ...(lines[end]?.noNewlineAtEnd && {
-          ending: { row: row + length - 1, side: lines[end]?.kind === "context" ? "both" : "head" },
+        ...(lineAt(lines, end)?.noNewlineAtEnd && {
+          ending: {
+            row: row + length - 1,
+            side: lineAt(lines, end)?.kind === "context" ? "both" : "head",
+          },
         }),
       });
       row += length;
@@ -87,8 +123,9 @@ export function buildHunkBodyLayout(
       const { firstDeleteIndex, firstInsertIndex, deleteCount, insertCount } = run;
       numbered("base", firstDeleteIndex, deleteCount);
       numbered("head", firstInsertIndex, insertCount);
-      const oldEnd = lines[firstDeleteIndex + deleteCount - 1]?.noNewlineAtEnd;
-      const newEnd = insertCount > 0 && lines[firstInsertIndex + insertCount - 1]?.noNewlineAtEnd;
+      const oldEnd = lineAt(lines, firstDeleteIndex + deleteCount - 1)?.noNewlineAtEnd;
+      const newEnd =
+        insertCount > 0 && lineAt(lines, firstInsertIndex + insertCount - 1)?.noNewlineAtEnd;
       runs.push({
         row,
         start: firstDeleteIndex,
@@ -149,7 +186,66 @@ export function hunkLinePartners(lines: readonly DiffLine[]): Int32Array {
   return partners;
 }
 
+type Body = readonly DiffLine[] | HunkPages;
+
+// The same split row may carry two long lines. Only the longer side adds rows.
+class Continuations {
+  public readonly total: number;
+  readonly #offsets: Uint32Array;
+  readonly #prior: Uint32Array;
+  public constructor(pages: HunkPages, layouts: HunkLayouts, mode: DiffViewMode) {
+    const count = pages.geometry.continuations;
+    const rows = new Uint32Array(count),
+      lengths = new Uint32Array(count);
+    let cursor = 0;
+    pages.geometry.pieces((index, parts) => {
+      const line = pages.position(index);
+      const signed = line?.headLineNumber ?? -(line?.baseLineNumber ?? 0);
+      const row = layouts.offset(pages, mode, signed);
+      if (row === undefined || parts < 2) return;
+      rows[cursor] = row;
+      lengths[cursor++] = parts - 1;
+    });
+    const order = Uint32Array.from({ length: cursor }, (_, i) => i);
+    order.sort((a, b) => (rows[a] ?? 0) - (rows[b] ?? 0));
+    this.#offsets = new Uint32Array(cursor);
+    this.#prior = new Uint32Array(cursor + 1);
+    let filled = 0;
+    for (const index of order) {
+      const row = rows[index] ?? 0;
+      if (filled === 0 || this.#offsets[filled - 1] !== row) this.#offsets[filled++] = row;
+      this.#prior[filled] = Math.max(
+        this.#prior[filled] ?? 0,
+        (this.#prior[filled - 1] ?? 0) + (lengths[index] ?? 0),
+      );
+    }
+    this.#offsets = this.#offsets.subarray(0, filled);
+    this.total = this.#prior[filled] ?? 0;
+  }
+
+  public at(offset: number, logical = false) {
+    let low = 0,
+      high = this.#offsets.length;
+    while (low < high) {
+      const index = Math.floor((low + high) / 2);
+      if ((this.#offsets[index] ?? 0) + (logical ? 0 : (this.#prior[index] ?? 0)) <= offset)
+        low = index + 1;
+      else high = index;
+    }
+    if (!low) return;
+    const first = this.#offsets[low - 1] ?? 0,
+      prior = this.#prior[low - 1] ?? 0;
+    return {
+      logical: first,
+      startRowIndex: first + prior,
+      prior,
+      extra: (this.#prior[low] ?? 0) - prior,
+    };
+  }
+}
+
 interface NumberedRun {
+  readonly mixed?: boolean;
   readonly number: number;
   readonly length: number;
   readonly row: number;
@@ -161,6 +257,10 @@ interface RowRun {
   readonly start: number;
   readonly replaced?: ReplacedRun;
   readonly ending?: { readonly row: number; readonly side: DiffSide | "both" };
+}
+
+function lineAt(lines: Body, index: number): DiffLine | undefined {
+  return "position" in lines ? lines.position(index) : lines[index];
 }
 
 function preceding<K extends string, T extends Record<K, number>>(
@@ -192,7 +292,7 @@ interface ReplacedRun {
  * every other line on its own. The one home of the pairing rule.
  */
 function walkHunkRuns(
-  lines: readonly DiffLine[],
+  lines: Body,
   visit: {
     readonly onLoneRun: (lineIndex: number, length: number) => void;
     readonly onReplacedRun: (run: ReplacedRun) => void;
@@ -200,7 +300,13 @@ function walkHunkRuns(
 ): void {
   let cursor = 0;
   while (cursor < lines.length) {
-    const kind = lines[cursor]?.kind;
+    const mixed = "mixed" in lines && lines.mixed(cursor);
+    if (mixed) {
+      visit.onLoneRun(cursor, mixed.lines);
+      cursor += mixed.lines;
+      continue;
+    }
+    const kind = lineAt(lines, cursor)?.kind;
     if (!kind) break;
     if (kind !== "delete") {
       const end = runEndFrom(lines, cursor, kind);
@@ -222,9 +328,10 @@ function walkHunkRuns(
 }
 
 /** The index one past the last line of the run of `kind` starting at `start`. */
-function runEndFrom(lines: readonly DiffLine[], start: number, kind: DiffLineKind): number {
+function runEndFrom(lines: Body, start: number, kind: DiffLineKind): number {
+  if ("position" in lines) return lines.end(start, kind);
   let cursor = start;
-  while (lines[cursor]?.kind === kind) {
+  while (lineAt(lines, cursor)?.kind === kind) {
     cursor += 1;
   }
   return cursor;

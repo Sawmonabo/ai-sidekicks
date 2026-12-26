@@ -25,7 +25,7 @@ use super::distribution::{Task, request};
 use super::held_checkout::{read_live_top_level, resolve_symlinks};
 use crate::folder::moved_path::rebased_path;
 use crate::git::process::{GitRunner, read_git_common_folder};
-use crate::git::worktree::reads::{parse_git_file, read_pointer_here};
+use crate::git::worktree::reads::{RECORD_COMMONDIR_FILE_NAME, parse_git_file, read_pointer_here};
 use crate::git::worktree::tree_records::ownership::{
     REPOSITORY_CONFIG, RegistrationRead, TreeRegistration, link_facts, observe_config,
     read_registration,
@@ -286,6 +286,24 @@ impl CheckoutSource {
             Err(error) => return Err(io::Error::other(error)),
         }
         let mut identity = CheckoutIdentity::sample(git, place, execution, root, common).await?;
+        if !Self::bind_owner(reads, repo, place, &mut identity).await? {
+            return Ok(None);
+        }
+        Ok(Some(Self::admitted(
+            execution.clone(),
+            root.to_path_buf(),
+            common.map(PathBuf::from),
+            repo.checkout_tree,
+            Box::new(identity),
+        )))
+    }
+
+    async fn bind_owner(
+        reads: &DatabaseReadPool,
+        repo: &WorkingFolderRepository,
+        place: Option<&Place>,
+        identity: &mut CheckoutIdentity,
+    ) -> io::Result<bool> {
         if let Some(tree) = repo.checkout_tree {
             let mount = repo.repo_mount_id;
             let owners = reads
@@ -296,21 +314,104 @@ impl CheckoutSource {
                 .await
                 .map_err(io::Error::other)?;
             let [owner] = owners.as_slice() else {
-                return Ok(None);
+                return Ok(false);
             };
-            if !same_location(place, &owner.checkout, root)
+            if !same_location(place, &owner.checkout, repo.checkout())
                 || identity.bind(&owner.registration).is_err()
             {
-                return Ok(None);
+                return Ok(false);
             }
         }
-        Ok(Some(Self::admitted(
-            execution.clone(),
-            root.to_path_buf(),
-            common.map(PathBuf::from),
-            repo.checkout_tree,
-            Box::new(identity),
-        )))
+        Ok(true)
+    }
+
+    /// Verify the stored worktree owner and both live endpoints for an already selected
+    /// comparison. Fail if any registration changed. On filesystems without a stable
+    /// directory identity, repeat full project admission instead of relying on an inode.
+    pub async fn require_selection(
+        &self,
+        git: &GitRunner,
+        reads: &DatabaseReadPool,
+        folder: &SessionWorkingFolder,
+    ) -> io::Result<()> {
+        let mismatch = || io::Error::other(CaptureStepError::CheckoutMismatch);
+        let repo = folder.repository.as_ref().ok_or_else(mismatch)?;
+        let place = folder.place.as_ref();
+        let Repository::Project {
+            identity,
+            worktree_id,
+            common,
+        } = &self.repository
+        else {
+            return Err(mismatch());
+        };
+        if !repo.is_project()
+            || repo.checkout_tree != *worktree_id
+            || repo.common != *common
+            || repo.checkout() != self.checkout_root
+            || folder.working_folder.as_ref() != Some(&self.execution_root)
+        {
+            return Err(mismatch());
+        }
+        if self.is_ambiguous() {
+            let observed = Self::project(git, reads, folder)
+                .await?
+                .ok_or_else(mismatch)?;
+            if observed != *self
+                || observed.identity().map(CheckoutIdentity::text) != Some(identity.text())
+            {
+                return Err(mismatch());
+            }
+            return Ok(());
+        }
+        if let Some(distribution) = distribution_place(place) {
+            super::distribution::verify(git, distribution, self, Task::CheckSelection).await?;
+        } else {
+            self.require_selection_here().await?;
+        }
+        if worktree_id.is_some() {
+            let mut current = identity.as_ref().clone();
+            if !Self::bind_owner(reads, repo, place, &mut current).await?
+                || current.text() != identity.text()
+            {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn require_selection_here(&self) -> io::Result<()> {
+        let source = self.clone();
+        read_within_ceiling(&self.checkout_root, move |root| {
+            if !root.is_absolute()
+                || !source.execution_root.starts_with(root)
+                || source.common().is_some_and(|common| !common.is_absolute())
+            {
+                return Err(io::Error::other(CaptureStepError::CheckoutMismatch));
+            }
+            source.require_original()?;
+            // A newly nested repository or a main tree redirected to another
+            // common directory can change Git discovery without replacing the root.
+            let absent = |entry: PathBuf| match std::fs::symlink_metadata(entry) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+                Ok(_) => Err(io::Error::other(CaptureStepError::CheckoutMismatch)),
+            };
+            if !source.is_plain() {
+                for folder in source
+                    .execution_root
+                    .ancestors()
+                    .take_while(|path| *path != root)
+                {
+                    absent(folder.join(crate::git::GIT_ENTRY_NAME))?;
+                }
+            }
+            if let Some(common) = source.common() {
+                absent(common.join(RECORD_COMMONDIR_FILE_NAME))?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// The identity observed at admission, absent for an unbound Git folder.
@@ -503,7 +604,7 @@ impl CheckoutSource {
             return Err(io::Error::other(CaptureStepError::CheckoutMismatch));
         }
         if let Some(distribution) = distribution_place(place) {
-            return super::distribution::verify(git, distribution, self).await;
+            return super::distribution::verify(git, distribution, self, Task::Verify).await;
         }
         self.verify(git, place)
             .await

@@ -2,24 +2,21 @@
 //! reader for both sides, including renames, plain captures and guest paths. A line outside the
 //! hunks uses the same checked post-image as expanded context in Review.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 
-use diffy::Line;
-use diffy::patch_set::PatchSetParseError;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::review_note::{ReviewNoteComparison, ReviewNoteScope, ReviewNoteSide};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_workspace::git::diff::branch::merge_base;
-use sidekicks_workspace::git::diff::document::{note_excerpt, read_note_gaps};
+use sidekicks_workspace::git::diff::catalog::stream_patches;
+use sidekicks_workspace::git::diff::document::read_note_gaps;
 use sidekicks_workspace::git::diff::editor::offer_paths;
-use sidekicks_workspace::git::diff::working::{PlainCapture, read_changes};
-use sidekicks_workspace::git::diff::{
-    DiffError, FilePatch, has_commit, hunk_lines, read_patches, text_sections,
-};
+use sidekicks_workspace::git::diff::working::{PlainCapture, stream_changes};
+use sidekicks_workspace::git::diff::{DiffError, FilePatch, has_commit};
 use sidekicks_workspace::git::process::{GitError, GitRunner};
 
 /// The members of a note that name its line in its comparison.
@@ -35,20 +32,6 @@ pub(crate) struct NoteLocation<'a> {
     pub(crate) side: ReviewNoteSide,
     /// The line, or the last of several.
     pub(crate) line: SafeInt<1>,
-}
-
-/// Why a noted line could not be read.
-#[derive(Debug, thiserror::Error)]
-pub enum NotedLineError {
-    /// The comparison or its checked file could not be read.
-    #[error(transparent)]
-    Comparison(#[from] DiffError),
-    /// A patch reader stopped before it returned its quotes.
-    #[error("the patch reader stopped")]
-    Reader(#[from] tokio::task::JoinError),
-    /// Git's diff of the noted file did not parse.
-    #[error("git's diff of the noted file could not be read")]
-    Patch(#[source] PatchSetParseError),
 }
 
 struct Comparison {
@@ -94,7 +77,7 @@ impl NotedLineReader {
         &self,
         base: &GitObjectId,
         head: &GitObjectId,
-    ) -> Result<Option<GitObjectId>, NotedLineError> {
+    ) -> Result<Option<GitObjectId>, DiffError> {
         if !self.has_commits(base, head).await? {
             return Ok(None);
         }
@@ -109,11 +92,16 @@ impl NotedLineReader {
         {
             Ok(commit) => Ok(Some(commit)),
             Err(DiffError::Git(GitError::Exited { code: Some(1), .. })) => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
 
-    async fn comparison(&self, comparison: &ReviewNoteComparison) -> Result<Comparison, DiffError> {
+    async fn comparison(
+        &self,
+        comparison: &ReviewNoteComparison,
+        requested: &HashMap<&str, Vec<usize>>,
+    ) -> Result<Comparison, DiffError> {
+        let includes = |path: &str| requested.contains_key(path);
         let place = self.place.as_ref();
         match comparison {
             ReviewNoteComparison::WorkingTree(_) => {
@@ -126,18 +114,20 @@ impl NotedLineReader {
                         },
                     )
                 });
-                let changes = read_changes(&self.git, place, &self.folder, plain).await?;
+                let changes = stream_changes(&self.git, place, &self.folder, plain).await?;
                 Ok(Comparison {
                     base: changes.base_commit_id,
                     head: None,
-                    files: changes.files,
+                    files: changes.files.noted_files(includes).await?,
                 })
             }
             ReviewNoteComparison::Committed(note) => {
                 let base = &note.base;
                 let head = &note.head_commit_id;
                 let files = if self.has_commits(base, head).await? {
-                    read_patches(&self.git, place, &self.folder, base.as_str(), head.as_str())
+                    stream_patches(&self.git, place, &self.folder, base.as_str(), head.as_str())
+                        .await?
+                        .noted_files(includes)
                         .await?
                 } else {
                     Vec::new()
@@ -164,8 +154,16 @@ impl NotedLineReader {
             pairs.entry(pair).or_default().push(index);
         }
         for group in pairs.into_values() {
+            let comparison = locations[group[0]].comparison;
+            let mut requested = HashMap::<_, Vec<usize>>::new();
+            for index in group {
+                requested
+                    .entry(locations[index].path.as_str())
+                    .or_default()
+                    .push(index);
+            }
             let Comparison { base, head, files } =
-                match self.comparison(locations[group[0]].comparison).await {
+                match self.comparison(comparison, &requested).await {
                     Ok(comparison) => comparison,
                     Err(error) => {
                         tracing::warn!(
@@ -175,51 +173,36 @@ impl NotedLineReader {
                         continue;
                     }
                 };
-            let mut requested = HashMap::<_, Vec<usize>>::new();
-            for index in group {
-                requested
-                    .entry(locations[index].path.as_str())
-                    .or_default()
-                    .push(index);
-            }
             for file in files {
-                let Some(mut indices) = requested.remove(file.path.as_str()) else {
+                let Some(indices) = requested.remove(file.path.as_str()) else {
                     continue;
                 };
-                if file.binary || file.is_unreadable() || file.patch.is_empty() {
-                    continue;
-                }
-                indices.retain(|&index| {
+                let mut lines = HashMap::<_, Vec<usize>>::new();
+                for index in indices {
                     let location = &locations[index];
                     if file.old_path.as_deref() != location.old_path.map(FilesystemPath::as_str) {
-                        return false;
+                        continue;
                     }
-                    match location.comparison {
-                        ReviewNoteComparison::WorkingTree(note) => {
-                            note.scope == ReviewNoteScope::Changes
-                                && note.base == base
-                                && file.matches_working_blob(note.working_tree_blob_id.as_ref())
-                        }
-                        ReviewNoteComparison::Committed(_) => true,
+                    if let ReviewNoteComparison::WorkingTree(note) = location.comparison
+                        && (note.scope != ReviewNoteScope::Changes
+                            || note.base != base
+                            || !file.matches_working_blob(note.working_tree_blob_id.as_ref()))
+                    {
+                        continue;
                     }
-                });
-                if indices.is_empty() {
-                    continue;
+                    lines
+                        .entry((location.side, location.line))
+                        .or_default()
+                        .push(index);
                 }
-                let lines = indices
-                    .iter()
-                    .map(|&index| (locations[index].side, locations[index].line))
-                    .collect();
-                match self.read_file(file, head.as_ref(), lines).await {
-                    Ok(quotes) => {
-                        for (index, quote) in indices.into_iter().zip(quotes) {
-                            result[index] = quote;
-                        }
-                    }
-                    Err(error) => tracing::warn!(
+                if let Err(error) = self
+                    .read_file(file, head.as_ref(), lines, &mut result)
+                    .await
+                {
+                    tracing::warn!(
                         error = &error as &(dyn Error + 'static),
                         "the reviewed file is unavailable"
-                    ),
+                    );
                 }
             }
         }
@@ -230,13 +213,31 @@ impl NotedLineReader {
         &self,
         mut file: FilePatch,
         head: Option<&GitObjectId>,
-        lines: Vec<Coordinate>,
-    ) -> Result<Vec<Option<String>>, NotedLineError> {
-        let bytes = file.patch.bytes().await?;
-        let (mut quotes, gaps) =
-            tokio::task::spawn_blocking(move || lines_of_change(&bytes, &lines)).await??;
+        lines: HashMap<(ReviewNoteSide, SafeInt<1>), Vec<usize>>,
+        quotes: &mut [Option<String>],
+    ) -> Result<(), DiffError> {
+        // The patch supplies hunk quotes and translates either side of a gap to the
+        // post-image. Only the checked file can supply the missing text.
+        let mut found = Vec::new();
+        let mut gaps = HashMap::<SafeInt<1>, Vec<usize>>::new();
+        for ((side, line), indices) in lines {
+            let Some(position) = file.patch.locate(side, line).await? else {
+                continue;
+            };
+            if position.excerpt.is_some() {
+                found.push((indices, position.excerpt));
+            } else if let Some(number) = u64::try_from(position.new).ok().and_then(SafeInt::new) {
+                gaps.entry(number).or_default().extend(indices);
+            }
+        }
+        // A failed lookup must not publish a partial set based on hash iteration order.
+        for (indices, quote) in found {
+            for index in indices {
+                quotes[index].clone_from(&quote);
+            }
+        }
         if gaps.is_empty() {
-            return Ok(quotes);
+            return Ok(());
         }
         let place = self.place.as_ref();
         if head.is_none()
@@ -252,7 +253,7 @@ impl NotedLineReader {
                 error = &error as &(dyn Error + 'static),
                 "the working file for expanded review lines is unavailable"
             );
-            return Ok(quotes);
+            return Ok(());
         }
         let numbers: Vec<_> = gaps.keys().copied().collect();
         match read_note_gaps(&self.git, place, &self.folder, &file, head, &numbers).await {
@@ -270,85 +271,8 @@ impl NotedLineReader {
                 )
             }
         }
-        Ok(quotes)
+        Ok(())
     }
-}
-
-type Coordinate = (ReviewNoteSide, SafeInt<1>);
-type Gaps = HashMap<SafeInt<1>, Vec<usize>>;
-
-// Scan the file once, keeping only the requested quotes. Translate old-side context to the
-// post-image using the line counts through the last preceding hunk.
-fn lines_of_change(
-    patch: &[u8],
-    lines: &[Coordinate],
-) -> Result<(Vec<Option<String>>, Gaps), NotedLineError> {
-    let requested: HashSet<_> = lines
-        .iter()
-        .filter_map(|&(side, line)| {
-            usize::try_from(line.get())
-                .ok()
-                .map(|number| (side, number))
-        })
-        .collect();
-    let mut found = HashMap::new();
-    let mut ends = Vec::new();
-    for text in text_sections(patch).map_err(NotedLineError::Patch)? {
-        for hunk in text.hunks() {
-            let old_range = hunk_lines(hunk.old_range());
-            let new_range = hunk_lines(hunk.new_range());
-            let mut old = old_range.start;
-            let mut new = new_range.start;
-            for line in hunk.lines() {
-                let mut take = |side, counter: &mut usize, text: &[u8]| {
-                    let key = (side, *counter);
-                    if requested.contains(&key) {
-                        let body = text
-                            .strip_suffix(b"\r\n")
-                            .or_else(|| text.strip_suffix(b"\n"))
-                            .unwrap_or(text);
-                        found.insert(key, note_excerpt(&String::from_utf8_lossy(body)));
-                    }
-                    *counter += 1;
-                };
-                match line {
-                    Line::Context(text) => {
-                        take(ReviewNoteSide::Added, &mut new, text);
-                        take(ReviewNoteSide::Removed, &mut old, text);
-                    }
-                    Line::Insert(text) => take(ReviewNoteSide::Added, &mut new, text),
-                    Line::Delete(text) => take(ReviewNoteSide::Removed, &mut old, text),
-                }
-            }
-            ends.push((old_range.end, new_range.end));
-        }
-    }
-    let mut quotes = vec![None; lines.len()];
-    let mut gaps = Gaps::new();
-    if !ends.is_empty() {
-        for (index, &(side, line)) in lines.iter().enumerate() {
-            let Ok(number) = usize::try_from(line.get()) else {
-                continue;
-            };
-            if let Some(text) = found.get(&(side, number)) {
-                quotes[index] = Some(text.clone());
-                continue;
-            }
-            let preceding = ends.partition_point(|&(old, _)| old <= number);
-            let head_line = if side == ReviewNoteSide::Removed && preceding > 0 {
-                let (old, new) = ends[preceding - 1];
-                new.checked_add(number - old)
-                    .and_then(|value| u64::try_from(value).ok())
-                    .and_then(SafeInt::new)
-            } else {
-                Some(line)
-            };
-            if let Some(line) = head_line {
-                gaps.entry(line).or_default().push(index);
-            }
-        }
-    }
-    Ok((quotes, gaps))
 }
 
 #[cfg(test)]

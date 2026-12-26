@@ -1,7 +1,6 @@
 import type {
   GitBranchContextReadResponse,
   GitDiffReadRequest,
-  GitDiffReadResponse,
 } from "@ai-sidekicks/contracts/git/local";
 import type { ProjectBranchListResponse } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
@@ -15,6 +14,8 @@ import { isWireRecord } from "#renderer/lib/wire/record.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { hasWorkingChanges } from "./working-changes.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
+import { comparisonRequestKey, readComparison } from "./comparison.js";
+import type { ReviewComparison } from "#renderer/store/session/composer-requests.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
@@ -103,17 +104,30 @@ export function resolveReviewOpening(
 export function restoredComparison(
   connection: symbol,
   request: GitDiffReadRequest,
-  response: ServedDaemonCall<GitDiffReadResponse>,
+  response: ServedDaemonCall<ReviewComparison>,
 ): RestoredReview | false {
-  if (!response.value.files.length) return false;
+  if (!response.value.files.length) {
+    response.value.release();
+    return false;
+  }
   let held: typeof response | undefined = response;
   return {
+    keepGit: () => held?.value.transfer(),
+    releaseGit: () => {
+      held?.value.release();
+      held = undefined;
+    },
     takeGit: (current, comparison) => {
       const reply = held;
       held = undefined;
-      return current === connection && JSON.stringify(request) === JSON.stringify(comparison)
-        ? reply
-        : undefined;
+      if (
+        current === connection &&
+        !reply?.value.lost.aborted &&
+        comparisonRequestKey(request) === comparisonRequestKey(comparison)
+      )
+        return reply;
+      reply?.value.release();
+      return undefined;
     },
   };
 }
@@ -162,7 +176,7 @@ export async function hasReviewChanges(
       };
     }
     if (comparison.scope !== "changes") {
-      const diff = await callDaemon(bridge, "git.diff.read", comparison, { signal });
+      const diff = await readComparison(bridge, comparison, signal);
       if (diff.status === "refused") return;
       const restored = restoredComparison(connection, comparison, diff);
       return restored && { ...verified, ...restored };

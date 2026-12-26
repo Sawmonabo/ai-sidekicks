@@ -20,9 +20,9 @@ import type { ProjectBranchListResponse } from "@ai-sidekicks/contracts/repo/git
 import type {
   GitBranchContextReadResponse,
   GitDiffReadRequest,
-  GitDiffReadResponse,
 } from "@ai-sidekicks/contracts/git/local";
 import type { CloudTaskDiffReadResponse } from "@ai-sidekicks/contracts/cloud";
+import type { ReviewComparison } from "../session/composer-requests.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { BlockPaneAddress, CloudTaskComparisonRef } from "#renderer/routing/panes/address.js";
 import { ModalDialogClaims } from "./modal-dialog-claims.js";
@@ -120,10 +120,14 @@ export interface RestoredReview {
     connection: symbol,
     sessionId: string,
   ) => GitBranchContextReadResponse | undefined;
+  /** Disconnect an unclaimed comparison when its saved pane is retired. */
+  readonly releaseGit?: () => void;
+  /** Transfer a successful check to the saved pane before abandoning its read. */
+  readonly keepGit?: () => void;
   readonly takeGit?: (
     connection: symbol,
     request: GitDiffReadRequest,
-  ) => ServedDaemonCall<GitDiffReadResponse> | undefined;
+  ) => ServedDaemonCall<ReviewComparison> | undefined;
   readonly takeCloud?: (
     connection: symbol,
     sessionId: string,
@@ -284,7 +288,8 @@ export class WindowStore {
     detachedAction: DetachedPaneAction,
     detachedReview?: RestoredReview,
   ): void {
-    const { layout } = this.getState();
+    const { layout, detachedReview: previous } = this.getState();
+    if (previous !== detachedReview) previous?.releaseGit?.();
     this.#store.setState({
       detachedPane: address,
       detachedReview,

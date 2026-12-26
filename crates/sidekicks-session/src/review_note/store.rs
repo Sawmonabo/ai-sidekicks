@@ -48,13 +48,14 @@ use sidekicks_store::database::stored_column::{
     text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_workspace::git::diff::DiffError;
 use sidekicks_workspace::git::worktree::watch::WatchSubscription;
 
 use crate::directory::lookups::{
     SESSION_CHANGE_STATEMENT_INDEX, SessionWriteError, session_exists, write_while_session_exists,
 };
 use crate::follower_wakes::{FollowerReadFailure, SessionFollowerWakes, send_each_read};
-use crate::review_note::diff_line::{NoteLocation, NotedLineError, NotedLineReader};
+use crate::review_note::diff_line::{NoteLocation, NotedLineReader};
 
 // All exits erase the private payload in the same write that retires the id.
 macro_rules! retire_notes {
@@ -168,7 +169,7 @@ pub enum ReviewNoteStoreError {
     Folder(#[from] ReviewNoteFolderError),
     /// A note's line could not be read.
     #[error("a review note's line could not be read")]
-    Line(#[from] NotedLineError),
+    Line(#[from] DiffError),
 }
 
 impl From<ReviewNoteStoreError> for HandlerError {

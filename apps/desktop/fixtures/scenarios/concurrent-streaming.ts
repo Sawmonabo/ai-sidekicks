@@ -59,7 +59,7 @@ import {
   composeResolvedAgent,
   findScenarioMember,
 } from "../data/opening-entries.js";
-import { WORKFLOW_RUN_DIFF_REPLIES } from "../data/workflow/run/review-diffs.js";
+import { WORKFLOW_RUN_COMPARISON } from "../data/workflow/run/review-diffs.js";
 import { SESSION_LIST_OPENING_NOTICES } from "../data/session-list.js";
 import { SETTINGS_REPLIES } from "../data/settings/replies.js";
 import { PROJECT_LIST_OPENING_NOTICES } from "../data/project-list.js";
@@ -603,6 +603,7 @@ export const CONCURRENT_STREAMING_SCENARIO: Scenario = defineScenario(
       "meter moving on every lane, and a helper run threaded to the turn that spawned it.",
     sessionId: SESSION_ID,
     startedAtIso: STARTED_AT_ISO,
+    comparison: WORKFLOW_RUN_COMPARISON,
     openingNotices: [
       ...WORKFLOW_OPENING_NOTICES,
       ...SESSION_LIST_OPENING_NOTICES,
@@ -625,7 +626,6 @@ export const CONCURRENT_STREAMING_SCENARIO: Scenario = defineScenario(
         }),
         ...SETTINGS_REPLIES,
         ...WORKFLOW_REPLIES,
-        ...WORKFLOW_RUN_DIFF_REPLIES,
       ],
     };
   },

@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useState } from "react";
 import { wideHashOf } from "#renderer/lib/text/hash.js";
 import { type ReviewHistory, ReviewVisit } from "../history.js";
-import { buildHunkBodyLayout, hunkBodyRowCount } from "../hunk/row-layout.js";
+import { HunkLayouts, hunkBodyRowCount } from "../hunk/row-layout.js";
 import type { DiffFile, DiffModel, DiffViewMode } from "../model.js";
 import type { ReviewAnnotations, ReviewLine } from "../review.js";
 
@@ -170,11 +170,22 @@ function initiallyFolded(file: DiffFile, screen: number, mode: DiffViewMode): bo
       )
   )
     return true;
+  const layouts = new HunkLayouts();
   let count = 0;
   for (const [index, hunk] of file.hunks.entries()) {
+    // A type change can put the opening lines of the new file in the second hunk.
+    if (hunk.batch?.band.generated || hunk.pages?.geometry.generated) return true;
     if (hunk.gap || hunk.precedingContext.length || (!file.gap && index > 0)) count++;
-    if (hunk.lines.length > (screen - count) * (mode === "split" ? 2 : 1)) return true;
-    count += hunkBodyRowCount(buildHunkBodyLayout(hunk.lines, mode));
+    if (hunk.batch && !hunk.pages) {
+      count += hunk.batch.length(mode === "split", !!file.gap);
+      if (count > screen) return true;
+      continue;
+    }
+    if ((hunk.pages ?? hunk.lines).length > (screen - count) * (mode === "split" ? 2 : 1))
+      return true;
+    const body = hunk.pages ?? hunk.lines;
+    count += hunkBodyRowCount(layouts.for(body, mode));
+    if (hunk.pages) count += layouts.extras(hunk.pages, mode)?.total ?? 0;
     if (count > screen) return true;
   }
   return false;

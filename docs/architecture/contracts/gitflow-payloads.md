@@ -67,7 +67,7 @@ interface GitDiffSummaryResponse {
   paths?: Array<{ path: string; additions: number; deletions: number }>;
 }
 
-// GitDiffRead returns a full comparison, one patch per file. Working changes compare against
+// GitDiffSubscribe holds a full comparison, one patch per file. Working changes compare against
 // HEAD or a plain project's first session capture and include untracked files. Branch and change
 // request comparisons can narrow to one commit. A workflow run compares two snapshot points
 // using its own capture folder with the repository's objects as an alternate.
@@ -105,7 +105,7 @@ type GitDiffReadRequest =
       from: WorkflowRunSnapshotPoint;
       to: WorkflowRunSnapshotPoint;
     };
-interface GitDiffReadResponse {
+interface GitDiffFrame {
   comparisonTag?: ReviewComparisonTag; // proof for a note in this exact comparison, absent on workflow runs
   checkout?: ReviewCheckout; // supplied for session comparisons, omitted on workflow runs
   head: string;
@@ -114,40 +114,93 @@ interface GitDiffReadResponse {
   requestUrl?: string; // the exact request that supplied the commits, on changeRequest
   requestBaseCommitId?: string; // the host's base, even while viewing one commit
   baseCommitId?: string; // exact base commit or tree, including a plain project's session start or an unborn branch's empty tree
-  files: Array<{
-    path: string;
-    oldPath?: string; // present exactly on a rename
-    // A regular file in the session checkout, in that disk's absolute form. Branch and request
-    // comparisons require the checked-out tip and matching blob. Workflow snapshots omit it.
-    openFile?: ReviewFileOffer;
-    gap?: ProjectFileGap; // source of unchanged lines, numbered on the new side
-    kind: "added" | "deleted" | "renamed" | "modified"; // a copy reads `added`
-    modeChanged?: boolean;
-    binary?: boolean;
-    // why the lines are not shown; size never is
-    unreadable?: "permissionDenied" | "notRegularFile";
-    additions: number;
-    deletions: number;
-    patch?: string; // the file's unified patch; absent for a binary file or one that could not be read
-    // git's blob id for each side, as `git diff --full-index` gives it (the working file's hash on the
-    // working side); a gap read and a held note's comparison key on it. Absent on the side where the file
-    // does not exist.
-    oldBlobId?: string;
-    newBlobId?: string;
-    newestTurn?: number; // the latest turn that changed the file; absent for a change made outside a turn
-    // on the workflowRun arm only: the step that changed the file, its node id and the name it
-    // shows, per file and never per line
-    step?: { nodeId: WorkflowNodeId; nodeName: string };
-  }>;
-  // Branch or change request commits. `agent` names the agent whose run made a commit, read from its run
-  // trailer, and a commit without one is the person's.
-  commits?: Array<{
-    commitId: string;
-    shortId: string;
-    subject: string;
-    landedAt: string;
-    agent?: { agentId: string; name: string };
-  }>;
+  fileCount: number;
+  commitCount?: number; // present on branch and change request comparisons
+}
+interface GitDiffPageRequest {
+  sessionId: SessionId;
+  subscriptionId: SubscriptionId;
+  window:
+    | { kind: "files"; start: number }
+    | { kind: "commits"; start: number }
+    | { kind: "commitSubject"; commit: number; offset: number; length: number }
+    | { kind: "layout"; start: number }
+    | { kind: "blocks"; start: number; count: number }
+    | { kind: "patch"; file: number; offset: number; length: number };
+}
+type GitDiffPageResponse =
+  | { kind: "files"; checkout?: ReviewCheckout; files: DiffFile[] }
+  | { kind: "commits"; commits: DiffCommit[]; subjectBytes?: number }
+  | { kind: "commitSubject"; data: Uint8Array }
+  | { kind: "layout"; bands: DiffBand[] }
+  | { kind: "blocks"; blocks: DiffBlock[] }
+  | { kind: "patch"; data: Uint8Array };
+interface DiffBand {
+  file: number;
+  start: number;
+  count: number;
+  hunk: number;
+  hunks: number;
+  gaps: number;
+  oldStart: number;
+  oldEnd: number;
+  newStart: number;
+  newEnd: number;
+  unified: number;
+  split: number;
+  pieces: number[];
+  generated: boolean;
+  unterminated: boolean;
+}
+interface DiffBlock {
+  file: number; // zero-based file ordinal
+  offset: number;
+  length: number;
+  oldStart: number;
+  newStart: number;
+  oldLines: number;
+  newLines: number;
+  lines: number; // logical body lines
+  split: number; // paired rows inside this block
+  hunk: boolean; // first block after a real hunk header
+  generated: boolean;
+  unterminated: boolean;
+  column?: number; // UTF-16 offset of an unprefixed piece within its logical line
+}
+interface DiffFile {
+  path: string;
+  oldPath?: string; // present exactly on a rename
+  // A regular file in the session checkout, in that disk's absolute form. Branch and request
+  // comparisons require the checked-out tip and matching blob. Workflow snapshots omit it.
+  openFile?: ReviewFileOffer;
+  gap?: ProjectFileGap; // source of unchanged lines, numbered on the new side
+  kind: "added" | "deleted" | "renamed" | "modified"; // a copy reads `added`
+  modeChanged?: boolean;
+  binary?: boolean;
+  // why the lines are not shown; size never is
+  unreadable?: "permissionDenied" | "notRegularFile";
+  additions: number;
+  deletions: number;
+  patchBytes?: number; // full patch length, absent for binary and unreadable files
+  patchDigest?: string; // SHA-256 of the original patch bytes, including all headers
+  // git's blob id for each side, as `git diff --full-index` gives it (the working file's hash on the
+  // working side); a gap read and a held note's comparison key on it. Absent on the side where the file
+  // does not exist.
+  oldBlobId?: string;
+  newBlobId?: string;
+  newestTurn?: number; // the latest turn that changed the file; absent for a change made outside a turn
+  // on the workflowRun arm only: the step that changed the file, its node id and the name it
+  // shows, per file and never per line
+  step?: { nodeId: WorkflowNodeId; nodeName: string };
+}
+// Branch or change request commits. `agent` names the agent whose run made a commit, read from its run
+// trailer, and a commit without one is the person's.
+interface DiffCommit {
+  commitId: string;
+  shortId: string;
+  subject: string;
+  landedAt: string;
+  agent?: { agentId: string; name: string };
 }
 
 // Return the gap intact with the same session, path and checkout. The service
@@ -511,7 +564,7 @@ interface ReviewNote {
 interface SessionReviewNoteAddRequest {
   sessionId: SessionId;
   checkout: ReviewCheckout;
-  comparisonTag: string; // supplied by git.diff.read for this checkout and comparison
+  comparisonTag: string; // supplied by git.diff.subscribe for this checkout and comparison
   noteId: string; // minted by the client, so a retried add makes one note
   comparison: ReviewNoteComparison;
   path: string;
@@ -574,7 +627,8 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
 | `git.branchContext.read` | `query` | `GitSessionRequest` | `GitBranchContextReadResponse` |
-| `git.diff.read` | `query` | `GitDiffReadRequest` | `GitDiffReadResponse` |
+| `git.diff.subscribe` | `subscription` | `GitDiffReadRequest` | `GitDiffFrame` (stream) |
+| `git.diff.page` | `query` | `GitDiffPageRequest` | `GitDiffPageResponse` |
 | `git.diff.summary` | `query` | `GitDiffSummaryRequest` | `GitDiffSummaryResponse` |
 | `project.file.read` | `query` | `ProjectFileReadRequest` | `ProjectFileReadResponse` |
 | `git.action.preview` | `query` | `GitActionPreviewRequest` | `GitActionPreviewResponse` |
@@ -599,6 +653,12 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 **Interrupted submissions.** The session saves a receipt before publishing, including for a verdict or summary without notes. A repeated submission key with the same request returns the recorded result once settled. While the outcome is unknown, the daemon refuses new submissions to that request and edits or removal of the selected notes. `git.review.recover` checks the original host identifiers and can discard unchanged unpublished drafts without posting a second review. If the host cannot establish the outcome, the reviewer checks the original request in a browser and supplies `resolution` to settle only the confirmed items locally.
 
 **The held-note store and its verbs.** Until the reviewer presses Add note, the session keeps unsaved words available across pane changes in memory. The daemon holds each added note beside the session's composer draft and staged files so a half-written review reaches the person's other devices. A press on the note returns to the original comparison, path, side and line or range. On a rename the note keeps both paths.
+
+After the subscription acknowledgment, `git.diff.subscribe` sends one frame and keeps the selected output until cancellation or disconnect. Each `git.diff.page` call uses the same subscription, connection and session. The desktop admits pages only from the port holding the subscription. The daemon rechecks the checkout registration or workflow owner before and after the read. Files and commits start at zero and advance by the number of returned entries. When the final commit’s subject is partial, `subjectBytes` gives its full byte count. A `commitSubject` window reads from the same commit by zero-based ordinal and byte offset.
+
+Layout pages advance by the number of returned bands until an empty page. Each band summarizes complete hunks or part of one hunk. Its zero-based `start` addresses the first block. Read up to `DIFF_BAND_BLOCKS` consecutive blocks at a time. The original hunk numbers and exclusive source bounds survive paging. Body counts omit gaps and continuation rows. The `pieces` array holds the fragment count of each long line in a band of continuations. A block contains complete signed lines, or one UTF-8 piece with a column and both side cursors. A replacement can span several pure deletion and insertion blocks. Their lines pair across boundaries by position.
+
+A patch window names the file by zero-based index. Read at most `length` bytes from `offset`, advancing by the returned attachment size until `patchBytes`. A page can end inside a line or UTF-8 character. A failed read never stands for an empty selection.
 
 `session.reviewNote.add` returns the held note on a retry with the same id. For a new id the daemon verifies the checkout and comparison tag before and after reading the line. Changes pins the checked-out commit, the first capture in a plain project or the empty tree on an unborn branch. The working blob must still match, and a deletion must still have no destination file. Branch and pull request notes pin the actual commit pair, including a selected commit's first parent. The daemon quotes the matching patch or reads expanded context from the same checked file as the diff. A stale comparison or missing line refuses the add with `git.action.unavailable`, leaving the draft available. The tag expires on daemon restart.
 

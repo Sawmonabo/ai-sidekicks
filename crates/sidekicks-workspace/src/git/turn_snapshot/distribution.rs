@@ -106,6 +106,8 @@ fn mounted(data: &Path, owner: &Path) -> io::Result<PathBuf> {
 pub(crate) enum Task {
     /// Compare with a previously bound source on the checkout's disk.
     Verify,
+    /// Recheck the registered endpoints for bytes already held by Review.
+    CheckSelection,
     /// Admission evidence collected on the checkout's own filesystem.
     Identify {
         execution: PathBuf,
@@ -159,15 +161,20 @@ pub(super) async fn verify(
     git: &GitRunner,
     distribution: &WslPlace,
     source: &CheckoutSource,
+    task: Task,
 ) -> io::Result<()> {
-    let mut stream = wsl::open(
-        git.spawner(),
-        distribution,
-        &Request(Work::Snapshot(Task::Verify)),
-    )
-    .await?;
-    stream.reply(source).await?;
-    stream.read_reply().await
+    let selection = matches!(task, Task::CheckSelection);
+    let transfer = async {
+        let mut stream =
+            wsl::open(git.spawner(), distribution, &Request(Work::Snapshot(task))).await?;
+        stream.reply(source).await?;
+        stream.read_reply().await
+    };
+    if selection {
+        tokio::time::timeout(wsl::CALL_DEADLINE, transfer).await?
+    } else {
+        transfer.await
+    }
 }
 
 impl CommandCaptureService {
@@ -422,9 +429,13 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
     });
     let data = &wsl::guest_folders(git.spawner())?.mounted_data;
     match task {
-        Task::Verify => {
+        Task::Verify | Task::CheckSelection => {
             let source: CheckoutSource = stream.read_reply().await?;
-            source.verify_bound(git, None).await?;
+            if matches!(task, Task::CheckSelection) {
+                source.require_selection_here().await?;
+            } else {
+                source.verify_bound(git, None).await?;
+            }
             stream.reply(&()).await
         }
         Task::Identify {

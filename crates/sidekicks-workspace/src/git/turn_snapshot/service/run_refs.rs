@@ -15,8 +15,9 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::git::cat_file::{CatFileAnswerError, read_commit_refs};
+use crate::git::diff::catalog::{FileStream, stream};
 use crate::git::diff::document::{Document, Repository};
-use crate::git::diff::{self, DiffError, FilePatch};
+use crate::git::diff::{self, DiffError};
 use crate::git::process::{GitCall, GitError};
 use crate::git::turn_snapshot::capture::CAPTURE_TIME_TRAILER;
 use crate::git::turn_snapshot::capture_folder::{
@@ -63,7 +64,7 @@ pub struct WorkflowDiff {
     /// The later capture.
     pub through: WireInstant,
     /// The net changes between those captures.
-    pub patches: Vec<FilePatch>,
+    pub patches: FileStream,
 }
 
 /// Why a workflow comparison could not be assembled.
@@ -186,7 +187,14 @@ impl TurnSnapshotService {
             head: end,
             from,
             through,
-            patches: diff::files(&self.recorder.git, place, call).await?,
+            patches: stream(
+                self.recorder
+                    .git
+                    .spool(place, call)
+                    .await
+                    .map_err(DiffError::from)?,
+            )
+            .await?,
         })
     }
 

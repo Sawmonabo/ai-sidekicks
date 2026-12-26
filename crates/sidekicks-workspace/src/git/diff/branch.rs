@@ -1,17 +1,22 @@
 //! Branch comparisons pinned to the two resolved commits. Commit authorship comes only from
 //! Git's interpretation of the trailers.
 
+use std::ops::Range;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::git::local::DiffCommit;
 use sidekicks_contracts::git::shared::{GitShortObjectId, HostingAddress};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::{GitDiffRange, GitObjectId, ReviewFileCommit};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_std::utf8_stream::Utf8StreamDecoder;
 
-use super::{DiffError, FilePatch, one_id, pinned_read, read_patches};
-use crate::git::process::{GitCall, GitRunner, background_read};
+use super::catalog::{BATCH_SIZE, Fields, FileStream, stream_patches};
+use super::{DiffError, FilePatch, one_id, pinned_read};
+use crate::git::process::{GitCall, GitRunner, GitStorage, background_read};
 use crate::git::worktree::reads::{
     read_branch_figures, read_current_branch, read_remote_default_branch,
 };
@@ -36,14 +41,137 @@ pub struct BranchPair {
 
 /// Changes and the full commit picker even when one commit is selected.
 pub struct BranchChanges {
-    /// The selected commit, or the tip when comparing the entire branch.
-    pub post_image: GitObjectId,
     /// The merge base or first parent that the files were compared against.
     pub base_commit_id: GitObjectId,
     /// Newest first, each with its run if named by the commit.
-    pub history: Vec<(DiffCommit, Option<RunId>)>,
+    pub history: History,
     /// Changes since the fork point or since the selected commit's parent.
-    pub files: Vec<FilePatch>,
+    pub files: FileStream,
+}
+
+/// The original log and one bounded reader over it.
+pub struct History {
+    /// The selected commit, or the tip when comparing the entire branch.
+    pub post_image: GitObjectId,
+    checked_out: bool,
+    fields: Fields,
+    source: GitStorage,
+    has_continuations: bool,
+}
+
+/// A commit with a UTF-8 subject prefix and the exact original subject range.
+#[derive(Serialize, Deserialize)]
+pub struct HistoryEntry {
+    /// The displayed commit, with its agent assigned by the service.
+    pub commit: DiffCommit,
+    /// The complete subject in the immutable Git selection.
+    pub subject: Range<usize>,
+}
+
+impl HistoryEntry {
+    /// Total subject bytes when the displayed prefix needs a continuation.
+    pub fn continuation(&self) -> Option<SafeInt<1>> {
+        (self.commit.subject.len() < self.subject.len()).then(|| {
+            SafeInt::new(self.subject.len() as u64)
+                .expect("a continued subject fits in the selection")
+        })
+    }
+}
+
+/// Only selections with long subjects retain the original log after indexing.
+pub struct Subjects(GitStorage);
+
+impl Subjects {
+    /// Read a byte window within the selected subject. Fail on invalid offsets or disk errors.
+    pub async fn read(
+        &self,
+        span: Range<usize>,
+        offset: usize,
+        length: usize,
+    ) -> Result<Vec<u8>, DiffError> {
+        if offset >= span.len() || length == 0 {
+            return Err(DiffError::Incomplete);
+        }
+        let start = span.start + offset;
+        let count = length
+            .min(span.end - start)
+            .min(sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES);
+        Ok(self.0.bytes(start..start + count).await?)
+    }
+}
+
+impl History {
+    /// Only the checked-out tip can issue editor offers.
+    pub fn checked_out_tip(&self) -> Option<&GitObjectId> {
+        self.checked_out.then_some(&self.post_image)
+    }
+
+    /// Parse a bounded batch and retain each run trailer exactly when Git reports one id.
+    /// Empty marks the end. Malformed or incomplete records fail the whole comparison.
+    pub async fn next_batch(&mut self) -> Result<Vec<(HistoryEntry, Option<RunId>)>, DiffError> {
+        let mut entries = Vec::new();
+        let fields = &mut self.fields;
+        while entries.len() < BATCH_SIZE && !fields.at_end().await? {
+            let commit_id = GitObjectId::new(fields.field().await?).ok_or(DiffError::Incomplete)?;
+            let short_id =
+                GitShortObjectId::new(fields.field().await?).ok_or(DiffError::Incomplete)?;
+            let landed_at = fields
+                .field()
+                .await?
+                .parse::<i64>()
+                .ok()
+                .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+                .and_then(WireInstant::from_timestamp)
+                .ok_or(DiffError::Incomplete)?;
+            let run = agent_run(fields).await?;
+            let (subject, span) = fields.prefix(4096).await?;
+            let commit = DiffCommit {
+                commit_id,
+                short_id,
+                subject,
+                landed_at,
+                agent: None,
+            };
+            let entry = HistoryEntry {
+                commit,
+                subject: span,
+            };
+            self.has_continuations |= entry.continuation().is_some();
+            entries.push((entry, run));
+        }
+        Ok(entries)
+    }
+
+    /// Keep the immutable byte source when a subject did not fit in its catalog row.
+    pub fn subjects(self) -> Option<Subjects> {
+        self.has_continuations.then_some(Subjects(self.source))
+    }
+}
+
+// Only one UUID after trimming is a run. Leading or trailing whitespace and
+// additional trailers can be arbitrarily long, even across block boundaries.
+async fn agent_run(fields: &mut Fields) -> Result<Option<RunId>, DiffError> {
+    let mut decoder = Utf8StreamDecoder::default();
+    let mut id = String::new();
+    let mut ended = false;
+    let mut invalid = false;
+    fields
+        .visit(|bytes| {
+            decoder.push(bytes, |part| {
+                for c in part.chars() {
+                    if c.is_whitespace() {
+                        ended |= !id.is_empty();
+                    } else if ended || id.len() >= uuid::fmt::Hyphenated::LENGTH {
+                        invalid = true;
+                        return;
+                    } else {
+                        id.push(c);
+                    }
+                }
+            });
+        })
+        .await?;
+    Ok(if invalid { None } else { RunId::new(&id).ok() })
 }
 
 async fn commit(
@@ -133,7 +261,7 @@ pub async fn read_branch(
     let head = pair.head.commit.as_str();
     let range = format!("{base}..{head}");
     let log = git
-        .run(
+        .spool(
             place,
             pinned_read(
                 root,
@@ -149,99 +277,108 @@ pub async fn read_branch(
             ),
         )
         .await?;
-    let mut fields = std::str::from_utf8(&log.stdout)?.split_terminator('\0');
-    let mut history = Vec::new();
-    while let Some(id) = fields.next() {
-        let commit_id = GitObjectId::new(id.to_owned()).ok_or(DiffError::Incomplete)?;
-        let short_id = fields
-            .next()
-            .and_then(|value| GitShortObjectId::new(value.to_owned()))
-            .ok_or(DiffError::Incomplete)?;
-        let landed_at = fields
-            .next()
-            .and_then(|value| value.parse::<i64>().ok())
-            .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-            .and_then(WireInstant::from_timestamp)
-            .ok_or(DiffError::Incomplete)?;
-        let agent_run = fields
-            .next()
-            .and_then(|trailer| RunId::new(trailer.trim()).ok());
-        let subject = fields.next().ok_or(DiffError::Incomplete)?.to_owned();
-        history.push((
-            DiffCommit {
-                commit_id,
-                short_id,
-                subject,
-                landed_at,
-                agent: None,
-            },
-            agent_run,
-        ));
+    let source = log.finish().await?;
+    let target = selected.or_else(|| saved.map(|range| &range.head_commit_id));
+    let mut history = History {
+        post_image: target.unwrap_or(&pair.head.commit).clone(),
+        checked_out: false,
+        fields: Fields::new(source.clone()),
+        source,
+        has_continuations: false,
+    };
+    // Authorize a narrowed comparison before any object outside the two tips is read.
+    let mut includes_head = false;
+    let mut includes_base = false;
+    if let Some(target) = target {
+        loop {
+            let entries = history.next_batch().await?;
+            if entries.is_empty() {
+                break;
+            }
+            for (entry, _) in entries {
+                let id = entry.commit.commit_id;
+                includes_head |= *target == id;
+                includes_base |= saved.is_some_and(|range| range.base_commit_id == id);
+            }
+        }
+        history.fields = Fields::new(history.source.clone());
     }
-    let includes = |id: &GitObjectId| history.iter().any(|(commit, _)| &commit.commit_id == id);
-    let (from, to) = if let Some(range) = saved {
+    let from = if let Some(range) = saved {
         let id = &range.head_commit_id;
         let original = &range.base_commit_id;
-        if !includes(id) || original == id {
+        if !includes_head || original == id {
             return Err(DiffError::OutsideBranch);
         }
         // Accept a former branch interval only inside this authorized history.
         // A selected merge commit may have its first parent outside the interval.
         let fork = merge_base(git, place, root, base, id.as_str()).await?;
         if &fork != original
-            && !(includes(original)
+            && !(includes_base
                 && merge_base(git, place, root, original.as_str(), id.as_str()).await? == *original)
             && commit(git, place, root, &format!("{}^1", id.as_str())).await? != *original
         {
             return Err(DiffError::OutsideBranch);
         }
-        (original.clone(), id)
+        original.clone()
     } else if let Some(id) = selected {
-        if !includes(id) {
+        if !includes_head {
             return Err(DiffError::OutsideBranch);
         }
-        let parent = commit(git, place, root, &format!("{}^1", id.as_str())).await?;
-        (parent, id)
+        commit(git, place, root, &format!("{}^1", id.as_str())).await?
     } else {
-        (
-            merge_base(git, place, root, base, head).await?,
-            &pair.head.commit,
-        )
+        merge_base(git, place, root, base, head).await?
     };
-    let mut files = read_patches(git, place, root, from.as_str(), to.as_str()).await?;
-    if !files.is_empty()
-        && *to == pair.head.commit
-        && super::checkout_head(git, place, root).await?.as_ref() == Some(&pair.head.commit)
-    {
-        super::editor::offer_paths(git, place, root, &mut files).await?;
-        let paths = files
-            .iter()
-            .filter(|file| file.open_file.is_some())
-            .map(|file| file.path.as_str());
-        let ids = working_blobs(git, place, root, paths).await?;
-        let on_tip =
-            super::checkout_head(git, place, root).await?.as_ref() == Some(&pair.head.commit);
-        for (file, blob) in files
-            .iter_mut()
-            .filter(|file| file.open_file.is_some())
-            .zip(ids)
-        {
-            if !on_tip || file.new_blob_id.as_ref() != Some(&blob) {
-                file.open_file = None;
-            } else if let Some((offer, _)) = &mut file.open_file {
-                offer.version.commit = Some(ReviewFileCommit {
-                    head: pair.head.commit.clone(),
-                    blob,
-                });
-            }
-        }
-    }
+    let to = &history.post_image;
+    let files = stream_patches(git, place, root, from.as_str(), to.as_str()).await?;
+    history.checked_out =
+        !files.is_empty() && *to == pair.head.commit && is_current(git, place, root, to).await?;
     Ok(BranchChanges {
-        post_image: to.clone(),
         base_commit_id: from,
         history,
         files,
     })
+}
+
+/// Retain offers only for a tip still checked out after the last batch. Git failures propagate.
+pub async fn is_current(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    tip: &GitObjectId,
+) -> Result<bool, DiffError> {
+    Ok(super::checkout_head(git, place, root).await?.as_ref() == Some(tip))
+}
+
+/// Offer this batch only where a working blob matches its committed post-image.
+/// The caller rechecks the tip after the last batch. File and Git failures propagate.
+pub async fn offer_tip(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    tip: &GitObjectId,
+    files: &mut [FilePatch],
+) -> Result<(), DiffError> {
+    super::editor::offer_paths(git, place, root, files).await?;
+    let paths = files
+        .iter()
+        .filter(|file| file.open_file.is_some())
+        .map(|file| file.path.as_str());
+    let ids = working_blobs(git, place, root, paths).await?;
+    for (file, blob) in files
+        .iter_mut()
+        .filter(|file| file.open_file.is_some())
+        .zip(ids)
+    {
+        if file.new_blob_id.as_ref() != Some(&blob) {
+            file.open_file = None;
+        } else if let Some((offer, _)) = &mut file.open_file {
+            offer.version.commit = Some(ReviewFileCommit {
+                head: tip.clone(),
+                blob,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Find the common ancestor used for a branch comparison or a proposed request.

@@ -156,13 +156,21 @@ pub async fn project_registration(
     let Some(source) = CheckoutSource::project(git, reads, folder).await? else {
         return Ok(None);
     };
-    let repo = folder.repository.as_ref().expect("a project has a mount");
+    registration(&source, folder).map(Some)
+}
+
+/// Bind offers to the checkout that admitted this comparison. Fail on a missing or
+/// inconsistent project or a serialization error.
+pub fn registration(
+    source: &CheckoutSource,
+    folder: &SessionWorkingFolder,
+) -> io::Result<Sha256Hex> {
+    let repo = folder.repository.as_ref().ok_or_else(stale_target)?;
     digest_canonical_json(&serde_json::json!([
         repo.checkout_tree,
         source.common(),
-        source.identity().expect("a project was admitted").text()
+        source.identity().ok_or_else(stale_target)?.text()
     ]))
-    .map(Some)
     .map_err(io::Error::other)
 }
 
@@ -541,7 +549,7 @@ fn coordinate(text: &str) -> Option<(&str, SafeInt<1>)> {
 }
 
 /// Keep a note's one-line quote within one piece, including the ellipsis.
-pub fn note_excerpt(line: &str) -> String {
+pub(super) fn note_excerpt(line: &str) -> String {
     excerpt(line, line.len() > PROJECT_FILE_GAP_PIECE_BYTES)
 }
 

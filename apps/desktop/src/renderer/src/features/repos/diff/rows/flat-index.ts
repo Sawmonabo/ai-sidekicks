@@ -9,6 +9,7 @@
 
 import {
   diffFileUnshownReason,
+  hasDiffLine,
   type ContextStart,
   type DiffHunk,
   type DiffFile,
@@ -37,14 +38,16 @@ import {
  * A row can change its absolute index without losing its measured height. */
 export class DiffMeasurements {
   public readonly layouts = new HunkLayouts();
+  /** Rows added by explicitly opened gaps inside an otherwise skippable band. */
+  public readonly expansions = new WeakMap<object, number>();
   readonly #ids = new WeakMap<object, number>();
   #next = 1;
 
   /** Reserve one address per file, its hunks and a possible tail, per view mode. */
   public address(file: DiffFile, mode: DiffViewMode): number {
-    const subject = file.gap ?? file;
+    const subject = file.gap ?? file.hunks[0]?.batch ?? file.hunks[0]?.pages?.geometry ?? file;
     let id = this.#ids.get(subject);
-    const count = file.hunks.length + 2;
+    const count = hunkOrdinal(file, file.hunks.length) + 2;
     if (id === undefined) {
       id = this.#next;
       this.#next += count * 2;
@@ -65,6 +68,8 @@ function address(id: number, offset: number): number | string {
 export class DiffRowIndex {
   readonly #mode: DiffViewMode;
   readonly #layouts: HunkLayouts;
+  /** The immutable comparison from which the mounted model was projected. */
+  public readonly source: DiffModel;
   readonly #model: DiffModel;
   readonly #fileSpans: readonly FileRowSpan[];
   readonly #rowCount: number;
@@ -83,7 +88,9 @@ export class DiffRowIndex {
     folded?: ReadonlySet<string>,
     totals?: ReadonlyMap<NonNullable<DiffFile["gap"]>, GapSize>,
     measurements = new DiffMeasurements(),
+    source: DiffModel = model,
   ) {
+    this.source = source;
     this.#model = model;
     this.#mode = viewMode;
     this.#layouts = measurements.layouts;
@@ -92,7 +99,7 @@ export class DiffRowIndex {
     let rowCursor = 0;
     model.files.forEach((file, fileIndex) => {
       const startRowIndex = rowCursor;
-      const id = measurements.address(file, viewMode);
+      const id = measurements.address(source.files[fileIndex] ?? file, viewMode);
       const size = file.gap && totals?.get(file.gap);
       const total = size?.total;
       const pieces = size && [...size.pieces].sort(([left], [right]) => left - right);
@@ -122,15 +129,37 @@ export class DiffRowIndex {
           : (hunk?.gap?.count ?? hunk?.precedingContext.length ?? tailCount);
         const key = available > 0 ? diffGapKey(file, hunkIndex) : "";
         const { spans, rows } = contextRanges(available, expansion.get(key), gap, pieces);
-        const bodyLayout = measurements.layouts.for(hunk?.lines ?? [], viewMode);
+        const batch = hunk?.batch;
+        const pending = batch && !hunk?.pages ? batch : undefined;
+        const context = !!file.gap && !size?.unavailable;
+        if (batch && hunk?.pages) {
+          if (hunk.ordinal === batch.band.hunk) measurements.expansions.delete(batch);
+          else if (rows > 1)
+            measurements.expansions.set(
+              batch,
+              (measurements.expansions.get(batch) ?? 0) + rows - 1,
+            );
+        }
+        const bodyLayout: HunkBodyLayout = pending
+          ? {
+              kind: "identity",
+              rowCount:
+                pending.length(viewMode === "split", context) +
+                (context ? (measurements.expansions.get(pending) ?? 0) : 0),
+            }
+          : measurements.layouts.for(hunk?.pages ?? hunk?.lines ?? [], viewMode);
+        const bodyExtras = hunk?.pages
+          ? measurements.layouts.extras(hunk.pages, viewMode)
+          : undefined;
+        const prior = bodyExtras?.total ?? 0;
         const separate = Boolean(
           hunk && (!file.gap || size?.unavailable) && !available && hunkIndex > 0,
         );
-        const hunkRowCount = (separate ? 1 : 0) + rows + hunkBodyRowCount(bodyLayout);
+        const hunkRowCount = (separate ? 1 : 0) + rows + hunkBodyRowCount(bodyLayout) + prior;
         if (hunkRowCount === 0) return;
         hunkSpans.push({
           hunkIndex,
-          id: id + 1 + hunkIndex,
+          id: id + 1 + hunkOrdinal(file, hunkIndex),
           context: spans,
           contextRows: rows,
           available,
@@ -139,6 +168,7 @@ export class DiffRowIndex {
           separate,
           startRowIndex: fileRowCount,
           bodyLayout,
+          bodyExtras,
           rowCount: hunkRowCount,
         });
         fileRowCount += hunkRowCount;
@@ -243,7 +273,7 @@ export class DiffRowIndex {
       const offset = withinHunk - context.startRowIndex;
       const extra = spanAt(context.extras, offset);
       const piece = pieceIndex(extra, offset);
-      const lineIndex = logicalIndex(context, extra, offset);
+      const lineIndex = logicalIndex(context.offset, extra, offset);
       if (gap) {
         // Anchor pages to source coordinates. Growing an edge preserves the
         // addresses of every already complete page, including distant jumps.
@@ -269,7 +299,22 @@ export class DiffRowIndex {
       if (withinHunk === 0) return { kind: "hunk-header", fileIndex, hunkIndex };
       withinHunk -= 1;
     }
-    const bodyRow = hunkBodyRowAt(hunkSpan.bodyLayout, withinHunk);
+    const extra = hunkSpan.bodyExtras?.at(withinHunk);
+    const piece = pieceIndex(extra, withinHunk);
+    const logical = logicalIndex(0, extra, withinHunk);
+    const bodyRow = hunkBodyRowAt(hunkSpan.bodyLayout, logical);
+    if (bodyRow && extra?.logical === logical) {
+      const { missingNewline, ...body } = bodyRow;
+      return {
+        kind: "line",
+        fileIndex,
+        hunkIndex,
+        source: "hunk-body",
+        ...body,
+        piece,
+        ...(piece === extra.extra && missingNewline && { missingNewline }),
+      };
+    }
     return bodyRow === undefined
       ? undefined
       : { kind: "line", fileIndex, hunkIndex, source: "hunk-body", ...bodyRow };
@@ -296,6 +341,30 @@ export class DiffRowIndex {
     return diffLineAt(this.#model, row, row.pairedLineIndex);
   }
 
+  /** An opaque window resolves to the visible side once its shared read completes. */
+  public signed(row: DiffLineRow): number | undefined {
+    const hunk = diffHunkAt(this.#model, row);
+    if (row.source === "hunk-body") {
+      if (hunk.pages) return hunk.pages.signed(row, this.#mode);
+      if (hunk.batch) return;
+    }
+    const line = this.pairedLineFor(row) ?? this.lineFor(row);
+    return line.headLineNumber ?? -(line.baseLineNumber ?? 0);
+  }
+
+  /** Use the same replacement runs for visible word marks in either mode. */
+  public partnerFor(row: DiffLineRow): number | undefined {
+    const pages = diffHunkAt(this.#model, row).pages;
+    const line = pages?.position(row.lineIndex);
+    if (!pages || !line || line.kind === "context") return;
+    const signed = line.headLineNumber ?? -(line.baseLineNumber ?? 0);
+    const offset = this.#layouts.offset(pages, "split", signed);
+    if (offset === undefined) return;
+    const pair = hunkBodyRowAt(this.#layouts.for(pages, "split"), offset);
+    if (pair?.pairedLineIndex === undefined) return;
+    return pair.lineIndex === row.lineIndex ? pair.pairedLineIndex : pair.lineIndex;
+  }
+
   /** Stable measured keys are arithmetic, including when TanStack enumerates offscreen rows. */
   public measurementKey(position: number): number | string {
     const file = spanAt(this.#fileSpans, position);
@@ -316,7 +385,7 @@ export class DiffRowIndex {
     if (!context || !context.shown) return [span.id, context?.offset].join(":");
     const localRow = offset - context.startRowIndex;
     const extra = spanAt(context.extras, localRow);
-    const relative = logicalIndex(context, extra, localRow);
+    const relative = logicalIndex(context.offset, extra, localRow);
     const piece = pieceIndex(extra, localRow);
     if (piece) return [span.id, relative, piece].join("/");
     return address(-span.id, -relative - 1);
@@ -336,7 +405,17 @@ export class DiffRowIndex {
     if (!line && hunk === undefined) return file.startRowIndex;
     for (const span of file.hunkSpans) {
       const start = file.startRowIndex + span.startRowIndex;
-      if (hunk === span.hunkIndex)
+      const body = source.hunks[span.hunkIndex];
+      const ordinal = hunkOrdinal(source, span.hunkIndex);
+      if (
+        hunk !== undefined &&
+        body?.batch &&
+        !body.pages &&
+        hunk > ordinal &&
+        hunk < ordinal + body.batch.band.hunks
+      )
+        return start + span.contextRows + Number(span.separate);
+      if (hunk === ordinal)
         return (
           start +
           (gapStart === undefined
@@ -344,7 +423,6 @@ export class DiffRowIndex {
             : (spanAt(span.context, gapStart, "offset")?.startRowIndex ?? 0))
         );
       if (!line) continue;
-      const body = source.hunks[span.hunkIndex];
       const first = body?.precedingContext[0];
       const initial =
         line < 0
@@ -364,8 +442,20 @@ export class DiffRowIndex {
         return firstRow + logical + prior;
       }
       if (!body) continue;
-      const offset = this.#layouts.offset(body.lines, this.#mode, line);
-      if (offset !== undefined) return start + span.rowCount - span.bodyLayout.rowCount + offset;
+      if (
+        body.batch &&
+        !body.pages &&
+        hasDiffLine(body, line < 0 ? "base" : "head", Math.abs(line))
+      )
+        return start + span.contextRows + Number(span.separate);
+      const offset = this.#layouts.offset(body.pages ?? body.lines, this.#mode, line);
+      if (offset !== undefined) {
+        const extra = span.bodyExtras?.at(offset, true);
+        const prior = extra
+          ? extra.prior + (extra.logical === offset ? Math.min(extra.extra, piece) : extra.extra)
+          : 0;
+        return start + span.contextRows + Number(span.separate) + offset + prior;
+      }
     }
     if (
       line &&
@@ -414,11 +504,22 @@ export function diffHunkAt(model: DiffModel, row: DiffLineRow): DiffHunk {
 export function diffLineAt(model: DiffModel, row: DiffLineRow, lineIndex: number): DiffLine {
   const hunk = diffHunkAt(model, row);
   const line =
-    row.source === "preceding-context" ? hunk.precedingContext[lineIndex] : hunk.lines[lineIndex];
+    row.source === "preceding-context"
+      ? hunk.precedingContext[lineIndex]
+      : (hunk.pages?.position(lineIndex) ?? hunk.lines[lineIndex]);
   if (line === undefined) {
     throw new Error(`No line ${String(lineIndex)} in hunk ${String(row.hunkIndex)}.`);
   }
   return line;
+}
+
+/** Keep real hunk numbers stable through materialization and eviction. */
+export function hunkOrdinal(file: DiffFile, index: number): number {
+  const hunk = file.hunks[index];
+  if (hunk) return hunk.ordinal ?? index;
+  const last = file.hunks.at(-1);
+  if (!last?.batch && last?.ordinal === undefined) return index;
+  return (last?.ordinal ?? 0) + (last?.batch && !last.pages ? last.batch.band.hunks : 1);
 }
 
 /** A file span retains its original file index regardless of the row count before it. */
@@ -463,6 +564,7 @@ interface HunkRowSpan {
   readonly separate: boolean;
   readonly gap: ContextStart | undefined;
   readonly bodyLayout: HunkBodyLayout;
+  readonly bodyExtras: ReturnType<HunkLayouts["extras"]>;
   readonly rowCount: number;
 }
 
@@ -536,11 +638,9 @@ function pieceIndex(extra: ExtraSpan | undefined, offset: number): number {
   return distance <= extra.extra ? distance : 0;
 }
 
-function logicalIndex(context: ContextSpan, extra: ExtraSpan | undefined, offset: number): number {
+function logicalIndex(first: number, extra: ExtraSpan | undefined, offset: number): number {
   return (
-    context.offset +
-    offset -
-    (extra ? extra.prior + Math.min(offset - extra.startRowIndex, extra.extra) : 0)
+    first + offset - (extra ? extra.prior + Math.min(offset - extra.startRowIndex, extra.extra) : 0)
   );
 }
 

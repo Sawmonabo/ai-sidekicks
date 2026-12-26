@@ -24,9 +24,10 @@ use sidekicks_std::utf8_stream::Utf8Check;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitStorage};
+use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitStorage, SelectionBlocks};
 
 const BLOCK: usize = PROJECT_FILE_GAP_PIECE_BYTES;
+const INDEX_UNIT: usize = 2 * (size_of::<Block>() + size_of::<LongLine>());
 const PIECE: u64 = BLOCK as u64;
 const IDLE: Duration = Duration::from_secs(60);
 
@@ -36,6 +37,8 @@ pub(super) type Slot = Arc<OnceLock<Snapshot>>;
 /// issues a different key. A note batch ends on its final line or on expiry.
 pub(crate) struct Snapshots {
     pub(super) reads: KeyedLock<ProjectFileGapTag>,
+    /// Only immutable chunks still held by live selections can be shared.
+    pub(in crate::git) selection_blocks: SelectionBlocks,
     entries: Mutex<LruCache<ProjectFileGapTag, (Instant, Slot)>>,
     expiring: AtomicBool,
     blocks: Arc<Semaphore>,
@@ -46,15 +49,14 @@ impl Default for Snapshots {
     fn default() -> Self {
         Self {
             reads: KeyedLock::new(),
+            selection_blocks: SelectionBlocks::default(),
             entries: Mutex::new(LruCache::new(
                 NonZeroUsize::new(32).expect("positive capacity"),
             )),
             expiring: AtomicBool::new(false),
             // Charge both live and cached reads. Allow one Git output budget
             // for indexes including vector growth and sixteen for scratch data.
-            blocks: Arc::new(Semaphore::new(
-                GIT_OUTPUT_MAX_BYTES / (2 * (size_of::<Block>() + size_of::<LongLine>())),
-            )),
+            blocks: Arc::new(Semaphore::new(GIT_OUTPUT_MAX_BYTES / INDEX_UNIT)),
             disk: Arc::new(Semaphore::new(Self::STORAGE_BYTES / BLOCK)),
         }
     }
@@ -63,6 +65,31 @@ impl Default for Snapshots {
 impl Snapshots {
     /// Bound the combined anonymous contents of live comparisons and cached blobs.
     pub(in crate::git) const STORAGE_BYTES: usize = 16 * GIT_OUTPUT_MAX_BYTES;
+
+    /// Share only the index allowance with immutable Git storage. A stored
+    /// snapshot cannot point back to the cache which owns it.
+    pub(in crate::git) fn index_budget(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.blocks)
+    }
+
+    /// Charge a growing patch index against the same memory as checked source
+    /// coordinates. The charge follows that index into the catalog writer.
+    pub(in crate::git) fn reserve_index(
+        budget: &Arc<Semaphore>,
+        held: &mut Option<OwnedSemaphorePermit>,
+        bytes: usize,
+    ) -> io::Result<()> {
+        let units = bytes.div_ceil(INDEX_UNIT);
+        let current = held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
+        if units > current {
+            let amount = u32::try_from(units - current).map_err(|_| io::ErrorKind::StorageFull)?;
+            let permits = Arc::clone(budget)
+                .try_acquire_many_owned(amount)
+                .map_err(|_| io::ErrorKind::StorageFull)?;
+            reserve(held, permits);
+        }
+        Ok(())
+    }
 
     /// Reserve scratch blocks before writing through `end`, including partial writes.
     /// Fail without waiting when all remaining space belongs to live reads.

@@ -23,6 +23,7 @@ import { DiffRenderer } from "./DiffRenderer.js";
 import { DiffToolbar } from "./DiffToolbar.js";
 import { ReviewDraft } from "./ReviewDraft.js";
 import { useDiffViewControls } from "../hooks/useDiffViewControls.js";
+import { useHunkLines } from "../hooks/useHunkWindows.js";
 import { diffFileChangeNotes, type DiffModel } from "../model.js";
 import { diffFileCountLabels } from "../rows/row-text.js";
 import { useDiffModelViewState } from "../hooks/useDiffModelViewState.js";
@@ -132,6 +133,11 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
     (liveWidth !== undefined || !autoFold || showNarrowFiles);
   const { folded, toggleFile, toggleAll } = modelViewState;
   const target = review?.target;
+  const lookup = useMemo(
+    () => [target?.path === review?.filePath && target?.side === "added" ? target : undefined],
+    [target, review?.filePath],
+  );
+  const [onChange] = useHunkLines(diff, lookup);
   const clock = useBridgeClock();
   function chooseFile(path: string | undefined): void {
     review?.cancelPendingOpen();
@@ -149,21 +155,9 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
       !file.binary &&
       !file.unreadable &&
       !file.patchUnavailable &&
-      (file.gap
-        ? Boolean(
-            (file.tail && target.line >= file.tail.head) ||
-            file.hunks.some(
-              (hunk) =>
-                hunk.gap &&
-                target.line >= hunk.gap.head &&
-                target.line < hunk.gap.head + hunk.gap.count,
-            ),
-          )
-        : !file.hunks.some((hunk) =>
-            hunk.lines.some((line) => line.headLineNumber === target.line),
-          ))
+      onChange === false
     );
-  }, [diff, target, review?.filePath]);
+  }, [diff, target, review?.filePath, onChange]);
   const isSingleFile = standalone || outsidePatch || diff.files.length === 1;
   if (empty) {
     return (

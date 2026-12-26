@@ -30,6 +30,7 @@ export interface IntralineReading {
  */
 export class IntralineSegmentCache {
   readonly #model: DiffModel;
+  readonly #windows = new WeakMap<DiffModel, IntralineSegmentCache>();
   readonly #alignmentWorker: AlignmentWorker;
   /**
    * The computed readings, least recently read first. A `Map`, since insertion order is the
@@ -68,6 +69,16 @@ export class IntralineSegmentCache {
   public constructor(model: DiffModel, alignmentWorker: AlignmentWorker) {
     this.#model = model;
     this.#alignmentWorker = alignmentWorker;
+  }
+
+  /** Reuse the mounted window's alignment worker and paired readings on both sides. */
+  public forWindow(model: DiffModel): IntralineSegmentCache {
+    let held = this.#windows.get(model);
+    if (!held) {
+      held = new IntralineSegmentCache(model, this.#alignmentWorker);
+      this.#windows.set(model, held);
+    }
+    return held;
   }
 
   /**

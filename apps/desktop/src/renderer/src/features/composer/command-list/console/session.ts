@@ -6,6 +6,7 @@ import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
+import { readComparison } from "#renderer/services/daemon/session/comparison.js";
 import { showReview } from "#renderer/services/daemon/session/open-changes.js";
 import { toggleAutoMemory } from "#renderer/services/daemon/session/inspector.js";
 import { voices } from "#renderer/services/voice/controller.js";
@@ -116,15 +117,13 @@ export function mountedActions(
       if (isReadAbandoned(signal)) return { status: "not-run" };
       if (workspace.status === "refused") return workspace;
       if (workspace.value === undefined) return AS_TYPED;
-      const changes = await callDaemon(
-        bridge,
-        "git.diff.read",
-        { sessionId, scope: "changes" },
-        { signal },
-      );
+      const changes = await readComparison(bridge, { sessionId, scope: "changes" }, signal);
       if (isReadAbandoned(signal)) return { status: "not-run" };
       if (changes.status === "refused") return changes;
-      if (changes.value.files.length === 0) return AS_TYPED;
+      if (changes.value.files.length === 0) {
+        changes.value.release();
+        return AS_TYPED;
+      }
       showReview(input.frameStore, sessionStore, workspace.value, changes);
       return APPLIED;
     } finally {

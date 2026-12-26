@@ -35,7 +35,6 @@ import { useCheckoutDiff } from "../hooks/useCheckoutDiff.js";
 import { diffChangeCounts, type DiffModel } from "../model.js";
 import {
   matchesNoteAnchor,
-  selectAllCommits,
   type HostedReview,
   type ReviewSession,
   type ReviewTarget,
@@ -127,7 +126,8 @@ export function CheckoutReview({
     branch.change,
     cancelPendingOpen,
     waiting ? undefined : openingComparison,
-    restored,
+    view.restoredReview,
+    Boolean(view.restoredReview && !restored && !reading && !retryProject),
   );
   const { select, comparison, state, showNotes } = checkout;
   const diff = state.kind === "loaded" ? state.value : undefined;
@@ -408,15 +408,11 @@ export function CheckoutReview({
             {comparison.scope !== "changes" && diff?.commits && (
               <CommitPicker
                 commits={diff.commits}
+                picked={checkout.picked}
+                retry={checkout.retryLost ?? checkout.retry}
                 selected={comparison.commitId}
                 range={comparison.range}
-                change={(commit) => {
-                  if (comparison.range || comparison.commitId !== commit?.commitId) {
-                    const whole = selectAllCommits(comparison);
-                    if (whole.scope !== "changes")
-                      select(commit ? { ...whole, commitId: commit.commitId } : whole);
-                  }
-                }}
+                change={checkout.pickCommit}
               />
             )}
           </div>
@@ -487,7 +483,7 @@ export function CheckoutReview({
             filePath: checkout.filePath,
             fileVisit: checkout.fileVisit,
             cancelPendingOpen,
-            reload,
+            reload: checkout.retryLost ?? reload,
             target:
               wrongAnchor || (checkout.target?.threadId && !canPlaceThreads)
                 ? undefined

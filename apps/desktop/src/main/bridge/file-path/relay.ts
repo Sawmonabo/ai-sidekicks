@@ -10,12 +10,12 @@
 // Where each verb carries a path is named here once, by the contract's member names: a member is
 // a key, and `*` is each element of a list. The client helper asks main for these swaps only on
 // the verbs `FILE_PATH_METHODS` names, so a window call that carries no path never reaches main,
-// and for a mint on a frame or transcript page only where `mayOfferPathsToOpen` finds one may sit.
+// and for a mint on a frame or page only where `mayOfferPathsToOpen` finds one may sit.
 
 import type { RepoMountReadResponse } from "@ai-sidekicks/contracts/repo/folders";
 import type { ReviewFileOffer, ReviewFileOrigin } from "@ai-sidekicks/contracts/repo/git-reads";
 import { GIT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/git/methods";
-import type { GitDiffReadResponse } from "@ai-sidekicks/contracts/git/local";
+import type { GitDiffPageResponse } from "@ai-sidekicks/contracts/git/local";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import nodePath from "node:path";
 
@@ -66,7 +66,7 @@ const FORM_FOLDERS: readonly RequestPathMember[] = [
 ];
 const FILE_READ = REPO_METHOD_DESCRIPTORS["project.file.read"].method;
 const PATH_RESOLVE = TRANSCRIPT_METHOD_DESCRIPTORS["transcript.path.resolve"].method;
-const DIFF_READ = GIT_METHOD_DESCRIPTORS["git.diff.read"].method;
+const DIFF_PAGE = GIT_METHOD_DESCRIPTORS["git.diff.page"].method;
 const MOUNT_READ = REPO_METHOD_DESCRIPTORS["repoMount.read"].method;
 const WORKSPACE_LIST = REPO_METHOD_DESCRIPTORS["workspace.list"].method;
 const MEMORY_READ = SESSION_INSPECTOR_METHOD_DESCRIPTORS["session.memory.read"].method;
@@ -125,7 +125,7 @@ const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new M
   [CLONE_PREVIEW, [["folder"]]],
   [MOUNT_READ, [["canonicalRoot"]]],
   [WORKSPACE_LIST, [["workspaces", "*", "fsRoot"]]],
-  [DIFF_READ, [["files", "*", "openFile"]]],
+  [DIFF_PAGE, [["files", "*", "openFile"]]],
   [FILE_READ, [["openFile"]]],
   [PATH_RESOLVE, [["paths", "*", "file", "openFile"]]],
   [
@@ -166,11 +166,11 @@ const TRIGGER_INPUTS: ReadonlySet<string> = new Set([
   WORKFLOW_RUN_CONTROL_METHOD_DESCRIPTORS["workflow.node.execute"].method,
 ]);
 
-/** Every verb whose request or reply carries a path main swaps or mints a token for. */
+/** Verbs needing a request swap. Comparison pages only offer paths on a file reply. */
 export const FILE_PATH_METHODS: ReadonlySet<string> = new Set([
   ...TRIGGER_INPUTS,
   ...REQUEST_PATH_MEMBERS.keys(),
-  ...REPLY_PATH_LOCATIONS.keys(),
+  ...Array.from(REPLY_PATH_LOCATIONS.keys()).filter((method) => method !== DIFF_PAGE),
 ]);
 
 /**
@@ -181,8 +181,9 @@ export function readsReplyPaths(method: string): boolean {
   return REPLY_PATH_LOCATIONS.has(method) || method === ATTACHMENT_ADD_METHOD;
 }
 
-/** Skip parsing a frame or page unless it could hold a settings notice. */
+/** Skip parsing a frame or page unless it could hold a settings notice or file offer. */
 export function mayOfferPathsToOpen(method: string, json: string): boolean {
+  if (method === DIFF_PAGE) return json.includes('"openFile"');
   return (
     EVENT_LOCATIONS.has(method) &&
     json.includes(`"${NOTICE}"`) &&
@@ -197,16 +198,17 @@ export function replyFileOffers(method: string, value: unknown): unknown {
       ? { openFile: value["openFile"], checkout: value["checkout"] }
       : undefined;
   }
-  if (method !== DIFF_READ) return value;
-  const diff = value as GitDiffReadResponse;
-  return {
-    checkout: diff.checkout,
-    files: diff.files.flatMap(({ openFile }) => (openFile ? [{ openFile }] : [])),
-  };
+  return value;
 }
 
-/** Keep transcript bodies out of the helper's mint request to main. */
+/** Keep transcript bodies and comparison pages out of the helper's mint request to main. */
 export function eventFileOffers(method: string, value: unknown): unknown {
+  if (method === DIFF_PAGE) {
+    const diff = value as GitDiffPageResponse;
+    if (diff.kind !== "files") return undefined;
+    const files = diff.files.flatMap(({ openFile }) => (openFile ? [{ openFile }] : []));
+    return files.length ? { checkout: diff.checkout, files } : undefined;
+  }
   const entries = Array.from(settingsNotices(method, value));
   return method === SESSION_EVENT_SUBSCRIBE_METHOD
     ? { changes: entries.map((event) => ({ event })) }
@@ -263,9 +265,9 @@ export function mintTokensForPaths(
   const mount = method === MOUNT_READ ? (value as RepoMountReadResponse) : undefined;
   const location = typeof mount?.place === "object" ? mount.place : sessionId;
   const refsByPath = new Map<string, FilePathRef>();
-  const needsOrigin = method === DIFF_READ || method === FILE_READ || method === PATH_RESOLVE;
+  const needsOrigin = method === DIFF_PAGE || method === FILE_READ || method === PATH_RESOLVE;
   const checkout = needsOrigin
-    ? (value as Pick<GitDiffReadResponse, "checkout"> | undefined)?.checkout
+    ? (value as Pick<ReviewFileOrigin, "checkout"> | undefined)?.checkout
     : undefined;
   for (const offer of offeredPaths(method, value)) {
     const memory = method === MEMORY_READ ? (offer as SessionMemoryEntry) : undefined;

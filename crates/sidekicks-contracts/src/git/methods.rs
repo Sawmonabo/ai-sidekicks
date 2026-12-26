@@ -9,12 +9,13 @@ use crate::git::hosting::{
     GitReviewThreadReplyResponse, GitReviewThreadResolveRequest, GitReviewThreadResolveResponse,
     GitReviewerListRequest, GitReviewerListResponse, GitSessionRequest,
 };
+use crate::git::local::pages::{GitDiffPageRequest, GitDiffPageResponse};
 use crate::git::local::summary::{GitDiffSummaryRequest, GitDiffSummaryResponse};
 use crate::git::local::{
     GitActFrame, GitActionExecuteRequest, GitActionExecuteResponse, GitActionPreviewRequest,
     GitActionPreviewResponse, GitActionSubscribeRequest, GitBranchContextReadResponse,
     GitChangeRequestTextGenerateRequest, GitChangeRequestTextGenerateResponse,
-    GitCommitMessageGenerateResponse, GitDiffReadRequest, GitDiffReadResponse,
+    GitCommitMessageGenerateResponse, GitDiffFrame, GitDiffReadRequest,
 };
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -52,11 +53,19 @@ methods! {
             result: GitBranchContextReadResponse,
             refusals: [SessionNotFound, GitReadFailed],
         },
-        /// One comparison's whole diff.
-        GitDiffRead = query "git.diff.read" {
+        /// Keep one immutable comparison until the subscriber leaves.
+        GitDiffSubscribe = subscription "git.diff.subscribe" {
             mutating: false,
             params: GitDiffReadRequest,
-            result: GitDiffReadResponse,
+            result: SubscribeAcknowledgmentResponse,
+            emission: GitDiffFrame,
+            refusals: [SessionNotFound, GitReadFailed],
+        },
+        /// One window of a selected comparison.
+        GitDiffPage = query "git.diff.page" {
+            mutating: false,
+            params: GitDiffPageRequest,
+            result: GitDiffPageResponse,
             refusals: [SessionNotFound, GitReadFailed],
         },
         /// The working folder's file and line counts for Review.
