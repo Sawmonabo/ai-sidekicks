@@ -38,8 +38,8 @@ enum ClaudeMoveAsked {
 struct ClaudeMoveWaiting {
     establishment: Arc<ClaudeSessionEstablishment>,
     bindings: Arc<dyn RuntimeBindingWriter>,
-    session: SessionToMove,
-    from: ProviderAccountId,
+    session_id: SessionId,
+    heard: oneshot::Receiver<ClaudeFirstRequest>,
     landing: oneshot::Receiver<Result<ClaudeAccountLanding, DriverError>>,
 }
 
@@ -79,7 +79,7 @@ pub(super) async fn move_claude_sessions(
         match asked {
             Ok(ClaudeMoveAsked::Landed(moved)) => Ok(moved),
             Ok(ClaudeMoveAsked::Waiting(waiting)) => {
-                let session_id = waiting.session.session_id;
+                let session_id = waiting.session_id;
                 waiting.land().await.map_err(|error| (session_id, error))
             }
             Err(failed) => Err(failed),
@@ -137,13 +137,20 @@ async fn ask_claude_move(
         bindings: Arc::clone(&legs.bindings),
         binding_id: session.binding_id.clone(),
     };
-    let landing =
-        restarts.ask_account_move(session.session_id, to, leg, ClaudeAccountMoveAsker::Person);
+    let (watch, heard) = oneshot::channel();
+    let landing = restarts
+        .ask_account_move(
+            session.session_id,
+            to,
+            leg,
+            ClaudeAccountMoveAsker::Person(watch),
+        )
+        .await;
     Ok(ClaudeMoveAsked::Waiting(ClaudeMoveWaiting {
         bindings: Arc::clone(&legs.bindings),
         establishment,
-        session,
-        from,
+        session_id: session.session_id,
+        heard,
         landing,
     }))
 }
@@ -152,7 +159,7 @@ impl ClaudeMoveWaiting {
     // Answers once the relaunch landed, with how the session's first request goes after; a move a
     // newer one replaced answers where the session landed, its first request that move's.
     async fn land(self) -> Result<SessionAccountMove, DriverError> {
-        let session_id = self.session.session_id;
+        let session_id = self.session_id;
         let landing = self
             .landing
             .await
@@ -163,25 +170,19 @@ impl ClaudeMoveWaiting {
                 landing.provider_account_id,
             ));
         }
-        let (watch, heard) = oneshot::channel();
-        if let Some(stream) = self.establishment.streams.get(session_id) {
-            stream.watch_first_request(watch);
-        }
+        let heard = self.heard;
         let hand_back = ClaudeHandBack {
             establishment: self.establishment,
             bindings: self.bindings,
             session_id,
             binding_id: landing.binding_id,
-            previous: self.from,
+            previous: landing.previous,
         };
         // Its own task, so the hand-back is made whether or not anyone waits on the answer.
         let watching = tokio::spawn(async move {
             match heard.await {
                 Ok(ClaudeFirstRequest::Answered) => Ok(FirstRequestAfterMove::Ran),
-                Ok(ClaudeFirstRequest::LoginRefused) => {
-                    hand_back.hand_back().await?;
-                    Ok(FirstRequestAfterMove::HandedBack)
-                }
+                Ok(ClaudeFirstRequest::LoginRefused) => hand_back.hand_back().await,
                 // The process ended, or a later move took the watch, before a request was answered.
                 Err(_unheard) => Ok(FirstRequestAfterMove::Unobserved),
             }
@@ -204,25 +205,34 @@ impl ClaudeHandBack {
     // again on that account between turns, unless a person's switch waits, which stands. An
     // account left that no longer resolves, as one removed, takes nothing back: the session stays
     // on the account it moved to, failing with why.
-    async fn hand_back(self) -> Result<(), DriverError> {
-        self.establishment
+    async fn hand_back(self) -> Result<FirstRequestAfterMove, DriverError> {
+        // A later switch can supersede even a failed folder read. The restart decides
+        // whether this refusal still owns the move before acting on the result.
+        let folders = self
+            .establishment
             .sources
             .account_folders(&self.previous)
-            .await?;
+            .await
+            .map(drop);
         let session_id = self.session_id;
         let restarts = &self.establishment.task_services.restarts;
-        let live = restarts
-            .slots()
-            .live_session(session_id)
-            .ok_or_else(|| DriverError::from(session_process_unavailable(session_id)))?;
         let leg = ClaudeLegBinding {
             bindings: self.bindings,
             binding_id: self.binding_id,
         };
-        restarts
-            .relaunch_on_account(&live, self.previous, leg, ClaudeAccountMoveAsker::Driver)
-            .await
-            .map(drop)
+        let moved = restarts
+            .relaunch_on_account(
+                session_id,
+                self.previous,
+                leg,
+                ClaudeAccountMoveAsker::HandBack(folders),
+            )
+            .await?;
+        Ok(if moved {
+            FirstRequestAfterMove::HandedBack
+        } else {
+            FirstRequestAfterMove::Unobserved
+        })
     }
 }
 

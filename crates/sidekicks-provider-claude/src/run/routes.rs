@@ -351,13 +351,19 @@ impl ClaudeRunRoutes {
         }
     }
 
-    /// Whether a run, a command or a turn Claude Code started by itself whose run is opening holds
-    /// the session's turn, so no other turn may start.
+    /// Whether a run, command or Claude Code's own opening holds the session's turn.
     pub(crate) fn is_turn_held(&self, session_id: SessionId) -> bool {
-        self.lock()
+        self.with_idle_turn(session_id, || ()).is_none()
+    }
+
+    /// Reserve a transition before a new turn can start. Do not reenter routes from `take`.
+    pub(crate) fn with_idle_turn<T>(&self, id: SessionId, take: impl FnOnce() -> T) -> Option<T> {
+        let routes = self.lock();
+        routes
             .turns
-            .get(&session_id)
-            .is_some_and(|turn| turn.borrow().holder.is_some())
+            .get(&id)
+            .is_none_or(|turn| turn.borrow().holder.is_none())
+            .then(take)
     }
 
     /// Whether a run holds the session's turn, over a command or not.

@@ -3,10 +3,11 @@
 //! session's move waits for its turn to settle, and a move asked while one waits, or while the
 //! relaunch that settle began has not read its account yet, joins it: a person's switch takes the
 //! account and leg of whatever waits, while the driver's own relaunch onto an account (a hand-back,
-//! a re-supplied token) never replaces a person's switch and lands where that switch lands.
+//! a re-supplied token) is canceled when superseded by a person's switch.
 
+use std::collections::HashMap;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -15,12 +16,18 @@ use sidekicks_provider::driver::AccountFoldersError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::{failed_resume_error, session_process_unavailable};
 use sidekicks_provider::driver::session_control::DriverResumeResult;
+use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
-use super::{ClaudeRestartStage, ClaudeRestartTable, ClaudeSessionRestarts};
+use super::{
+    ClaudeRelaunchMark, ClaudeRestartStage, ClaudeRestartTable, ClaudeSessionRestarts,
+    ClaudeSessionStanding,
+};
+use crate::delivery::stream::{ClaudeFirstRequest, ClaudeSessionStream};
 use crate::session::establishment::resume::ClaudeResumedConversation;
+use crate::session::slots::ClaudeSlotClose;
 use crate::session::state::LiveClaudeSession;
 
 // One session's moves onto another account: whether its relaunch onto one runs, and the move the
@@ -41,16 +48,33 @@ struct ClaudeAskedAccountMove {
     joined: Vec<AccountLandingSender>,
 }
 
+// One queued move after it reserved both the idle process and its successor.
+struct ClaudeAccountRelaunch<'a> {
+    asked: ClaudeAskedAccountMove,
+    close: ClaudeSlotClose,
+    relaunching: ClaudeRelaunchMark<'a>,
+}
+
 type AccountLandingSender = oneshot::Sender<Result<ClaudeAccountLanding, DriverError>>;
 
 /// Who asks a session's move onto another account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeAccountMoveAsker {
-    /// The person's switch, which replaces any move waiting.
-    Person,
-    /// The driver's own relaunch, a hand-back or a re-supplied token, which a person's move
-    /// waiting stands over.
-    Driver,
+    /// The person's switch replaces any move waiting and watches its own first request.
+    Person(oneshot::Sender<ClaudeFirstRequest>),
+    /// A replacement credential for the original process admission.
+    Token(Weak<()>),
+    /// A refusal from the move identified by the leg and the previous account's availability.
+    HandBack(Result<(), AccountFoldersError>),
+}
+
+/// First request of a move. A maintenance restart changes the launch binding and, only if
+/// recorded, the stored binding. The original binding still identifies the move.
+pub(crate) struct ClaudeAccountWatch {
+    owner: RuntimeBindingId,
+    launch: RuntimeBindingId,
+    binding_id: RuntimeBindingId,
+    account: ProviderAccountId,
+    answer: Option<oneshot::Sender<ClaudeFirstRequest>>,
 }
 
 /// Where a session's move onto another account landed: the binding its relaunched process runs
@@ -62,6 +86,8 @@ pub(crate) struct ClaudeAccountLanding {
     pub(crate) binding_id: RuntimeBindingId,
     /// The account.
     pub(crate) provider_account_id: ProviderAccountId,
+    /// The payer this process actually replaced, which can change while the move waits.
+    pub(crate) previous: ProviderAccountId,
     /// Whether another move landed the session.
     pub(crate) is_replaced: bool,
 }
@@ -77,6 +103,33 @@ pub(crate) struct ClaudeLegBinding {
 }
 
 impl ClaudeLegBinding {
+    // Another account or build may have relaunched the session after the person picked it.
+    // A settings restart also mints a launch id, but keeps the prior stored binding.
+    async fn follow_relaunch(
+        &mut self,
+        engine: &dyn RunHost,
+        live: &LiveClaudeSession,
+    ) -> Result<(), DriverError> {
+        if live
+            .resumed_binding_id
+            .as_ref()
+            .is_none_or(|launch| launch == &self.binding_id)
+        {
+            return Ok(());
+        }
+        let current = engine
+            .read_session_leg(live.session_id, crate::DESCRIPTOR.provider_id())
+            .await
+            .map_err(DriverError::Internal)?
+            .filter(|leg| {
+                leg.resume_handle.as_deref() == Some(live.provider_session_id.as_str())
+                    && leg.spawn_config.provider_account_id == live.admitted_provider_account_id()
+            })
+            .ok_or_else(|| session_process_unavailable(live.session_id))?;
+        self.binding_id = current.id;
+        Ok(())
+    }
+
     // Moves the binding onto `provider_account_id`'s account. Fails when nothing was recorded.
     async fn move_to(&self, provider_account_id: ProviderAccountId) -> Result<(), DriverError> {
         self.bindings
@@ -86,55 +139,199 @@ impl ClaudeLegBinding {
     }
 }
 
+impl ClaudeAccountWatch {
+    // A settings-only restart keeps the recorded binding. A build move records a fresh one.
+    pub(super) fn on_relaunch(mut self, launch: &RuntimeBindingId, is_recorded: bool) -> Self {
+        self.launch.clone_from(launch);
+        if is_recorded {
+            self.binding_id.clone_from(launch);
+        }
+        self
+    }
+
+    /// Whether the provider has yet to answer.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.answer.is_some()
+    }
+
+    /// Answer once, retaining the move's identity through a possible hand-back.
+    pub(crate) fn settle(&mut self, outcome: ClaudeFirstRequest) -> bool {
+        let Some(answer) = self.answer.take() else {
+            return false;
+        };
+        answer.send(outcome).unwrap_or(());
+        true
+    }
+
+    /// Only the process serving this move may hand back its stored binding.
+    pub(crate) fn hand_back_binding(
+        &self,
+        owner: &RuntimeBindingId,
+        live: &LiveClaudeSession,
+    ) -> Option<RuntimeBindingId> {
+        (&self.owner == owner
+            && live.resumed_binding_id.as_ref() == Some(&self.launch)
+            && live.admitted_provider_account_id() == self.account)
+            .then(|| self.binding_id.clone())
+    }
+}
+
+impl ClaudeRelaunchMark<'_> {
+    // Only the relaunch that reserved the slot can pass a watch to the new stream.
+    pub(super) fn carry_watch(&self, take: impl FnOnce() -> Option<ClaudeAccountWatch>) {
+        let mut table = lock(&self.restarts.table);
+        if let Some(ClaudeRestartStage::Relaunching {
+            settled,
+            watch,
+            stream,
+        }) = table.restarting.get_mut(&self.session_id)
+            && Arc::ptr_eq(settled, &self.settled)
+        {
+            // Token replacement sees the draining stream or the staged watch.
+            *watch = take();
+            *stream = Weak::new();
+        }
+    }
+}
+
 impl ClaudeSessionAccountMoves {
-    // Joins `asked` to the move the next relaunch makes: a person's, or any move where none or
-    // only the driver's waits, takes its account and leg; the move it replaced, or the driver's
-    // move a person's stands over, is answered with the landing as replaced.
+    // Person switches share the final landing. Superseded driver requests are canceled,
+    // so a later switch's success or failure never answers an earlier hand-back.
     fn join(&mut self, asked: ClaudeAskedAccountMove) {
         let Some(waiting) = self.next.as_mut() else {
             self.next = Some(asked);
             return;
         };
-        if asked.asker == ClaudeAccountMoveAsker::Driver
-            && waiting.asker == ClaudeAccountMoveAsker::Person
-        {
-            waiting.joined.push(asked.landed);
-            waiting.joined.extend(asked.joined);
+        use ClaudeAccountMoveAsker::{HandBack, Person, Token};
+        if matches!(
+            (&waiting.asker, &asked.asker),
+            (Person(_), Token(_) | HandBack(_)) | (Token(_), HandBack(_))
+        ) {
             return;
         }
         let replaced = std::mem::replace(waiting, asked);
-        waiting.joined.push(replaced.landed);
-        waiting.joined.extend(replaced.joined);
+        if matches!(replaced.asker, Person(_)) {
+            waiting.joined.push(replaced.landed);
+            waiting.joined.extend(replaced.joined);
+        }
     }
 }
 
 impl ClaudeSessionRestarts {
-    /// Moves `live`'s session onto `provider_account_id`'s account for `asker` by ending its
-    /// process the way a close does and resuming its conversation by id on that account, as a
-    /// relaunch does, so the new process starts with that account's sign-in: an idle session at
-    /// once, a busy one when its turn settles or a command's hold on it is let go with no turn of
-    /// its own, one relaunch of the session at a time. `leg` moves onto the account once the old
-    /// process has ended, after every frame it wrote. A move asked before the relaunch
-    /// reads its account joins it as [`ClaudeAccountMoveAsker`] says. Answers where the session
-    /// landed once its relaunched process runs; fails `provider.unavailable` once the process is no
-    /// longer the session's or ended first, as the move of `leg` fails, and with the relaunch's
-    /// failure, which the session directory records too.
+    /// Arm only the exact launch the move or maintenance restart prepared.
+    pub(crate) fn watch_account_move(
+        &self,
+        stream: &Arc<ClaudeSessionStream>,
+        binding_id: &RuntimeBindingId,
+    ) {
+        let mut table = lock(&self.table);
+        if let Some(ClaudeRestartStage::Relaunching {
+            watch,
+            stream: starting,
+            ..
+        }) = table.restarting.get_mut(&stream.session_id())
+            && watch.as_ref().is_none_or(|next| {
+                &next.launch == binding_id && stream.account().is_launched_on(&next.account)
+            })
+        {
+            // Registered before spawn reads its token, through installation and recording.
+            *starting = Arc::downgrade(stream);
+            if let Some(next) = watch.take() {
+                stream.watch_first_request(next);
+            }
+        }
+    }
+
+    // A stream registered for this session may already belong to its successor.
+    pub(super) fn live_stream(&self, live: &LiveClaudeSession) -> Option<Arc<ClaudeSessionStream>> {
+        let stream = self.establishment.upgrade()?.streams.get(live.session_id)?;
+        let (_, admission) = live.account.admission()?;
+        stream
+            .account()
+            .admission()?
+            .1
+            .ptr_eq(&admission)
+            .then_some(stream)
+    }
+
+    /// Retire the old credential's watches, including any in transit. Only admissions that
+    /// survive their current restart can still need a restart on the new token.
+    pub(crate) fn retire_token_watches(
+        &self,
+        account: &ProviderAccountId,
+    ) -> HashMap<SessionId, Weak<()>> {
+        let mut table = lock(&self.table);
+        let mut admissions = HashMap::new();
+        for stage in table.restarting.values_mut() {
+            let ClaudeRestartStage::Relaunching { watch, stream, .. } = stage else {
+                continue;
+            };
+            if watch.as_ref().is_some_and(|next| &next.account == account) {
+                *watch = None;
+            }
+            if let Some(stream) = stream.upgrade()
+                && let Some((id, admission)) = stream.account().admission()
+                && &id == account
+            {
+                drop(stream.take_first_request_watch());
+                admissions.insert(stream.session_id(), admission);
+            }
+        }
+        for live in self.slots.live_sessions() {
+            if let Some((id, admission)) = live.account.admission()
+                && &id == account
+            {
+                if let Some(stream) = self.live_stream(&live) {
+                    drop(stream.take_first_request_watch());
+                }
+                admissions.insert(live.session_id, admission);
+            }
+        }
+        admissions
+    }
+
+    // A driver request is valid only on its original admission or an explicit continuation
+    // of the refused move. Recheck after the home read and again when the turn is released.
+    fn move_binding(
+        &self,
+        live: &LiveClaudeSession,
+        account: &ProviderAccountId,
+        leg: &ClaudeLegBinding,
+        asker: &ClaudeAccountMoveAsker,
+    ) -> Option<RuntimeBindingId> {
+        match asker {
+            ClaudeAccountMoveAsker::Person(_) => Some(leg.binding_id.clone()),
+            ClaudeAccountMoveAsker::Token(admission) => {
+                let (id, current) = live.account.admission()?;
+                (&id == account && current.ptr_eq(admission)).then(|| leg.binding_id.clone())
+            }
+            ClaudeAccountMoveAsker::HandBack(_) => self
+                .live_stream(live)?
+                .hand_back_binding(&leg.binding_id, live),
+        }
+    }
+
+    /// Wait for a hand-back or token restart. A superseded or retired request returns false.
+    /// A binding write or relaunch failure belongs only to the request that attempted it.
     pub(crate) async fn relaunch_on_account(
         self: &Arc<Self>,
-        live: &LiveClaudeSession,
+        session_id: SessionId,
         provider_account_id: ProviderAccountId,
         leg: ClaudeLegBinding,
         asker: ClaudeAccountMoveAsker,
-    ) -> Result<ClaudeAccountLanding, DriverError> {
-        let session_id = live.session_id;
-        self.ask_account_move(session_id, provider_account_id, leg, asker)
-            .await
-            .unwrap_or_else(|_dropped| Err(session_process_unavailable(session_id).into()))
+    ) -> Result<bool, DriverError> {
+        let landing = self
+            .ask_account_move(session_id, provider_account_id, leg, asker)
+            .await;
+        match landing.await {
+            Ok(result) => result.map(|landing| !landing.is_replaced),
+            Err(_superseded) => Ok(false),
+        }
     }
 
-    /// Asks the move [`Self::relaunch_on_account`] makes and answers where its landing is told,
-    /// once the move waits or its relaunch is set going.
-    pub(crate) fn ask_account_move(
+    /// Queue a move until the session's turn and any relaunch in progress finish.
+    /// Superseded driver requests close their channel without reporting a landing.
+    pub(crate) async fn ask_account_move(
         self: &Arc<Self>,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
@@ -142,23 +339,44 @@ impl ClaudeSessionRestarts {
         asker: ClaudeAccountMoveAsker,
     ) -> oneshot::Receiver<Result<ClaudeAccountLanding, DriverError>> {
         let (landed, landing) = oneshot::channel();
-        let is_started = {
-            let mut table = lock(&self.table);
-            let moves = table.pending_account_moves.entry(session_id).or_default();
-            moves.join(ClaudeAskedAccountMove {
-                provider_account_id,
-                leg,
-                asker,
-                landed,
-                joined: Vec::new(),
-            });
-            // Read under the table's lock, which the start of a parked move takes, so a move asked
-            // as the turn is let go is taken then.
-            let is_started = !moves.is_relaunching && !self.routes.is_turn_held(session_id);
-            if is_started {
-                moves.is_relaunching = true;
-            }
-            is_started
+        let is_started = loop {
+            let settled = {
+                let mut table = lock(&self.table);
+                let is_driver = !matches!(asker, ClaudeAccountMoveAsker::Person(_));
+                // Resolve the owner after a maintenance restart transfers the watch. An old
+                // driver request must not displace a newer one in the meantime.
+                if is_driver
+                    && let Some(ClaudeRestartStage::Relaunching { settled, .. }) =
+                        table.restarting.get(&session_id)
+                {
+                    Arc::clone(settled)
+                } else {
+                    if table.is_stopped
+                        || is_driver
+                            && self.slots.live_session(session_id).is_none_or(|live| {
+                                self.move_binding(&live, &provider_account_id, &leg, &asker)
+                                    .is_none()
+                            })
+                    {
+                        return landing;
+                    }
+                    let moves = table.pending_account_moves.entry(session_id).or_default();
+                    moves.join(ClaudeAskedAccountMove {
+                        provider_account_id,
+                        leg,
+                        asker,
+                        landed,
+                        joined: Vec::new(),
+                    });
+                    // Turn release checks the same table before starting a parked move.
+                    let start = !moves.is_relaunching && !self.routes.is_turn_held(session_id);
+                    if start {
+                        moves.is_relaunching = true;
+                    }
+                    break start;
+                }
+            };
+            settled.wait().await;
         };
         if is_started {
             self.spawn_account_relaunches(session_id);
@@ -173,52 +391,76 @@ impl ClaudeSessionRestarts {
     pub(super) fn spawn_account_relaunches(self: &Arc<Self>, session_id: SessionId) {
         let restarts = Arc::clone(self);
         tokio::spawn(async move {
-            let mut is_after_relaunch = false;
-            loop {
-                let Some(asked) = restarts.take_next_account_move(session_id, is_after_relaunch)
-                else {
-                    return;
-                };
-                is_after_relaunch = true;
-                let landed = match restarts.slots.live_session(session_id) {
-                    Some(live) => {
-                        restarts
-                            .relaunch_now_on_account(&live, asked.provider_account_id, &asked.leg)
-                            .await
-                    }
-                    None => Err(session_process_unavailable(session_id).into()),
-                };
+            while let Some(next) = restarts
+                .after_settlement(session_id, |table, standing| {
+                    restarts.reserve_account_move(table, session_id, standing)
+                })
+                .await
+            {
+                let asked = next.asked;
+                let landed = restarts
+                    .relaunch_now_on_account(
+                        next.close,
+                        next.relaunching,
+                        asked.provider_account_id,
+                        asked.leg,
+                        asked.asker,
+                    )
+                    .await;
                 answer_account_landing(asked.landed, asked.joined, landed);
             }
         });
     }
 
-    // The move the session's relaunch makes next; `None`, the relaunch let go, once none waits,
-    // or, `is_after_relaunch`, where a turn holds the relaunched process, its release starting the
-    // next.
-    fn take_next_account_move(
-        &self,
+    // Validate ownership under the same lock as maintenance, token replacement and turn release.
+    fn reserve_account_move<'a>(
+        &'a self,
+        table: &mut ClaudeRestartTable,
         session_id: SessionId,
-        is_after_relaunch: bool,
-    ) -> Option<ClaudeAskedAccountMove> {
-        let mut table = lock(&self.table);
-        let moves = table.pending_account_moves.get_mut(&session_id)?;
-        let is_turn_held = is_after_relaunch && self.routes.is_turn_held(session_id);
-        match moves.next.take() {
-            Some(asked) if !is_turn_held => Some(asked),
-            Some(asked) => {
+        standing: ClaudeSessionStanding,
+    ) -> Option<ClaudeAccountRelaunch<'a>> {
+        let mut moves = table.pending_account_moves.remove(&session_id)?;
+        let mut asked = moves.next.take()?;
+        let reserved = if let ClaudeSessionStanding::Live(live) = standing {
+            let binding_id =
+                self.move_binding(&live, &asked.provider_account_id, &asked.leg, &asked.asker)?;
+            if let ClaudeAccountMoveAsker::HandBack(Err(error)) = asked.asker {
+                answer_account_landing(asked.landed, asked.joined, Err(error.into()));
+                return None;
+            }
+            // A run that won the turn keeps its process. Its release starts this queue again.
+            let Some(reserved) = self.routes.with_idle_turn(session_id, || {
+                self.reserve_relaunch_in(table, &live, Weak::new())
+            }) else {
                 moves.next = Some(asked);
                 moves.is_relaunching = false;
-                None
+                table.pending_account_moves.insert(session_id, moves);
+                return None;
+            };
+            asked.leg.binding_id = binding_id;
+            reserved
+        } else {
+            None
+        };
+        let Some((relaunching, close)) = reserved else {
+            if matches!(asked.asker, ClaudeAccountMoveAsker::Person(_)) {
+                answer_account_landing(
+                    asked.landed,
+                    asked.joined,
+                    Err(session_process_unavailable(session_id).into()),
+                );
             }
-            None => {
-                table.pending_account_moves.remove(&session_id);
-                None
-            }
-        }
+            return None;
+        };
+        table.pending_account_moves.insert(session_id, moves);
+        Some(ClaudeAccountRelaunch {
+            asked,
+            close,
+            relaunching,
+        })
     }
 
-    // Relaunches `live` on `provider_account_id`'s account now, under a binding that copies
+    // Relaunches the session on `provider_account_id`'s account now, under a binding that copies
     // `leg`'s, and answers that binding on that account. The move is recorded once the old process
     // has ended, so a request it ended meanwhile is charged to the account it ran on: a move that
     // cannot be written then resumes the session on its own account and fails with the write's
@@ -226,34 +468,53 @@ impl ClaudeSessionRestarts {
     // still registered, back on their own where it failed because `provider_account_id` is gone.
     async fn relaunch_now_on_account(
         &self,
-        live: &Arc<LiveClaudeSession>,
+        close: ClaudeSlotClose,
+        relaunching: ClaudeRelaunchMark<'_>,
         provider_account_id: ProviderAccountId,
-        leg: &ClaudeLegBinding,
+        mut leg: ClaudeLegBinding,
+        asker: ClaudeAccountMoveAsker,
     ) -> Result<ClaudeAccountLanding, DriverError> {
+        let live = Arc::clone(close.session());
         let session_id = live.session_id;
         let previous = live.admitted_provider_account_id();
-        let Some((relaunching, mut relaunch)) = self.retire_for_relaunch(live).await else {
-            return Err(session_process_unavailable(session_id).into());
-        };
+        let mut relaunch = self.retire_for_relaunch(close, &live).await;
         // The relaunch resumes on the build installed now, so a build move that waited lands here.
         let build_change = lock(&self.table).pending_build_moves.remove(&session_id);
-        // Both moved before the resume, whose binding copies the leg's.
-        let moved = leg.move_to(provider_account_id.clone()).await;
+        // Resolve the person's target after the old process drains. Driver requests already
+        // resolved their exact binding at dispatch. On a failed read resume on the old payer.
+        let moved = async {
+            if matches!(asker, ClaudeAccountMoveAsker::Person(_)) {
+                leg.follow_relaunch(&*self.engine, &live).await?;
+            }
+            leg.move_to(provider_account_id.clone()).await
+        }
+        .await;
         if moved.is_ok() {
             live.move_admitted_account(provider_account_id.clone());
             if let Some(relaunch) = relaunch.as_mut() {
                 relaunch.provider_account_id = provider_account_id.clone();
+                if let ClaudeAccountMoveAsker::Person(answer) = asker {
+                    relaunching.carry_watch(|| {
+                        Some(ClaudeAccountWatch {
+                            owner: relaunch.binding_id.clone(),
+                            launch: relaunch.binding_id.clone(),
+                            binding_id: relaunch.binding_id.clone(),
+                            account: provider_account_id.clone(),
+                            answer: Some(answer),
+                        })
+                    });
+                }
             }
         }
         let answer = self
             .resume(relaunch, true, ClaudeResumedConversation::Kept)
             .await;
-        drop(relaunching);
         let target = provider_account_id.clone();
         let relaunched = match &answer.result {
             DriverResumeResult::Resumed { binding_id, .. } => Ok(ClaudeAccountLanding {
                 binding_id: binding_id.clone(),
                 provider_account_id,
+                previous: previous.clone(),
                 is_replaced: false,
             }),
             DriverResumeResult::Failed {
@@ -292,6 +553,7 @@ impl ClaudeSessionRestarts {
         // A move that was not written leaves the session resumed on its own account.
         let relaunched = moved.and(relaunched);
         self.record_relaunch(session_id, answer).await?;
+        drop(relaunching);
         if is_resumed && let Some(change) = &build_change {
             self.post_notice(
                 session_id,

@@ -150,6 +150,11 @@ impl ClaudeSessionEstablishment {
             ToolCallArgumentStore::new(&sources.data_folder, session_id),
             ClaudeFileToolWrites::start(Arc::clone(&sources.ports.file_tool_writes)),
         ));
+        if let Some(binding_id) = &resumed_binding_id {
+            self.task_services
+                .restarts
+                .watch_account_move(&stream, binding_id);
+        }
         // Reserve before any frame is read. Cancellation at any await before
         // installation drops exactly this reservation, even without an error return.
         let hold = if let Some(turn) = &continued_turn {

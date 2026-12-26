@@ -3,7 +3,7 @@
 //! answer handed to the session directory.
 
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -18,11 +18,12 @@ use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_std::mutex_lock::lock;
 
-use super::{ClaudeRelaunchMark, ClaudeSessionRestarts};
+use super::{ClaudeRelaunchMark, ClaudeRestartTable, ClaudeSessionRestarts, ClaudeSessionStanding};
+use crate::delivery::stream::ClaudeSessionStream;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::ClaudeResumeAnswer;
 use crate::session::establishment::resume::ClaudeResumedConversation;
-use crate::session::slots::ClaudeCloseStart;
+use crate::session::slots::{ClaudeCloseStart, ClaudeSlotClose};
 use crate::session::state::LiveClaudeSession;
 use crate::session::ultracode::relaunch_claude_options;
 
@@ -35,7 +36,7 @@ impl ClaudeSessionRestarts {
     ) -> Result<(), DriverError> {
         let session_id = live.session_id;
         // The runs keep their binding, so the session directory records no new one.
-        let Some(ClaudeResumeAnswer { result, .. }) = self.relaunch(live, false).await else {
+        let Some((_, ClaudeResumeAnswer { result, .. })) = self.relaunch(live, false).await else {
             return Ok(());
         };
         let DriverResumeResult::Failed {
@@ -60,30 +61,78 @@ impl ClaudeSessionRestarts {
     }
 
     /// Resumes the conversation after closing its process, opening a binding if `is_recorded`.
-    /// Returns `None` if the process was replaced or the daemon is stopping.
+    /// Keep the mark until the new binding is recorded. Returns `None` if the process was
+    /// replaced or the daemon is stopping.
     pub(super) async fn relaunch(
         &self,
         live: &Arc<LiveClaudeSession>,
         is_recorded: bool,
-    ) -> Option<ClaudeResumeAnswer> {
-        let (_relaunching, relaunch) = self.retire_for_relaunch(live).await?;
-        Some(
-            self.resume(relaunch, is_recorded, ClaudeResumedConversation::Kept)
-                .await,
-        )
+    ) -> Option<(ClaudeRelaunchMark<'_>, ClaudeResumeAnswer)> {
+        // Installation can make the slot live before the stream and binding are registered.
+        let (stream, relaunching, close) = self
+            .after_settlement(live.session_id, |table, _| {
+                let stream = self.live_stream(live);
+                let draining = stream.as_ref().map(Arc::downgrade).unwrap_or_default();
+                let (mark, close) = self.reserve_relaunch_in(table, live, draining)?;
+                Some((stream, mark, close))
+            })
+            .await?;
+        // Drain the original process first. Its last frames can settle the watch.
+        let relaunch = self.retire_for_relaunch(close, live).await;
+        if let Some(params) = &relaunch {
+            relaunching.carry_watch(|| {
+                let watch = stream.as_ref()?.take_first_request_watch()?;
+                Some(watch.on_relaunch(&params.binding_id, is_recorded))
+            });
+        }
+        let answer = self
+            .resume(relaunch, is_recorded, ClaudeResumedConversation::Kept)
+            .await;
+        Some((relaunching, answer))
     }
 
-    /// Drains the old process before an account change or restart and holds the relaunch mark
-    /// until the caller drops it. Returns `None` for a replaced process or a stopping daemon.
+    /// Keep the next move replaceable until the prior restart settles. Reserve the next
+    /// transition under the same lock as that check, before another restart can intervene.
+    pub(super) async fn after_settlement<T>(
+        &self,
+        session_id: SessionId,
+        take: impl FnOnce(&mut ClaudeRestartTable, ClaudeSessionStanding) -> T,
+    ) -> T {
+        loop {
+            let settled = {
+                let mut table = lock(&self.table);
+                match self.standing_in(&table, session_id) {
+                    ClaudeSessionStanding::Settling(settled) => settled,
+                    standing => return take(&mut table, standing),
+                }
+            };
+            settled.wait().await;
+        }
+    }
+
+    /// Reserve the old process and its successor together before releasing the restart table.
+    pub(super) fn reserve_relaunch_in(
+        &self,
+        table: &mut ClaudeRestartTable,
+        live: &Arc<LiveClaudeSession>,
+        stream: Weak<ClaudeSessionStream>,
+    ) -> Option<(ClaudeRelaunchMark<'_>, ClaudeSlotClose)> {
+        let close = self.begin_own_close_in(table, live)?;
+        Some((
+            self.mark_relaunching_in(table, live.session_id, stream),
+            close,
+        ))
+    }
+
+    /// Compose the resume and drain the reserved process before changing its payer.
     pub(super) async fn retire_for_relaunch(
         &self,
+        close: ClaudeSlotClose,
         live: &Arc<LiveClaudeSession>,
-    ) -> Option<(ClaudeRelaunchMark<'_>, Option<ResumeSessionParams>)> {
-        let close = self.begin_own_close(live)?;
-        let relaunching = self.mark_relaunching(live.session_id);
+    ) -> Option<ResumeSessionParams> {
         let relaunch = compose_claude_relaunch(live);
         self.retire_keeping_conversation(close, live).await;
-        Some((relaunching, relaunch))
+        relaunch
     }
 
     /// Resumes through the establishment, which is gone only once the driver is, under a binding

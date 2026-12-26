@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
@@ -18,7 +19,7 @@ use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_provider::tool_call_arguments::ToolCallArgumentStore;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
@@ -41,6 +42,7 @@ use crate::session::arrivals::{ClaudeArrivalSender, ClaudeTurnAtRead};
 use crate::session::mcp_server_readings::ClaudeMcpCallName;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::process::account::ClaudeProcessAccount;
+use crate::session::restart::account_move::ClaudeAccountWatch;
 use crate::session::state::{ClaudeToolCallThread, LiveClaudeSession};
 use crate::session::transport::inbound::ClaudeMcpMessage;
 
@@ -98,7 +100,7 @@ pub(crate) struct ClaudeSessionStream {
     // How many turns the run engine could not number have ended.
     unnumbered_turns: AtomicU64,
     // Where the next request's answer goes, once an account move asked to hear it.
-    first_request: Mutex<Option<oneshot::Sender<ClaudeFirstRequest>>>,
+    first_request: Mutex<Option<ClaudeAccountWatch>>,
     // Where the process keeps its tool servers' background calls.
     kept_calls: ClaudeKeptCallsSource,
     // The rows the process recorded that wait for their price, behind a lock never held across an
@@ -486,22 +488,42 @@ impl ClaudeSessionStream {
         self.account.clone()
     }
 
-    /// Answers `watch` how the process's next request goes; a watch held before is dropped, which
-    /// reads as no request seen.
-    pub(crate) fn watch_first_request(&self, watch: oneshot::Sender<ClaudeFirstRequest>) {
+    /// Arm the move's watch before this process can deliver its first frame.
+    pub(crate) fn watch_first_request(&self, watch: ClaudeAccountWatch) {
         *lock(&self.first_request) = Some(watch);
+    }
+
+    /// Take the watch for a maintenance relaunch or retire it on a new credential.
+    pub(crate) fn take_first_request_watch(&self) -> Option<ClaudeAccountWatch> {
+        lock(&self.first_request).take()
+    }
+
+    /// The binding to hand back if this stream still belongs to the refused move.
+    pub(crate) fn hand_back_binding(
+        &self,
+        owner: &RuntimeBindingId,
+        live: &LiveClaudeSession,
+    ) -> Option<RuntimeBindingId> {
+        lock(&self.first_request)
+            .as_ref()?
+            .hand_back_binding(owner, live)
     }
 
     // Whether an account move waits to hear how the process's next request goes.
     pub(super) fn is_watching_first_request(&self) -> bool {
-        lock(&self.first_request).is_some()
+        lock(&self.first_request)
+            .as_ref()
+            .is_some_and(ClaudeAccountWatch::is_waiting)
     }
 
     // Answers the watch on the next request, where one is held.
     pub(super) fn settle_first_request(&self, outcome: ClaudeFirstRequest) {
-        if let Some(watch) = lock(&self.first_request).take() {
-            // A watcher that stopped waiting needs no answer.
-            watch.send(outcome).unwrap_or(());
+        let mut first = lock(&self.first_request);
+        if let Some(watch) = first.as_mut()
+            && watch.settle(outcome)
+            && outcome == ClaudeFirstRequest::Answered
+        {
+            first.take();
         }
     }
 
