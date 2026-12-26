@@ -8,7 +8,7 @@
 //! A hand-off also writes the plan's text again into the fresh session, under the same stored
 //! bytes and naming the same plan, at most once per fresh session; that copy lists there as
 //! accepted. A hand-off whose fresh session goes before a run admitted its seed ends under the
-//! same lock, its row deleted and the plan waiting again, in one write on the planning log.
+//! same lock. One write deletes its row and restores the card unless a newer plan waits.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -120,8 +120,8 @@ pub enum PlanSettleOutcome {
 /// How a hand-off's end ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandOffEnd {
-    /// The hand-off's row went and the plan waits again, holding no request, with
-    /// `plan.hold.ended {freshSessionGone}`.
+    /// The hand-off's row was deleted. The plan holds no request and waits again unless a
+    /// newer plan waits, in which case it reopens.
     Ended,
     /// The plan is gone or not handed off to the fresh session, so nothing was written.
     NotHandedOff,
@@ -338,10 +338,11 @@ impl PlanVerdicts {
     }
 
     /// Ends the hand-off of the plan `hold` holds to `fresh_session_id`, in one write on the
-    /// planning session's log: the hand-off's row deleted while no run admitted its seed, then the
-    /// plan back to waiting with `plan.hold.ended {freshSessionGone}`. A plan gone or not handed
-    /// off to the session, a row gone and a seed admitted each answer as such, nothing written;
-    /// any other refusal fails [`PlanError::Append`], and a read fails as it fails.
+    /// planning session's log. Before seed admission, `plan.hold.ended {freshSessionGone}`
+    /// deletes the hand-off row and restores the card, or reopens the plan when a newer card
+    /// stands. A missing plan or row, a different destination and an admitted seed each return
+    /// their own outcome without writing. Other refusals fail [`PlanError::Append`], and read
+    /// errors propagate.
     pub async fn end_hand_off(
         &self,
         hold: &KeyHold<'_, PlanId>,
@@ -370,25 +371,12 @@ impl PlanVerdicts {
                 PlanHoldEndedReason::FreshSessionGone,
                 restored,
             );
-            let mut transactional_prelude = Vec::with_capacity(2 + plan_statements.len());
+            let mut transactional_prelude = Vec::with_capacity(1 + plan_statements.len());
             transactional_prelude.push(delete_unseeded_hand_off_statement(&fresh_session_id));
             transactional_prelude.extend(plan_statements);
             // A verdict queued before the append lock can settle the newer card after our read.
-            // Refuse that stale attention event and read the committed order once more.
-            let guard = transactional_prelude.len();
-            let state = if restored.is_some() {
-                PlanState::Waiting
-            } else {
-                PlanState::Open
-            };
-            transactional_prelude.push(WriteStatement {
-                sql: Cow::Borrowed("SELECT 1 FROM plans WHERE id = @planId AND state = @state"),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@planId", plan_id.text().as_str()),
-                    text_binding("@state", state.into()),
-                ]),
-                expected_row_count: Some(1),
-            });
+            // The last plan statement refuses a stale attention event. Read the order once more.
+            let guard = transactional_prelude.len() - 1;
             let appended = self
                 .appender
                 .append_held(

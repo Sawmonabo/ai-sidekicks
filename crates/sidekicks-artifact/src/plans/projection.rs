@@ -10,7 +10,7 @@ use rusqlite::types::Value;
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::plan::PlanState;
+use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
@@ -122,11 +122,19 @@ impl SessionProjectionFold for PlansProjection {
                 None,
             ));
         } else if let SessionEvent::PlanHoldEnded(hold_ended) = event {
-            statements.extend(hold_end_statements(
-                envelope.session_id,
-                &hold_ended.plan_id,
-                hold_ended.reason,
-            ));
+            if hold_ended.session_id != envelope.session_id {
+                return Err(ProjectionContradiction(
+                    "the hold belongs to a different session".to_owned(),
+                ));
+            }
+            if hold_ended.restored_run_id.is_some()
+                && hold_ended.reason != PlanHoldEndedReason::FreshSessionGone
+            {
+                return Err(ProjectionContradiction(
+                    "only an ended hand-off can restore a plan card".to_owned(),
+                ));
+            }
+            statements.extend(hold_end_statements(hold_ended, envelope.sequence.into()));
         }
         Ok(())
     }

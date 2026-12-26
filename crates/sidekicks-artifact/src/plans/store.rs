@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::plan::{
     PlanHoldEndedPayload, PlanHoldEndedReason, PlanId, PlanProposedPayload, PlanState,
@@ -17,13 +18,16 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::MAX_SAFE_SIGNED_INTEGER;
 use sidekicks_session::plan_holds::{HeldPlan, PlanHolds};
+use sidekicks_store::database::schema::SESSION_EVENTS_TYPE_INDEX;
 use sidekicks_store::database::session_scope::SessionScopedSql;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::appender::SessionEventDraft;
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 static INSERT_PLAN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -57,15 +61,28 @@ static SUPERSEDE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// A newer card takes precedence both in the plan table and in the attention log.
+// Both the card and its attention entry follow proposal order even if the clock went back.
+// Seek backwards from the hold's end to the first proposal of either plan. On rebuild the
+// later log can still contain damaged rows, even before the session records a skipped range.
 static NEWER_CARD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "EXISTS (
         SELECT 1 FROM plans AS newer
         WHERE newer.session_id = plans.session_id AND newer.state = '{waiting}'
-          AND (newer.created_at, newer.id) > (plans.created_at, plans.id)
+          AND newer.id = (
+            SELECT json_extract(proposal.payload, '$.planId')
+            FROM session_events AS proposal INDEXED BY {SESSION_EVENTS_TYPE_INDEX}
+            WHERE proposal.session_id = plans.session_id AND proposal.type = '{proposed}'
+              AND proposal.sequence < @read_bound
+              AND CASE WHEN {unskipped} THEN
+                json_extract(proposal.payload, '$.planId') IN (plans.id, newer.id)
+              END
+            ORDER BY proposal.sequence DESC LIMIT 1
+          )
       )",
         waiting = <&'static str>::from(PlanState::Waiting),
+        proposed = SessionEventType::PlanProposed.as_str(),
+        unskipped = outside_skipped_ranges_sql("proposal"),
     )
 });
 
@@ -82,7 +99,10 @@ pub(crate) fn restored_plan_run(
     connection
         .query_row(
             &sql,
-            named_params! { "@planId": plan_id.text().as_str() },
+            named_params! {
+                "@planId": plan_id.text().as_str(),
+                "@read_bound": MAX_SAFE_SIGNED_INTEGER,
+            },
             |row| text_column(row, 0, |text| RunId::new(&text)),
         )
         .optional()
@@ -103,16 +123,14 @@ static WAIT_AGAIN_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Once a handed-off plan reads waiting again, reopens every older waiting plan of its session as a
-// superseded plan reopens, so the plan recorded last is the one card that stands.
+// The preceding statement restored the plan only if every other waiting plan was older.
 static REOPEN_OLDER_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE plans SET state = '{open}'
-  WHERE session_id = @sessionId AND state = '{waiting}' AND EXISTS (
+  WHERE session_id = @sessionId AND state = '{waiting}' AND id <> @planId AND EXISTS (
     SELECT 1 FROM plans AS put_back
     WHERE put_back.id = @planId AND put_back.state = '{waiting}'
       AND put_back.session_id = plans.session_id
-      AND (put_back.created_at, put_back.id) > (plans.created_at, plans.id)
   )",
         open = <&'static str>::from(PlanState::Open),
         waiting = <&'static str>::from(PlanState::Waiting)
@@ -193,34 +211,60 @@ pub(crate) fn insert_plan_statement(
     }
 }
 
-/// Ends `plan_id`'s hold for `reason`, in statements run in order in one write: a newer plan's
-/// supersede reopens it whether or not it holds a request, a fresh session gone puts the handed-off
-/// plan back up to wait unless a newer plan of its session waits, which reopens it instead, and
-/// then reopens its session's older waiting plans, and every other end reopens it only while it
-/// waits on a request its driver holds. The first statement refuses the write unless the plan
-/// stands as its reason needs.
+/// Applies `ended` in one write. Supersession reopens any waiting plan. An ended hand-off
+/// leaves the newest card waiting by proposal order before `read_bound`. Its last statement
+/// checks that the event names the proposing run exactly when the card returns. All other
+/// reasons reopen only a waiting plan whose provider holds a request.
 pub(crate) fn hold_end_statements(
-    session_id: SessionId,
-    plan_id: &PlanId,
-    reason: PlanHoldEndedReason,
+    ended: &PlanHoldEndedPayload,
+    read_bound: i64,
 ) -> Vec<WriteStatement> {
-    let plan_statement = |sql: &'static str, expected_row_count| WriteStatement {
+    let bindings = || {
+        vec![
+            text_binding("@sessionId", ended.session_id.text().as_str()),
+            text_binding("@planId", ended.plan_id.text().as_str()),
+        ]
+    };
+    let plan_statement = |sql: &'static str, bindings, expected_row_count| WriteStatement {
         sql: Cow::Borrowed(sql),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@sessionId", session_id.text().as_str()),
-            text_binding("@planId", plan_id.text().as_str()),
-        ]),
+        bindings: StatementBindings::Named(bindings),
         expected_row_count,
     };
-    match reason {
-        PlanHoldEndedReason::Superseded => vec![plan_statement(SUPERSEDE_SQL.as_str(), Some(1))],
-        PlanHoldEndedReason::FreshSessionGone => vec![
-            plan_statement(WAIT_AGAIN_SQL.as_str(), Some(1)),
-            plan_statement(REOPEN_OLDER_WAITING_SQL.as_str(), None),
-        ],
+    match ended.reason {
+        PlanHoldEndedReason::Superseded => {
+            vec![plan_statement(SUPERSEDE_SQL.as_str(), bindings(), Some(1))]
+        }
+        PlanHoldEndedReason::FreshSessionGone => {
+            let mut restore = bindings();
+            restore.push(("@read_bound".into(), read_bound.into()));
+            let mut guard = bindings();
+            let run = ended.restored_run_id.as_ref().map(RunId::text);
+            let state = if run.is_some() {
+                PlanState::Waiting
+            } else {
+                PlanState::Open
+            };
+            guard.push(text_binding("@state", state.into()));
+            guard.push(nullable_text_binding(
+                "@runId",
+                run.as_ref().map(UuidText::as_str),
+            ));
+            vec![
+                plan_statement(WAIT_AGAIN_SQL.as_str(), restore, Some(1)),
+                plan_statement(REOPEN_OLDER_WAITING_SQL.as_str(), bindings(), None),
+                plan_statement(
+                    "SELECT 1 FROM plans WHERE id = @planId AND session_id = @sessionId
+                       AND state = @state AND (@runId IS NULL OR run_id = @runId)",
+                    guard,
+                    Some(1),
+                ),
+            ]
+        }
         PlanHoldEndedReason::Interrupted
         | PlanHoldEndedReason::Withdrawn
-        | PlanHoldEndedReason::RunEnded => vec![plan_statement(END_HOLD_SQL.as_str(), Some(1))],
+        | PlanHoldEndedReason::RunEnded => {
+            vec![plan_statement(END_HOLD_SQL.as_str(), bindings(), Some(1))]
+        }
     }
 }
 
@@ -260,17 +304,16 @@ pub(crate) fn hold_end_write(
     reason: PlanHoldEndedReason,
     restored_run_id: Option<RunId>,
 ) -> (Vec<WriteStatement>, SessionEventDraft) {
-    let event = SessionEventDraft::of_session(
+    let ended = PlanHoldEndedPayload {
         session_id,
-        &SessionEvent::PlanHoldEnded(PlanHoldEndedPayload {
-            session_id,
-            plan_id,
-            reason,
-            restored_run_id,
-        }),
-    )
-    .expect("a plan.hold.ended payload names only checked ids");
-    (hold_end_statements(session_id, &plan_id, reason), event)
+        plan_id,
+        reason,
+        restored_run_id,
+    };
+    let statements = hold_end_statements(&ended, MAX_SAFE_SIGNED_INTEGER);
+    let event = SessionEventDraft::of_session(session_id, &SessionEvent::PlanHoldEnded(ended))
+        .expect("a plan.hold.ended payload names only checked ids");
+    (statements, event)
 }
 
 /// The plans of `session_id`, or of every session when it is `None`, still waiting on a request
