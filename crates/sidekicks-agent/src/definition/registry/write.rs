@@ -1,5 +1,4 @@
-//! File edits preserve provider-owned keys. A failed database write restores the file the
-//! editor opened, before the watcher can publish a change.
+//! File edits preserve provider-owned keys. On database failure restore only our own publication.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -9,118 +8,215 @@ use sidekicks_contracts::agent::definition::requests::{
     AgentDefinitionCreateRequest, AgentDefinitionCreateResponse, AgentDefinitionDeleteRequest,
     AgentDefinitionDeleteResponse, AgentDefinitionUpdateRequest, AgentDefinitionUpdateResponse,
 };
-use sidekicks_contracts::agent::definition::{AgentDefinitionScope, ToolName};
+use sidekicks_contracts::agent::definition::{
+    AgentDefinitionId, AgentDefinitionScope, ProviderLoadErrors, ToolName,
+};
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::name_fold::fold_name;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::True;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_std::file::atomic_write::rewrite_file_in_place;
+use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_store::database::statement::WriteStatement;
+use tokio_util::sync::CancellationToken;
 
-use super::files::write_file;
+use super::files::edited_file;
+use super::recovery::Receipt;
+use super::scan::{Root, withheld};
+use super::source::{Edit, Read, Source};
 use super::{DefinitionRegistry, internal, refused, store_error};
 use crate::definition::file::AgentFileRecord;
-use crate::definition::file::NEW_AGENT_FILE_MODE;
 use crate::definition::file::ours::new_file;
-use crate::definition::store::{AgentDefinitionStore, DefinitionOrigin, DefinitionPlace};
+use crate::definition::store::{
+    AgentDefinitionStore, Commit, DefinitionOrigin, DefinitionPlace, StoredDefinition,
+};
 use crate::errors::AgentDefinitionRefusal;
-use crate::wsl::{self, Descriptors, Work};
-use serde::{Deserialize, Serialize};
-use sidekicks_contracts::place::WslPlace;
-use sidekicks_platforms::Spawner;
+use crate::wsl;
 
-#[derive(Serialize, Deserialize)]
-pub(crate) enum Edit {
-    Read(PathBuf),
-    Create(PathBuf, Box<AgentFileRecord>, AgentDefinitionScope),
-    Update(
-        PathBuf,
-        Box<(DefinitionPlace, AgentFileRecord, AgentFileRecord)>,
-    ),
-    Restore(PathBuf, String),
-    Remove(PathBuf),
+pub(super) fn check(stop: &CancellationToken) -> Result<(), HandlerError> {
+    if stop.is_cancelled() {
+        return Err(HandlerError::Canceled);
+    }
+    Ok(())
 }
 
-impl Work for Edit {
-    const KIND: wsl::Kind = wsl::Kind::Write;
-    type Output = (PathBuf, String);
-
-    async fn run(self, _: Descriptors) -> Result<Self::Output, HandlerError> {
-        let path = match self {
-            Self::Read(path) => {
-                let text = tokio::fs::read_to_string(&path).await.map_err(internal)?;
-                return Ok((path, text));
-            }
-            Self::Create(folder, fields, scope) => {
-                let path = available_path(&folder, &fields.name, &mut HashSet::new()).await?;
-                make_file(&path, &fields, scope).await?;
-                path
-            }
-            Self::Update(path, edit) => {
-                let (place, old, fields) = *edit;
-                let before = tokio::fs::read_to_string(&path).await.map_err(internal)?;
-                write_file(&path, &place, &old, &fields)
-                    .await
-                    .map_err(internal)?;
-                return Ok((path, before));
-            }
-            Self::Restore(path, before) => {
-                rewrite_file_in_place(&path, before, NEW_AGENT_FILE_MODE)
-                    .await
-                    .map_err(internal)?;
-                path
-            }
-            Self::Remove(path) => {
-                remove_created(std::slice::from_ref(&path)).await?;
-                path
-            }
-        };
-        Ok((path, String::new()))
+pub(super) fn after_rollback(
+    error: HandlerError,
+    rollback: Result<(), HandlerError>,
+) -> HandlerError {
+    match rollback {
+        Ok(()) => error,
+        Err(failure) => internal(CleanupFailures::new(
+            error,
+            vec![failure],
+            "saving the definition",
+        )),
     }
 }
 
-pub(in crate::definition) async fn remove(
-    spawner: &Spawner,
-    place: Option<&WslPlace>,
-    path: &Path,
-) -> Result<(), HandlerError> {
-    wsl::execute(spawner, place, vec![], Edit::Remove(path.to_owned()))
-        .await
-        .map(drop)
+fn changed(definition_id: AgentDefinitionId) -> HandlerError {
+    refused(AgentDefinitionRefusal::UpdateRefused {
+        definition_id,
+        reason: AgentDefinitionUpdateRefusedReason::SourceChanged,
+    })
 }
 
 impl DefinitionRegistry {
+    async fn editable(
+        &self,
+        definition_id: AgentDefinitionId,
+        expected_updated_at: &WireInstant,
+        expected_orphaned: bool,
+        expected_source_path: &FilesystemPath,
+    ) -> Result<StoredDefinition, HandlerError> {
+        let row = AgentDefinitionStore::read_existing(&self.store.pool, definition_id)
+            .await
+            .map_err(store_error)?;
+        if row.updated_at.timestamp() != expected_updated_at.timestamp()
+            || row.is_orphaned != expected_orphaned
+            || row.source_path.to_str() != Some(expected_source_path.as_str())
+        {
+            return Err(changed(definition_id));
+        }
+        if matches!(row.place.origin, DefinitionOrigin::Plugin(_)) {
+            return Err(refused(AgentDefinitionRefusal::UpdateRefused {
+                definition_id,
+                reason: AgentDefinitionUpdateRefusedReason::PluginReadOnly,
+            }));
+        }
+        Ok(row)
+    }
+
+    pub(super) async fn read_source(
+        &self,
+        base: &Path,
+        folder: &Path,
+        path: &Path,
+        place: &DefinitionPlace,
+    ) -> Result<Option<Source>, HandlerError> {
+        wsl::execute(
+            &self.library.spawner,
+            place.distribution.as_ref(),
+            vec![],
+            Read(base.to_owned(), folder.to_owned(), path.to_owned()),
+        )
+        .await
+    }
+
+    pub(super) async fn current_root(
+        &self,
+        place: &DefinitionPlace,
+        path: Option<&Path>,
+        id: Option<AgentDefinitionId>,
+    ) -> Result<Root, HandlerError> {
+        self.roots()
+            .await?
+            .into_iter()
+            .find(|root| &root.place == place && path.is_none_or(|path| root.contains(path)))
+            .ok_or_else(|| {
+                id.map_or_else(
+                    || {
+                        DomainError::new(
+                            "This project is no longer attached.",
+                            RefusalCode::ProjectNotFound,
+                        )
+                        .into()
+                    },
+                    changed,
+                )
+            })
+    }
+
+    pub(super) fn render_new(
+        &self,
+        place: &DefinitionPlace,
+        path: &Path,
+        fields: &AgentFileRecord,
+    ) -> Result<String, HandlerError> {
+        let scope = if place.project_id.is_some() {
+            AgentDefinitionScope::Project
+        } else {
+            AgentDefinitionScope::Global
+        };
+        let text = new_file(path, fields, scope)
+            .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))?;
+        if text.len() > MAX_MESSAGE_BYTES
+            || self
+                .read_fields(Ok(&text), path, place, None, Some(fields))
+                .as_ref()
+                .ok()
+                != Some(fields)
+        {
+            return Err(refused(AgentDefinitionRefusal::Unreadable));
+        }
+        Ok(text)
+    }
+
+    pub(super) async fn publish_file(
+        &self,
+        root: &Root,
+        path: &Path,
+        text: String,
+        expected: Option<String>,
+        stop: &CancellationToken,
+    ) -> Result<Option<(String, WriteStatement)>, HandlerError> {
+        check(stop)?;
+        let approval = self.approval(root, path, stop);
+        let disposition = approval.commit(expected.is_some());
+        let task = Edit::Publish {
+            base: root.base.clone(),
+            path: path.to_owned(),
+            text,
+            expected,
+            id: approval.id.clone(),
+        };
+        let revision = wsl::edit(
+            &self.library.spawner,
+            root.place.distribution.as_ref(),
+            task,
+            approval,
+        )
+        .await?;
+        match revision {
+            Some(Receipt::Published(revision)) => Ok(Some((revision, disposition))),
+            None => Ok(None),
+            _ => Err(internal("Unexpected agent publication receipt")),
+        }
+    }
+
     /// Creates a product-owned file at the requested scope. Existing files are never overwritten.
     pub async fn create(
         &self,
         request: AgentDefinitionCreateRequest,
+        stop: &CancellationToken,
     ) -> Result<AgentDefinitionCreateResponse, HandlerError> {
+        check(stop)?;
         let distribution = self.library.project_place(request.project_id).await?;
         let _guard = self.writes.lock().await;
+        check(stop)?;
         let place = DefinitionPlace {
             distribution: distribution.clone(),
             origin: DefinitionOrigin::Ours,
             project_id: request.project_id,
         };
-        let root = self
-            .roots()
-            .await?
-            .into_iter()
-            .find(|root| root.place == place)
-            .ok_or_else(|| {
-                DomainError::new(
-                    "This project is no longer attached.",
-                    RefusalCode::ProjectNotFound,
-                )
-            })?;
         let fields = AgentFileRecord {
             name: request.name,
-            description: request.description.unwrap_or_default(),
+            description: request
+                .description
+                .map(|text| text.into_string())
+                .unwrap_or_default(),
             icon: request.icon.flatten(),
             accent_hue: request.accent_hue.flatten(),
             bindings: request.bindings.into(),
-            instructions: request.instructions.unwrap_or_default(),
-            goal: request.goal.flatten(),
+            instructions: request
+                .instructions
+                .map(|text| text.into_string())
+                .unwrap_or_default(),
+            goal: request.goal.flatten().map(|goal| goal.into_string()),
             tool_allowlist: request.tool_allowlist.flatten(),
             turn_cap: request.turn_cap.flatten(),
             hooks: request.hooks.flatten(),
@@ -130,24 +226,47 @@ impl DefinitionRegistry {
             .refuse_held_name(&place, &fields.name, &fold_name(fields.name.as_str()), None)
             .await
             .map_err(store_error)?;
-        let scope = request.scope.unwrap_or(AgentDefinitionScope::Global);
-        let (path, _) = wsl::execute(
-            &self.library.spawner,
-            distribution.as_ref(),
-            vec![],
-            Edit::Create(root.folder, Box::new(fields.clone()), scope),
-        )
-        .await?;
-        let row = match self.store.create(place, &path, fields).await {
-            Ok(row) => row,
-            Err(error) => {
-                remove(&self.library.spawner, distribution.as_ref(), &path).await?;
-                return Err(store_error(error));
-            }
+        let blocked = self.settle(&place).await?;
+        let root = self.current_root(&place, None, None).await?;
+        let path = self
+            .available_path(
+                &root.folder,
+                &fields.name,
+                &mut HashSet::new(),
+                &blocked,
+                distribution.as_ref(),
+            )
+            .await?;
+        let text = self.render_new(&place, &path, &fields)?;
+        let result = async {
+            let (revision, disposition) = self
+                .publish_file(&root, &path, text, None, stop)
+                .await?
+                .ok_or_else(|| {
+                    refused(AgentDefinitionRefusal::NameConflict {
+                        name: fields.name.clone(),
+                        existing_definition_id: None,
+                    })
+                })?;
+            self.store
+                .create(
+                    place.clone(),
+                    &path,
+                    Some(revision),
+                    fields,
+                    Commit::Published(disposition),
+                )
+                .await
+                .map_err(store_error)
+        }
+        .await;
+        let row = match result {
+            Ok(saved) => saved,
+            Err(error) => return Err(after_rollback(error, self.settle(&place).await.map(drop))),
         };
         self.publish().await?;
         Ok(AgentDefinitionCreateResponse {
-            definition: self.entry(row, &self.library.visibility())?,
+            definition: self.entry(row, &self.library.visibility(), &root.base)?,
         })
     }
 
@@ -156,72 +275,125 @@ impl DefinitionRegistry {
     pub async fn update(
         &self,
         request: AgentDefinitionUpdateRequest,
+        stop: &CancellationToken,
     ) -> Result<AgentDefinitionUpdateResponse, HandlerError> {
         let _guard = self.writes.lock().await;
+        check(stop)?;
         let definition_id = request.definition_id;
-        let row = AgentDefinitionStore::read_existing(&self.store.pool, definition_id)
-            .await
-            .map_err(store_error)?;
-        if matches!(row.place.origin, DefinitionOrigin::Plugin(_)) {
-            return Err(refused(AgentDefinitionRefusal::UpdateRefused {
-                definition_id,
-                reason: AgentDefinitionUpdateRefusedReason::PluginReadOnly,
-            }));
-        }
-        let distribution = row.place.distribution.as_ref();
+        let mut row = self
+            .editable(
+                request.definition_id,
+                &request.expected_updated_at,
+                request.expected_orphaned,
+                &request.expected_source_path,
+            )
+            .await?;
+        let blocked = self.settle(&row.place).await?;
         let picked = request
             .reattach_file_path
             .as_ref()
             .map(|path| {
-                wsl::picked(path.as_str(), distribution)
-                    .ok_or_else(|| internal("Choose a file in the same agent folder."))
+                wsl::picked(path.as_str(), row.place.distribution.as_ref())
+                    .ok_or_else(|| changed(definition_id))
             })
             .transpose()?;
-        let reattach = picked.as_deref();
-        let (old, path, discovered) = if let Some(path) = reattach {
-            if !row.is_orphaned {
-                return Err(refused(AgentDefinitionRefusal::UpdateRefused {
-                    definition_id,
-                    reason: AgentDefinitionUpdateRefusedReason::NotOrphaned,
-                }));
-            }
-            if path
-                .components()
-                .any(|component| component == std::path::Component::ParentDir)
-                || !self
-                    .roots()
-                    .await?
-                    .iter()
-                    .any(|root| root.place == row.place && root.contains(path))
-            {
-                return Err(internal("Choose a file in the same agent folder."));
-            }
-            let old = self
-                .read_fields(path, &row.place, None, Some(&row.fields))
-                .await
-                .map_err(|_load_errors| refused(AgentDefinitionRefusal::Unreadable))?;
-            let discovered = AgentDefinitionStore::list(&self.store.pool, None)
+        if picked.is_some() && !row.is_orphaned {
+            return Err(refused(AgentDefinitionRefusal::UpdateRefused {
+                definition_id,
+                reason: AgentDefinitionUpdateRefusedReason::NotOrphaned,
+            }));
+        }
+        if picked.is_none() && row.is_orphaned {
+            return Err(changed(definition_id));
+        }
+        let selected = picked.as_deref().unwrap_or(&row.source_path);
+        let root = self
+            .current_root(&row.place, Some(selected), Some(definition_id))
+            .await?;
+        let listed = root
+            .listed_path(selected)
+            .ok_or_else(|| changed(definition_id))?;
+        let path = listed.as_path();
+        if withheld(path, &blocked, row.place.distribution.is_some()) {
+            return Err(changed(definition_id));
+        }
+        let source = self
+            .read_source(&root.base, &root.folder, path, &row.place)
+            .await?
+            .ok_or_else(|| changed(definition_id))?;
+        let discovered = if picked.is_some() {
+            AgentDefinitionStore::list(&self.store.pool, None)
                 .await
                 .map_err(store_error)?
                 .into_iter()
                 .find(|saved| {
-                    !saved.is_orphaned && saved.place == row.place && saved.source_path == path
-                });
-            (old, path, discovered)
+                    !saved.is_orphaned
+                        && saved.place == row.place
+                        && (saved.source_path.as_os_str() == path.as_os_str()
+                            || saved.source_revision.as_deref() == Some(source.revision.as_str()))
+                })
         } else {
-            (row.fields.clone(), row.source_path.as_path(), None)
+            None
         };
-        let fields = AgentFileRecord {
+        let expected = if picked.is_some() {
+            discovered.as_ref()
+        } else {
+            Some(&row)
+        };
+        if expected
+            .is_some_and(|saved| saved.source_revision.as_deref() != Some(source.revision.as_str()))
+        {
+            return Err(changed(definition_id));
+        }
+        // Only a pristine scan of the moved file may yield its provisional id.
+        // Never silently drop a second record's independent edits or sidecar.
+        if let Some(other) = &discovered {
+            let original = self
+                .read_fields(
+                    Ok(source
+                        .text
+                        .as_deref()
+                        .ok_or_else(|| refused(AgentDefinitionRefusal::Unreadable))?),
+                    path,
+                    &row.place,
+                    None,
+                    None,
+                )
+                .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))?;
+            if other.source_path.as_os_str() != path.as_os_str()
+                || other.created_at != other.updated_at
+                || other.fields != original
+            {
+                return Err(changed(definition_id));
+            }
+        }
+        let parsed = source.text.as_deref().and_then(|text| {
+            self.read_fields(Ok(text), path, &row.place, None, Some(&row.fields))
+                .ok()
+        });
+        if picked.is_some() && parsed.is_none() {
+            return Err(refused(AgentDefinitionRefusal::Unreadable));
+        }
+        let old = parsed
+            .as_ref()
+            .filter(|_| picked.is_some())
+            .unwrap_or(&row.fields);
+        let mut fields = AgentFileRecord {
             name: request.name.unwrap_or_else(|| old.name.clone()),
             description: request
                 .description
+                .map(|text| text.into_string())
                 .unwrap_or_else(|| old.description.clone()),
             icon: request.icon.unwrap_or_else(|| old.icon.clone()),
             accent_hue: request.accent_hue.unwrap_or(old.accent_hue),
             instructions: request
                 .instructions
+                .map(|text| text.into_string())
                 .unwrap_or_else(|| old.instructions.clone()),
-            goal: request.goal.unwrap_or_else(|| old.goal.clone()),
+            goal: request.goal.map_or_else(
+                || old.goal.clone(),
+                |goal| goal.map(|text| text.into_string()),
+            ),
             tool_allowlist: request
                 .tool_allowlist
                 .unwrap_or_else(|| old.tool_allowlist.clone()),
@@ -232,6 +404,34 @@ impl DefinitionRegistry {
                 .bindings
                 .map_or_else(|| old.bindings.clone(), Into::into),
         };
+        if picked.is_none() && fields == row.fields {
+            check(stop)?;
+            return Ok(AgentDefinitionUpdateResponse {
+                definition: self.entry(row, &self.library.visibility(), &root.base)?,
+            });
+        }
+        // A provider editor can fix a missing field without replacing the rest of the
+        // document. Our full-record renderer needs a complete original to do that safely.
+        let can_edit =
+            parsed.is_some() || matches!(row.place.origin, DefinitionOrigin::Provider(_));
+        let original = source.text.as_deref().filter(|_| can_edit);
+        let rendered = edited_file(path, original, &row.place, old, &fields)?;
+        if let Some(text) = rendered
+            .as_deref()
+            .or_else(|| original.filter(|_| parsed.is_some()))
+        {
+            if text.len() > MAX_MESSAGE_BYTES {
+                return Err(refused(AgentDefinitionRefusal::Unreadable));
+            }
+            let reread = self
+                .read_fields(Ok(text), path, &row.place, None, Some(&fields))
+                .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))?;
+            if parsed.is_none() {
+                fields = reread;
+            } else if fields != reread {
+                return Err(refused(AgentDefinitionRefusal::Unreadable));
+            }
+        }
         let except = discovered
             .as_ref()
             .map_or(definition_id, |saved| saved.definition_id);
@@ -244,46 +444,83 @@ impl DefinitionRegistry {
             )
             .await
             .map_err(store_error)?;
-        let backup = if old != fields && (!row.is_orphaned || reattach.is_some()) {
-            let (_, before) = wsl::execute(
-                &self.library.spawner,
-                distribution,
-                vec![],
-                Edit::Update(
-                    path.to_owned(),
-                    Box::new((row.place.clone(), old, fields.clone())),
-                ),
-            )
-            .await?;
-            Some(before)
-        } else {
-            None
-        };
-        let result = if reattach.is_some() {
-            self.store
-                .reattach(definition_id, path, fields, discovered.as_ref())
-                .await
-        } else {
-            self.store.update(definition_id, fields).await
-        };
+        let released = expected
+            .filter(|saved| {
+                fold_name(saved.fields.name.as_str()) != fold_name(fields.name.as_str())
+            })
+            .map(|saved| saved.fields.name.clone());
+        let place = row.place.clone();
+        let path = listed;
+        let publishing = rendered.is_some();
+        let result = async {
+            let commit = if let Some(rendered) = rendered {
+                let (revision, disposition) = self
+                    .publish_file(&root, &path, rendered, Some(source.revision), stop)
+                    .await?
+                    .ok_or_else(|| changed(definition_id))?;
+                row.source_revision = Some(revision);
+                row.load_errors = ProviderLoadErrors::new(Vec::new()).expect("no errors");
+                Commit::Published(disposition)
+            } else {
+                let root = self
+                    .current_root(&place, Some(&path), Some(definition_id))
+                    .await?;
+                let reread = self
+                    .read_source(&root.base, &root.folder, &path, &place)
+                    .await?
+                    .ok_or_else(|| changed(definition_id))?;
+                if reread.revision != source.revision {
+                    return Err(changed(definition_id));
+                }
+                row.source_revision = Some(source.revision);
+                Commit::Pending(stop)
+            };
+            if picked.is_some() {
+                self.store
+                    .reattach(
+                        definition_id,
+                        &path,
+                        row.source_revision.expect("the selection was read"),
+                        fields,
+                        discovered.as_ref(),
+                        commit,
+                    )
+                    .await
+                    .map_err(store_error)
+            } else {
+                self.store
+                    .update(row, fields, commit)
+                    .await
+                    .map_err(store_error)
+            }
+        }
+        .await;
         let updated = match result {
             Ok(saved) => saved,
-            Err(error) => {
-                if let Some(before) = backup {
-                    wsl::execute(
-                        &self.library.spawner,
-                        distribution,
-                        vec![],
-                        Edit::Restore(path.to_owned(), before),
-                    )
-                    .await?;
+            Err(error) if publishing => {
+                let recovery = async {
+                    self.settle(&place).await?;
+                    self.publish().await
                 }
-                return Err(store_error(error));
+                .await;
+                return Err(after_rollback(error, recovery));
             }
+            Err(error) => return Err(error),
         };
+        if publishing && let Err(error) = self.settle(&place).await {
+            // The record and publication committed. Retry backup cleanup on the next scan.
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "Agent backup cleanup deferred"
+            );
+        }
+        if let Some(name) = released {
+            self.released_name(&updated.place, &updated.source_path, name.as_str())
+                .await?;
+        }
         self.publish().await?;
         Ok(AgentDefinitionUpdateResponse {
-            definition: self.entry(updated, &self.library.visibility())?,
+            definition: self.entry(updated, &self.library.visibility(), &root.base)?,
         })
     }
 
@@ -291,99 +528,89 @@ impl DefinitionRegistry {
     pub async fn delete(
         &self,
         request: AgentDefinitionDeleteRequest,
+        stop: &CancellationToken,
     ) -> Result<AgentDefinitionDeleteResponse, HandlerError> {
         let _guard = self.writes.lock().await;
-        self.store
-            .delete(&self.library.spawner, request.definition_id)
+        check(stop)?;
+        let row = self
+            .editable(
+                request.definition_id,
+                &request.expected_updated_at,
+                request.expected_orphaned,
+                &request.expected_source_path,
+            )
+            .await?;
+        self.settle(&row.place).await?;
+        let root = self
+            .current_root(
+                &row.place,
+                (!row.is_orphaned).then_some(row.source_path.as_path()),
+                Some(row.definition_id),
+            )
+            .await?;
+        let removal = self
+            .store
+            .delete(
+                &self.library.spawner,
+                &row,
+                &root.base,
+                self.approval(&root, &row.source_path, stop),
+            )
             .await
-            .map_err(store_error)?;
-        self.publish().await?;
+            .map_err(store_error);
+        // The unlink can have succeeded even when its flush or receipt failed.
+        // Reconcile first and publish the current list even if recovery must retry.
+        let refresh = if row.is_orphaned {
+            Ok(())
+        } else {
+            self.released_name(&row.place, &row.source_path, row.fields.name.as_str())
+                .await
+        };
+        let published = self.publish().await;
+        let refreshed = match refresh {
+            Ok(()) => published,
+            Err(error) => Err(after_rollback(error, published)),
+        };
+        if let Err(error) = removal {
+            return Err(after_rollback(error, refreshed));
+        }
+        refreshed?;
         Ok(AgentDefinitionDeleteResponse {
             deleted: True::default(),
         })
     }
-}
 
-/// Names are labels. A rename may have freed a label while its old file still exists.
-pub(super) async fn available_path(
-    folder: &Path,
-    name: &ToolName,
-    selected: &mut HashSet<String>,
-) -> Result<PathBuf, HandlerError> {
-    let stem = name.as_str().replace(['/', '\\', ':'], "-");
-    let mut candidate = stem.clone();
-    let mut suffix = 1;
-    loop {
-        let path = folder.join(format!("{candidate}.md"));
-        if selected.insert(fold_name(&candidate))
-            && !tokio::fs::try_exists(&path).await.map_err(internal)?
-        {
-            return Ok(path);
+    /// Names are labels. A rename may have freed a label while its old file still exists.
+    pub(super) async fn available_path(
+        &self,
+        folder: &Path,
+        name: &ToolName,
+        selected: &mut HashSet<String>,
+        blocked: &[PathBuf],
+        place: Option<&WslPlace>,
+    ) -> Result<PathBuf, HandlerError> {
+        if withheld(folder, blocked, place.is_some()) {
+            return Err(refused(AgentDefinitionRefusal::Unreadable));
         }
-        suffix += 1;
-        candidate = format!("{stem}-{suffix}");
-    }
-}
-
-pub(super) async fn make_file(
-    path: &Path,
-    fields: &AgentFileRecord,
-    scope: AgentDefinitionScope,
-) -> Result<(), HandlerError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| internal("An agent file needs a folder."))?;
-    tokio::fs::create_dir_all(parent).await.map_err(internal)?;
-    let text = new_file(path, fields, scope).map_err(internal)?;
-    let target = path.to_path_buf();
-    let result = tokio::task::spawn_blocking(move || {
-        sidekicks_platforms::create_file_atomically(
-            &target,
-            text.as_bytes(),
-            NEW_AGENT_FILE_MODE,
-            sidekicks_platforms::LeftoverSweep::Unswept,
-        )
-    })
-    .await
-    .map_err(internal)?;
-    if let Err(error) = result {
-        return Err(
-            if error.failure.kind() == std::io::ErrorKind::AlreadyExists
-                && error.removal_failure.is_none()
+        let stem = name.as_str().replace(['/', '\\', ':'], "-");
+        let mut candidate = stem.clone();
+        let mut suffix = 1;
+        loop {
+            let path = wsl::child(place, folder, &format!("{candidate}.md"));
+            if !withheld(&path, blocked, place.is_some())
+                && selected.insert(fold_name(&candidate))
+                && !wsl::execute(
+                    &self.library.spawner,
+                    place,
+                    vec![],
+                    wsl::Exists(path.clone()),
+                )
+                .await?
             {
-                refused(AgentDefinitionRefusal::NameConflict {
-                    name: fields.name.clone(),
-                    existing_definition_id: None,
-                })
-            } else {
-                internal(error)
-            },
-        );
-    }
-    let folder = parent.to_path_buf();
-    if let Err(error) =
-        tokio::task::spawn_blocking(move || sidekicks_platforms::flush_folder(&folder))
-            .await
-            .map_err(internal)?
-    {
-        remove_created(&[path.to_path_buf()]).await?;
-        return Err(internal(error));
-    }
-    Ok(())
-}
-
-pub(super) async fn remove_created(paths: &[PathBuf]) -> Result<(), HandlerError> {
-    let mut failures = Vec::new();
-    for path in paths {
-        if let Err(error) = tokio::fs::remove_file(path).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            failures.push(format!("{} ({error})", path.display()));
+                return Ok(path);
+            }
+            suffix += 1;
+            candidate = format!("{stem}-{suffix}");
         }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(internal(failures.join(", ")))
     }
 }

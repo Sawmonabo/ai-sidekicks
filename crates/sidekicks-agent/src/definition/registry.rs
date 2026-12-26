@@ -25,7 +25,9 @@ use crate::skill::refresh::{ReloadReply, watch_changes};
 use crate::skill::visibility::Visibility;
 
 mod files;
+pub(crate) mod recovery;
 pub(crate) mod scan;
+pub(crate) mod source;
 mod transfer;
 pub(crate) mod write;
 
@@ -90,7 +92,10 @@ impl DefinitionRegistry {
                     break;
                 };
                 if let Err(error) = registry.refresh(distribution.as_ref(), &paths).await {
-                    tracing::error!(%error,"Could not refresh saved agents");
+                    tracing::error!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "Could not refresh saved agents"
+                    );
                 }
             }
         });
@@ -152,9 +157,18 @@ impl DefinitionRegistry {
                     .as_ref()
                     .is_none_or(|place| guests.iter().any(|(p, _)| p == place))
                     && (row.place.project_id.is_none()
-                        || roots.iter().any(|root| root.place == row.place))
+                        || roots.iter().any(|root| {
+                            root.place == row.place
+                                && (row.is_orphaned || root.contains(&row.source_path))
+                        }))
             })
-            .map(|row| self.entry(row, &visibility))
+            .map(|row| {
+                let base = roots
+                    .iter()
+                    .find(|root| root.place == row.place)
+                    .map_or(Path::new(""), |root| root.base.as_path());
+                self.entry(row, &visibility, base)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let changed = self.entries.send_if_modified(|current| {
             if **current == entries {
@@ -173,6 +187,7 @@ impl DefinitionRegistry {
         &self,
         row: StoredDefinition,
         visibility: &Visibility,
+        base: &Path,
     ) -> Result<AgentDefinitionListEntry, HandlerError> {
         let call_forms = super::pack::call_forms(self.library.providers(), &row);
         let memory_name = super::memory::memory_name(&row.place.origin, &row.fields.name);
@@ -202,20 +217,23 @@ impl DefinitionRegistry {
         let memory_path = fields
             .memory_scope
             .map(|scope| {
-                let root = row
-                    .place
-                    .project_id
-                    .and_then(|_| row.source_path.ancestors().nth(3))
-                    .unwrap_or(Path::new(""));
-                let path = memory_folder(&self.data_folder, root, &memory_name, scope);
+                let root = row.place.project_id.map_or(Path::new(""), |_| base);
                 if row.place.distribution.is_some()
                     && scope != sidekicks_contracts::agent::definition::AgentMemoryScope::User
                 {
-                    return FilesystemPath::new(
-                        sidekicks_platforms::PathRules::NATIVE.posix_form(&path),
-                    )
-                    .map_err(internal);
+                    let relative =
+                        memory_folder(&self.data_folder, Path::new(""), &memory_name, scope);
+                    let relative = sidekicks_platforms::PathRules::NATIVE.posix_form(&relative);
+                    if root.as_os_str().is_empty() {
+                        return FilesystemPath::new(relative).map_err(internal);
+                    }
+                    return filesystem_path(&crate::wsl::child(
+                        row.place.distribution.as_ref(),
+                        root,
+                        &relative,
+                    ));
                 }
+                let path = memory_folder(&self.data_folder, root, &memory_name, scope);
                 filesystem_path(&path)
             })
             .transpose()?;
@@ -261,6 +279,7 @@ fn filesystem_path(path: &Path) -> Result<FilesystemPath, HandlerError> {
 
 fn store_error(error: AgentDefinitionStoreError) -> HandlerError {
     match error {
+        AgentDefinitionStoreError::Canceled => HandlerError::Canceled,
         AgentDefinitionStoreError::Refused(refusal) => refused(refusal),
         AgentDefinitionStoreError::Database(_) | AgentDefinitionStoreError::Pool(_) => {
             let unreadable = AgentDefinitionRefusal::Unreadable;

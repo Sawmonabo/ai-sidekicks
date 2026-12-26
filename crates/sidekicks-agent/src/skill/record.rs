@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::library_writes::statement;
 use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
 use sidekicks_contracts::place::WslPlace;
@@ -14,7 +15,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 
 use super::refusal::internal;
@@ -123,15 +124,6 @@ impl Record {
             "DELETE FROM skill_records WHERE id = ?",
             vec![self.id.text().as_str().to_owned().into()],
         )
-    }
-}
-
-/// A single-row statement that cannot silently miss its record.
-pub(super) fn statement(sql: &'static str, values: Vec<Value>) -> WriteStatement {
-    WriteStatement {
-        sql: sql.into(),
-        bindings: StatementBindings::Positional(values),
-        expected_row_count: Some(1),
     }
 }
 

@@ -71,9 +71,9 @@ pub(crate) fn register_definitions(
     macro_rules! write {
         ($method:ty,$verb:ident) => {
             let registry = Arc::clone(&methods.registry);
-            builder.register::<$method, _>(move |request, _| {
+            builder.register::<$method, _>(move |request, context| {
                 let registry = Arc::clone(&registry);
-                async move { registry.$verb(request).await }.boxed()
+                async move { registry.$verb(request, &context.cancellation).await }.boxed()
             })?;
         };
     }

@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionUpdateRefusedReason;
@@ -34,11 +35,15 @@ use sidekicks_workspace::project::records::session_project_sql;
 
 use crate::definition::file::AgentFileRecord;
 use crate::definition::record::RecordTable;
+use crate::definition::registry::recovery::{Approval, Receipt};
+use crate::definition::registry::source::Edit;
 use crate::errors::AgentDefinitionRefusal;
+use sidekicks_ipc::registry::HandlerError;
+use tokio_util::sync::CancellationToken;
 
-/// The statements the store's reads prepare on a read connection: one definition, two lists
+/// The statements the store's reads prepare on a read connection: one definition, three lists
 /// and the holder of a name.
-pub const AGENT_DEFINITION_STORE_STATEMENT_CAPACITY: usize = 4;
+pub const AGENT_DEFINITION_STORE_STATEMENT_CAPACITY: usize = 5;
 
 // The saved agents' rows are the records attached to a provider's agent file.
 const AGENT_DEFINITION_RECORDS: RecordTable = RecordTable {
@@ -52,16 +57,25 @@ const SCOPE_PROJECT: &str = "project";
 
 const DEFINITION_COLUMNS: &str = "id, name, description, icon, accent_hue, origin, plugin_name,
     scope_ref, source_path, orphaned, hooks, memory_scope, bindings, turn_cap, instructions, goal,
-    tool_allowlist, created_at, updated_at, load_errors, distro";
+    tool_allowlist, created_at, updated_at, load_errors, distro, source_revision";
+
+// During an uncertain publication or deletion keep the last complete record and
+// reserve its name, but do not hand its configuration to a new run or export.
+const SETTLED: &str = "(orphaned = 1 OR NOT EXISTS (
+    SELECT 1 FROM library_writes AS intent
+    WHERE intent.kind = 'definition' AND intent.committed = 0
+      AND intent.place IS agent_definitions.distro
+      AND json_extract(intent.operation, '$.path') = agent_definitions.source_path
+))";
 
 const INSERT_DEFINITION_SQL: &str = "INSERT INTO agent_definitions (
     id, name, name_folded, description, icon, accent_hue, origin, plugin_name, scope, scope_ref,
     source_path, hooks, memory_scope, bindings, turn_cap, instructions, goal, tool_allowlist,
-    created_at, updated_at, load_errors, distro
+    created_at, updated_at, load_errors, distro, source_revision
   ) VALUES (
     @id, @name, @name_folded, @description, @icon, @accent_hue, @origin, @plugin_name, @scope,
     @scope_ref, @source_path, @hooks, @memory_scope, @bindings, @turn_cap, @instructions, @goal,
-    @tool_allowlist, @created_at, @created_at, @load_errors, @distro
+    @tool_allowlist, @created_at, @created_at, @load_errors, @distro, @source_revision
   )";
 
 // The origin, scope and file stay: a rename or an edit never moves a definition to another place.
@@ -69,7 +83,8 @@ const UPDATE_DEFINITION_SQL: &str = "UPDATE agent_definitions SET
     name = @name, name_folded = @name_folded, description = @description, icon = @icon,
     accent_hue = @accent_hue, hooks = @hooks, memory_scope = @memory_scope, bindings = @bindings,
     turn_cap = @turn_cap, instructions = @instructions, goal = @goal,
-    tool_allowlist = @tool_allowlist, updated_at = @updated_at, load_errors = @load_errors, orphaned = @orphaned
+    tool_allowlist = @tool_allowlist, updated_at = @updated_at, load_errors = @load_errors,
+    orphaned = @orphaned, source_revision = @source_revision
   WHERE id = @id";
 
 // Matches only the row still at the file the delete read, so a row moved since keeps its file.
@@ -77,8 +92,9 @@ const DELETE_DEFINITION_SQL: &str =
     "DELETE FROM agent_definitions WHERE id = @id AND source_path = @source_path";
 
 const NAME_HOLDER_SQL: &str = "SELECT id FROM agent_definitions
-  WHERE orphaned = 0 AND load_errors = '[]' AND origin = @origin AND plugin_name = @plugin_name AND scope = @scope
-    AND scope_ref = @scope_ref AND distro IS @distro AND name_folded = @name_folded AND id <> @except_id
+  WHERE orphaned = 0 AND load_errors = '[]' AND origin = @origin AND plugin_name = @plugin_name
+    AND scope = @scope AND scope_ref = @scope_ref AND distro IS @distro
+    AND name_folded = @name_folded AND id <> @except_id
   LIMIT 1";
 
 // No definition holds the empty id, so a create's name check excludes none.
@@ -115,6 +131,8 @@ pub(in crate::definition) struct StoredDefinition {
     pub(in crate::definition) place: DefinitionPlace,
     /// Its file, or on an orphaned row the last path the file was known at.
     pub(in crate::definition) source_path: PathBuf,
+    /// Evidence of the original file, including keys the provider parser ignores.
+    pub(in crate::definition) source_revision: Option<String>,
     /// Whether its file went outside the app and the row is neither reattached nor discarded.
     pub(in crate::definition) is_orphaned: bool,
     /// A failed parse keeps the last readable values for repair.
@@ -130,6 +148,8 @@ pub(in crate::definition) struct StoredDefinition {
 /// Why a definition's read or write failed; a refused or failed write kept nothing.
 #[derive(Debug, thiserror::Error)]
 pub(in crate::definition) enum AgentDefinitionStoreError {
+    #[error("The operation was canceled.")]
+    Canceled,
     /// The definition is not on this machine, or its name is held in its place.
     #[error(transparent)]
     Refused(#[from] AgentDefinitionRefusal),
@@ -157,6 +177,29 @@ pub(in crate::definition) enum AgentDefinitionStoreError {
     },
 }
 
+/// The first effect is either publication on disk or admission to the database.
+/// After publication, always commit the record and journal together, even on cancellation.
+pub(super) enum Commit<'a> {
+    Published(WriteStatement),
+    Pending(&'a CancellationToken),
+}
+
+impl Commit<'_> {
+    fn batch(
+        self,
+        mut changes: Vec<WriteStatement>,
+    ) -> Result<Vec<WriteStatement>, AgentDefinitionStoreError> {
+        match self {
+            Self::Published(disposition) => changes.push(disposition),
+            Self::Pending(stop) if stop.is_cancelled() => {
+                return Err(AgentDefinitionStoreError::Canceled);
+            }
+            Self::Pending(_) => {}
+        }
+        Ok(changes)
+    }
+}
+
 /// Creates, updates, deletes and lists saved agent definitions, reading through the daemon's read
 /// pool and writing through its writer.
 pub(in crate::definition) struct AgentDefinitionStore {
@@ -181,13 +224,15 @@ impl AgentDefinitionStore {
         &self,
         place: DefinitionPlace,
         source_path: &Path,
+        source_revision: Option<String>,
         fields: AgentFileRecord,
+        commit: Commit<'_>,
     ) -> Result<StoredDefinition, AgentDefinitionStoreError> {
         let name_folded = fold_name(fields.name.as_str());
         self.refuse_held_name(&place, &fields.name, &name_folded, None)
             .await?;
-        let (stored, insert) = Self::insert(place, source_path, fields, &[])?;
-        if let Err(error) = self.writer.write(vec![insert]).await {
+        let (stored, insert) = Self::insert(place, source_path, source_revision, fields, &[])?;
+        if let Err(error) = self.writer.write(commit.batch(vec![insert])?).await {
             return Err(self
                 .refusal_for_write(
                     error,
@@ -205,6 +250,7 @@ impl AgentDefinitionStore {
     pub(super) fn insert(
         place: DefinitionPlace,
         source_path: &Path,
+        source_revision: Option<String>,
         fields: AgentFileRecord,
         load_errors: &[sidekicks_contracts::agent::definition::ProviderLoadError],
     ) -> Result<(StoredDefinition, WriteStatement), AgentDefinitionStoreError> {
@@ -222,6 +268,7 @@ impl AgentDefinitionStore {
             nullable_text_binding("@distro", place_columns.distro.as_deref()),
             text_binding("@scope_ref", &place_columns.scope_ref),
             text_binding("@source_path", &source_path.to_string_lossy()),
+            nullable_text_binding("@source_revision", source_revision.as_deref()),
             text_binding("@created_at", created_at.as_str()),
             text_binding("@load_errors", &serde_json::to_string(load_errors)?),
         ]);
@@ -237,6 +284,7 @@ impl AgentDefinitionStore {
                     .expect("one failure per provider"),
                 place,
                 source_path: source_path.to_path_buf(),
+                source_revision,
                 is_orphaned: false,
                 fields,
                 created_at: created_at.clone(),
@@ -246,16 +294,17 @@ impl AgentDefinitionStore {
         ))
     }
 
-    /// Replaces what `definition_id` sets, keeping its id, place and file; a rename rewrites the
+    /// Replaces what `stored` sets, keeping its id, place and file; a rename rewrites the
     /// fold. Fails with [`AgentDefinitionRefusal::NotFound`] for a definition not on this machine
     /// and with [`AgentDefinitionRefusal::NameConflict`] for a name another definition in its
     /// place holds, writing nothing.
     pub(in crate::definition) async fn update(
         &self,
-        definition_id: AgentDefinitionId,
+        stored: StoredDefinition,
         fields: AgentFileRecord,
+        commit: Commit<'_>,
     ) -> Result<StoredDefinition, AgentDefinitionStoreError> {
-        let stored = Self::read_existing(&self.pool, definition_id).await?;
+        let definition_id = stored.definition_id;
         let name_folded = fold_name(fields.name.as_str());
         self.refuse_held_name(
             &stored.place,
@@ -264,8 +313,14 @@ impl AgentDefinitionStore {
             Some(definition_id),
         )
         .await?;
-        let (updated_at, update) = Self::revision(definition_id, &fields, &[], stored.is_orphaned)?;
-        if let Err(error) = self.writer.write(vec![update]).await {
+        let (updated_at, update) = Self::revision(
+            &stored,
+            &fields,
+            stored.load_errors.as_slice(),
+            stored.is_orphaned,
+            stored.source_revision.as_deref(),
+        )?;
+        if let Err(error) = self.writer.write(commit.batch(vec![update])?).await {
             if error.refused_statement_index().is_some() {
                 return Err(AgentDefinitionRefusal::NotFound { definition_id }.into());
             }
@@ -280,7 +335,6 @@ impl AgentDefinitionStore {
                 .await);
         }
         Ok(StoredDefinition {
-            load_errors: ProviderLoadErrors::new(Vec::new()).expect("no load errors"),
             fields,
             updated_at,
             ..stored
@@ -289,17 +343,27 @@ impl AgentDefinitionStore {
 
     /// Prepares a revision for one edit or a whole file-watch batch.
     pub(super) fn revision(
-        definition_id: AgentDefinitionId,
+        stored: &StoredDefinition,
         fields: &AgentFileRecord,
         load_errors: &[sidekicks_contracts::agent::definition::ProviderLoadError],
         orphaned: bool,
+        source_revision: Option<&str>,
     ) -> Result<(WireInstant, WriteStatement), AgentDefinitionStoreError> {
+        let definition_id = stored.definition_id;
         let name_folded = fold_name(fields.name.as_str());
-        let updated_at = WireInstant::now();
+        // Two consecutive writes in one millisecond must invalidate a delete confirmation.
+        let next = stored
+            .updated_at
+            .timestamp()
+            .and_then(|last| last.checked_add(SignedDuration::from_millis(1)).ok())
+            .ok_or(AgentDefinitionRefusal::Unreadable)?;
+        let updated_at = WireInstant::from_timestamp(Timestamp::now().max(next))
+            .ok_or(AgentDefinitionRefusal::Unreadable)?;
         let mut bindings = field_bindings(fields, &name_folded)?;
         bindings.extend([
             text_binding("@id", definition_id.text().as_str()),
             text_binding("@updated_at", updated_at.as_str()),
+            nullable_text_binding("@source_revision", source_revision),
             text_binding("@load_errors", &serde_json::to_string(load_errors)?),
             (
                 Cow::Borrowed("@orphaned"),
@@ -314,36 +378,47 @@ impl AgentDefinitionStore {
         Ok((updated_at, update))
     }
 
-    /// Deletes `definition_id`'s record and, for our own or a provider's definition whose file is
-    /// still in place, the one file the record names; a plugin's file is never touched. The file
-    /// goes first, so a failed record delete leaves the record orphaned rather than a file with no
-    /// record. Fails with [`AgentDefinitionRefusal::NotFound`] for a definition not on this
-    /// machine, and with [`AgentDefinitionStoreError::DeleteFile`] when the file stays, keeping
-    /// the record.
+    /// Delete the selected editable row after removing its verified file. A file failure
+    /// leaves the row in place, and a failed database write leaves it for the next scan.
     pub(in crate::definition) async fn delete(
         &self,
         spawner: &sidekicks_platforms::Spawner,
-        definition_id: AgentDefinitionId,
+        stored: &StoredDefinition,
+        base: &Path,
+        approval: Approval,
     ) -> Result<(), AgentDefinitionStoreError> {
-        let stored = Self::read_existing(&self.pool, definition_id).await?;
-        let owns_file = match stored.place.origin {
-            DefinitionOrigin::Ours | DefinitionOrigin::Provider(_) => !stored.is_orphaned,
-            DefinitionOrigin::Plugin(_) => false,
-        };
-        if owns_file {
-            super::registry::write::remove(
-                spawner,
-                stored.place.distribution.as_ref(),
-                &stored.source_path,
-            )
-            .await
-            .map_err(|error| AgentDefinitionStoreError::DeleteFile {
-                path: stored.source_path.clone(),
-                failure: io::Error::other(error),
-            })?;
+        if approval.canceled() {
+            return Err(AgentDefinitionStoreError::Canceled);
         }
-        let delete = Self::remove(&stored);
-        match self.writer.write(vec![delete]).await {
+        let definition_id = stored.definition_id;
+        let mut changes = vec![Self::remove(stored)];
+        if !stored.is_orphaned {
+            let stale = || AgentDefinitionRefusal::UpdateRefused {
+                definition_id,
+                reason: AgentDefinitionUpdateRefusedReason::SourceChanged,
+            };
+            let edit = Edit::Remove(
+                base.to_owned(),
+                stored.source_path.clone(),
+                stored.source_revision.clone().ok_or_else(stale)?,
+                definition_id,
+            );
+            changes.push(approval.commit(false));
+            let removed =
+                crate::wsl::edit(spawner, stored.place.distribution.as_ref(), edit, approval)
+                    .await
+                    .map_err(|error| match error {
+                        HandlerError::Canceled => AgentDefinitionStoreError::Canceled,
+                        error => AgentDefinitionStoreError::DeleteFile {
+                            path: stored.source_path.clone(),
+                            failure: io::Error::other(error),
+                        },
+                    })?;
+            if !matches!(removed, Some(Receipt::Removed)) {
+                return Err(stale().into());
+            }
+        }
+        match self.writer.write(changes).await {
             Ok(_) => Ok(()),
             Err(error) if error.refused_statement_index().is_some() => {
                 Err(AgentDefinitionRefusal::NotFound { definition_id }.into())
@@ -370,8 +445,8 @@ impl AgentDefinitionStore {
         AGENT_DEFINITION_RECORDS.orphan(definition_id.text().as_str(), last_path)
     }
 
-    /// Reattaches orphaned `definition_id` to the picked file at `path`, keeping its fields; the
-    /// file's own fields come in at the watch's next read of it. Fails with
+    /// Reattaches orphaned `definition_id` to the picked file at `path` with its verified
+    /// fields and the original record's metadata. Fails with
     /// [`AgentDefinitionRefusal::NotFound`] for a definition not on this machine and with
     /// [`AgentDefinitionRefusal::UpdateRefused`] (`notOrphaned`) for one that is not orphaned,
     /// writing nothing.
@@ -379,8 +454,10 @@ impl AgentDefinitionStore {
         &self,
         definition_id: AgentDefinitionId,
         path: &Path,
+        source_revision: String,
         fields: AgentFileRecord,
         discovered: Option<&StoredDefinition>,
+        commit: Commit<'_>,
     ) -> Result<StoredDefinition, AgentDefinitionStoreError> {
         let stored = Self::read_existing(&self.pool, definition_id).await?;
         let not_orphaned = AgentDefinitionRefusal::UpdateRefused {
@@ -392,15 +469,16 @@ impl AgentDefinitionStore {
         }
         let reattach = AGENT_DEFINITION_RECORDS.reattach(definition_id.text().as_str(), path);
         let (updated_at, revision) =
-            Self::revision(definition_id, &fields, &[], stored.is_orphaned)?;
+            Self::revision(&stored, &fields, &[], true, Some(&source_revision))?;
         let mut changes: Vec<_> = discovered.into_iter().map(Self::remove).collect();
         changes.extend([revision, reattach]);
-        match self.writer.write(changes).await {
+        match self.writer.write(commit.batch(changes)?).await {
             Ok(_) => Ok(StoredDefinition {
                 updated_at,
                 fields,
                 load_errors: ProviderLoadErrors::new(Vec::new()).expect("no errors"),
                 source_path: path.to_path_buf(),
+                source_revision: Some(source_revision),
                 is_orphaned: false,
                 ..stored
             }),
@@ -416,17 +494,35 @@ impl AgentDefinitionStore {
         pool: &DatabaseReadPool,
         session_id: Option<SessionId>,
     ) -> Result<Vec<StoredDefinition>, AgentDefinitionStoreError> {
+        Self::read_list(pool, session_id, SETTLED).await
+    }
+
+    /// Include quarantined records so a scan keeps their names reserved.
+    pub(super) async fn for_scan(
+        pool: &DatabaseReadPool,
+    ) -> Result<Vec<StoredDefinition>, AgentDefinitionStoreError> {
+        Self::read_list(pool, None, "1").await
+    }
+
+    async fn read_list(
+        pool: &DatabaseReadPool,
+        session_id: Option<SessionId>,
+        selection: &'static str,
+    ) -> Result<Vec<StoredDefinition>, AgentDefinitionStoreError> {
         pool.read(ReadLength::Long, move |connection| {
-            let scope = session_id.map_or_default(|_| format!(
-                "WHERE orphaned = 0 AND load_errors = '[]'
+            let scope = session_id.map_or_default(|_| {
+                format!(
+                    "AND orphaned = 0 AND load_errors = '[]'
                  AND (scope = '{SCOPE_GLOBAL}' OR scope_ref = {})
                  AND ((scope = '{SCOPE_GLOBAL}' AND origin = '{ORIGIN_OURS}')
                    OR distro IS (SELECT json_extract(place, '$.distro')
                                  FROM sessions WHERE id = ?1))",
-                session_project_sql("?1"),
-            ));
+                    session_project_sql("?1"),
+                )
+            });
             let mut statement = connection.prepare_cached(&format!(
-                "SELECT {DEFINITION_COLUMNS} FROM agent_definitions {scope} ORDER BY name_folded, id"
+                "SELECT {DEFINITION_COLUMNS} FROM agent_definitions WHERE {selection} {scope}
+                 ORDER BY name_folded, id"
             ))?;
             let params = session_id.map(|id| id.text().as_str().to_owned());
             let definitions = statement
@@ -445,7 +541,7 @@ impl AgentDefinitionStore {
         pool.read(ReadLength::Short, move |connection| {
             let mut statement = connection.prepare(&format!(
                 "SELECT {DEFINITION_COLUMNS} FROM agent_definitions
-                 WHERE id > ?1 ORDER BY id LIMIT 1"
+                 WHERE id > ?1 AND {SETTLED} ORDER BY id LIMIT 1"
             ))?;
             Ok(statement
                 .query_row([after], read_definition_row)
@@ -462,7 +558,7 @@ impl AgentDefinitionStore {
         let stored = pool
             .read(ReadLength::Short, move |connection| {
                 let mut statement = connection.prepare_cached(&format!(
-                    "SELECT {DEFINITION_COLUMNS} FROM agent_definitions WHERE id = @id"
+                    "SELECT {DEFINITION_COLUMNS} FROM agent_definitions WHERE id = @id AND {SETTLED}"
                 ))?;
                 let stored = statement
                     .query_row(
@@ -674,6 +770,7 @@ fn read_definition_row(row: &Row<'_>) -> rusqlite::Result<StoredDefinition> {
                 .map(|distro| WslPlace { distro }),
         },
         source_path: PathBuf::from(source_path),
+        source_revision: row.get(21)?,
         is_orphaned: orphaned == 1,
         fields: AgentFileRecord {
             name: text_column(row, 1, closed_word)?,

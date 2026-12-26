@@ -25,9 +25,8 @@ pub enum AgentDefinitionRefusal {
         /// the read that names it.
         existing_definition_id: Option<AgentDefinitionId>,
     },
-    /// The update was refused: the definition is a plugin's agent, or a reattach named a record
-    /// that is not orphaned (`agent.definition.updateRefused`).
-    #[error("The saved agent {definition_id} cannot take that update.")]
+    /// An edit or deletion cannot apply to this version of the definition.
+    #[error("{}", change_refusal(*.reason))]
     UpdateRefused {
         /// The definition.
         definition_id: AgentDefinitionId,
@@ -47,6 +46,16 @@ impl AgentDefinitionRefusal {
             Self::NameConflict { .. } => RefusalCode::AgentDefinitionNameConflict,
             Self::UpdateRefused { .. } => RefusalCode::AgentDefinitionUpdateRefused,
             Self::Unreadable => RefusalCode::AgentDefinitionUnreadable,
+        }
+    }
+}
+
+fn change_refusal(reason: AgentDefinitionUpdateRefusedReason) -> &'static str {
+    match reason {
+        AgentDefinitionUpdateRefusedReason::PluginReadOnly => "Installed by a plugin",
+        AgentDefinitionUpdateRefusedReason::NotOrphaned => "File already attached",
+        AgentDefinitionUpdateRefusedReason::SourceChanged => {
+            "Sidekick changed · Check the latest version"
         }
     }
 }

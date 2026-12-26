@@ -25,10 +25,10 @@ use sidekicks_contracts::workflow::run::records::{
 };
 use sidekicks_contracts::workflow::run::step::record::{WorkflowStep, WorkflowWaitingStep};
 
-use super::{Repository, WorkflowClient, one_line};
+use super::{CommandClient, Repository, one_line};
 use crate::local::LocalClock;
 
-impl WorkflowClient<'_> {
+impl CommandClient<'_> {
     async fn repository(&self, trigger: &WorkflowTriggerNode) -> anyhow::Result<Option<ProjectId>> {
         let catalog = self.call::<WorkflowKindList>(&EmptyPayload {}).await?;
         let Some(kind) = catalog

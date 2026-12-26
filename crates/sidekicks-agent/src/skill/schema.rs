@@ -27,7 +27,8 @@ CREATE TABLE skill_records (
 ) STRICT;
 CREATE UNIQUE INDEX skill_folder ON skill_records(coalesce(place, ''), source_path);
 
-CREATE TABLE skill_writes (
+CREATE TABLE library_writes (
+  kind TEXT NOT NULL CHECK(kind IN ('skill', 'definition')),
   id TEXT NOT NULL PRIMARY KEY,
   place TEXT,
   operation TEXT NOT NULL CHECK(json_valid(operation)),

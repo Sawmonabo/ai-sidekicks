@@ -11,14 +11,14 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::text_cut::cut_to_code_points;
 
-use super::{DefinitionRegistry, internal};
+use super::scan::file_leaf;
+use super::{DefinitionRegistry, internal, refused};
 use crate::definition::file::claude::{edit_claude_agent_file, read_claude_agent_file};
 use crate::definition::file::codex::{edit_codex_role_file, read_codex_role_file};
-use crate::definition::file::ours::{read_own_agent_file, write_own_agent_file};
-use crate::definition::file::{
-    AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure, native_binding,
-};
+use crate::definition::file::ours::{read_own_agent_file, render_file};
+use crate::definition::file::{AgentFileChange, AgentFileRecord, load_failure, native_binding};
 use crate::definition::store::{DefinitionOrigin, DefinitionPlace};
+use crate::errors::AgentDefinitionRefusal;
 
 pub(super) fn without_accounts(bindings: &mut AgentListedBindings) {
     for binding in std::iter::once(&mut bindings.default).chain(&mut bindings.overrides) {
@@ -64,8 +64,9 @@ impl DefinitionRegistry {
             .collect()
     }
 
-    pub(super) async fn read_fields(
+    pub(super) fn read_fields(
         &self,
+        source: Result<&str, &HandlerError>,
         path: &Path,
         place: &DefinitionPlace,
         plugin_provider: Option<&ProviderId>,
@@ -84,25 +85,18 @@ impl DefinitionRegistry {
                 .map(|id| load_failure(id, reason))
                 .collect::<Vec<_>>()
         };
-        let (_, text) = crate::wsl::execute(
-            &self.library.spawner,
-            place.distribution.as_ref(),
-            vec![],
-            super::write::Edit::Read(path.to_owned()),
-        )
-        .await
-        .map_err(|error| failures(&error.to_string()))?;
-        let role = path.extension().is_some_and(|ext| ext == "toml");
+        let text = source.map_err(|error| failures(&error.to_string()))?;
+        let role = file_leaf(path, place).ends_with(".toml");
         let mut file = if let Some(provider) = provider {
             if role {
-                let name = file_name(path).map_err(|error| failures(&error.to_string()))?;
-                read_codex_role_file(&text, &name, provider)
+                let name = file_name(path, place).map_err(|error| failures(&error.to_string()))?;
+                read_codex_role_file(text, &name, provider)
             } else {
-                read_claude_agent_file(&text, provider)
+                read_claude_agent_file(text, provider)
             }
             .map_err(|failure| vec![failure])?
         } else {
-            read_own_agent_file(&text, &providers)?
+            read_own_agent_file(text, &providers)?
         };
         if provider.is_some() || place.project_id.is_some() {
             preserve_accounts(&mut file.bindings, previous);
@@ -134,9 +128,9 @@ impl DefinitionRegistry {
                     read.larger_window = saved.larger_window;
                 }
                 *binding = file.bindings.default;
-            } else {
-                merged.overrides.push(file.bindings.default);
             }
+            // An absent binding deliberately leaves this provider out of the saved
+            // selection. It does not turn the native file's settings into an override.
             file.bindings = merged;
         }
         Ok(file)
@@ -144,11 +138,12 @@ impl DefinitionRegistry {
 
     pub(super) fn failed_fields(
         path: &Path,
+        place: &DefinitionPlace,
         provider: &ProviderId,
     ) -> Result<AgentFileRecord, HandlerError> {
         Ok(AgentFileRecord {
-            name: file_name(path).or_else(|_| {
-                let file = path.file_name().unwrap_or_default().to_string_lossy();
+            name: file_name(path, place).or_else(|_| {
+                let file = file_leaf(path, place);
                 ToolName::new(
                     cut_to_code_points(file.trim_start(), PROVIDER_TOOL_NAME_MAX_LEN).to_owned(),
                 )
@@ -168,29 +163,37 @@ impl DefinitionRegistry {
     }
 }
 
-fn file_name(path: &Path) -> Result<ToolName, HandlerError> {
-    ToolName::new(
-        path.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-    )
-    .map_err(internal)
+fn file_name(path: &Path, place: &DefinitionPlace) -> Result<ToolName, HandlerError> {
+    let name = file_leaf(path, place);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    ToolName::new(stem.to_owned()).map_err(internal)
 }
 
-pub(super) async fn write_file(
+pub(super) fn edited_file(
     path: &Path,
+    text: Option<&str>,
     place: &DefinitionPlace,
     old: &AgentFileRecord,
     new: &AgentFileRecord,
-) -> Result<(), AgentFileWriteError> {
+) -> Result<Option<String>, HandlerError> {
+    let readable = || text.ok_or_else(|| refused(AgentDefinitionRefusal::Unreadable));
+    if old == new {
+        return Ok(None);
+    }
     let DefinitionOrigin::Provider(provider) = &place.origin else {
         let scope = if place.project_id.is_some() {
+            let mut sidecar = old.clone();
+            preserve_accounts(&mut sidecar.bindings, Some(new));
+            if sidecar == *new {
+                return Ok(None);
+            }
             AgentDefinitionScope::Project
         } else {
             AgentDefinitionScope::Global
         };
-        return write_own_agent_file(path, new, scope).await;
+        return render_file(path, new, scope, readable()?)
+            .map(Some)
+            .map_err(|_| refused(AgentDefinitionRefusal::Unreadable));
     };
     let mut changes = AgentFileChange {
         name: (old.name != new.name).then(|| new.name.clone()),
@@ -202,33 +205,38 @@ pub(super) async fn write_file(
             .then(|| new.tool_allowlist.clone()),
         ..AgentFileChange::default()
     };
-    let (old_model, old_effort) = native_settings(&old.bindings, provider);
-    let (model, effort) = native_settings(&new.bindings, provider);
-    changes.model = (model != old_model).then(|| model.cloned());
-    changes.effort = (effort != old_effort).then(|| effort.cloned());
-    let role = path.extension().is_some_and(|ext| ext == "toml");
+    if let Some((model, effort)) = native_settings(&new.bindings, provider) {
+        let previous = native_settings(&old.bindings, provider);
+        changes.model = (previous.map(|pair| pair.0) != Some(model)).then(|| model.cloned());
+        changes.effort = (previous.map(|pair| pair.1) != Some(effort)).then(|| effort.cloned());
+    }
+    let role = file_leaf(path, place).ends_with(".toml");
     if role {
         changes.hooks = None;
         changes.memory_scope = None;
         changes.tool_allowlist = None;
     }
     if changes == AgentFileChange::default() {
-        return Ok(());
+        return Ok(None);
     }
     if role {
-        edit_codex_role_file(path, &changes).await
+        edit_codex_role_file(path, readable()?, &changes)
+            .map(Some)
+            .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))
     } else {
-        edit_claude_agent_file(path, &changes).await
+        edit_claude_agent_file(path, readable()?, &changes)
+            .map(Some)
+            .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))
     }
 }
 
 fn native_settings<'record>(
     bindings: &'record AgentListedBindings,
     provider: &ProviderId,
-) -> (
+) -> Option<(
     Option<&'record ProviderToken>,
     Option<&'record ProviderToken>,
-) {
+)> {
     std::iter::once(&bindings.default)
         .chain(&bindings.overrides)
         .find_map(|binding| match binding {
@@ -239,5 +247,4 @@ fn native_settings<'record>(
             AgentListedProviderBinding::Supported(_)
             | AgentListedProviderBinding::Unsupported(_) => None,
         })
-        .unwrap_or_default()
 }

@@ -28,7 +28,9 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks device list` | Lists the person's computers and devices. | [Spec-027](../specs/027-remote-control.md) |
 | `sidekicks device link` · `rename` · `revoke` · `forget` | Links a new device with a code and six digits; renames, revokes or forgets one. | [Spec-027](../specs/027-remote-control.md) |
 | `sidekicks relay repin --force` | Accepts a relay's new key after its pin was refused, with the new hash pasted. | [Spec-027](../specs/027-remote-control.md) |
-| `sidekicks agent list` · `create` · `edit` · `delete` | Lists, creates, edits and deletes saved agents, the sidekicks on the Sidekicks page. | [Plan-024](../plans/024-agent-definitions-and-peer-invocation.md) |
+| `sidekicks agent list` | Lists saved agents with their IDs, scope, origin, WSL distribution where applicable, default provider, model and load problems. | [Plan-024](../plans/024-agent-definitions-and-peer-invocation.md) |
+| `sidekicks agent create <file>` · `edit <file>` | [Creates or edits a saved agent](#saved-agent-requests) from a JSON request. Use `-` to read standard input. | [Plan-024](../plans/024-agent-definitions-and-peer-invocation.md) |
+| `sidekicks agent delete <definition-id>` | Deletes one saved agent, including its provider file when applicable. Asks first. Use `--yes` to skip the question or delete from a script. The service still checks the selected version, file and orphan status. | [Spec-026](../specs/026-agent-definitions-and-peer-invocation.md) |
 | `sidekicks workflow list` · `show` · `export` · `import` | Lists, shows, exports and imports workflow definitions, the same operations as the builder. | [Plan-014](../plans/014-workflow-authoring-and-execution.md) |
 | `sidekicks workflow start` · `status` · `cancel` · `resume` | Starts a workflow run, reads it, cancels it or resumes it. | [Plan-014](../plans/014-workflow-authoring-and-execution.md) |
 | `sidekicks mcp list` · `add` · `remove` · `override` · `login` · `watch` | Lists, adds, removes and overrides MCP servers; `login` signs in to a server and `watch` follows changes live. | [Plan-022](../plans/022-mcp-server-configuration-and-governance.md) |
@@ -39,6 +41,53 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks crash list` | Lists the crash reports this computer keeps. | [Spec-021](../specs/021-desktop-app-and-renderer.md) |
 | `sidekicks open <address>` | Hands a `sidekicks://` address to the desktop app, as following the link does. | [Spec-021](../specs/021-desktop-app-and-renderer.md) |
 | `sidekicks help [command]` | Prints the help for the command line or for one command. | [Plan-005](../plans/005-local-ipc-and-daemon-control.md) |
+
+## Saved agent requests
+
+Each `sidekicks agent` command accepts `--json` to print the full service reply. For example,
+`sidekicks agent list --json` includes instructions, hooks and account bindings. Keep that
+output private. Prompts and errors go to stderr. Requests must use JSON objects with unique
+keys. Speed and session options belong to a run and cannot be saved on the agent.
+
+`create` reads a JSON object with a name and default binding. Choose a provider and model
+available on this computer. This example follows the current account and default effort.
+Save it as `reviewer.json` and run `sidekicks agent create reviewer.json`.
+
+```json
+{
+  "name": "reviewer",
+  "bindings": {
+    "default": {
+      "providerName": "codex",
+      "modelId": "gpt-5.1",
+      "providerAccountId": null,
+      "effort": null
+    }
+  },
+  "instructions": "Review the proposed change."
+}
+```
+
+For a single project, include `"scope": "project"` and its `projectId`. Otherwise the agent
+is available across projects.
+
+`sidekicks agent edit <file>` reads a [partial update](../architecture/contracts/agent-definition-payloads.md).
+Start with these four required fields from the original entry in `sidekicks agent list --json`.
+
+| From the selected entry | In the edit request |
+| --- | --- |
+| `definitionId` | `definitionId` |
+| `updatedAt` | `expectedUpdatedAt` |
+| `orphaned` | `expectedOrphaned` |
+| `sourcePath` | `expectedSourcePath` |
+
+Keep the source path exactly as listed, even in WSL. Add only the fields to change.
+If the entry changes, review the new version before preparing another edit.
+
+For example, `"toolAllowlist": []` disables all tools. Set it to `null` to restore provider
+defaults or leave it out to keep the current setting. Supplying `bindings` or `hooks`
+replaces that whole field. To reattach an orphaned agent, include `reattachFilePath` with
+the new file's path in the invoking terminal. Only this new path is translated.
 
 ## What the command line prints
 

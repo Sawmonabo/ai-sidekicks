@@ -25,6 +25,16 @@ const UNIX_EPOCH_INTERVALS: i128 = 116_444_736_000_000_000;
 const READ_ONLY_MODE: u32 = 0o444;
 
 impl crate::HeldFolder {
+    /// Capture the read-only attribute and the owner, inheritance and ordered
+    /// grants preserved by a replacement. Fail on unreadable or unsafe security.
+    pub fn replacement_access(
+        &self,
+        file: &File,
+    ) -> io::Result<Option<impl serde::Serialize + Eq>> {
+        let security = crate::windows::folder_security::FolderSecurity::read(file)?;
+        Ok(Some((file_mode_of(file)?, security.access()?)))
+    }
+
     /// New regular files are writable regardless of the requested Unix mode.
     /// Directory ACLs do not set the file's read-only attribute. Never fails.
     pub fn creation_mode(&self, _requested: u32) -> io::Result<Option<u32>> {

@@ -1,5 +1,5 @@
-//! Which provider runs an agent: the binding a saved definition and a running agent share, a
-//! definition's default and per-provider bindings, and the bindings as the list serves them.
+//! A running agent's provider binding and a saved definition's default and
+//! per-provider bindings. Speed and session options belong to the run.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -76,9 +76,7 @@ macro_rules! provider_binding {
 pub(crate) use provider_binding;
 
 provider_binding! {
-    /// Which provider runs an agent, on which model, paying from which account, at which effort,
-    /// speed and session options: one shape for a saved definition's bindings and a running
-    /// agent's binding.
+    /// A running agent's provider, model, account, effort, speed and session options.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct AgentProviderBinding {
@@ -180,9 +178,9 @@ fn binds_each_provider_once<'binding>(
 )))]
 pub struct AgentDefinitionBindings {
     /// The default binding.
-    pub default: AgentProviderBinding,
+    pub default: SupportedListedBinding,
     /// One binding per further provider.
-    pub overrides: Vec<AgentProviderBinding>,
+    pub overrides: Vec<SupportedListedBinding>,
 }
 
 /// A write's bindings: `overrides` may be left out, and is stored as an empty list.
@@ -236,22 +234,6 @@ macro_rules! listed_binding_arm {
             #[serde(deserialize_with = "crate::wire::nullable")]
             #[schemars(with = "crate::wire::NullableSchema<ProviderToken>")]
             pub effort: Option<ProviderToken>,
-            /// The speed; a saved definition leaves it absent.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "ProviderToken")]
-            pub output_speed: Option<ProviderToken>,
-            /// The session option values; a saved definition leaves them absent.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "crate::provider::declaration::ProviderOptionSettings")]
-            pub options: Option<crate::provider::declaration::ProviderOptionSettings>,
             /// The larger window chosen, in tokens.
             #[serde(
                 default,

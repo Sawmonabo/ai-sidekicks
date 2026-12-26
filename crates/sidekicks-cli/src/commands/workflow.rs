@@ -5,19 +5,14 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
-use serde::Serialize;
-use sidekicks_client::error::ClientError;
-use sidekicks_client::transport::json_rpc::JsonRpcClient;
-use sidekicks_contracts::method::Method;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_platforms::wsl::GuestCli;
-use tokio_util::sync::CancellationToken;
 
-use super::one_line;
+use super::{CommandClient, one_line};
 use crate::command_context::CommandContext;
 use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
@@ -103,14 +98,7 @@ fn parse_input(text: &str) -> serde_json::Result<JsonRecord> {
     serde_json::from_str(text)
 }
 
-struct WorkflowClient<'a> {
-    guest: Option<GuestCli>,
-    client: &'a JsonRpcClient,
-    cancel: &'a CancellationToken,
-    json: bool,
-}
-
-impl WorkflowClient<'_> {
+impl CommandClient<'_> {
     async fn execute(&self, command: &WorkflowCommand) -> anyhow::Result<String> {
         match command {
             WorkflowCommand::List => self.list().await,
@@ -137,39 +125,6 @@ impl WorkflowClient<'_> {
             } => self.resume(*run_id, *repin_to_current).await,
         }
     }
-
-    // call_until registers immediately. A Ctrl-C during the preceding read
-    // must not start another page or a mutation when that read answers.
-    async fn call<M: Method + 'static>(&self, params: &M::Params) -> anyhow::Result<M::Result> {
-        if self.cancel.is_cancelled() {
-            return Err(ClientError::Canceled.into());
-        }
-        match self.client.call_until::<M>(params, self.cancel).await {
-            Ok(response) => Ok(response),
-            Err(ClientError::Remote(mut remote)) => {
-                remote.message = one_line(&remote.message);
-                let code = remote.data.as_ref().map(|data| one_line(&data.refusal));
-                let error = anyhow::Error::new(ClientError::Remote(remote));
-                match code {
-                    Some(code) => Err(error.context(code)),
-                    None => Err(error),
-                }
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn render<T: Serialize>(
-        &self,
-        result: &T,
-        text: impl FnOnce(&T) -> anyhow::Result<String>,
-    ) -> anyhow::Result<String> {
-        if self.json {
-            Ok(serde_json::to_string(result)?)
-        } else {
-            text(result)
-        }
-    }
 }
 
 /// Issue the selected operation once and preserve the refusal category for the exit code.
@@ -184,7 +139,7 @@ pub(crate) fn run_workflow_command<Output: Write, ErrorOutput: Write>(
         guest,
         MissingGateway::Start,
         async |connection, cancel| {
-            let workflows = WorkflowClient {
+            let workflows = CommandClient {
                 guest,
                 client: connection.client(),
                 cancel,

@@ -45,7 +45,8 @@ export function AgentLibrary(props: {
   const [selection, setSelection] = useState<ReadonlySet<AgentDefinitionId>>();
   const [anchor, setAnchor] = useState<AgentDefinitionId>();
   const [focus, setFocus] = useState<string | undefined>(props.returnTo);
-  const [asking, setAsking] = useState<AgentDefinitionId>();
+  // Keep the selected revision even if the card moves into or out of File gone.
+  const [asking, setAsking] = useState<AgentDefinitionListEntry>();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const [skips, setSkips] = useState<readonly string[]>([]);
@@ -194,17 +195,17 @@ export function AgentLibrary(props: {
         now={now}
         active={entry === active}
         selected={selection?.has(definitionId)}
-        asking={asking === definitionId}
+        asking={asking?.definitionId === definitionId ? asking : undefined}
         busy={busy}
         onBusy={(pending) => {
           setBusy(pending);
           setDeleting(
-            pending && asking === entry.definitionId
+            pending && asking?.definitionId === entry.definitionId
               ? list?.definitions.map((row) => row.definitionId)
               : undefined,
           );
         }}
-        onDelete={(ask) => setAsking(ask ? definitionId : undefined)}
+        onDelete={(ask) => setAsking(ask ? entry : undefined)}
         onFocus={() => setFocus(definitionId)}
         onOpen={() => frameStore.navigate({ kind: "sidekicks", definition: "saved", definitionId })}
         onDuplicate={() => props.onNew(entry)}

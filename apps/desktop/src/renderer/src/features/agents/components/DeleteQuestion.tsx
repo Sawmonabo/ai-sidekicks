@@ -9,11 +9,13 @@ import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js"
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
+import { definitionChanged, definitionSelection } from "../definitions/selection.js";
 import { definitionPath } from "../library/view.js";
 
-/** Read the workflow count when asking. Only the stable id crosses the delete boundary. */
+/** Keep the selection that opened the question through the workflow read and deletion. */
 export function DeleteQuestion(props: {
   readonly entry: AgentDefinitionListEntry;
+  readonly current: AgentDefinitionListEntry | undefined;
   readonly onCancel: () => void;
   readonly onDeleted: () => void;
   readonly onBusy: (busy: boolean) => void;
@@ -21,8 +23,8 @@ export function DeleteQuestion(props: {
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const providers = useProviderSections();
-  const { entry, busy } = props;
-  const { definitionId } = entry;
+  const { busy, current, entry } = props;
+  const changed = definitionChanged(entry, current);
   const [failure, setFailure] = useState<string>();
   const confirm = useInlineConfirm(() => {
     if (!busy) props.onCancel();
@@ -32,17 +34,18 @@ export function DeleteQuestion(props: {
     [bridge],
   );
   const { reply, retry } = useDaemonRead(entry.orphaned ? undefined : read);
-  const usage = reply?.status === "served" ? reply.value.workflowUsage?.[definitionId] : undefined;
+  const usage =
+    reply?.status === "served" ? reply.value.workflowUsage?.[entry.definitionId] : undefined;
   const source =
     entry.originProvider === undefined
       ? undefined
       : providerNameOf(providers, entry.originProvider);
 
   async function remove(): Promise<void> {
-    if (busy) return;
+    if (busy || changed) return;
     props.onBusy(true);
     setFailure(undefined);
-    const result = await callDaemon(bridge, "agent.definition.delete", { definitionId });
+    const result = await callDaemon(bridge, "agent.definition.delete", definitionSelection(entry));
     props.onBusy(false);
     if (result.status === "refused")
       setFailure(
@@ -79,12 +82,16 @@ export function DeleteQuestion(props: {
           retry={retry}
         />
       )}
-      {failure !== undefined && <CatalogFailure words={failure} />}
+      {changed ? (
+        <CatalogFailure words="Sidekick changed · Check the latest version" />
+      ) : (
+        failure !== undefined && <CatalogFailure words={failure} />
+      )}
       <div className="meridian-agent-inline">
         <button
           type="button"
           className="meridian-action-button meridian-action-button--compact meridian-action-button--destructive"
-          disabled={busy || (!entry.orphaned && reply === undefined)}
+          disabled={busy || changed || (!entry.orphaned && reply === undefined)}
           onClick={() => {
             void remove();
           }}

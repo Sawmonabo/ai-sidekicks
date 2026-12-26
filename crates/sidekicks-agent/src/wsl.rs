@@ -16,6 +16,8 @@ use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_workspace::wsl::join;
 
 use crate::definition::registry;
+use crate::definition::registry::recovery::{Approval, Evidence, Receipt};
+use crate::definition::registry::source::Edit;
 use crate::skill;
 
 /// One registry operation on a distribution's private channel.
@@ -38,6 +40,7 @@ pub(crate) enum Kind {
     Finish,
     Exists,
     Definitions,
+    ReadDefinition,
     Write,
     Pack,
 }
@@ -86,6 +89,105 @@ pub(crate) async fn execute<T: Work>(
     })
 }
 
+// The operation id stays the same for the original request and every recovery.
+pub(crate) fn definition_owner(id: &str) -> PathBuf {
+    std::path::Path::new("agent_definitions").join(id)
+}
+
+pub(crate) async fn edit(
+    spawner: &Spawner,
+    place: Option<&WslPlace>,
+    task: Edit,
+    approval: Approval,
+) -> Result<Option<Receipt>, HandlerError> {
+    let check = approval.clone();
+    let result = if let Some(place) = place {
+        let owner = match &task {
+            Edit::Recover(_, _, id, ..) => definition_owner(id),
+            Edit::Publish { .. } | Edit::Remove(..) => approval.reserve().await?,
+        };
+        wsl::write_with_checks(
+            spawner,
+            place,
+            &owner,
+            &Request(Kind::Write, ()),
+            &task,
+            wsl::WritePolicy::RunningOnly,
+            move |evidence| {
+                let check = check.clone();
+                async move {
+                    match check.check(evidence).await {
+                        Ok(allowed) => allowed,
+                        Err(error) => {
+                            tracing::error!(
+                                error = &error as &(dyn std::error::Error + 'static),
+                                "Failed to authorize a guest definition write"
+                            );
+                            false
+                        }
+                    }
+                }
+            },
+        )
+        .await
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let mut failure = None;
+            let result = task.apply(|evidence| {
+                match tokio::runtime::Handle::current().block_on(check.check(evidence)) {
+                    Ok(allowed) => allowed,
+                    Err(error) => {
+                        failure = Some(io::Error::other(error));
+                        false
+                    }
+                }
+            });
+            failure.map_or(result, Err)
+        })
+        .await
+        .map_err(internal)?
+    };
+    if approval.canceled() && matches!(result, Ok(None))
+        || approval.canceled()
+            && result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+    {
+        return Err(HandlerError::Canceled);
+    }
+    result.map_err(internal)
+}
+
+async fn serve_edit(mut stream: WslStream) -> io::Result<()> {
+    type Step = wsl::WriteStep<Option<Evidence>, Option<Receipt>>;
+    let task = stream.read_reply::<Edit>().await?;
+    tokio::task::spawn_blocking(move || {
+        let handle = tokio::runtime::Handle::current();
+        let mut failure = None;
+        let result = task.apply(|evidence| {
+            let answer = handle.block_on(async {
+                tokio::time::timeout(wsl::CALL_DEADLINE, async {
+                    stream.reply(&Step::Check(evidence)).await?;
+                    stream.read_reply::<bool>().await
+                })
+                .await?
+            });
+            match answer {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    failure = Some(error);
+                    false
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        handle.block_on(stream.finish_write::<Option<Evidence>, _>(result))
+    })
+    .await?
+}
+
 pub(crate) async fn activate(spawner: &Spawner, place: &WslPlace) -> io::Result<PathBuf> {
     wsl::request(spawner, place, &Request(Kind::Home, ())).await
 }
@@ -120,7 +222,8 @@ pub async fn serve(
         Kind::Finish => reply::<skill::save::Finish>(args, stream, providers).await,
         Kind::Exists => reply::<Exists>(args, stream, providers).await,
         Kind::Definitions => reply::<registry::scan::Collect>(args, stream, providers).await,
-        Kind::Write => reply::<registry::write::Edit>(args, stream, providers).await,
+        Kind::ReadDefinition => reply::<registry::source::Read>(args, stream, providers).await,
+        Kind::Write => serve_edit(stream).await,
         Kind::Pack => reply::<skill::pack::Build>(args, stream, providers).await,
     }
 }

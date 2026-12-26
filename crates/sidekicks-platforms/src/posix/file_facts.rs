@@ -14,6 +14,23 @@ use crate::posix::entry_identity::identity_of;
 const PERMISSION_BITS: u32 = 0o7777;
 
 impl crate::HeldFolder {
+    /// Capture the ownership and mode a replacement can safely retain. Extended
+    /// grants and default ACLs cannot be represented by mode alone. Fail on read errors.
+    pub fn replacement_access(
+        &self,
+        file: &File,
+    ) -> io::Result<Option<impl serde::Serialize + Eq>> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || !self.has_no_default_acl()? || !Self::has_no_file_acl(file)? {
+            return Ok(None);
+        }
+        Ok(Some((
+            metadata.uid(),
+            metadata.gid(),
+            file_mode_from_metadata(&metadata),
+        )))
+    }
+
     /// Compare actual ownership and mode after chmod and refuse extended or inherited
     /// access lists on either file. Fail on metadata or ACL read errors.
     pub(crate) fn matches_replacement_access(
@@ -21,15 +38,10 @@ impl crate::HeldFolder {
         original: &File,
         replacement: &File,
     ) -> io::Result<bool> {
-        let before = original.metadata()?;
-        let after = replacement.metadata()?;
-        Ok(before.is_file()
-            && before.uid() == after.uid()
-            && before.gid() == after.gid()
-            && file_mode_from_metadata(&before) == file_mode_from_metadata(&after)
-            && self.has_no_default_acl()?
-            && Self::has_no_file_acl(original)?
-            && Self::has_no_file_acl(replacement)?)
+        let Some(before) = self.replacement_access(original)? else {
+            return Ok(false);
+        };
+        Ok(self.replacement_access(replacement)? == Some(before))
     }
 }
 

@@ -34,6 +34,7 @@ CREATE TABLE agent_definitions (
   scope_ref              TEXT NOT NULL DEFAULT '',  -- the project record's id at 'project'; '' at 'global'
   distro                 TEXT,
   source_path            TEXT NOT NULL,  -- the file the definition lives in; on an orphaned row, the last path the file was known at
+  source_revision        TEXT,  -- identity and contents at the last successful file read
   orphaned               INTEGER NOT NULL DEFAULT 0  -- 1 while the file is renamed or deleted outside the app
                          CHECK(orphaned IN (0, 1)),
   load_errors            TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(load_errors) AND json_type(load_errors) = 'array'),

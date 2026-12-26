@@ -147,7 +147,8 @@ async fn read_available(
         .await
         .map_err(|error| match error {
             AgentDefinitionStoreError::Refused(reason) => AgentResolutionError::Definition(reason),
-            failure @ (AgentDefinitionStoreError::Pool(_)
+            failure @ (AgentDefinitionStoreError::Canceled
+            | AgentDefinitionStoreError::Pool(_)
             | AgentDefinitionStoreError::Database(_)
             | AgentDefinitionStoreError::Json(_)
             | AgentDefinitionStoreError::Write(_)

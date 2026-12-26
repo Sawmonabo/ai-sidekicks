@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionExportWriteFailedDetails;
 use sidekicks_contracts::agent::definition::requests::{
@@ -13,22 +14,27 @@ use sidekicks_contracts::agent::definition::requests::{
 use sidekicks_contracts::agent::definition::{
     AGENT_REASON_MAX_LEN, AgentDefinitionScope, ToolName,
 };
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_platforms::HeldFolder;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use tokio_util::sync::CancellationToken;
 
 use super::files::without_accounts;
-use super::write::{available_path, make_file, remove_created};
-use super::{DefinitionRegistry, internal, store_error};
-use crate::definition::file::ours::{own_agent_folder, read_own_agent_file};
+use super::source::{Edit, read_selected};
+use super::write::{after_rollback, check};
+use super::{DefinitionRegistry, internal, refused, store_error};
+use crate::definition::file::ours::{new_file, read_own_agent_file};
 use crate::definition::store::{AgentDefinitionStore, DefinitionOrigin, DefinitionPlace};
+use crate::errors::AgentDefinitionRefusal;
 
 /// Writes each saved definition in its portable form without account bindings. The id
 /// distinguishes definitions with the same name in different projects and distributions.
@@ -47,10 +53,11 @@ pub async fn export_library(
         };
         after = saved.definition_id.text().as_str().to_owned();
         without_accounts(&mut saved.fields.bindings);
-        make_file(
+        export_file(
+            folder.parent().unwrap_or(folder),
             &folder.join(format!("{after}.md")),
             &saved.fields,
-            AgentDefinitionScope::Global,
+            stop,
         )
         .await
         .map_err(export_error)?;
@@ -64,27 +71,38 @@ impl DefinitionRegistry {
     pub async fn export(
         &self,
         request: AgentDefinitionExportRequest,
+        stop: &CancellationToken,
     ) -> Result<AgentDefinitionExportResponse, HandlerError> {
         let _guard = self.writes.lock().await;
+        check(stop)?;
         let folder = PathBuf::from(request.folder.as_str());
         let mut selected = Vec::new();
         let mut paths = HashSet::new();
+        let blocked = self.recover(None, &self.roots().await?).await?;
         for &id in request.definition_ids.as_slice() {
+            check(stop)?;
             let saved = AgentDefinitionStore::read_existing(&self.store.pool, id)
                 .await
                 .map_err(store_error)?;
             let mut record = saved.fields;
             without_accounts(&mut record.bindings);
-            let path = available_path(&folder, &record.name, &mut paths)
+            let path = self
+                .available_path(&folder, &record.name, &mut paths, &blocked, None)
                 .await
                 .map_err(export_error)?;
             selected.push((path, record));
         }
         let count = selected.len();
-        for (path, record) in selected {
-            make_file(&path, &record, AgentDefinitionScope::Global)
-                .await
-                .map_err(export_error)?;
+        let committed = CancellationToken::new();
+        for (index, (path, record)) in selected.into_iter().enumerate() {
+            export_file(
+                &folder,
+                &path,
+                &record,
+                if index == 0 { stop } else { &committed },
+            )
+            .await
+            .map_err(export_error)?;
         }
         Ok(AgentDefinitionExportResponse {
             exported_count: SafeInt::new(count as u64).expect("a nonempty selection"),
@@ -96,41 +114,68 @@ impl DefinitionRegistry {
     pub async fn import(
         &self,
         request: AgentDefinitionImportRequest,
+        stop: &CancellationToken,
     ) -> Result<AgentDefinitionImportResponse, HandlerError> {
         let _guard = self.writes.lock().await;
+        check(stop)?;
         let place = DefinitionPlace {
             distribution: None,
             origin: DefinitionOrigin::Ours,
             project_id: None,
         };
-        let folder = own_agent_folder(self.library.home());
-        let mut names = AgentDefinitionStore::list(&self.store.pool, None)
+        let blocked = self.settle(&place).await?;
+        let root = self.current_root(&place, None, None).await?;
+        let mut names = AgentDefinitionStore::for_scan(&self.store.pool)
             .await
             .map_err(store_error)?
             .into_iter()
             .filter(|row| row.place == place && !row.is_orphaned)
             .map(|row| fold_name(row.fields.name.as_str()))
             .collect();
+        let input = PathBuf::from(request.folder.as_str());
+        let held = tokio::task::spawn_blocking(move || {
+            HeldFolder::open_stored(&input, &input).map(Arc::new)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
         let mut entries = tokio::fs::read_dir(request.folder.as_str())
             .await
             .map_err(internal)?;
         let mut paths = Vec::new();
         while let Some(entry) = entries.next_entry().await.map_err(internal)? {
+            check(stop)?;
             if entry.file_type().await.map_err(internal)?.is_file() {
                 paths.push(entry.path());
             }
         }
         paths.sort();
         let providers = self.providers();
-        let mut batch = Vec::new();
-        let mut rows = Vec::new();
+        let mut selected = Vec::new();
         let mut skipped = Vec::new();
         let mut targets = HashSet::new();
         for path in paths {
-            let bytes = tokio::fs::read(&path).await.map_err(internal)?;
-            let record = std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|text| read_own_agent_file(text, &providers).ok());
+            check(stop)?;
+            let parent = held.clone();
+            let input = path.clone();
+            let source = tokio::task::spawn_blocking(move || read_selected(&parent, &input))
+                .await
+                .map_err(internal)?;
+            let record = match source {
+                Ok(Some(file)) => std::str::from_utf8(&file.bytes)
+                    .ok()
+                    .and_then(|text| read_own_agent_file(text, &providers).ok()),
+                Ok(None) => None,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidData | std::io::ErrorKind::FileTooLarge
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => return Err(internal(error)),
+            };
             let Some(mut record) = record else {
                 skipped.push(SkippedImportFile {
                     file_name: FreeFormText::new(
@@ -145,41 +190,108 @@ impl DefinitionRegistry {
                 continue;
             };
             record.name = unique_name(&record.name, &mut names)?;
-            let target = available_path(&folder, &record.name, &mut targets).await?;
+            let target = self
+                .available_path(&root.folder, &record.name, &mut targets, &blocked, None)
+                .await?;
             without_accounts(&mut record.bindings);
-            let (row, statement) =
-                AgentDefinitionStore::insert(place.clone(), &target, record, &[])
-                    .map_err(store_error)?;
-            rows.push(row);
-            batch.push(statement);
+            let text = self.render_new(&place, &target, &record)?;
+            selected.push((target, record, text));
         }
-        let mut created = Vec::new();
-        for row in &rows {
-            if let Err(error) =
-                make_file(&row.source_path, &row.fields, AgentDefinitionScope::Global).await
-            {
-                remove_created(&created).await?;
-                return Err(error);
+        let mut rows = Vec::new();
+        let mut batch = Vec::new();
+        let committed = CancellationToken::new();
+        let result = async {
+            for (path, record, text) in selected {
+                let token = if rows.is_empty() { stop } else { &committed };
+                let (revision, disposition) = self
+                    .publish_file(&root, &path, text, None, token)
+                    .await?
+                    .ok_or_else(|| {
+                        refused(AgentDefinitionRefusal::NameConflict {
+                            name: record.name.clone(),
+                            existing_definition_id: None,
+                        })
+                    })?;
+                let (row, insert) =
+                    AgentDefinitionStore::insert(place.clone(), &path, Some(revision), record, &[])
+                        .map_err(store_error)?;
+                rows.push(row);
+                batch.extend([insert, disposition]);
             }
-            created.push(row.source_path.clone());
+            if !batch.is_empty() {
+                self.store.writer.write(batch).await.map_err(internal)?;
+            }
+            Ok::<_, HandlerError>(())
         }
-        if !batch.is_empty() {
-            if let Err(error) = self.store.writer.write(batch).await {
-                remove_created(&created).await?;
-                return Err(internal(error));
-            }
+        .await;
+        if let Err(error) = result {
+            return Err(after_rollback(error, self.settle(&place).await.map(drop)));
+        }
+        if !rows.is_empty() {
             self.publish().await?;
         }
         let visibility = self.library.visibility();
         let definitions = rows
             .into_iter()
-            .map(|row| self.entry(row, &visibility))
+            .map(|row| self.entry(row, &visibility, &root.base))
             .collect::<Result<_, _>>()?;
         Ok(AgentDefinitionImportResponse {
             definitions,
             skipped,
         })
     }
+}
+
+// Exports have no database record. Keep ownership only until the file is durable.
+async fn export_file(
+    base: &Path,
+    path: &Path,
+    fields: &crate::definition::file::AgentFileRecord,
+    stop: &CancellationToken,
+) -> Result<(), HandlerError> {
+    check(stop)?;
+    let text = new_file(path, fields, AgentDefinitionScope::Global).map_err(internal)?;
+    if text.len() > MAX_MESSAGE_BYTES {
+        return Err(refused(AgentDefinitionRefusal::Unreadable));
+    }
+    let base = base.to_owned();
+    let path = path.to_owned();
+    let stop = stop.clone();
+    tokio::task::spawn_blocking(move || {
+        let id = mint_uuid_v7().to_string();
+        let task = Edit::Publish {
+            base: base.clone(),
+            path: path.clone(),
+            text,
+            expected: None,
+            id: id.clone(),
+        };
+        let mut staged = None;
+        let result = task.apply(|evidence| {
+            if evidence.is_some() {
+                staged = evidence;
+            }
+            !stop.is_cancelled()
+        });
+        match result {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) if stop.is_cancelled() => Err(HandlerError::Canceled),
+            Ok(None) => Err(internal(std::io::Error::from(
+                std::io::ErrorKind::AlreadyExists,
+            ))),
+            Err(error) => {
+                let cleanup = staged.map_or(Ok(()), |evidence| {
+                    evidence
+                        .settle(&base, &path, &id, false, || true)
+                        .map(drop)
+                        .map_err(internal)
+                });
+                Err(after_rollback(internal(error), cleanup))
+            }
+        }
+    })
+    .await
+    .map_err(internal)?
 }
 
 fn unique_name(original: &ToolName, names: &mut HashSet<String>) -> Result<ToolName, HandlerError> {
@@ -195,6 +307,9 @@ fn unique_name(original: &ToolName, names: &mut HashSet<String>) -> Result<ToolN
 }
 
 fn export_error(error: HandlerError) -> HandlerError {
+    if matches!(error, HandlerError::Canceled | HandlerError::Refused(_)) {
+        return error;
+    }
     let mut source: &dyn Error = &error;
     while let Some(next) = source.source() {
         source = next;

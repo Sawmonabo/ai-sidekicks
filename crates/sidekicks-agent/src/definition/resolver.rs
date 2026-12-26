@@ -114,8 +114,8 @@ pub(super) async fn resolve_binding(
             },
         ));
     }
-    // A new step choice uses the same payer and model read as its binding. A saved level
-    // left alone remains a carried choice, including Flex on a provider that no longer lists it.
+    // Only a run can choose speed or session options. Check those choices against
+    // the same provider and model as the rest of this binding.
     if let Some(Some(speed)) = &request.output_speed {
         providers
             .check_capability(&provider_name, DriverCapabilityFlag::OutputSpeed)
@@ -133,9 +133,7 @@ pub(super) async fn resolve_binding(
         )
         .map_err(DriverError::from)?;
     }
-    let options = request
-        .options
-        .unwrap_or_else(|| saved.and_then(|row| row.options.clone()));
+    let options = request.options.flatten();
     if options.is_some() {
         driver.check_lead_binding(LeadBindingCheckParams {
             agent_id,
@@ -149,9 +147,7 @@ pub(super) async fn resolve_binding(
         effort: request
             .effort
             .unwrap_or_else(|| saved.and_then(|row| row.effort.clone())),
-        output_speed: request
-            .output_speed
-            .unwrap_or_else(|| saved.and_then(|row| row.output_speed.clone())),
+        output_speed: request.output_speed.flatten(),
         options,
         larger_window,
     };

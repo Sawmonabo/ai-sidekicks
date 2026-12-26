@@ -11,13 +11,9 @@ use sidekicks_contracts::agent::definition::{
     AgentHooks, AgentMemoryScope, ProviderLoadError, ToolName,
 };
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_std::file::atomic_write::rewrite_file_in_place;
 use sidekicks_std::yaml::{FrontMatterEdit, read_front_matter, split_front_matter};
 
-use super::{
-    AgentFileChange, AgentFileRecord, AgentFileWriteError, NEW_AGENT_FILE_MODE, load_failure,
-    read_agent_file, tool_list_value,
-};
+use super::{AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure, tool_list_value};
 
 // The front matter keys this reader takes; Claude Code's other keys are left to it.
 #[derive(Deserialize)]
@@ -70,7 +66,7 @@ pub fn read_claude_agent_file(
                 .collect::<Result<Vec<_>, _>>()?,
         ),
     };
-    Ok(AgentFileRecord {
+    AgentFileRecord {
         name: read.name,
         description: read.description,
         icon: None,
@@ -82,16 +78,17 @@ pub fn read_claude_agent_file(
         turn_cap: None,
         hooks: read.hooks,
         memory_scope: read.memory,
-    })
+    }
+    .checked_text()
+    .map_err(|failure| load_failure(provider, &failure.to_string()))
 }
 
-/// Edits a Claude Code agent file in place, through any link to it: only the keys `change` names,
-/// each under Claude Code's own key, and the body where the instructions change.
-pub async fn edit_claude_agent_file(
+/// Render only the edited keys from the exact text the registry selected.
+pub(in crate::definition) fn edit_claude_agent_file(
     file_path: &Path,
+    text: &str,
     change: &AgentFileChange,
-) -> Result<(), AgentFileWriteError> {
-    let text = read_agent_file(file_path).await?;
+) -> Result<String, AgentFileWriteError> {
     let record_failure = |failure: serde_json::Error| AgentFileWriteError::Record {
         path: file_path.to_path_buf(),
         failure,
@@ -142,14 +139,12 @@ pub async fn edit_claude_agent_file(
             None => FrontMatterEdit::Remove { key: "memory" },
         });
     }
-    let edited =
-        sidekicks_std::yaml::edit_front_matter(&text, &edits, change.instructions.as_deref())
-            .map_err(|failure| AgentFileWriteError::FrontMatter {
-                path: file_path.to_path_buf(),
-                failure,
-            })?;
-    rewrite_file_in_place(file_path, edited, NEW_AGENT_FILE_MODE).await?;
-    Ok(())
+    sidekicks_std::yaml::edit_front_matter(text, &edits, change.instructions.as_deref()).map_err(
+        |failure| AgentFileWriteError::FrontMatter {
+            path: file_path.to_path_buf(),
+            failure,
+        },
+    )
 }
 
 fn set_text<'key>(key: &'key str, value: &str) -> FrontMatterEdit<'key> {
@@ -202,10 +197,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn round_trip_keeps_an_unknown_key_and_comments() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let path = folder.path().join("reviewer.md");
+    #[test]
+    fn round_trip_keeps_an_unknown_key_and_comments() {
+        let path = std::path::Path::new("reviewer.md");
         let written = concat!(
             "---\n",
             "# Kept for the team.\n",
@@ -216,19 +210,11 @@ mod tests {
             "---\n",
             "Review the change.\n",
         );
-        tokio::fs::write(&path, written)
-            .await
-            .expect("the file writes");
         let change = AgentFileChange {
             description: Some("Reviews a pull request.".to_owned()),
             ..AgentFileChange::default()
         };
-        edit_claude_agent_file(&path, &change)
-            .await
-            .expect("the file edits");
-        let edited = tokio::fs::read_to_string(&path)
-            .await
-            .expect("the file reads");
+        let edited = edit_claude_agent_file(path, written, &change).expect("the file edits");
         assert_eq!(
             edited,
             written.replace("Reviews a change.", "Reviews a pull request."),

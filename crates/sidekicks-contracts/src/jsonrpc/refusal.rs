@@ -58,7 +58,7 @@ refusal_codes! {
     /// in place of its rows rather than an empty library, and a run that names a saved agent
     /// refuses rather than starting one the registry could not describe.
     AgentDefinitionUnreadable = "agent.definition.unreadable" (Unavailable, 503);
-    /// `agent.definition.update` refused the change.
+    /// The registry refused an edit or deletion of a saved agent.
     AgentDefinitionUpdateRefused = "agent.definition.updateRefused" (FailedPrecondition, 409);
     /// A `clientIdempotencyKey` was reused with a differing payload.
     AgentInterventionIdempotencyConflict = "agent.intervention.idempotencyConflict"

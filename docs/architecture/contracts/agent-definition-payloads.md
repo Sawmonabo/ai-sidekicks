@@ -35,8 +35,8 @@ type AgentAccentHue =
 // which reasoning effort, and — on a running agent — at which output speed and session options. A
 // definition carries a DEFAULT binding and any number of overrides, so one saved agent runs on every provider it binds
 // without a second definition — the cross-provider bridge the library is for. The default is one of
-// the bindings rather than a fallback beside them: there is no unbound state to resolve from. The same shape is a
-// running agent's binding: `agent.config.update` moves its members, and the binding events
+// the bindings rather than a fallback beside them. On a running agent,
+// `agent.config.update` moves the binding's members, and the binding events
 // (orchestration-payloads.md §Plan-013) carry it from and to.
 // A binding names a provider a registered driver answers. Only the definition list serves a binding
 // whose file names a provider no registered driver answers, and it serves it as its own arm: no
@@ -76,10 +76,12 @@ interface AgentBindingOverrides {
   options?: ProviderOptionSetting[] | null;
 }
 
-// An edit preserves an unsupported binding until the person replaces it.
+// Saved bindings reject run-only controls. An edit preserves an unsupported
+// provider until the person replaces it.
+type SupportedListedBinding = Omit<AgentProviderBinding, "outputSpeed" | "options">;
 type AgentListedProviderBinding =
-  | AgentProviderBinding
-  | (Omit<AgentProviderBinding, "providerName"> & { unsupportedProviderName: string });
+  | SupportedListedBinding
+  | (Omit<SupportedListedBinding, "providerName"> & { unsupportedProviderName: string });
 
 // A session option a provider's driver declares on its section of provider.list
 // (`sessionOptions`), drawn by its kind where its placement says, and shown on a session only where
@@ -118,8 +120,8 @@ interface AgentDefinition {
   // The provider bindings. `overrides` is present on a stored row and may be empty, so a reader never has
   // to tell an empty set from a missing one.
   bindings: {
-    default: AgentProviderBinding;
-    overrides: AgentProviderBinding[];
+    default: SupportedListedBinding;
+    overrides: SupportedListedBinding[];
   };
   instructions: string; // may be empty; system-prompt content the person writes
   goal: string | null;
@@ -182,7 +184,11 @@ type AgentResolvedConfiguration = {
 // rather than trusting a provider's own load. The request carries no members: `EmptyPayload`.
 // One definition as the list serves it: the record, where it lives, and two provider facts, each its
 // own field and neither excluding another.
-type AgentDefinitionListEntry = AgentDefinition & {
+type AgentDefinitionListEntry = Omit<AgentDefinition, "bindings"> & {
+  bindings: {
+    default: AgentListedProviderBinding;
+    overrides: AgentListedProviderBinding[];
+  };
   origin: "ours" | "provider" | "plugin";
   originProvider?: ProviderId; // present exactly when origin is "provider": whose own agent files hold it
   pluginName?: string; // present exactly on a plugin's agent
@@ -218,10 +224,10 @@ interface AgentDefinitionListResponse {
   lastUsedAt?: Record<AgentDefinitionId, string>;
 }
 
-// agent.definition.create — every axis except name is optional; omitted axes store as the null
-// ("inherit / default") state rather than a materialized value, so a definition never silently
-// pins today's default forever. The daemon writes our file under the scope's `.ai-sidekicks/agents/`,
-// holding every field, and the store row in one operation.
+// agent.definition.create requires name and bindings. Omitted binding choices inherit defaults.
+// On create and update, description, instructions and goal cannot contain NUL. Description and
+// instructions may be empty. A goal must contain at least one character or be null.
+// The daemon saves the file under the scope's `.ai-sidekicks/agents/` and the row in one operation.
 interface AgentDefinitionCreateRequest {
   name: string;
   description?: string;
@@ -247,15 +253,21 @@ interface AgentDefinitionCreateResponse {
   definition: AgentDefinitionListEntry;
 }
 
-// agent.definition.update — a partial patch. An ABSENT key leaves the stored value alone; an
-// explicit null CLEARS it back to the inherit state. That distinction is why the nullable axes are
-// `field?: T | null` rather than `field?: T`: without it there is no wire way to say "stop pinning
-// this", and the person could set an account or an effort but never unset one. A field the provider's
-// own file holds is written into that file in place; a field it cannot hold is written only to our
-// record beside it, so a provider's file never gains a key its provider does not read. Refused on a
-// plugin's agent, which is read-only.
-interface AgentDefinitionUpdateRequest {
+// Every edit, reattachment and deletion uses the row originally selected from the list.
+// Copy sourcePath exactly, including in WSL. It is a comparison value only.
+// A changed selection is refused with agent.definition.updateRefused (sourceChanged).
+interface AgentDefinitionSelection {
   definitionId: AgentDefinitionId;
+  expectedUpdatedAt: string; // updatedAt as listed
+  expectedOrphaned: boolean; // orphaned as listed
+  expectedSourcePath: string; // sourcePath as listed
+}
+
+// agent.definition.update applies a partial patch. Absent patch fields stay unchanged.
+// Explicit null clears a nullable choice. A provider file receives only fields it supports.
+// Removing the provider's binding leaves its own stored model and effort in that file.
+// Plugin agents are read-only.
+interface AgentDefinitionUpdateRequest extends AgentDefinitionSelection {
   name?: string;
   description?: string;
   icon?: string | null;
@@ -273,25 +285,24 @@ interface AgentDefinitionUpdateRequest {
   turnCap?: number | null;
   hooks?: AgentHooks | null; // a whole-object replace, as `bindings`
   memoryScope?: AgentDefinition["memoryScope"];
-  // Reattaches an orphaned record to a provider's file: the token of the file the person picked with
-  // `native.showOpenDialog`, which main's relay turns into a path (Preload Bridge Contract).
-  // Accepted only while the record is orphaned.
-  reattachFile?: FilePathRef;
+  // Reattach an orphaned record to a provider's file. On desktop, main resolves the
+  // file chooser token into this path before the request reaches the daemon.
+  reattachFilePath?: string;
 }
 interface AgentDefinitionUpdateResponse {
   definition: AgentDefinitionListEntry; // the full post-update row, so a client never reconstructs it by merging its own patch
 }
 
-// agent.definition.delete — never refused and never cascading. A session already running this
+// agent.definition.delete does not cascade. A session already running this
 // agent keeps the configuration it was given, and a workflow node that references it refuses at its
 // next run; the caller's own confirmation is where that consequence is named, so the wire carries no
 // force flag and no dependency list (Spec-026 §State And Data Implications). On an agent that came
 // from a provider's own file, the daemon checks that the path is the provider's agent file it read,
 // deletes that file and the record beside it in one act, so the provider loses the agent too. On an
-// orphaned record it discards the record.
-interface AgentDefinitionDeleteRequest {
-  definitionId: AgentDefinitionId;
-}
+// orphaned record it discards the record. A changed selection is refused with
+// agent.definition.updateRefused (sourceChanged), a plugin with pluginReadOnly.
+// The path is a comparison against the registry, never permission to delete a file.
+type AgentDefinitionDeleteRequest = AgentDefinitionSelection;
 interface AgentDefinitionDeleteResponse {
   deleted: true;
 }

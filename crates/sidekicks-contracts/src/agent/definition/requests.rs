@@ -17,7 +17,7 @@ use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::record::Record;
-use crate::wire::text::{FreeFormText, NonEmptyText};
+use crate::wire::text::{FreeFormText, NonEmptyText, NulFreeText};
 
 /// The whole registry and two readings folded per reply and never stored. Each reading is absent
 /// as a whole only when its source could not be read, so a card leaves its line out rather than
@@ -48,18 +48,20 @@ pub struct AgentDefinitionListResponse {
     pub last_used_at: Option<Record<AgentDefinitionId, WireInstant>>,
 }
 
-/// Declares a definition write: the caller's leading members, then the writable members create
-/// and update share, each optional and the nullable ones clearable with `null`.
+/// Create and update share the optional writable fields. An update also requires
+/// the entire selection used for deletion, with the same flat wire shape.
 macro_rules! definition_write {
     (
         $(#[$meta:meta])*
         pub struct $name:ident { $($leading:tt)* }
+        $(using $(#[$selection_meta:meta])* pub struct $selection:ident { $($selected:tt)* })?
     ) => {
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         #[garde(allow_unvalidated)]
         $(#[$meta])*
         pub struct $name {
+            $($($selected)*)?
             $($leading)*
             /// The description.
             #[serde(
@@ -67,8 +69,8 @@ macro_rules! definition_write {
                 skip_serializing_if = "Option::is_none",
                 deserialize_with = "crate::wire::present"
             )]
-            #[schemars(with = "String")]
-            pub description: Option<String>,
+            #[schemars(with = "NulFreeText<{ usize::MAX }>")]
+            pub description: Option<NulFreeText<{ usize::MAX }>>,
             /// A glyph key, or `null` for the generic agent mark.
             #[serde(
                 default,
@@ -91,16 +93,16 @@ macro_rules! definition_write {
                 skip_serializing_if = "Option::is_none",
                 deserialize_with = "crate::wire::present"
             )]
-            #[schemars(with = "String")]
-            pub instructions: Option<String>,
+            #[schemars(with = "NulFreeText<{ usize::MAX }>")]
+            pub instructions: Option<NulFreeText<{ usize::MAX }>>,
             /// The goal, or `null` for none.
             #[serde(
                 default,
                 skip_serializing_if = "Option::is_none",
                 with = "serde_with::rust::double_option"
             )]
-            #[schemars(with = "crate::wire::NullableSchema<String>")]
-            pub goal: Option<Option<String>>,
+            #[schemars(with = "crate::wire::NullableSchema<NulFreeText<{ usize::MAX }, true>>")]
+            pub goal: Option<Option<NulFreeText<{ usize::MAX }, true>>>,
             /// The tools, or `null` for the driver's defaults.
             #[serde(
                 default,
@@ -134,6 +136,18 @@ macro_rules! definition_write {
             #[schemars(with = "crate::wire::NullableSchema<AgentMemoryScope>")]
             pub memory_scope: Option<Option<AgentMemoryScope>>,
         }
+
+        $(
+            $(#[$selection_meta])*
+            #[derive(
+                Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+            )]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            #[garde(allow_unvalidated)]
+            pub struct $selection {
+                $($selected)*
+            }
+        )?
     };
 }
 
@@ -180,13 +194,12 @@ pub struct AgentDefinitionCreateResponse {
 }
 
 definition_write! {
-    /// A partial patch: an absent member is unchanged and `null` clears to the inherit state;
+    /// A partial patch against the selected version, source and file state. An absent
+    /// patch field is unchanged and `null` clears it to the inherit state.
     /// `bindings` and `hooks` replace the stored value whole. `reattachFilePath` reattaches an
     /// orphaned record to a provider's file, the path main's relay put in place of the chooser's
     /// token.
     pub struct AgentDefinitionUpdateRequest {
-        /// The definition.
-        pub definition_id: AgentDefinitionId,
         /// The name.
         #[serde(
             default,
@@ -214,6 +227,19 @@ definition_write! {
         #[schemars(with = "FilesystemPath")]
         pub reattach_file_path: Option<FilesystemPath>,
     }
+    using
+    /// Delete the selected definition without cascading.
+    pub struct AgentDefinitionDeleteRequest {
+        /// The definition.
+        pub definition_id: AgentDefinitionId,
+        /// The update time on the selected row.
+        #[garde(dive)]
+        pub expected_updated_at: WireInstant,
+        /// Whether the selected row was a record without a file.
+        pub expected_orphaned: bool,
+        /// Compare with the recorded path only. The registry selects the actual file.
+        pub expected_source_path: FilesystemPath,
+    }
 }
 
 /// The whole row after the update, so a client never merges its own patch.
@@ -223,17 +249,6 @@ pub struct AgentDefinitionUpdateResponse {
     /// The definition.
     #[garde(dive)]
     pub definition: AgentDefinitionListEntry,
-}
-
-/// Deletes a definition: never refused and never cascading. On a provider's own agent the daemon
-/// deletes that file and the record beside it in one act; on an orphaned record it discards the
-/// record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AgentDefinitionDeleteRequest {
-    /// The definition.
-    pub definition_id: AgentDefinitionId,
 }
 
 /// A delete's answer.

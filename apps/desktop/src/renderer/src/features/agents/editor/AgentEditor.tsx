@@ -18,6 +18,7 @@ import type { AgentDefinitionReading } from "#renderer/store/agents/hooks/useAge
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
+import { definitionChanged } from "../definitions/selection.js";
 import { DeleteQuestion } from "../components/DeleteQuestion.js";
 import { definitionPath, nativeProviderOf } from "../library/view.js";
 import { DefinitionFields } from "./components/DefinitionFields.js";
@@ -45,7 +46,8 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const onlyProvider =
     providers.sections.length === 1 ? providers.sections[0]?.provider : undefined;
   const entries = state.status === "served" ? state.definitions : undefined;
-  const listed = entries?.find((entry) => entry.definitionId === definitionId && !entry.orphaned);
+  const current = entries?.find((entry) => entry.definitionId === definitionId);
+  const listed = current?.orphaned === true ? undefined : current;
   const [edit, setEdit] = useState<Edit | undefined>(() =>
     source === undefined
       ? undefined
@@ -57,7 +59,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   );
   const saved = edit?.saved ?? listed;
   const unavailable = definitionId !== undefined && listed === undefined;
-  const stale = saved !== undefined && listed !== undefined && saved.updatedAt !== listed.updatedAt;
+  const stale = saved !== undefined && listed !== undefined && definitionChanged(saved, listed);
   const base = useMemo(
     () => edit?.base ?? openDefinition(listed, onlyProvider),
     [edit, listed, onlyProvider],
@@ -67,7 +69,8 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const readOnly = saved?.origin === "plugin";
   const [failure, setFailure] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  const [deleteEntry, setDeleteEntry] = useState<AgentDefinitionListEntry>();
+  const deleting = deleteEntry !== undefined;
   const [leave, setLeave] = useState<(allowed: boolean) => void>();
   const leaving = leave !== undefined;
   const dirty = changes.length !== 0;
@@ -93,7 +96,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
                   : next.definition === "saved" && next.definitionId === definitionId)))),
         ask: () => {
           if (status.current.busy) return Promise.resolve(false);
-          setDeleting(false);
+          setDeleteEntry(undefined);
           return new Promise<boolean>((resolve) => setLeave(() => resolve));
         },
       }),
@@ -122,7 +125,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   }
   async function save(): Promise<void> {
     if (!canSave) return;
-    const request = definitionWrite(base, draft, saved?.definitionId);
+    const request = definitionWrite(base, draft, saved);
     if ("error" in request) {
       answer(false);
       setFailure(request.error);
@@ -159,14 +162,14 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
     if (busy) return;
     if (interrupt.current !== undefined) interrupt.current();
     else if (leaving) answer(false);
-    else if (deleting) setDeleting(false);
+    else if (deleting) setDeleteEntry(undefined);
     else back();
   });
   return (
     <>
       <CatalogHeader
         title={draft.name || (definitionId === undefined ? "New sidekick" : "Sidekicks")}
-        inert={leaving || (deleting && saved !== undefined)}
+        inert={leaving || deleting}
         detail={
           saved !== undefined && (
             <span className="meridian-agent-chip">{catalogOrigin(saved, providers.sections)}</span>
@@ -186,7 +189,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
             type="button"
             className="meridian-action-button meridian-action-button--compact meridian-action-button--raised meridian-action-button--destructive"
             disabled={busy || stale || deleting}
-            onClick={() => setDeleting(true)}
+            onClick={() => setDeleteEntry(saved)}
           >
             Delete
           </button>
@@ -203,10 +206,11 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
           }}
         />
       )}
-      {deleting && saved !== undefined && (
+      {deleting && (
         <DeleteQuestion
-          entry={saved}
-          onCancel={() => setDeleting(false)}
+          entry={deleteEntry}
+          current={current}
+          onCancel={() => setDeleteEntry(undefined)}
           onDeleted={() => finish()}
           busy={busy}
           onBusy={setBusy}

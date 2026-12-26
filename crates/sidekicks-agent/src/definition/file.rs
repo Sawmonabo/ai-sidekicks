@@ -4,8 +4,7 @@
 //! place, only the keys a change names and never a key its provider does not read; a plugin's file
 //! has no writer.
 
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use sidekicks_contracts::agent::definition::binding::{
     AgentListedBindings, AgentListedProviderBinding, INHERIT_MODEL, ProviderToken,
@@ -16,8 +15,7 @@ use sidekicks_contracts::agent::definition::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
-use sidekicks_std::file::atomic_write::AtomicWriteError;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText, NulFreeText, TextError};
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_std::yaml::FrontMatterEditError;
 
@@ -57,6 +55,21 @@ pub struct AgentFileRecord {
     pub memory_scope: Option<AgentMemoryScope>,
 }
 
+impl AgentFileRecord {
+    // External documents pass through the same text rules as editor requests before
+    // a scan can submit them to the shared SQLite transaction.
+    fn checked_text(mut self) -> Result<Self, TextError> {
+        self.description = NulFreeText::<{ usize::MAX }>::new(self.description)?.into_string();
+        self.instructions = NulFreeText::<{ usize::MAX }>::new(self.instructions)?.into_string();
+        self.goal = self
+            .goal
+            .map(NulFreeText::<{ usize::MAX }, true>::new)
+            .transpose()?
+            .map(NulFreeText::into_string);
+        Ok(self)
+    }
+}
+
 /// A provider file can name an effort while leaving its model to the provider.
 pub(super) fn native_binding(
     provider: &ProviderId,
@@ -72,8 +85,6 @@ pub(super) fn native_binding(
             }),
             provider_account_id: None,
             effort,
-            output_speed: None,
-            options: None,
             larger_window: None,
         }),
         overrides: Vec::new(),
@@ -83,7 +94,7 @@ pub(super) fn native_binding(
 /// The fields one edit changes: `None` leaves a field's key as the file has it, and an inner
 /// `None` takes the key out.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct AgentFileChange {
+pub(super) struct AgentFileChange {
     /// The new name.
     pub name: Option<ToolName>,
     /// The new description.
@@ -104,25 +115,7 @@ pub struct AgentFileChange {
 
 /// Why an agent file could not be written.
 #[derive(Debug, thiserror::Error)]
-pub enum AgentFileWriteError {
-    /// The file could not be read.
-    #[error("reading {} failed", path.display())]
-    Read {
-        /// The file.
-        path: PathBuf,
-        /// The file system's failure.
-        #[source]
-        failure: io::Error,
-    },
-    /// The file's folder could not be made.
-    #[error("making the folder {} failed", path.display())]
-    CreateFolder {
-        /// The folder.
-        path: PathBuf,
-        /// The file system's failure.
-        #[source]
-        failure: io::Error,
-    },
+pub(super) enum AgentFileWriteError {
     /// The Markdown file's front matter could not be edited.
     #[error("editing the front matter of {} failed", path.display())]
     FrontMatter {
@@ -150,9 +143,6 @@ pub enum AgentFileWriteError {
         #[source]
         failure: serde_json::Error,
     },
-    /// Replacing the file failed.
-    #[error(transparent)]
-    Write(#[from] AtomicWriteError),
 }
 
 /// `provider`'s load failure with `reason`, cut to the reason's cap; a blank reason reads as the
@@ -166,16 +156,6 @@ pub(crate) fn load_failure(provider: &ProviderId, reason: &str) -> ProviderLoadE
         provider: provider.clone(),
         reason,
     }
-}
-
-/// Reads `file_path` whole, the error naming the file.
-pub(crate) async fn read_agent_file(file_path: &Path) -> Result<String, AgentFileWriteError> {
-    tokio::fs::read_to_string(file_path)
-        .await
-        .map_err(|failure| AgentFileWriteError::Read {
-            path: file_path.to_path_buf(),
-            failure,
-        })
 }
 
 /// The tool list a change sets, as the JSON value a front matter key takes.

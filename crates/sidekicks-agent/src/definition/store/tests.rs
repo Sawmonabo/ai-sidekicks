@@ -11,11 +11,16 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use tempfile::TempDir;
 
+use super::Commit;
 use super::{
     AGENT_DEFINITION_STORE_STATEMENT_CAPACITY, AgentDefinitionStore, AgentDefinitionStoreError,
     AgentFileRecord, DefinitionOrigin, DefinitionPlace,
 };
+use crate::definition::registry::recovery::Approval;
+use crate::definition::registry::source::Read;
 use crate::errors::AgentDefinitionRefusal;
+use crate::wsl::Work as _;
+use tokio_util::sync::CancellationToken;
 
 const AT: &str = "2026-12-10T21:00:00.000Z";
 
@@ -31,7 +36,8 @@ impl StoreHarness {
     async fn new() -> Self {
         let database = TestDatabase::new(
             sidekicks_store::database::schema::schema_parts()
-                .with_parts(crate::definition::schema::schema_parts()),
+                .with_parts(crate::definition::schema::schema_parts())
+                .with_parts(crate::skill::schema::schema_parts()),
         );
         let writer = Arc::new(
             DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
@@ -55,7 +61,15 @@ impl StoreHarness {
         name: &str,
     ) -> Result<super::StoredDefinition, AgentDefinitionStoreError> {
         let path = self.files.path().join(format!("{}.md", mint_uuid_v7()));
-        self.store.create(global(origin), &path, fields(name)).await
+        self.store
+            .create(
+                global(origin),
+                &path,
+                None,
+                fields(name),
+                Commit::Pending(&CancellationToken::new()),
+            )
+            .await
     }
 }
 
@@ -189,7 +203,11 @@ async fn a_rename_keeps_the_id_and_rewrites_the_fold() {
 
     let renamed = harness
         .store
-        .update(created.definition_id, fields("ÄRGER"))
+        .update(
+            created.clone(),
+            fields("ÄRGER"),
+            Commit::Pending(&CancellationToken::new()),
+        )
         .await
         .expect("the rename is stored");
 
@@ -211,7 +229,13 @@ async fn a_null_and_an_empty_allowlist_round_trip_distinctly() {
     let path = harness.files.path().join("none.md");
     let defaults = harness
         .store
-        .create(global(DefinitionOrigin::Ours), &path, fields("Defaults"))
+        .create(
+            global(DefinitionOrigin::Ours),
+            &path,
+            None,
+            fields("Defaults"),
+            Commit::Pending(&CancellationToken::new()),
+        )
         .await
         .expect("the driver-defaults definition is stored");
     let no_tools = harness
@@ -219,10 +243,12 @@ async fn a_null_and_an_empty_allowlist_round_trip_distinctly() {
         .create(
             global(DefinitionOrigin::Ours),
             &harness.files.path().join("empty.md"),
+            None,
             AgentFileRecord {
                 tool_allowlist: Some(Vec::new()),
                 ..fields("No tools")
             },
+            Commit::Pending(&CancellationToken::new()),
         )
         .await
         .expect("the no-tools definition is stored");
@@ -287,7 +313,9 @@ async fn a_definition_survives_the_removal_of_the_account_its_binding_names() {
         .create(
             global(DefinitionOrigin::Ours),
             &harness.files.path().join("pinned.md"),
+            None,
             fields_bound_to("Pinned", Some(&account_id)),
+            Commit::Pending(&CancellationToken::new()),
         )
         .await
         .expect("the definition pinning the account is stored");
@@ -318,7 +346,13 @@ async fn a_moved_provider_file_reattaches_once_and_only_its_current_path_is_dele
     std::fs::write(&neighbor, "---\nname: planner\n---\n").expect("the neighbor is written");
     let created = harness
         .store
-        .create(global(claude()), &agent_file, fields("reviewer"))
+        .create(
+            global(claude()),
+            &agent_file,
+            None,
+            fields("reviewer"),
+            Commit::Pending(&CancellationToken::new()),
+        )
         .await
         .expect("the provider's definition is stored");
 
@@ -333,16 +367,31 @@ async fn a_moved_provider_file_reattaches_once_and_only_its_current_path_is_dele
         )])
         .await
         .expect("the old record becomes an orphan");
+    let folder = harness.files.path().to_owned();
+    let revision = Read(folder.clone(), folder, moved.clone())
+        .run(vec![])
+        .await
+        .expect("the moved file reads")
+        .expect("the moved file still exists")
+        .revision;
     let discovered = store
-        .create(global(claude()), &moved, fields("reviewer"))
+        .create(
+            global(claude()),
+            &moved,
+            Some(revision.clone()),
+            fields("reviewer"),
+            Commit::Pending(&CancellationToken::new()),
+        )
         .await
         .expect("the watch can list the moved file with its unchanged name");
     let adopted = store
         .reattach(
             created.definition_id,
             &moved,
+            revision.clone(),
             fields("reviewer"),
             Some(&discovered),
+            Commit::Pending(&CancellationToken::new()),
         )
         .await
         .expect("the picked file takes the old id");
@@ -352,11 +401,18 @@ async fn a_moved_provider_file_reattaches_once_and_only_its_current_path_is_dele
         AgentDefinitionStore::list(&store.pool, None)
             .await
             .expect("the list reads"),
-        vec![adopted]
+        vec![adopted.clone()]
     );
     assert!(matches!(
         store
-            .reattach(created.definition_id, &neighbor, fields("planner"), None)
+            .reattach(
+                created.definition_id,
+                &neighbor,
+                revision,
+                fields("planner"),
+                None,
+                Commit::Pending(&CancellationToken::new())
+            )
             .await,
         Err(AgentDefinitionStoreError::Refused(
             AgentDefinitionRefusal::UpdateRefused { .. }
@@ -367,7 +423,16 @@ async fn a_moved_provider_file_reattaches_once_and_only_its_current_path_is_dele
         .delete(
             &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
                 .expect("test spawner"),
-            created.definition_id,
+            &adopted,
+            harness.files.path(),
+            Approval::new(
+                None,
+                harness.store.writer.clone(),
+                adopted.place.clone(),
+                harness.files.path(),
+                &adopted.source_path,
+                &CancellationToken::new(),
+            ),
         )
         .await
         .expect("the definition is deleted");

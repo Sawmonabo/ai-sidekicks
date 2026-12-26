@@ -10,13 +10,9 @@ use serde::Deserialize;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{ProviderLoadError, ToolName};
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_std::file::atomic_write::rewrite_file_in_place;
 use toml_edit::{DocumentMut, Item, Value};
 
-use super::{
-    AgentFileChange, AgentFileRecord, AgentFileWriteError, NEW_AGENT_FILE_MODE, load_failure,
-    read_agent_file,
-};
+use super::{AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure};
 
 // The role file's keys this reader takes; `name` may be left to the file's name.
 #[derive(Deserialize)]
@@ -40,7 +36,7 @@ pub fn read_codex_role_file(
 ) -> Result<AgentFileRecord, ProviderLoadError> {
     let read: CodexRoleFile = toml_edit::de::from_str(text)
         .map_err(|failure| load_failure(provider, &failure.to_string()))?;
-    Ok(AgentFileRecord {
+    AgentFileRecord {
         name: read.name.unwrap_or_else(|| file_name.clone()),
         description: read.description,
         icon: None,
@@ -52,18 +48,19 @@ pub fn read_codex_role_file(
         turn_cap: None,
         hooks: None,
         memory_scope: None,
-    })
+    }
+    .checked_text()
+    .map_err(|failure| load_failure(provider, &failure.to_string()))
 }
 
-/// Edits a Codex role file in place, through any link to it: only the keys `change` names that a
-/// role file holds; a change to the tools, the hooks or the memory scope writes nothing here.
-pub async fn edit_codex_role_file(
+/// Render only the edited keys from the exact text the registry selected.
+pub(in crate::definition) fn edit_codex_role_file(
     file_path: &Path,
+    text: &str,
     change: &AgentFileChange,
-) -> Result<(), AgentFileWriteError> {
-    let text = read_agent_file(file_path).await?;
+) -> Result<String, AgentFileWriteError> {
     let mut document =
-        DocumentMut::from_str(&text).map_err(|failure| AgentFileWriteError::RoleFile {
+        DocumentMut::from_str(text).map_err(|failure| AgentFileWriteError::RoleFile {
             path: file_path.to_path_buf(),
             failure,
         })?;
@@ -82,8 +79,7 @@ pub async fn edit_codex_role_file(
         "model_reasoning_effort",
         change.effort.as_ref(),
     );
-    rewrite_file_in_place(file_path, document.to_string(), NEW_AGENT_FILE_MODE).await?;
-    Ok(())
+    Ok(document.to_string())
 }
 
 // Sets `key` to `text` where the key already sits, keeping the spacing and comment around its
@@ -140,10 +136,9 @@ mod tests {
         assert_eq!(failure.provider, codex(), "the failure is Codex's alone");
     }
 
-    #[tokio::test]
-    async fn round_trip_keeps_an_unknown_key_and_comments() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let path = folder.path().join("reviewer.toml");
+    #[test]
+    fn round_trip_keeps_an_unknown_key_and_comments() {
+        let path = std::path::Path::new("reviewer.toml");
         let written = concat!(
             "# Kept for the team.\n",
             "name = \"reviewer\"\n",
@@ -151,19 +146,11 @@ mod tests {
             "developer_instructions = \"Review the change.\"\n",
             "sandbox_mode = \"read-only\" # kept\n",
         );
-        tokio::fs::write(&path, written)
-            .await
-            .expect("the file writes");
         let change = AgentFileChange {
             description: Some("Reviews a pull request.".to_owned()),
             ..AgentFileChange::default()
         };
-        edit_codex_role_file(&path, &change)
-            .await
-            .expect("the file edits");
-        let edited = tokio::fs::read_to_string(&path)
-            .await
-            .expect("the file reads");
+        let edited = edit_codex_role_file(path, written, &change).expect("the file edits");
         assert_eq!(
             edited,
             written.replace("Reviews a change.", "Reviews a pull request."),

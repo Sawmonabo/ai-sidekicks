@@ -2,7 +2,6 @@
 //! front matter, every binding included, and the instructions as its body. A project's file never
 //! holds an account, which the record beside it keeps.
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -17,12 +16,11 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_std::file::atomic_write::write_file_atomically;
 use sidekicks_std::yaml::{
     FrontMatterEdit, edit_front_matter, parse_strict_data, split_front_matter,
 };
 
-use super::{AgentFileRecord, AgentFileWriteError, NEW_AGENT_FILE_MODE, load_failure};
+use super::{AgentFileRecord, AgentFileWriteError, load_failure};
 
 /// The folder, under the home folder or a project, that holds this product's own agent files.
 const OWN_AGENTS_FOLDER: [&str; 2] = [".ai-sidekicks", "agents"];
@@ -122,7 +120,7 @@ pub fn read_own_agent_file(
         overrides: read.bindings.overrides.into_iter().map(listed).collect(),
     };
     garde::Validate::validate(&bindings).map_err(|error| fail_everywhere(error.to_string()))?;
-    Ok(AgentFileRecord {
+    AgentFileRecord {
         name: read.name,
         description: read.description,
         icon: read.icon,
@@ -134,46 +132,9 @@ pub fn read_own_agent_file(
         turn_cap: read.turn_cap,
         hooks: read.hooks,
         memory_scope: read.memory_scope,
-    })
-}
-
-/// Writes `record` whole into this product's own file at `file_path`, making its folder: every key
-/// the record holds is written and every one it lacks taken out, while a key or comment the person
-/// added stays. At a project's scope no binding carries its account.
-pub async fn write_own_agent_file(
-    file_path: &Path,
-    record: &AgentFileRecord,
-    scope: AgentDefinitionScope,
-) -> Result<(), AgentFileWriteError> {
-    let read_failure = |failure: io::Error| AgentFileWriteError::Read {
-        path: file_path.to_path_buf(),
-        failure,
-    };
-    let existing = match tokio::fs::read_to_string(file_path).await {
-        Ok(text) => match split_front_matter(&text) {
-            Ok(Some(_)) => text,
-            Ok(None) => EMPTY_FRONT_MATTER.to_owned(),
-            Err(failure) => {
-                return Err(AgentFileWriteError::FrontMatter {
-                    path: file_path.to_path_buf(),
-                    failure: failure.into(),
-                });
-            }
-        },
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => EMPTY_FRONT_MATTER.to_owned(),
-        Err(failure) => return Err(read_failure(failure)),
-    };
-    let text = render_file(file_path, record, scope, &existing)?;
-    if let Some(folder) = file_path.parent() {
-        tokio::fs::create_dir_all(folder).await.map_err(|failure| {
-            AgentFileWriteError::CreateFolder {
-                path: folder.to_path_buf(),
-                failure,
-            }
-        })?;
     }
-    write_file_atomically(file_path, text, NEW_AGENT_FILE_MODE).await?;
-    Ok(())
+    .checked_text()
+    .map_err(|failure| fail_everywhere(failure.to_string()))
 }
 
 /// Renders a complete new file without reading an existing target.
@@ -185,7 +146,8 @@ pub(in crate::definition) fn new_file(
     render_file(path, record, scope, EMPTY_FRONT_MATTER)
 }
 
-fn render_file(
+/// Preserve unrelated keys and comments in the selected file. A project never stores accounts.
+pub(in crate::definition) fn render_file(
     file_path: &Path,
     record: &AgentFileRecord,
     scope: AgentDefinitionScope,
@@ -249,8 +211,6 @@ fn listed_binding(
             model_id: binding.model_id,
             provider_account_id: binding.provider_account_id,
             effort: binding.effort,
-            output_speed: None,
-            options: None,
             larger_window: binding.larger_window,
         }),
         None => AgentListedProviderBinding::Unsupported(UnsupportedListedBinding {
@@ -259,8 +219,6 @@ fn listed_binding(
             model_id: binding.model_id,
             provider_account_id: binding.provider_account_id,
             effort: binding.effort,
-            output_speed: None,
-            options: None,
             larger_window: binding.larger_window,
         }),
     }
@@ -298,7 +256,7 @@ mod tests {
     use sidekicks_contracts::agent::definition::AgentDefinitionScope;
     use sidekicks_contracts::provider::id::ProviderId;
 
-    use super::{read_own_agent_file, write_own_agent_file};
+    use super::{new_file, read_own_agent_file, render_file};
 
     fn running() -> Vec<ProviderId> {
         vec![ProviderId::new("claude".to_owned()).expect("a provider id")]
@@ -323,13 +281,9 @@ mod tests {
         "Review the change.\n",
     );
 
-    #[tokio::test]
-    async fn round_trip_keeps_an_unknown_key_and_comments() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let path = folder.path().join("reviewer.md");
-        tokio::fs::write(&path, OWN_FILE)
-            .await
-            .expect("the file writes");
+    #[test]
+    fn round_trip_keeps_an_unknown_key_and_comments() {
+        let path = std::path::Path::new("reviewer.md");
         let mut record = read_own_agent_file(OWN_FILE, &running()).expect("the file reads");
         assert_eq!(
             record.bindings.overrides[0].provider_name(),
@@ -337,12 +291,8 @@ mod tests {
             "a provider this app does not run is kept with no provider"
         );
         record.description = "Reviews a pull request.".to_owned();
-        write_own_agent_file(&path, &record, AgentDefinitionScope::Global)
-            .await
-            .expect("the file writes");
-        let written = tokio::fs::read_to_string(&path)
-            .await
-            .expect("the file reads");
+        let written = render_file(path, &record, AgentDefinitionScope::Global, OWN_FILE)
+            .expect("the file renders");
         assert!(
             written.starts_with("---\n# Kept for the team.\n"),
             "{written}"
@@ -353,17 +303,12 @@ mod tests {
         assert_eq!(reread, record, "the file reads back as the record written");
     }
 
-    #[tokio::test]
-    async fn project_file_saved_with_an_account_holds_none() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let path = folder.path().join("reviewer.md");
+    #[test]
+    fn project_file_saved_with_an_account_holds_none() {
+        let path = std::path::Path::new("reviewer.md");
         let record = read_own_agent_file(OWN_FILE, &running()).expect("the file reads");
-        write_own_agent_file(&path, &record, AgentDefinitionScope::Project)
-            .await
-            .expect("the file writes");
-        let written = tokio::fs::read_to_string(&path)
-            .await
-            .expect("the file reads");
+        let written =
+            new_file(path, &record, AgentDefinitionScope::Project).expect("the file renders");
         assert!(!written.contains("providerAccountId"), "{written}");
         assert!(!written.contains("account-1"), "{written}");
         assert!(!written.contains("account-2"), "{written}");

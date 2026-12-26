@@ -1,4 +1,5 @@
 import { incompleteHandler } from "./handlers.js";
+import { definitionSelection } from "../definitions/selection.js";
 import { explicitModelOf } from "../library/view.js";
 import type {
   AgentDefinitionListEntry,
@@ -129,13 +130,16 @@ export function estimatedTokens(text: string): number {
 export function definitionWrite(
   base: DefinitionDraft,
   draft: DefinitionDraft,
-  id: AgentDefinitionListEntry["definitionId"] | undefined,
+  saved: AgentDefinitionListEntry | undefined,
 ):
   | { readonly error: string }
   | { readonly create: AgentDefinitionCreateRequest }
   | { readonly update: AgentDefinitionUpdateRequest } {
   if (!draft.name.trim()) return { error: "Enter a name" };
-  if ((id === undefined || !sameValue(base.hooks, draft.hooks)) && incompleteHandler(draft.hooks)) {
+  if (
+    (saved === undefined || !sameValue(base.hooks, draft.hooks)) &&
+    incompleteHandler(draft.hooks)
+  ) {
     return { error: "Complete the hook or remove it" };
   }
   if (
@@ -159,7 +163,7 @@ export function definitionWrite(
     bindings: { default: first, overrides },
     turnCap: draft.turnCap === "" ? null : Number(draft.turnCap),
   };
-  if (id === undefined)
+  if (saved === undefined)
     return {
       create: {
         ...configuration,
@@ -172,7 +176,7 @@ export function definitionWrite(
       return !sameValue(base[field], draft[field]);
     }),
   );
-  return { update: { definitionId: id, ...patch } };
+  return { update: { ...patch, ...definitionSelection(saved) } };
 }
 
 function sameValue(left: unknown, right: unknown): boolean {

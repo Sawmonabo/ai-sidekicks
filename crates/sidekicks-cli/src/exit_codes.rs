@@ -9,14 +9,16 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use sidekicks_client::error::ClientError;
+use sidekicks_client::error::{ClientError, RequestError};
 use sidekicks_contracts::account::sign_in::{
     ACCOUNT_SIGN_IN_EXPIRED, ACCOUNT_SIGN_IN_UNFINISHED, AccountSignInFailureReason,
 };
+use sidekicks_contracts::agent::definition::AgentDefinitionId;
 use sidekicks_contracts::daemon::backup::BackupManifestError;
 use sidekicks_contracts::daemon::data::write_data_folder_held;
 use sidekicks_contracts::daemon::service_status::DaemonCannotStart;
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
+use sidekicks_contracts::jsonrpc::framing::FramingError;
 use sidekicks_contracts::jsonrpc::refusal::category::{KnownRefusalCategory, RefusalCategory};
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_platforms::{ChildExit, ServiceRegistrationError, read_child_exit};
@@ -79,6 +81,15 @@ pub(crate) struct UnmappedExitCodeError {
 /// cause, and its text is the line `error:` prints.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CommandFailure {
+    /// The saved agent request could not be read from its file or standard input.
+    #[error("Could not read the saved agent request ({0})")]
+    AgentInputUnreadable(io::ErrorKind),
+    /// Never include the request or a parser error that quotes one of its fields.
+    #[error("Invalid saved agent request. {0}")]
+    AgentInputInvalid(String),
+    /// The saved agent selected for deletion no longer appears in the library.
+    #[error("No saved agent has ID {0}")]
+    AgentMissing(AgentDefinitionId),
     /// The service reported a failed sign-in attempt.
     #[error("{ACCOUNT_SIGN_IN_UNFINISHED}\n{}", reason.message())]
     SignInFailed {
@@ -347,7 +358,7 @@ impl CommandFailure {
                 | AccountSignInFailureReason::MachineKeyChanged => ExitCode::NoPermission,
             },
             Self::SignInExpired => ExitCode::TemporaryFailure,
-            Self::SignInInputInvalid { .. } => ExitCode::DataError,
+            Self::SignInInputInvalid { .. } | Self::AgentInputInvalid(_) => ExitCode::DataError,
             Self::StartTimedOut { .. }
             | Self::DaemonExited { .. }
             | Self::InstalledNotAnswering { .. }
@@ -367,7 +378,10 @@ impl CommandFailure {
             | Self::SystemServiceRunsOtherProgram
             | Self::HomeUnreadable => ExitCode::Configuration,
             Self::RegistrationRefused(_) => ExitCode::Software,
-            Self::BackupUnreadable { .. } | Self::SignInInputMissing(_) => ExitCode::NoInput,
+            Self::BackupUnreadable { .. }
+            | Self::SignInInputMissing(_)
+            | Self::AgentInputUnreadable(_)
+            | Self::AgentMissing(_) => ExitCode::NoInput,
             Self::LoggedOutServiceRefused { cause, .. } => cause.exit_code(),
             Self::SystemServiceNeedsRoot
             | Self::SystemServiceStartNeedsRoot
@@ -430,6 +444,10 @@ fn exit_code_for_client_error(error: &ClientError) -> Result<ProcessEnding, Unma
         ClientError::Remote(remote) => remote,
         // The command cancels a call only after the person pressed Ctrl-C.
         ClientError::Canceled => return Ok(ProcessEnding::CtrlC),
+        ClientError::Request {
+            source: RequestError::Framing(FramingError::MessageTooLarge { .. }),
+            ..
+        } => return Ok(ProcessEnding::Exit(ExitCode::DataError)),
         ClientError::Reply { .. }
         | ClientError::Request { .. }
         | ClientError::ScheduledService(_)

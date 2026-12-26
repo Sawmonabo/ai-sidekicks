@@ -293,7 +293,7 @@ methods! {
             mutating: true,
             params: AgentDefinitionCreateRequest,
             result: AgentDefinitionCreateResponse,
-            refusals: [AgentDefinitionNameConflict, ProjectNotFound],
+            refusals: [AgentDefinitionNameConflict, AgentDefinitionUnreadable, ProjectNotFound],
         },
         /// Patches a definition.
         AgentDefinitionUpdate = mutation "agent.definition.update" {
@@ -303,6 +303,7 @@ methods! {
             refusals: [
                 AgentDefinitionNotFound,
                 AgentDefinitionNameConflict,
+                AgentDefinitionUnreadable,
                 AgentDefinitionUpdateRefused,
             ],
         },
@@ -311,21 +312,29 @@ methods! {
             mutating: true,
             params: AgentDefinitionDeleteRequest,
             result: AgentDefinitionDeleteResponse,
-            refusals: [AgentDefinitionNotFound],
+            refusals: [
+                AgentDefinitionNotFound,
+                AgentDefinitionUnreadable,
+                AgentDefinitionUpdateRefused,
+            ],
         },
         /// Writes definitions into a folder.
         AgentDefinitionExport = mutation "agent.definition.export" {
             mutating: true,
             params: AgentDefinitionExportRequest,
             result: AgentDefinitionExportResponse,
-            refusals: [AgentDefinitionNotFound, AgentDefinitionExportWriteFailed],
+            refusals: [
+                AgentDefinitionNotFound,
+                AgentDefinitionUnreadable,
+                AgentDefinitionExportWriteFailed,
+            ],
         },
         /// Creates the definitions a folder holds.
         AgentDefinitionImport = mutation "agent.definition.import" {
             mutating: true,
             params: AgentDefinitionImportRequest,
             result: AgentDefinitionImportResponse,
-            refusals: [],
+            refusals: [AgentDefinitionUnreadable],
         },
     ];
 }

@@ -14,14 +14,13 @@ use sidekicks_platforms::{
     create_new_file, create_new_private_folder, file_mode, flush_folder, flush_open_file,
     remove_tree,
 };
-use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::stored_column::text_column;
 
 use super::paths::ensure_contained;
 use super::{Change, Original};
+use crate::library_writes::Operation;
 use crate::skill::SkillLibrary;
 use crate::skill::folder::{ENTRY, checked_file, inventory};
-use crate::skill::record::{Record, statement};
+use crate::skill::record::Record;
 use crate::skill::refusal::{internal, write_refused};
 use crate::wsl::{self, Descriptors, Work};
 
@@ -52,32 +51,17 @@ struct Step {
     written: bool,
 }
 
+impl Operation for Journal {
+    const KIND: &'static str = "skill";
+}
+
 impl SkillLibrary {
     /// Finishes a committed creation, or undoes an interrupted edit, before the first walk.
     pub(in crate::skill) async fn recover_writes(
         &self,
         place: Option<&WslPlace>,
     ) -> Result<(), HandlerError> {
-        let distro = place.map(|p| p.distro.as_str().to_owned());
-        let pending = self
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                let mut read = connection.prepare_cached(
-                    "SELECT id, operation, committed FROM skill_writes WHERE place IS ?1",
-                )?;
-                let rows = read
-                    .query_map([distro], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            text_column(row, 1, |text| serde_json::from_str::<Journal>(&text))?,
-                            row.get::<_, bool>(2)?,
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(rows)
-            })
-            .await
-            .map_err(internal)?;
+        let pending = Journal::pending(&self.reads, place).await?;
         for (id, journal, committed) in pending {
             self.finish(place, id, journal, committed).await?;
         }
@@ -89,24 +73,10 @@ impl SkillLibrary {
         let place = plan.record.place.clone();
         let id = plan.id.clone();
         let journal = plan.journal.clone();
-        let data = serde_json::to_string(&journal).map_err(internal)?;
-        self.writer
-            .write(vec![statement(
-                "INSERT INTO skill_writes(id,operation,place) VALUES (?,?,?)",
-                vec![
-                    id.clone().into(),
-                    data.into(),
-                    place.as_ref().map(|p| p.distro.as_str().to_owned()).into(),
-                ],
-            )])
-            .await
-            .map_err(internal)?;
+        journal.prepare(&self.writer, &id, place.as_ref()).await?;
         let result = async {
             let record = wsl::execute(&self.spawner, place.as_ref(), vec![], plan).await?;
-            let commit = statement(
-                "UPDATE skill_writes SET committed=1 WHERE id=?",
-                vec![id.clone().into()],
-            );
+            let commit = Journal::commit(&id);
             self.writer
                 .write(vec![record.save(), commit])
                 .await
@@ -134,10 +104,7 @@ impl SkillLibrary {
     ) -> Result<(), HandlerError> {
         wsl::execute(&self.spawner, place, vec![], Finish { journal, committed }).await?;
         self.writer
-            .write(vec![statement(
-                "DELETE FROM skill_writes WHERE id=?",
-                vec![id.into()],
-            )])
+            .write(vec![Journal::forget(&id)])
             .await
             .map_err(internal)?;
         Ok(())

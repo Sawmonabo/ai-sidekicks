@@ -24,6 +24,7 @@ use sidekicks_std::number::LocalNumberFormat;
 
 use crate::command_context::CommandContext;
 use crate::commands::account::{AccountCommand, run_account_command};
+use crate::commands::agent::{AgentArgs, run_agent_command};
 use crate::commands::crash::{CrashCommand, run_crash_command};
 use crate::commands::daemon::{
     DaemonCommand, ServiceManager, ServiceRegistrationCommand, run_daemon_command,
@@ -58,6 +59,8 @@ enum Command {
     /// Sign in to the hosted account, show it or sign out.
     #[command(subcommand)]
     Account(AccountCommand),
+    /// Manage saved agents.
+    Agent(AgentArgs),
     /// Read the crash reports this computer keeps.
     #[command(subcommand)]
     Crash(CrashCommand),
@@ -215,6 +218,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
                 return restore.run_on_host(guest);
             }
             Command::Account(_)
+            | Command::Agent(_)
             | Command::Crash(_)
             | Command::Daemon(
                 DaemonCommand::Status(_) | DaemonCommand::Bridge { distribution: None },
@@ -226,6 +230,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
     }
     match command {
         Command::Account(command) => run_account_command(&command, guest, context),
+        Command::Agent(args) => run_agent_command(&args, guest, context),
         Command::Crash(command) => run_crash_command(&command, guest, context),
         Command::Daemon(command) => run_daemon_command(&command, guest, context),
         Command::Data(command) => run_data_command(&command, guest, context),

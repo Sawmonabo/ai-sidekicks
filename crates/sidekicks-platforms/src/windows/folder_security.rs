@@ -9,11 +9,11 @@ use windows_sys::Win32::Security::Authorization::{
     GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-    EqualSid, GetAce, GetSecurityDescriptorControl, INHERIT_ONLY_ACE, IsValidAcl, IsWellKnownSid,
-    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
+    GetSecurityDescriptorControl, INHERIT_ONLY_ACE, IsValidAcl, IsWellKnownSid, OBJECT_INHERIT_ACE,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
@@ -106,22 +106,17 @@ impl FolderSecurity {
     /// Compare the actual owner, inheritance policy and ordered entries by handle.
     /// Fail on unreadable security or an absent or malformed list.
     pub(crate) fn matches_file(&self, file: &File) -> io::Result<bool> {
-        let current = Self::read(file)?;
-        let expected = self.checked_list()?;
-        let actual = current.checked_list()?;
-        // SAFETY: both checked owner SIDs live in their respective descriptors.
-        if unsafe { EqualSid(self.owner, current.owner) } == FALSE
-            || self.protected()? != current.protected()?
-            || expected.AceCount != actual.AceCount
-        {
-            return Ok(false);
-        }
-        for index in 0..expected.AceCount {
-            if self.entry_bytes(index)? != current.entry_bytes(index)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(self.access()? == Self::read(file)?.access()?)
+    }
+
+    /// Snapshot the same owner, inheritance and ordered grant bytes for later comparison.
+    /// Fail on an unsafe list, an unreadable SID or an unreadable grant.
+    pub(crate) fn access(&self) -> io::Result<impl serde::Serialize + Eq + use<>> {
+        let count = self.checked_list()?.AceCount;
+        let entries = (0..count)
+            .map(|index| self.entry_bytes(index).map(<[u8]>::to_vec))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok((sid_text(self.owner)?, self.protected()?, entries))
     }
 
     fn checked_list(&self) -> io::Result<&ACL> {

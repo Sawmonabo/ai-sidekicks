@@ -142,7 +142,8 @@ export function AgentField(props: {
   }
   function axis(key: NullableAxis) {
     const edited = Object.hasOwn(binding, key);
-    const value = edited ? binding[key] : saved?.[key];
+    const inheritedValue = key === "outputSpeed" ? undefined : saved?.[key];
+    const value = edited ? binding[key] : inheritedValue;
     return {
       value: typeof value === "string" ? value : "",
       onReset: edited ? () => bind({ [key]: undefined }) : undefined,
@@ -150,7 +151,7 @@ export function AgentField(props: {
         if (next === undefined) return;
         // A present null clears a saved choice. An absent key inherits it.
         const choice = next || null;
-        bind({ [key]: choice === (saved?.[key] ?? null) ? undefined : choice });
+        bind({ [key]: choice === (inheritedValue ?? null) ? undefined : choice });
       },
     };
   }

@@ -18,7 +18,7 @@ use sidekicks_contracts::workflow::definition::methods::{
 };
 use sidekicks_contracts::workflow::definition::versions::WorkflowVersionReadRequest;
 
-use super::{WorkflowClient, one_line};
+use super::{CommandClient, one_line};
 use crate::commands::service_path;
 
 /// Keep the trigger and the version that supplied it together through dispatch.
@@ -28,7 +28,7 @@ pub(super) struct SavedVersion {
     number: SafeInt<1>,
 }
 
-impl WorkflowClient<'_> {
+impl CommandClient<'_> {
     pub(super) async fn list(&self) -> anyhow::Result<String> {
         let mut request = WorkflowDefinitionListRequest {
             limit: SafeInt::new(100),

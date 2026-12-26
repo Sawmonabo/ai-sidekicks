@@ -12,6 +12,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
+import { definitionSelection } from "../../definitions/selection.js";
 import { DeleteQuestion } from "../../components/DeleteQuestion.js";
 import { definitionPath, explicitModelOf } from "../view.js";
 
@@ -23,7 +24,7 @@ export function AgentCard(props: {
   readonly now: number;
   readonly active: boolean;
   readonly selected: boolean | undefined;
-  readonly asking: boolean;
+  readonly asking: AgentDefinitionListEntry | undefined;
   readonly busy: boolean;
   readonly onBusy: (busy: boolean) => void;
   readonly onDelete: (ask: boolean) => void;
@@ -47,13 +48,14 @@ export function AgentCard(props: {
       ? `${binding.unsupportedProviderName} · not supported here`
       : providerNameOf(providers, binding.providerName);
   async function reattach(): Promise<void> {
+    const selected = definitionSelection(entry);
     props.onBusy(true);
     setFailure(undefined);
     try {
       const file = (await bridge.native.showOpenDialog({ purpose: "importFile" })).refs[0];
       if (file === undefined) return;
       const result = await callDaemon(bridge, "agent.definition.update", {
-        definitionId: entry.definitionId,
+        ...selected,
         reattachFilePath: file.ref,
       });
       if (result.status === "refused")
@@ -98,7 +100,13 @@ export function AgentCard(props: {
                 props.selected === undefined ? props.onOpen() : props.onSelect(event.shiftKey)
               }
               onKeyDown={(event) => {
-                if (event.key === "Delete" && canDelete && !busy && props.selected === undefined) {
+                if (
+                  event.key === "Delete" &&
+                  canDelete &&
+                  !busy &&
+                  props.selected === undefined &&
+                  props.asking === undefined
+                ) {
                   event.preventDefault();
                   props.onDelete(true);
                 }
@@ -164,9 +172,10 @@ export function AgentCard(props: {
         </>
       )}
       {failure !== undefined && <CatalogFailure words={failure} />}
-      {props.asking ? (
+      {props.asking !== undefined ? (
         <DeleteQuestion
-          entry={entry}
+          entry={props.asking}
+          current={entry}
           onBusy={props.onBusy}
           busy={busy}
           onCancel={() => props.onDelete(false)}

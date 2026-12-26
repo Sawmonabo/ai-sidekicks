@@ -3,18 +3,65 @@
 use std::path::{self, Path};
 
 use anyhow::Context as _;
+use serde::Serialize;
 use sidekicks_client::error::ClientError;
+use sidekicks_client::transport::json_rpc::JsonRpcClient;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::method::Method;
 use sidekicks_platforms::wsl::GuestCli;
 use sidekicks_std::terminal_text::strip_terminal_controls;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod account;
+pub(crate) mod agent;
 pub(crate) mod crash;
 pub(crate) mod daemon;
 pub(crate) mod data;
 pub(crate) mod open;
 pub(crate) mod workflow;
+
+/// One connected command with cancellation, terminal-safe refusals and a choice of output.
+struct CommandClient<'a> {
+    guest: Option<GuestCli>,
+    client: &'a JsonRpcClient,
+    cancel: &'a CancellationToken,
+    json: bool,
+}
+
+impl CommandClient<'_> {
+    // call_until registers immediately. A Ctrl-C during the preceding read
+    // must not start another page or a mutation when that read answers.
+    async fn call<M: Method + 'static>(&self, params: &M::Params) -> anyhow::Result<M::Result> {
+        if self.cancel.is_cancelled() {
+            return Err(ClientError::Canceled.into());
+        }
+        match self.client.call_until::<M>(params, self.cancel).await {
+            Ok(response) => Ok(response),
+            Err(ClientError::Remote(mut remote)) => {
+                remote.message = one_line(&remote.message);
+                let code = remote.data.as_ref().map(|data| one_line(&data.refusal));
+                let error = anyhow::Error::new(ClientError::Remote(remote));
+                match code {
+                    Some(code) => Err(error.context(code)),
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn render<T: Serialize>(
+        &self,
+        result: &T,
+        text: impl FnOnce(&T) -> anyhow::Result<String>,
+    ) -> anyhow::Result<String> {
+        if self.json {
+            Ok(serde_json::to_string(result)?)
+        } else {
+            text(result)
+        }
+    }
+}
 
 /// Keep untrusted names, paths and diagnostics on a single terminal line.
 pub(crate) fn one_line(text: &str) -> String {

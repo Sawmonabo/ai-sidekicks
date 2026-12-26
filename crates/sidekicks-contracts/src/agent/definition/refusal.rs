@@ -111,8 +111,7 @@ agent_definition_resolution_refused_details! {
     AgentDefinitionResolutionRefusedDetails, AgentDefinitionId
 }
 
-/// Why an update was refused: the definition is a plugin's agent, which is read-only, or a
-/// reattach named a record that is not orphaned.
+/// Why an edit or deletion of a saved definition was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum AgentDefinitionUpdateRefusedReason {
@@ -120,6 +119,8 @@ pub enum AgentDefinitionUpdateRefusedReason {
     PluginReadOnly,
     /// The record is not orphaned.
     NotOrphaned,
+    /// The selected definition or its file changed before the write.
+    SourceChanged,
 }
 
 /// The update refusal's details: the definition and why.
