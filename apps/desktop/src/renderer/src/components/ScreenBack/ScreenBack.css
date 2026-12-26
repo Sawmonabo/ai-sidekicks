@@ -1,0 +1,13 @@
+.meridian-screen-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  align-self: flex-start;
+  margin-inline-start: env(titlebar-area-x, 0px);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-screen-back:hover {
+  color: var(--meridian-text);
+}

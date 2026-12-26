@@ -81,13 +81,27 @@
   }
 }
 
+/* A screen can reach its own fold before the frame reaches the sessions fold.
+   Return the rail to a list opened over the detail. Expose the released space in
+   pixels so the screen tests the width it would have with the rail restored. */
+@property --meridian-folded-rail {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+
+.meridian-frame[data-sessions-track="closed"]:has(.meridian-frame__screen .meridian-screen-back) {
+  --meridian-folded-rail: var(--meridian-frame-rail-track);
+  grid-template-columns: 0 0 minmax(0, 1fr);
+
+  & .meridian-rail {
+    display: none;
+  }
+}
+
 .meridian-frame__back {
   display: flex;
-  align-items: center;
-  gap: var(--meridian-space-1);
-  align-self: flex-start;
   margin: var(--meridian-space-2) var(--meridian-space-3);
-  margin-inline-start: calc(env(titlebar-area-x, 0px) + var(--meridian-space-3));
 }
 
 /* The grid itself moves, so the screen column slides over as the sessions track opens or closes.

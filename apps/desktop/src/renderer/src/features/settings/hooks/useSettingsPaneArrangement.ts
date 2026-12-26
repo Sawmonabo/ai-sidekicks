@@ -10,10 +10,12 @@
 // the text size, which the window writes as the root's font size, moves every width the break is
 // made of, so it tries again too.
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { getWindow } from "@floating-ui/utils/dom";
 
 import { watchElementsResize } from "#renderer/lib/element-resize.js";
+import type { AppRoute } from "#renderer/routing/routes.js";
+import type { SettingsShownPane } from "./useFocusShownPane.js";
 
 /** How the two panes share the screen. */
 export type SettingsPaneArrangement = "side-by-side" | "one-at-a-time";
@@ -24,40 +26,38 @@ export interface SettingsPaneArrangementOptions {
   readonly screen: HTMLElement | null;
   /** The page pane, the track that overflows when the two do not fit. */
   readonly pagePane: HTMLElement | null;
-  /** The page the address names, or `undefined` on the address that names none. */
-  readonly requestedPage: string | undefined;
+  readonly route: Extract<AppRoute, { kind: "settings" }>;
 }
 
 /** The arrangement the screen's width and its two panes' content allow. */
-export function useSettingsPaneArrangement(
-  options: SettingsPaneArrangementOptions,
-): SettingsPaneArrangement {
-  const { screen, pagePane, requestedPage } = options;
+export function useSettingsPaneArrangement(options: SettingsPaneArrangementOptions): {
+  readonly arrangement: SettingsPaneArrangement;
+  readonly shownPane: SettingsShownPane;
+  readonly pageRoute: SettingsPaneArrangementOptions["route"];
+  /** False while a narrow list tries a wider layout for measurement alone. */
+  readonly isPageOpen: boolean;
+} {
+  const { screen, pagePane, route } = options;
+  // The bare address steps back to the list. Keep this visit's page, including
+  // the original selection, mounted behind it until a different page opens.
+  const [lastPage, setLastPage] = useState(route);
+  const namesPage = route.page !== undefined;
+  const pageRoute = namesPage ? route : lastPage;
+  const [wideRoute, setWideRoute] = useState<typeof route>();
   const [arrangement, setArrangement] = useState<SettingsPaneArrangement>("side-by-side");
-  const arrangementRef = useRef(arrangement);
   // The width side by side last needed and did not get: a try narrower than it would fail.
   const neededWidthRef = useRef(0);
 
-  // Opening a page tries its own floor. Stepping back to the list keeps the narrow arrangement.
   useLayoutEffect(() => {
-    if (requestedPage !== undefined) {
-      setArrangement("side-by-side");
-    }
-  }, [requestedPage]);
+    if (namesPage) setLastPage(route);
+  }, [namesPage, route]);
+
+  // Opening a different page tries its own floor. Back keeps the narrow arrangement.
+  useLayoutEffect(() => {
+    setArrangement("side-by-side");
+  }, [pageRoute.page]);
 
   useLayoutEffect(() => {
-    arrangementRef.current = arrangement;
-    if (arrangement !== "side-by-side" || screen === null || pagePane === null) {
-      return;
-    }
-    const neededWidth = sideBySideShortfall(screen, pagePane);
-    if (neededWidth !== undefined) {
-      neededWidthRef.current = neededWidth;
-      setArrangement("one-at-a-time");
-    }
-  }, [arrangement, requestedPage, screen, pagePane]);
-
-  useEffect(() => {
     if (screen === null || pagePane === null) {
       return undefined;
     }
@@ -66,16 +66,22 @@ export function useSettingsPaneArrangement(
       if (neededWidth !== undefined) {
         neededWidthRef.current = neededWidth;
         setArrangement("one-at-a-time");
+      } else if (!namesPage && screen.clientWidth > 0) {
+        // Only a real wide view opens a page on the bare address. A later
+        // fold keeps it in front until the next Back or new address.
+        setWideRoute(route);
       }
     };
+    if (arrangement === "side-by-side") settleSideBySide();
     // A window drag usually changes both boxes in one frame. Settle once per delivery.
     const watch = watchElementsResize(getWindow(screen), (entries) => {
-      if (arrangementRef.current === "side-by-side") {
+      if (arrangement === "side-by-side") {
         settleSideBySide();
       } else if (
         entries.some(
           ({ target, contentRect }) =>
-            target === screen && contentRect.width >= neededWidthRef.current,
+            target === screen &&
+            contentRect.width - foldedRailWidth(screen) >= neededWidthRef.current,
         )
       ) {
         setArrangement("side-by-side");
@@ -85,7 +91,7 @@ export function useSettingsPaneArrangement(
     watch.observe(pagePane);
     // The root's inline style carries the text size; anything else written there costs one try.
     const textSizeObserver = new (getWindow(screen).MutationObserver)(() => {
-      if (arrangementRef.current === "side-by-side") {
+      if (arrangement === "side-by-side") {
         settleSideBySide();
       } else {
         setArrangement("side-by-side");
@@ -99,9 +105,17 @@ export function useSettingsPaneArrangement(
       watch.disconnect();
       textSizeObserver.disconnect();
     };
-  }, [screen, pagePane]);
+  }, [screen, pagePane, route, namesPage, arrangement]);
 
-  return arrangement;
+  const isPageOpen = namesPage || wideRoute === route;
+  const shownPane = arrangement === "side-by-side" ? "both" : isPageOpen ? "page" : "list";
+  return { arrangement, shownPane, pageRoute, isPageOpen };
+}
+
+/** The space the frame lent the detail disappears again beside the list. */
+function foldedRailWidth(screen: HTMLElement): number {
+  const style = getWindow(screen).getComputedStyle(screen);
+  return Number.parseFloat(style.getPropertyValue("--meridian-folded-rail")) || 0;
 }
 
 /**

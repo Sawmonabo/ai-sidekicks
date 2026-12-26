@@ -18,10 +18,13 @@ export const SettingsToolInventoryContext: Context<Inventory | undefined> = crea
 /** Open the subscription on the first MCP visit. Replacing the bridge discards unsaved forms. */
 export function SettingsToolInventory(props: InventoryProps): ReactNode {
   const bridge = usePlatformBridge();
-  const [visit, setVisit] = useState({ bridge, opened: props.visible, key: 0 });
+  // A page behind the list still needs a provider if the service comes
+  // online or the bridge changes there. Only showing it again asks for a refresh.
+  const needsInventory = props.visible || props.isRetained === true;
+  const [visit, setVisit] = useState({ bridge, opened: needsInventory, key: 0 });
   if (visit.bridge !== bridge) {
-    setVisit({ bridge, opened: props.visible, key: visit.key + 1 });
-  } else if (props.visible && !visit.opened) {
+    setVisit({ bridge, opened: needsInventory, key: visit.key + 1 });
+  } else if (needsInventory && !visit.opened) {
     setVisit({ ...visit, opened: true });
   }
   return visit.opened ? <LiveInventory key={visit.key} {...props} /> : props.children;
@@ -30,6 +33,7 @@ export function SettingsToolInventory(props: InventoryProps): ReactNode {
 interface InventoryProps {
   readonly children: ReactNode;
   readonly visible: boolean;
+  readonly isRetained?: boolean;
   readonly operations?: ReturnType<typeof inventoryCallsOver>;
 }
 

@@ -1,9 +1,9 @@
 // One pane at a time, opening a page hides the list and `‹ Settings` hides the page, so whatever
 // held focus is hidden with it and focus would fall to the document. The pane taking its place
-// takes focus instead: a page its heading, the list its open entry. Side by side nothing hides,
-// so nothing moves.
+// takes focus instead: a page its heading, the list its open entry. Widening removes only Back.
 
-import { useLayoutEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
+import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 
 /** Which of the two panes the screen shows. */
 export type SettingsShownPane = "both" | "list" | "page";
@@ -15,38 +15,59 @@ export interface FocusShownPaneOptions {
   readonly shownPane: SettingsShownPane;
 }
 
-/** Move focus into the pane that took the screen when the focused one was hidden. */
-export function useFocusShownPane(options: FocusShownPaneOptions): void {
+/** Follow the outgoing pane's focus and track Back until the list replaces it. */
+export function useFocusShownPane(
+  options: FocusShownPaneOptions,
+): React.RefCallback<HTMLButtonElement> {
   const { listPane, pagePane, shownPane } = options;
+  const back = useRef<HTMLButtonElement | null>(null);
+  const lostBackFocus = useRef(false);
+  const backRef = useCallback<React.RefCallback<HTMLButtonElement>>((button) => {
+    back.current = button;
+    if (!button) return;
+    return () => {
+      lostBackFocus.current = button.ownerDocument.activeElement === button;
+      back.current = null;
+    };
+  }, []);
   const previousShownPane = useRef(shownPane);
   useLayoutEffect(() => {
     const wasShown = previousShownPane.current;
     previousShownPane.current = shownPane;
-    if (shownPane === wasShown || shownPane === "both" || listPane === null || pagePane === null) {
+    const restoreBack = lostBackFocus.current;
+    lostBackFocus.current = false;
+    if (
+      shownPane === wasShown ||
+      (shownPane === "both" && !restoreBack) ||
+      !listPane ||
+      !pagePane
+    ) {
       return;
     }
-    const [shown, hidden] = shownPane === "page" ? [pagePane, listPane] : [listPane, pagePane];
-    const focused = shown.ownerDocument.activeElement;
-    // Focus outside Settings, on the window's navigation rail say, is the person's to keep.
-    if (focused !== null && focused !== shown.ownerDocument.body && !hidden.contains(focused)) {
+    const { ownerDocument } = listPane;
+    // Keep any still-visible focus. The rail itself can disappear at the fold.
+    if (
+      ownerDocument.activeElement !== ownerDocument.body &&
+      isVisibleKeyTarget(ownerDocument.activeElement)
+    ) {
       return;
     }
-    const preferredTargets = shownPane === "page" ? PAGE_FOCUS_SELECTORS : LIST_FOCUS_SELECTORS;
-    for (const selector of preferredTargets) {
-      // The page list stays drawn but inert under search hits, where it cannot take focus.
-      const target = [...shown.querySelectorAll<HTMLElement>(selector)].find(
-        (candidate) => candidate.closest("[inert]") === null,
-      );
-      if (target !== undefined) {
-        target.focus();
-        return;
-      }
+    if (shownPane === "page") {
+      // Returning to a scrolled page must not bring its heading back to the top.
+      const heading = pagePane.querySelector<HTMLElement>(".meridian-settings__page-heading");
+      const target =
+        heading && heading.getBoundingClientRect().top >= pagePane.getBoundingClientRect().top
+          ? heading
+          : back.current;
+      if (isVisibleKeyTarget(target)) target?.focus({ preventScroll: true });
+      return;
     }
+    // The list stays drawn but inert under search hits, so return to the search field then.
+    const entry = listPane.querySelector<HTMLElement>(
+      '.meridian-settings__page-entry[tabindex="0"]',
+    );
+    const target = isVisibleKeyTarget(entry) ? entry : listPane.querySelector("input");
+    if (isVisibleKeyTarget(target)) target?.focus();
   }, [listPane, pagePane, shownPane]);
+  return backRef;
 }
-
-/** Where a page takes focus, in preference: its heading, else `‹ Settings` above no page. */
-const PAGE_FOCUS_SELECTORS = [".meridian-settings__page-heading", ".meridian-settings__back"];
-
-/** Where the list takes focus, in preference: its one tab stop, else the search box over hits. */
-const LIST_FOCUS_SELECTORS = ['.meridian-settings__page-entry[tabindex="0"]', "input"];

@@ -14,7 +14,7 @@ import { PaneEdgeDragContext } from "#renderer/components/PaneEdge/drag-context.
 import { usePaneEdgeDrag } from "#renderer/components/PaneEdge/hooks/usePaneEdgeDrag.js";
 import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
 import type { SessionsTrackWidth } from "./hooks/useSessionsTrackWidth.js";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { ScreenBack } from "#renderer/components/ScreenBack/ScreenBack.js";
 import { RefusalBanner } from "#renderer/components/Refusal/RefusalBanner.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { type WindowBanner } from "#renderer/store/window/store.js";
@@ -155,14 +155,13 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
           ) : null}
           <div className="meridian-frame__column">
             {props.isSessionDetail ? (
-              <button
-                type="button"
-                className="meridian-frame__back meridian-clickable-word"
-                aria-label="Back to sessions"
-                onClick={props.rail.sessionsList.onToggle}
-              >
-                <Glyph name="chevron-left" /> Sessions
-              </button>
+              <div className="meridian-frame__back">
+                <ScreenBack
+                  label="Sessions"
+                  accessibleName="Back to sessions"
+                  onBack={props.rail.sessionsList.onToggle}
+                />
+              </div>
             ) : null}
             {props.banners.length === 0 ? null : (
               <div className="meridian-frame__banners">

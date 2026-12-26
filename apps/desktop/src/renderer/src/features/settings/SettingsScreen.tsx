@@ -4,8 +4,8 @@
 // nothing here awaits a page read, and the open page lives in the route, so a link and a press
 // on the list are the same act and Back works. The pane resolves its page during render from the
 // registry it is handed, which is built before the first render, so an effect would paint
-// "missing" first. A window too narrow for both panes shows one at a time: the list alone on the
-// address that names no page, and a page under `‹ Settings`. Before the background service first
+// "missing" first. A narrow window opens the list alone on a bare address and keeps an open page
+// under `‹ Settings` when folding from wide. Before the background service first
 // answers, the open page draws its heading and note over an empty body, since its body reads it.
 
 import "./SettingsScreen.css";
@@ -14,6 +14,8 @@ import { useCallback, useId, useState } from "react";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { useGoneSessionRaise } from "#renderer/store/window/hooks/useGoneSessionRaise.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
+import { ScreenBack } from "#renderer/components/ScreenBack/ScreenBack.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcessState.js";
 import { useOpenSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { settingsRoute, settingsSelection } from "#renderer/routing/readers.js";
@@ -53,9 +55,8 @@ export interface SettingsScreenProps {
 export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   const { context, pages } = props;
   const { route, frameStore } = context;
-  const requestedPage = route.kind === "settings" ? route.page : undefined;
-  // The route accessor is the one reader of the selection union.
-  const selection = settingsSelection(route);
+  if (route.kind !== "settings")
+    throw new Error("The Settings screen requires a settings address.");
   // A second press on the same result is a new arrival, even at an unchanged address.
   const [searchRoute, setSearchRoute] = useState<AppRoute>();
   // State rather than refs, so what measures and watches these boxes starts once they mount.
@@ -103,27 +104,25 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
     context.hasServiceAnswered,
     openSearchHit,
   );
-  const arrangement = useSettingsPaneArrangement({
+  const { arrangement, shownPane, pageRoute, isPageOpen } = useSettingsPaneArrangement({
     screen,
     pagePane,
-    requestedPage,
+    route,
   });
   useCommitEditedFieldOnLeave(frameStore, pagePane);
   const isOneAtATime = arrangement === "one-at-a-time";
-  // The rail reopens the saved page by address. The bare address shows the first page beside
-  // the list, or just the list when the two panes do not fit.
-  const visiblePage = requestedPage ?? (isOneAtATime ? undefined : SETTINGS_PAGE_IDS[0]);
-  const isShowingPage = visiblePage !== undefined;
-  const currentPageId = pageIdFor(visiblePage);
+  const page = pageRoute.page ?? SETTINGS_PAGE_IDS[0];
+  const pageId = pageIdFor(page);
+  const currentPageId = shownPane === "list" ? undefined : pageId;
   // Measuring the wide layout must not overwrite the last page before a narrow list opens.
   const restingPageId = useLastSettingsPageId(
     context.lastSettingsPage,
-    requestedPage === undefined ? undefined : currentPageId,
+    route.page === undefined ? undefined : currentPageId,
   );
-  useFocusShownPane({
+  const backRef = useFocusShownPane({
     listPane,
     pagePane,
-    shownPane: isOneAtATime ? (isShowingPage ? "page" : "list") : "both",
+    shownPane,
   });
 
   // The retained session, never the route's projection: every settings address names no
@@ -138,7 +137,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   const pageContext: SettingsPageContext = {
     bridge: context.bridge,
     openPage,
-    selection,
+    selection: settingsSelection(pageRoute),
     retainedSessionId,
     retainedSessionStore,
     mainProcessState,
@@ -150,6 +149,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   useSettingsPageIdleWarm(pages);
 
   const hitIdAt = (hitIndex: number): string => `${hitsId}-${String(hitIndex)}`;
+  const needsToolInventory = pageId === "mcp-servers" && context.hasServiceAnswered;
 
   return (
     <section
@@ -166,7 +166,15 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
       }}
     >
       <header className="meridian-settings__header">
-        <h1>Settings</h1>
+        {shownPane === "page" ? (
+          <ScreenBack
+            ref={backRef}
+            label="Settings"
+            accessibleName="Back to the Settings pages"
+            onBack={showPageList}
+          />
+        ) : null}
+        <h1 className={shownPane === "page" ? "meridian-visually-hidden" : undefined}>Settings</h1>
         {currentPageId && <span>{SETTINGS_PAGE_LABELS[currentPageId]}</span>}
         {goneSessionRaise === undefined ? null : (
           <div className="meridian-settings__gone-session">
@@ -180,7 +188,8 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
       <div
         ref={setListPane}
         className="meridian-settings__list-pane"
-        hidden={isOneAtATime && isShowingPage}
+        hidden={shownPane === "page"}
+        inert={shownPane === "page"}
       >
         <SettingsSearchField
           label="Search settings"
@@ -195,16 +204,18 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
                 : undefined,
           }}
         />
-        {search.isSearching ? (
-          <SettingsSearchResults
-            hitsId={hitsId}
-            query={search.query}
-            hits={search.hits}
-            highlightedIndex={search.highlightedIndex}
-            hitIdAt={hitIdAt}
-            onOpenHit={openSearchHit}
-          />
-        ) : null}
+        <StandingContent isOpening={shownPane === "page"}>
+          {search.isSearching ? (
+            <SettingsSearchResults
+              hitsId={hitsId}
+              query={search.query}
+              hits={search.hits}
+              highlightedIndex={search.highlightedIndex}
+              hitIdAt={hitIdAt}
+              onOpenHit={openSearchHit}
+            />
+          ) : null}
+        </StandingContent>
         <SettingsPageList
           currentPageId={currentPageId}
           restingPageId={currentPageId ?? restingPageId}
@@ -213,32 +224,37 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
           isCollapsed={search.isSearching}
         />
       </div>
-      <div ref={setPagePane} className="meridian-settings__pane" hidden={!isShowingPage}>
-        <SettingsToolInventory
-          visible={currentPageId === "mcp-servers" && context.hasServiceAnswered}
-        >
-          {isShowingPage ? (
-            <div className="meridian-settings__page-scroll" ref={pageScrollbar} key={currentPageId}>
-              <SettingsRouteContext.Provider value={route}>
+      <div
+        ref={setPagePane}
+        className="meridian-settings__pane"
+        hidden={shownPane === "list"}
+        inert={shownPane === "list"}
+      >
+        <StandingContent isOpening={shownPane === "list"}>
+          <SettingsToolInventory
+            visible={needsToolInventory && isPageOpen}
+            isRetained={needsToolInventory && !isPageOpen}
+          >
+            <div className="meridian-settings__page-scroll" ref={pageScrollbar} key={page}>
+              <SettingsRouteContext.Provider value={pageRoute}>
                 <SettingsPane
-                  pageId={currentPageId}
-                  attempted={visiblePage}
+                  pageId={pageId}
+                  attempted={page}
                   context={pageContext}
                   pages={pages}
-                  isSearchHit={route === searchRoute}
+                  isSearchHit={pageRoute === searchRoute}
                   isPageBodyDrawn={context.hasServiceAnswered}
-                  onShowPageList={isOneAtATime ? showPageList : undefined}
                 />
               </SettingsRouteContext.Provider>
             </div>
-          ) : null}
-        </SettingsToolInventory>
+          </SettingsToolInventory>
+        </StandingContent>
       </div>
     </section>
   );
 }
 
 /** The page a `#/settings/<page>` address names, or `undefined` for none of them. */
-function pageIdFor(page: string | undefined): SettingsPageId | undefined {
+function pageIdFor(page: string): SettingsPageId | undefined {
   return SETTINGS_PAGE_IDS.find((pageId) => pageId === page);
 }
