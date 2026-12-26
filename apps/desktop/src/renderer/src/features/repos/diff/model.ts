@@ -147,8 +147,8 @@ export interface DiffModel {
   readonly files: readonly DiffFile[];
 }
 
-/** Where a file's kind words are drawn: on its header in the diff, or on its row in the list. */
-export type DiffFileNotePlace = "header" | "row";
+/** Review names the change on the header and list row. The flow uses the empty body instead. */
+export type DiffFileNotePlace = "header" | "row" | "flow";
 
 /** How many lines of each kind a file changes. Derived, never stored. */
 export interface DiffFileChangeCounts {
@@ -207,22 +207,25 @@ export function diffFileChangeCounts(file: DiffFile): DiffFileChangeCounts {
 }
 
 /**
- * What changed about a file, as the words drawn at `place`: its kind word, then a mode change;
- * empty for a file that was only edited, where the counts already say it. A rename names its old
- * path on the header and reads `renamed` on the narrower row.
+ * Review marks binary files even when folded. The flow writes the reason for any missing
+ * preview alongside the change in the body. The displayed line is also read aloud and copied.
  */
-export function diffFileChangeNotes(file: DiffFile, place: DiffFileNotePlace): readonly string[] {
+export function diffFileChangeNotes(file: DiffFile, place: DiffFileNotePlace): string {
   const notes: string[] = [];
   const { change } = file;
   if (change.kind === "renamed") {
-    notes.push(place === "header" ? `renamed from ${change.renamedFrom}` : "renamed");
+    notes.push(place === "row" ? "renamed" : `renamed from ${change.renamedFrom}`);
   } else if (change.kind !== "modified") {
     notes.push(change.kind);
   }
   if (file.modeChanged === true) {
     notes.push("mode changed");
   }
-  return notes;
+  if (file.binary || place === "flow") {
+    const reason = diffFileUnshownReason(file);
+    if (reason !== undefined) notes.push(reason);
+  }
+  return notes.join(" · ");
 }
 
 /**

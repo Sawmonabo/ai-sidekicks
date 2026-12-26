@@ -3,12 +3,8 @@
 // control. The filter is a substring match over the wire-verbatim path, not a fuzzy match:
 // a subsequence match over a short list of exact paths surfaces paths that merely look wrong.
 
-import {
-  diffFileChangeCounts,
-  diffFileChangeNotes,
-  type DiffModel,
-  type DiffFileChangeCounts,
-} from "./model.js";
+import { diffFileChangeNotes, type DiffModel } from "./model.js";
+import { diffFileCountLabels, type DiffFileCountLabels } from "./rows/row-text.js";
 
 /** Row zero: the control that clears the one-file filter, and what it counts. */
 export interface AllFilesEntry {
@@ -23,9 +19,9 @@ export interface ChangedFileEntry {
   /** Wire-verbatim path, rendered as received and never re-rooted. */
   readonly path: string;
   /** Absent for a file with no lines to count, whose zero counts are left off. */
-  readonly counts?: DiffFileChangeCounts;
+  readonly counts: DiffFileCountLabels | undefined;
   /** What the patch's extended headers said, where they said anything. */
-  readonly changeNotes: readonly string[];
+  readonly changeNotes: string;
   /** On a workflow run's comparison, the step that changed the file. */
   readonly stepName?: string;
   readonly newestTurn?: number;
@@ -67,7 +63,7 @@ export function diffFileListReading(diff: DiffModel, filterText: string): DiffFi
       ...matching.map((file) => ({
         kind: "file" as const,
         path: file.path,
-        ...(file.hunks.length === 0 ? {} : { counts: diffFileChangeCounts(file) }),
+        counts: diffFileCountLabels(file),
         changeNotes: diffFileChangeNotes(file, "row"),
         ...(file.newestTurn === undefined ? {} : { newestTurn: file.newestTurn }),
         ...(file.stepName === undefined ? {} : { stepName: file.stepName }),

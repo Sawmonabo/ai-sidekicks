@@ -39,16 +39,26 @@ export const DIFF_SKIPPED_LINES_MARK = "···";
 /** What a screen reader hears for the flow's separator where a file's lines are skipped. */
 export const DIFF_SKIPPED_LINES_LABEL = "Lines skipped";
 
-/** Counts beside the name of each file in a multi-file patch, drawn and copied alike. */
-export function flowFileCounts(
-  file: DiffFile,
-): { readonly insertions: string; readonly deletions: string } | undefined {
-  if (!file.hunks.length) return undefined;
+/** Signed, formatted line counts beside a file's name. */
+export interface DiffFileCountLabels {
+  readonly insertions: string;
+  readonly deletions: string;
+}
+
+/** Keep a real one-sided change intact, but omit the empty pair on a file without lines. */
+export function diffFileCountLabels(file: DiffFile): DiffFileCountLabels | undefined {
+  if (file.binary) return undefined;
   const counts = diffFileChangeCounts(file);
+  if (!file.hunks.length && !counts.insertions && !counts.deletions) return undefined;
   return {
     insertions: `+${formatCount(counts.insertions)}`,
     deletions: `−${formatCount(counts.deletions)}`,
   };
+}
+
+/** The flow counts only lines of the supplied patch, both when drawn and when copied. */
+export function flowFileCounts(file: DiffFile): DiffFileCountLabels | undefined {
+  return file.hunks.length ? diffFileCountLabels(file) : undefined;
 }
 
 /** Copy the undrawn rows as preformatted lines, including empty lines and indentation. */
@@ -85,7 +95,7 @@ export function* diffFlowCardText(
     }
     if (rows.bodyNotes.length) {
       if (needsBreak) yield "\n";
-      yield rows.bodyNotes.join(", ");
+      yield rows.bodyNotes;
       needsBreak = true;
     }
     const unavailable = rows.index.model.files[0]?.patchUnavailable;

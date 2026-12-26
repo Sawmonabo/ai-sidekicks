@@ -61,14 +61,14 @@ function renderEntryFace(entry: DiffFileListEntry): React.JSX.Element {
       {entry.newestTurn === undefined ? null : <span>turn {formatCount(entry.newestTurn)}</span>}
       {entry.stepName === undefined ? null : <DiffStepMark stepName={entry.stepName} />}
       {entry.changeNotes.length === 0 ? null : (
-        <HoverLabel text={entry.changeNotes.join(", ")} textRole="visible-text">
-          <span className="meridian-diff-files__change">{entry.changeNotes.join(", ")}</span>
+        <HoverLabel text={entry.changeNotes} textRole="visible-text">
+          <span className="meridian-diff-files__change">{entry.changeNotes}</span>
         </HoverLabel>
       )}
       {entry.counts === undefined ? null : (
         <span className="meridian-diff-files__counts">
-          <DerivedFigure text={`+${formatCount(entry.counts.insertions)}`} />
-          <DerivedFigure text={`−${formatCount(entry.counts.deletions)}`} />
+          <DerivedFigure text={entry.counts.insertions} />
+          <DerivedFigure text={entry.counts.deletions} />
         </span>
       )}
     </>

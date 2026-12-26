@@ -92,7 +92,7 @@ describe("InlineDiffBlock — a file whose patch cannot be drawn", () => {
       rawPatch: RAW_PATCH,
     });
     expect(noteOf(block)).toBe(
-      "renamed from docs/cafe.md, this version cannot read this change — shown as sent",
+      "renamed from docs/cafe.md · this version cannot read this change — shown as sent",
     );
     expect(block.querySelector(".meridian-diff-block__raw")?.textContent).toBe(RAW_PATCH);
     const footer = block.querySelector<HTMLElement>(".meridian-diff-block__footer");

@@ -7,7 +7,6 @@ import { DIFF_FLOW_FILE_BLOCK_SCREENS, DIFF_FLOW_SHARE_DIVISOR } from "../measur
 import {
   diffFileChangeNotes,
   diffFileCopiedPatch,
-  diffFileUnshownReason,
   type DiffFile,
   type DiffLine,
   type DiffModel,
@@ -32,7 +31,7 @@ export interface DiffFlowRows {
    * What changed about a file with no lines to draw, in Review's words, written where its lines
    * would be; empty for a file with lines.
    */
-  readonly bodyNotes: readonly string[];
+  readonly bodyNotes: string;
   /**
    * How many lines a patch this version cannot read draws under the notes, as sent; zero for any
    * other file.
@@ -173,19 +172,13 @@ function diffFlowRowsOf(
       }
     }
   }
-  const unshownReason = diffFileUnshownReason(file);
   return {
     fileIndex,
     index,
     rows,
     lineCount,
     gutterDigitCount: diffGutterDigitCount(widestNumber),
-    bodyNotes: noLines
-      ? [
-          ...diffFileChangeNotes(file, "header"),
-          ...(unshownReason === undefined ? [] : [unshownReason]),
-        ]
-      : [],
+    bodyNotes: noLines ? diffFileChangeNotes(file, "flow") : "",
     rawLineCount:
       file.patchUnavailable?.reason === "unreadable"
         ? textLineCount(file.patchUnavailable.rawPatch)

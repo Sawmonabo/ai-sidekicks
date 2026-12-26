@@ -190,7 +190,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
         )}
       </div>
       {flowRows.bodyNotes.length === 0 ? null : (
-        <pre className="meridian-diff-block__note">{flowRows.bodyNotes.join(", ")}</pre>
+        <pre className="meridian-diff-block__note">{flowRows.bodyNotes}</pre>
       )}
       {rawPatch === undefined ? null : (
         <pre

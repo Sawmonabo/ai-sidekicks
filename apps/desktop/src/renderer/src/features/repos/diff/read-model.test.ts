@@ -47,19 +47,24 @@ describe("diffModelFromRead", () => {
     const rowNotes = diffFileListReading(model, "")
       .entries.filter((entry) => entry.kind === "file")
       .map((entry) => entry.changeNotes);
-    expect(rowNotes).toStrictEqual([["added"], ["deleted"], ["mode changed"], ["renamed"], []]);
+    expect(rowNotes).toStrictEqual([
+      "added · No preview for this file",
+      "deleted · No preview for this file",
+      "mode changed · No preview for this file",
+      "renamed",
+      "",
+    ]);
     expect(model.files.map((file) => diffFileChangeNotes(file, "header"))).toStrictEqual([
-      ["added"],
-      ["deleted"],
-      ["mode changed"],
-      ["renamed from src/previous.ts"],
-      [],
+      "added · No preview for this file",
+      "deleted · No preview for this file",
+      "mode changed · No preview for this file",
+      "renamed from src/previous.ts",
+      "",
     ]);
     // A binary file has no patch to read a mode change from, and the flow still writes both.
-    expect(new DiffFlowRowsByFile(model).rowsOf(2).bodyNotes).toStrictEqual([
-      "mode changed",
-      "No preview for this file",
-    ]);
+    expect(new DiffFlowRowsByFile(model).rowsOf(2).bodyNotes).toBe(
+      "mode changed · No preview for this file",
+    );
   });
 });
 

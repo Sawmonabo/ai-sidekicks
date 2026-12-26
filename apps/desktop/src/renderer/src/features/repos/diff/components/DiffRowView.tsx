@@ -103,15 +103,14 @@ export const DiffRowView: React.MemoExoticComponent<
     // keep the counts beside each name to distinguish them from the call's totals.
     const counts = props.look === "flow" && file ? flowFileCounts(file) : undefined;
     const changeNotes =
-      file === undefined || props.look === "flow"
-        ? ""
-        : diffFileChangeNotes(file, "header").join(", ");
+      file === undefined || props.look === "flow" ? "" : diffFileChangeNotes(file, "header");
     return (
       <div {...rowProps} className="meridian-diff__row meridian-diff__row--file">
         <span className="meridian-diff__file-path" role="cell">
           {file && props.look === "review" && props.toggleFile ? (
             <DiffFileHeader
               file={file}
+              changeNotes={changeNotes}
               reload={props.review?.reload}
               line={props.review?.target?.path === file.path ? props.review.target.line : undefined}
               folded={props.folded === true}

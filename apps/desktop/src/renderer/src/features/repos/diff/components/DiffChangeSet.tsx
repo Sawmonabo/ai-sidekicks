@@ -23,7 +23,8 @@ import { DiffRenderer } from "./DiffRenderer.js";
 import { DiffToolbar } from "./DiffToolbar.js";
 import { ReviewDraft } from "./ReviewDraft.js";
 import { useDiffViewControls } from "../hooks/useDiffViewControls.js";
-import { type DiffModel } from "../model.js";
+import { diffFileChangeNotes, type DiffModel } from "../model.js";
+import { diffFileCountLabels } from "../rows/row-text.js";
 import { useDiffModelViewState } from "../hooks/useDiffModelViewState.js";
 import { useLineNotes } from "../hooks/useLineNotes.js";
 
@@ -79,9 +80,12 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
   const longestEntry = useMemo(
     () =>
       diff.files.reduce((longest, file) => {
-        const text = file.counts
-          ? `${file.path} +${file.counts.insertions} −${file.counts.deletions}`
-          : file.path;
+        const counts = diffFileCountLabels(file);
+        const notes = diffFileChangeNotes(file, "row");
+        const text =
+          file.path +
+          (notes ? ` ${notes}` : "") +
+          (counts ? ` ${counts.insertions} ${counts.deletions}` : "");
         return text.length > longest.length ? text : longest;
       }, ""),
     [diff],

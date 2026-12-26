@@ -34,7 +34,12 @@ export function parseUnifiedPatch(patchText: string, comparedStates: ComparedSta
   // Consumed in the order `parsePatch` returns hunks: the nth declared header belongs to the
   // nth parsed hunk across every file.
   const declaredHeaders = declaredHunkHeaders(patchText);
-  const structuredPatches = parsePatch(patchText);
+  // diff 9 recognizes only Git's short binary header. Translate the full-patch marker
+  // for this parse alone so the parser still assigns it to its own file, and a copy
+  // keeps the original bytes. Hunk lines always carry a prefix before their text.
+  const structuredPatches = parsePatch(
+    patchText.replace(/\nGIT binary patch(?=\r?\n|$)/gu, "\nBinary files "),
+  );
   let hunkOrdinal = 0;
   for (const structuredPatch of structuredPatches) {
     files.push({
