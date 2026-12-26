@@ -13,8 +13,8 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
 
+use super::PartyId;
 use super::endpoint::CommandEndpoint;
-use super::{DaemonRequest, PartyId};
 
 /// The daemon's mutable setting and the session log that receives memory stops.
 pub(in crate::command) struct ToolMemoryLimits {
@@ -53,8 +53,8 @@ impl ToolMemoryLimits {
 
 impl CommandMemoryLimit {
     /// Installs this tree's cap before the wrapper gets its launch instruction.
-    pub(super) async fn prepare(self, channel: &CommandEndpoint, party: PartyId) -> DaemonRequest {
-        let memory_group = match channel.limit_memory(party, self.cap_bytes.get()).await {
+    pub(super) async fn prepare(self, channel: &CommandEndpoint, party: PartyId) -> Option<String> {
+        match channel.limit_memory(party, self.cap_bytes.get()).await {
             Ok(ToolMemoryCap { group, stopped }) => {
                 tokio::spawn(async move {
                     match stopped.await {
@@ -72,8 +72,7 @@ impl CommandMemoryLimit {
                 self.report(false).await;
                 None
             }
-        };
-        DaemonRequest::Go { memory_group }
+        }
     }
 
     async fn report(self, was_stopped: bool) {

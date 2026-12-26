@@ -12,7 +12,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::{EXECUTOR_STOPS_RELAYED_COMMAND_TREE, harness_test_name};
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::command::channel::test_support::{
-    PARTY_PROCESS_TEST, admitted_party, end_party, local_party_channel, new_party_keys,
+    GO, PARTY_PROCESS_TEST, admitted_party, end_party, local_party_channel, new_party_keys,
     party_command, ready_parties, sent_requests, serve_as_party_process, write_party_record,
 };
 use sidekicks_provider::command::channel::{DaemonRequest, PartyRecord};
@@ -169,13 +169,7 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
     if EXECUTOR_STOPS_RELAYED_COMMAND_TREE {
         assert_eq!(fake.next_sent().await, terminate);
         terminating.await.expect("the terminate passed on");
-        assert_eq!(
-            written_requests(),
-            [
-                DaemonRequest::Acknowledged {},
-                DaemonRequest::Go { memory_group: None }
-            ]
-        );
+        assert_eq!(written_requests(), [DaemonRequest::Acknowledged {}, GO]);
         end_party(wrapper);
         return;
     }

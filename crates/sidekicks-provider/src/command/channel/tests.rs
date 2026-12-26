@@ -9,7 +9,7 @@ use sidekicks_platforms::pin_running_process;
 
 use super::stop::COMMAND_STOP_WAIT;
 use super::test_support::{
-    KeyPair, admitted_party, end_party, named_party_command, names_in, new_party_keys,
+    GO, KeyPair, admitted_party, end_party, named_party_command, names_in, new_party_keys,
     open_channel, open_channel_bound_to, own_party_test, party_command, ready_parties, sealed,
     sent_requests,
 };
@@ -404,10 +404,7 @@ async fn a_forgotten_party_leaves_no_request_and_a_closed_channel_no_folder() {
         .expect("the party's place reads")
         .expect("the party is admitted")
         .party;
-    for request in [
-        super::DaemonRequest::Go { memory_group: None },
-        super::DaemonRequest::Stop {},
-    ] {
+    for request in [GO, super::DaemonRequest::Stop {}] {
         channel
             .send_request(party_id, &request)
             .await

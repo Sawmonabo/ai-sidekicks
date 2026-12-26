@@ -6,6 +6,7 @@ use sidekicks_platforms::FolderArrivalWait;
 
 use super::{PartyRequests, RequestError};
 use crate::command::channel::files::SEALED_RECORD_BYTES;
+use crate::command::channel::test_support::GO;
 use crate::command::channel::{
     ChannelKem, DaemonRequest, Direction, REQUESTS_FOLDER, record_context, record_name, seal,
     write_record,
@@ -45,13 +46,13 @@ fn every_request_of_a_listing_comes_in_order_and_a_gone_one_is_passed_over() {
             .expect("the watch holds")
             .expect("a request comes")
     };
-    write(1, &DaemonRequest::Go { memory_group: None });
+    write(1, &GO);
     write(2, &DaemonRequest::Stop {});
-    assert_eq!(next(), DaemonRequest::Go { memory_group: None });
+    assert_eq!(next(), GO);
     assert_eq!(next(), DaemonRequest::Stop {});
-    write(3, &DaemonRequest::Go { memory_group: None });
+    write(3, &GO);
     write(4, &DaemonRequest::Stop {});
-    assert_eq!(next(), DaemonRequest::Go { memory_group: None });
+    assert_eq!(next(), GO);
     std::fs::remove_file(requests_folder.join(record_name(party, 4)))
         .expect("the listed request is removed");
     write(

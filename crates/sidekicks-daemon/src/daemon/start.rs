@@ -451,7 +451,14 @@ pub(super) fn make_program_links(
             source,
         }
     })?;
+    sidekicks_workspace::git::process::attribution::install_forwarders(link_folder).map_err(
+        |source| ServiceStartError::ProgramLinkFolder {
+            folder: link_folder.to_path_buf(),
+            source,
+        },
+    )?;
     for link in [
+        sidekicks_workspace::git::process::attribution::hook_program_path(link_folder),
         git_askpass_program_path(link_folder),
         command_wrapper_program_path(link_folder),
         command_askpass_program_path(link_folder),

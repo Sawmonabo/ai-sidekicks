@@ -33,6 +33,8 @@ pub(crate) enum GitFeature {
     AttributeSource,
     /// `rev-parse --show-ref-format`, from the first release supporting reftable.
     ShowRefFormat,
+    /// Hook commands registered in configuration alongside the repository's hooks, from 2.54.
+    ConfiguredHooks,
 }
 
 impl GitFeature {
@@ -45,6 +47,7 @@ impl GitFeature {
             Self::LsFilesSparse => 35,
             Self::AttributeSource => 41,
             Self::ShowRefFormat => 44,
+            Self::ConfiguredHooks => 54,
         };
         GitVersion {
             major: 2,

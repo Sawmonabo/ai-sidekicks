@@ -27,6 +27,7 @@ use sidekicks_platforms::{
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::utf8_stream::Utf8StreamDecoder;
 use sidekicks_workspace::askpass_prompt::is_masked_prompt;
+use sidekicks_workspace::git::process::attribution::CommandOwner;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -213,6 +214,7 @@ impl RecordFollower {
                 let notes = self.line_capture.noted_calls.as_ref().filter(|_| is_line);
                 let noted =
                     notes.and_then(|calls| calls.pair_started_wrapper(session_id, &command));
+                let run_id = noted.as_ref().and_then(|call| call.executing_run_id);
                 // A nested wrapper inherits its command's budget, including the parent.
                 let limit = self
                     .set
@@ -227,7 +229,7 @@ impl RecordFollower {
                         CommandWindowStart {
                             session_id,
                             apart_run: self.apart_run,
-                            executing_run_id: noted.as_ref().and_then(|call| call.executing_run_id),
+                            executing_run_id: run_id,
                             command: command.clone(),
                             tool_call_id: noted.as_ref().map(|call| call.tool_call_id.clone()),
                         },
@@ -236,20 +238,15 @@ impl RecordFollower {
                         limit,
                     ))
                 } else {
+                    let owner = run_id.map(|run_id| CommandOwner { session_id, run_id });
                     if let Some(limit) = limit {
                         // Other parties must still be able to stop or ask while the OS replies.
                         let channel = Arc::clone(&self.channel);
                         tokio::spawn(async move {
-                            let request = limit.prepare(&channel, party).await;
-                            send_request(&channel, party, &request).await;
+                            release_command(&channel, party, Some(limit), owner).await;
                         });
                     } else {
-                        send_request(
-                            &self.channel,
-                            party,
-                            &DaemonRequest::Go { memory_group: None },
-                        )
-                        .await;
+                        release_command(&self.channel, party, None, owner).await;
                     }
                     None
                 };
@@ -550,6 +547,28 @@ impl Drop for RecordFollower {
     }
 }
 
+// The capture and the command must see the same admission, even if the capture failed.
+async fn release_command(
+    channel: &CommandEndpoint,
+    party: PartyId,
+    limit: Option<CommandMemoryLimit>,
+    owner: Option<CommandOwner>,
+) {
+    let memory_group = match limit {
+        Some(limit) => limit.prepare(channel, party).await,
+        None => None,
+    };
+    send_request(
+        channel,
+        party,
+        &DaemonRequest::Go {
+            memory_group,
+            owner,
+        },
+    )
+    .await;
+}
+
 // Opens `start`'s capture window on a task of its own, which answers `party`, the wrapper, `go`
 // once the open settled, opened or not, then makes the window's calls in the order they are sent,
 // and closes it untold where they end unclosed. Bounded by the wrapper's records: one `Began` and
@@ -565,12 +584,12 @@ fn open_window(
 ) -> mpsc::UnboundedSender<WindowCall> {
     let (calls, mut waiting_calls) = mpsc::unbounded_channel();
     tokio::spawn(async move {
+        let owner = start.executing_run_id.map(|run_id| CommandOwner {
+            session_id: start.session_id,
+            run_id,
+        });
         let opened = capture.open_window(start).await;
-        let request = match limit {
-            Some(limit) => limit.prepare(&channel, party).await,
-            None => DaemonRequest::Go { memory_group: None },
-        };
-        send_request(&channel, party, &request).await;
+        release_command(&channel, party, limit, owner).await;
         let window = match opened {
             Ok(window) => window,
             Err(CommandWindowOpenError::Refused(refusal)) => {

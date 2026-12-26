@@ -138,6 +138,7 @@ pub(crate) async fn resolve_claude_spawn_context(
         guest: context.guest,
         working_directory: context.working_directory,
         git_common_folder: context.git_common_folder,
+        git_hook: context.git_hook,
         every_project_rows: context.every_project_rows,
         project_rows: context.project_rows,
         account_folders,

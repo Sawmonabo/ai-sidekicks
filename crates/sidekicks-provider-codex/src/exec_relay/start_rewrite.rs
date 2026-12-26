@@ -21,13 +21,14 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::tool_call::ToolCallId;
-use sidekicks_platforms::WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN;
+use sidekicks_platforms::{PathRules, WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN};
 use sidekicks_policy::shell_commands::{PROVIDER_LINE_SHELLS, unwrap_shell_command_line};
 use sidekicks_provider::command::askpass::command_prompt_environment;
 use sidekicks_provider::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowId, CommandWindowOpenError, CommandWindowStart,
 };
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_workspace::git::process::attribution::{CommandOwner, command_environment};
 use sidekicks_workspace::git::process::environment::{
     GIT_TERMINAL_PROMPT_OFF, NO_PROMPT_ENVIRONMENT,
 };
@@ -678,6 +679,26 @@ impl CodexExecRelay {
                 executor_process_id: &command.executor_process_id,
             },
         );
+        if let Some(run) = command.executing_run_id
+            && let Some(env) = params.get_mut("env").and_then(Value::as_object_mut)
+        {
+            let pairs = command_environment(
+                CommandOwner {
+                    session_id: command.session_id,
+                    run_id: run,
+                },
+                wrapper_program,
+                if executor.runs_in_distribution() {
+                    PathRules::Posix
+                } else {
+                    PathRules::NATIVE
+                },
+                |name| env.get(name)?.as_str().map(str::to_owned),
+            );
+            for (name, value) in pairs {
+                env.insert(name, Value::String(value));
+            }
+        }
         Ok(())
     }
 }

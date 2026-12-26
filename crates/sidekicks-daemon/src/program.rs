@@ -6,7 +6,7 @@
 //! `minidump <socket> <data identity> <socket folder identity>`,
 //! `database copy`, `database backups [folder]`, `database restore select|check|apply|receipt …`,
 //! `data erase`, `secrets move files [register]|keychain`, `secrets check keychain`,
-//! `database shell`, `ingest measure|draw <file bytes>` or
+//! `database shell`, `ingest measure|draw <file bytes>`, `hook git <hook name> …` or
 //! `hook provider --provider <id> --event <event> [--hooks <file>]`.
 //! With no words it runs in the person's login session. `system-service` runs the Mac's system
 //! service, which runs while the person is logged out, and with `isolated-service` it is the
@@ -75,6 +75,12 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
     }
     if program_stem.is_some_and(|stem| stem == COMMAND_WRAPPER_PROGRAM_NAME) {
         return run_command_wrapper(&table_descriptor_lookup());
+    }
+    if let [first, second, rest @ ..] = arguments.as_slice()
+        && first == "hook"
+        && second == "git"
+    {
+        return sidekicks_workspace::git::process::attribution::run_git_hook(rest);
     }
     if let [mode, home] = arguments.as_slice()
         && mode == ISOLATED_SERVICE_MODE

@@ -68,6 +68,8 @@ pub(crate) struct ClaudeSpawnContext {
     pub(crate) working_directory: PathBuf,
     /// The repository's git folder, the common one for a linked worktree; `None` outside one.
     pub(crate) git_common_folder: Option<PathBuf>,
+    /// How this session's Git can register a hook for an identified agent command.
+    pub(crate) git_hook: Option<sidekicks_workspace::git::process::attribution::AgentHook>,
     /// The machine's `Every project` environment rows.
     pub(crate) every_project_rows: Vec<EnvironmentRow>,
     /// The session's project's own environment rows, which win over an `Every project` row.
@@ -226,11 +228,16 @@ pub(crate) async fn build_claude_spawn_bound_legs(
                 }),
         )
         .await?;
-    let resume_environment = if request.continues_interrupted_turn {
+    let mut session_environment = if request.continues_interrupted_turn {
         interrupted_turn_resume_environment(request.resume_prompt.as_deref())
     } else {
         Vec::new()
     };
+    if request.command_channel.is_some()
+        && let (Some(hook), Some(common)) = (context.git_hook, context.git_common_folder.as_deref())
+    {
+        session_environment.extend(hook.marker(request.session_id, common));
+    }
     let guest = context.guest.as_deref();
     let native;
     let (base, path_rules) = if let Some(guest) = guest {
@@ -255,7 +262,7 @@ pub(crate) async fn build_claude_spawn_bound_legs(
             provider_scratch_folder: guest
                 .map_or(services.provider_scratch_folder, |guest| &guest.scratch),
         },
-        &resume_environment,
+        &session_environment,
     )?;
     let working_folders = if guest.is_some() {
         vec![context.working_directory.clone()]

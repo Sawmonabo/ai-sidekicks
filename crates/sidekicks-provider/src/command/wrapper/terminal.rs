@@ -3,7 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::PathBuf;
-use std::process::{ExitCode, ExitStatus};
+use std::process::{Command, ExitCode, ExitStatus};
 use std::sync::{Arc, Mutex};
 
 use sidekicks_platforms::{
@@ -43,44 +43,44 @@ pub(super) fn run_in_terminal(
     requests: Option<PartyRequests>,
 ) -> ExitCode {
     let command = word_command(None, words);
-    let request = RelayedTerminalCommand {
-        command: &command,
-        argument_zero: arg0,
-        memory_group: None,
-        restart: Some(Box::new(|| {
-            let program = inner_program()?;
-            let argument_zero = process_arguments.first().cloned().unwrap_or_default();
-            let mut arguments = vec![INNER_FLAG.to_owned()];
-            if let Some(arg0) = arg0 {
-                arguments.extend([ARG0_FLAG.to_owned(), arg0.to_string_lossy().into_owned()]);
-            }
-            arguments.push(WORDS_SEPARATOR.to_owned());
-            arguments.extend(words.iter().map(|word| word.to_string_lossy().into_owned()));
-            Ok(TerminalWrapperRestart {
-                program,
-                argument_zero,
-                arguments,
-            })
-        })),
-    };
-    run_observed(request, records, requests)
+    let restart = Box::new(|| {
+        let program = inner_program()?;
+        let argument_zero = process_arguments.first().cloned().unwrap_or_default();
+        let mut arguments = vec![INNER_FLAG.to_owned()];
+        if let Some(arg0) = arg0 {
+            arguments.extend([ARG0_FLAG.to_owned(), arg0.to_string_lossy().into_owned()]);
+        }
+        arguments.push(WORDS_SEPARATOR.to_owned());
+        arguments.extend(words.iter().map(|word| word.to_string_lossy().into_owned()));
+        Ok(TerminalWrapperRestart {
+            program,
+            argument_zero,
+            arguments,
+        })
+    });
+    run_observed(command, arg0, Some(restart), records, requests)
 }
 
 /// Waits until the service has set up the command's limit before releasing the launcher.
 pub(super) fn run_observed(
-    mut request: RelayedTerminalCommand<'_>,
+    mut command: Command,
+    argument_zero: Option<&OsStr>,
+    restart: Option<Box<dyn FnOnce() -> io::Result<TerminalWrapperRestart> + '_>>,
     records: &SharedRecords,
     mut requests: Option<PartyRequests>,
 ) -> ExitCode {
     let mut status = CommandStatus::default();
+    let mut memory_group = None;
     if let Some(requests) = &mut requests {
         match wait_for_go(requests, records) {
             GoWait::Go {
                 is_covered,
-                memory_group,
+                memory_group: group,
+                owner,
             } => {
+                super::apply_agent_hook(&mut command, owner);
                 status.is_covered = is_covered;
-                request.memory_group = memory_group;
+                memory_group = group;
             }
             GoWait::Stopped => {
                 send_record(records, &PartyRecord::Stopped {});
@@ -94,6 +94,12 @@ pub(super) fn run_observed(
         command: Mutex::new(status),
     });
     let observer: Arc<dyn RelayedTerminalObserver> = channel.clone();
+    let request = RelayedTerminalCommand {
+        command: &command,
+        argument_zero,
+        memory_group,
+        restart,
+    };
     match run_relayed_terminal(request, &observer) {
         Ok(status) => end_as_command_ended(status),
         Err(error) => {

@@ -425,6 +425,8 @@ pub struct SessionSpawnContext {
     pub working_directory: PathBuf,
     /// The repository's git folder, the common one for a linked worktree; `None` outside one.
     pub git_common_folder: Option<PathBuf>,
+    /// How this session's Git can register a hook for an identified agent command.
+    pub git_hook: Option<sidekicks_workspace::git::process::attribution::AgentHook>,
     /// The machine's `Every project` environment rows.
     pub every_project_rows: Vec<EnvironmentRow>,
     /// The session's project's own environment rows, which win over an `Every project` row.

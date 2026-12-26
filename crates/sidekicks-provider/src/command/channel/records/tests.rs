@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use super::{LineCapture, NotedWrapperCalls, RecordFollower, follow_channel_records, tail_output};
 use crate::command::channel::test_support::{
-    KeyPair, admitted_party, end_party, names_in, open_channel, own_party_test, party_command,
+    GO, KeyPair, admitted_party, end_party, names_in, open_channel, own_party_test, party_command,
     ready_parties, sealed, sent_requests, write_party_record,
 };
 use crate::command::channel::{
@@ -97,10 +97,7 @@ impl InputWaitReader for NoTerminals {
 
 /// The requests a wrapper is answered, in order: its acknowledgment, then `go`.
 fn acknowledged_and_go() -> Vec<DaemonRequest> {
-    vec![
-        DaemonRequest::Acknowledged {},
-        DaemonRequest::Go { memory_group: None },
-    ]
+    vec![DaemonRequest::Acknowledged {}, GO]
 }
 
 /// A party this test starts, its keys and its id, its own party under it holding `nested` where

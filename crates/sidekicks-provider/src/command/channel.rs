@@ -159,6 +159,8 @@ pub enum DaemonRequest {
     Go {
         /// A memory job the wrapper must attach to the new process before it runs.
         memory_group: Option<String>,
+        /// The agent paired to this line, absent on an ambiguous or relayed start.
+        owner: Option<sidekicks_workspace::git::process::attribution::CommandOwner>,
     },
     /// The askpass's answer.
     Answer {

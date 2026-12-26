@@ -14,8 +14,9 @@ use sidekicks_platforms::{
 };
 
 use super::{ACKNOWLEDGMENT_WAIT, COMMAND_PROVIDER_VARIABLE, run_command_wrapper_with};
+use crate::command::channel::test_support::{GO, request_name};
 use crate::command::channel::{
-    CommandChannel, DaemonRequest, PartyId, PartyRecord, ReceivedRecord, test_support::request_name,
+    CommandChannel, DaemonRequest, PartyId, PartyRecord, ReceivedRecord,
 };
 use crate::driver::ProviderDescriptorLookup;
 use crate::driver::stand_in_providers::{
@@ -324,10 +325,7 @@ async fn an_acknowledged_line_waits_past_the_deadline_for_go_and_runs_covered() 
         .await
         .expect("the acknowledgment is sent");
     tokio::time::sleep(ACKNOWLEDGMENT_WAIT + Duration::from_secs(1)).await;
-    channel
-        .send_request(party, &DaemonRequest::Go { memory_group: None })
-        .await
-        .expect("go is sent");
+    channel.send_request(party, &GO).await.expect("go is sent");
     let told = told_until_end(&channel, &mut watch, party).await;
     let output = child.wait_with_output().expect("the wrapper ends");
     assert!(began_first(&told, true), "{told:?}");
@@ -392,10 +390,7 @@ async fn a_line_runs_uncovered_without_an_acknowledgment_and_never_once_stopped(
             .join(request_name(&channel, party, 0)),
     )
     .expect("it is renamed in");
-    channel
-        .send_request(party, &DaemonRequest::Go { memory_group: None })
-        .await
-        .expect("go is sent");
+    channel.send_request(party, &GO).await.expect("go is sent");
     let told = told_until_end(&channel, &mut watch, party).await;
     let output = child.wait_with_output().expect("the wrapper ends");
     assert!(
@@ -421,10 +416,7 @@ async fn a_running_line_command_takes_the_daemon_s_stop() {
     with_channel(&mut command, &channel);
     let mut child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
-    channel
-        .send_request(party, &DaemonRequest::Go { memory_group: None })
-        .await
-        .expect("go is sent");
+    channel.send_request(party, &GO).await.expect("go is sent");
     let _output = read_until(&mut child, "ready");
     let stopped = stop_in_order(&channel, &mut watch, party);
     if tokio::time::timeout(Duration::from_secs(5), stopped)
@@ -461,7 +453,7 @@ async fn a_hook_line_runs_unchanged_and_an_agent_line_waits_for_go_both_with_sig
                 PartyRecord::Starting { command, .. } if command == "yes | head -1"
             ));
             channel
-                .send_request(starting.party, &DaemonRequest::Go { memory_group: None })
+                .send_request(starting.party, &GO)
                 .await
                 .expect("go is sent");
         }
@@ -542,7 +534,7 @@ async fn a_terminal_command_takes_ctrl_c_the_interrupt_and_a_stop_past_an_ignore
     let mut child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
     channel
-        .send_request(party, &DaemonRequest::Go { memory_group: None })
+        .send_request(party, &GO)
         .await
         .expect("the relay may start");
     let _output = read_until(&mut child, "ready");
@@ -579,7 +571,7 @@ async fn a_relayed_command_takes_one_interrupt_and_a_stop_ends_its_whole_group()
     let mut child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
     channel
-        .send_request(party, &DaemonRequest::Go { memory_group: None })
+        .send_request(party, &GO)
         .await
         .expect("the relay may start");
     let mut lines = BufReader::new(child.stdout.take().expect("its output")).lines();
@@ -644,7 +636,7 @@ async fn a_stopped_command_still_takes_the_daemon_s_stop() {
         let mut child = command.spawn().expect("the wrapper starts");
         let party = starting_party(&channel, &mut watch).await;
         channel
-            .send_request(party, &DaemonRequest::Go { memory_group: None })
+            .send_request(party, &GO)
             .await
             .expect("the relay may start");
         let output = read_until(&mut child, "ready");

@@ -29,6 +29,7 @@ use tokio_util::task::TaskTracker;
 use super::diff::document::Snapshots;
 use environment::{GitLaunch, GitLookup, add_checkout_common_folder, git_environment};
 
+pub mod attribution;
 mod entries;
 pub mod environment;
 pub mod hosting;

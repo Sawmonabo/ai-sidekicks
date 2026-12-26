@@ -226,7 +226,7 @@ impl CodexSessionEstablishment {
             .iter()
             .map(|name| ((*name).to_owned(), codex_home.clone()))
             .collect();
-        let command_environment =
+        let mut command_environment =
             build_conversation_command_environment(&ProviderEnvironmentRequest {
                 session: SessionEnvironment {
                     base: guest.map_or(&dependencies.base_environment.snapshot()[..], |guest| {
@@ -246,6 +246,10 @@ impl CodexSessionEstablishment {
                 credential_homes: &credential_homes,
             })
             .map_err(|error| config_error("environment", "the commands' environment", error))?;
+        if let (Some(hook), Some(common)) = (context.git_hook, context.git_common_folder.as_deref())
+        {
+            command_environment.extend(hook.marker(request.session_id, common));
+        }
         let thread_settings = CodexThreadSettings {
             hook_admission: None,
             skill_pack: Arc::default(),

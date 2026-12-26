@@ -92,6 +92,7 @@ impl SessionDirectoryProviderPort {
             .as_ref()
             .map_or(&working_folder.place, |workspace| &workspace.place);
         let distribution = distribution_place(place.as_ref()).cloned();
+        let checkout_place = place.clone();
         let (folder, settings, project_rows, account_folders) = tokio::try_join!(
             async {
                 if let Some(agent_folder) = agent_folder {
@@ -134,7 +135,13 @@ impl SessionDirectoryProviderPort {
         } else {
             None
         };
+        let git_hook = if project_id.is_some() && folder.1.is_some() {
+            Some(self.deps.git.agent_hook(checkout_place.as_ref()).await?)
+        } else {
+            None
+        };
         Ok(SessionSpawnContext {
+            git_hook,
             project_id,
             guest,
             working_directory: folder.0,

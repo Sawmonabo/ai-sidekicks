@@ -28,6 +28,12 @@ use crate::command::wrapper::command_wrapper_program_path;
 /// [`serve_as_party_process`].
 pub const PARTY_PROCESS_TEST: &str = "a_party_process_waits_for_its_input_to_end";
 
+/// An admitted wrapper without a memory group or an attributed tool call.
+pub const GO: DaemonRequest = DaemonRequest::Go {
+    memory_group: None,
+    owner: None,
+};
+
 /// The variable naming the key of a party the started party starts under itself.
 const NESTED_KEY_VARIABLE: &str = "SIDEKICKS_TEST_NESTED_PARTY_KEY";
 

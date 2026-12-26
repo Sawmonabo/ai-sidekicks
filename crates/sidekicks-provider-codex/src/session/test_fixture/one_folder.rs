@@ -72,6 +72,7 @@ impl SessionSpawnContextResolver for OneFolder {
             .expect("the test account has its home");
         async move {
             Ok(SessionSpawnContext {
+                git_hook: None,
                 project_id: None,
                 guest: None,
                 working_directory,

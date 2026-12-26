@@ -19,13 +19,14 @@ use std::thread;
 use std::time::Instant;
 
 use sidekicks_platforms::{
-    POSIX_SHELL, TerminalSignal, USES_COMMAND_GROUPS, end_as_child_ended, end_by_stop_signal,
-    exec_command, handle_wrapper_signals, name_program, read_child_exit, read_descriptor_path,
-    reap_taken_in_orphans_except, run_foreground_job, signal_command_group, start_in_own_group,
-    stop_signal_number, take_in_orphans, wait_for_exit,
+    POSIX_SHELL, PathRules, TerminalSignal, USES_COMMAND_GROUPS, end_as_child_ended,
+    end_by_stop_signal, exec_command, handle_wrapper_signals, name_program, read_child_exit,
+    read_descriptor_path, reap_taken_in_orphans_except, run_foreground_job, signal_command_group,
+    start_in_own_group, stop_signal_number, take_in_orphans, wait_for_exit,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::standard_error::write_error_line;
+use sidekicks_workspace::git::process::attribution::{CommandOwner, command_environment};
 
 use self::terminal::{run_in_terminal, run_observed};
 use crate::command::channel::party::{
@@ -98,6 +99,7 @@ enum GoWait {
     Go {
         is_covered: bool,
         memory_group: Option<String>,
+        owner: Option<CommandOwner>,
     },
     /// The daemon's stop came first, so the command never runs.
     Stopped,
@@ -223,28 +225,37 @@ fn command_group(records: &SharedRecords) -> Option<SharedState> {
     })
 }
 
+// A relayed command already carries its own run. Only uniquely paired lines receive a
+// run from the channel. The shell inherits these settings for this command tree alone.
+fn apply_agent_hook(command: &mut Command, owner: Option<CommandOwner>) {
+    if let Some(owner) = owner
+        && let Some(wrapper) = std::env::args_os().next()
+    {
+        command.envs(command_environment(
+            owner,
+            Path::new(&wrapper),
+            PathRules::NATIVE,
+            |name| std::env::var(name).ok(),
+        ));
+    }
+}
+
 fn run_piped(
-    command: Command,
+    mut command: Command,
     arg0: Option<&OsStr>,
     state: Option<&SharedState>,
     records: &SharedRecords,
     mut requests: Option<PartyRequests>,
 ) -> ExitCode {
     let Some(state) = state else {
-        return run_observed(
-            sidekicks_platforms::RelayedTerminalCommand {
-                command: &command,
-                argument_zero: arg0,
-                restart: None,
-                memory_group: None,
-            },
-            records,
-            requests,
-        );
+        return run_observed(command, arg0, None, records, requests);
     };
     if let Some(requests) = requests.as_mut() {
         match wait_for_go(requests, records) {
-            GoWait::Go { is_covered, .. } => {
+            GoWait::Go {
+                is_covered, owner, ..
+            } => {
+                apply_agent_hook(&mut command, owner);
                 send_record(records, &PartyRecord::Began { is_covered });
             }
             GoWait::Stopped => {
@@ -552,10 +563,14 @@ fn wait_for_go(requests: &mut PartyRequests, records: &Mutex<Option<PartyRecords
     let mut deadline = Some(Instant::now() + ACKNOWLEDGMENT_WAIT);
     loop {
         match requests.next_request(deadline) {
-            Ok(Some(DaemonRequest::Go { memory_group })) => {
+            Ok(Some(DaemonRequest::Go {
+                memory_group,
+                owner,
+            })) => {
                 return GoWait::Go {
                     is_covered: true,
                     memory_group,
+                    owner,
                 };
             }
             Ok(Some(DaemonRequest::Acknowledged {})) => deadline = None,
@@ -569,6 +584,7 @@ fn wait_for_go(requests: &mut PartyRequests, records: &Mutex<Option<PartyRecords
                 return GoWait::Go {
                     is_covered: false,
                     memory_group: None,
+                    owner: None,
                 };
             }
             Err(RequestError::Unreadable(error)) => {
@@ -582,6 +598,7 @@ fn wait_for_go(requests: &mut PartyRequests, records: &Mutex<Option<PartyRecords
                 return GoWait::Go {
                     is_covered: false,
                     memory_group: None,
+                    owner: None,
                 };
             }
         }
