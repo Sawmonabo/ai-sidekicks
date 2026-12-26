@@ -19,7 +19,7 @@ use crate::orchestration::session_messages::waits::WaitTicket;
 /// Keep the wording and the form of a registered wait on the same calling provider.
 pub(super) struct WaitingCall {
     provider: ProviderId,
-    ticket: WaitTicket,
+    pub(super) ticket: WaitTicket,
 }
 
 impl SessionDirectoryEntry {

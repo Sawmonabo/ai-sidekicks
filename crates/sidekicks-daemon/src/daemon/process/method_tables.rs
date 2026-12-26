@@ -441,6 +441,7 @@ pub(crate) fn register_method_tables(
     register_session_working_folder(
         builder,
         services.session_working_folders,
+        Arc::clone(&services.runs.queue.messages),
         services.working_folders,
     )?;
     register_project_methods(builder, services.projects, services.project_list_feed)?;

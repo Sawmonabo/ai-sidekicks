@@ -407,12 +407,17 @@ impl QueueAdmission {
             failure_category: Some(RunFailureCategory::SetupFailure),
             ..RunStateChange::new(run_id, failed)
         };
-        self.end_queued_run(hold, end, outcomes, statements, None)
-            .await?;
-        if let Some(returned) = returned {
+        let result = self
+            .end_queued_run(hold, end, outcomes, statements, None)
+            .await;
+        // A terminal release can fail after the draft and queue outcomes committed.
+        if let Some(returned) = returned
+            && (result.is_ok()
+                || matches!(&result,Err(QueueError::Engine(error)) if failed_after_end(error)))
+        {
             self.deps.delivery.forget(&[returned]);
         }
-        Ok(())
+        result
     }
 
     /// Moves `item` to not delivered for `reason`, in a write of its own. Fails as the write

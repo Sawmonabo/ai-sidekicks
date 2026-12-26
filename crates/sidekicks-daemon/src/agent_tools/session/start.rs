@@ -20,8 +20,7 @@ use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, VcsType};
 use sidekicks_contracts::session::directory::{
     ChatBindingKind, ProjectBindingKind, SessionChatBinding, SessionCreateChatRequest,
     SessionCreateProjectRequest, SessionCreateRequest, SessionForkRequest, SessionForkResponse,
-    SessionLead, SessionProjectBinding, SessionWorkingFolderDisposition,
-    SessionWorkingFolderUpdateRequest,
+    SessionLead, SessionProjectBinding, SessionWorkingFolderUpdateRequest,
 };
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
@@ -58,20 +57,21 @@ use sidekicks_workspace::project::records::{
 use sidekicks_workspace::service::WorkspaceServiceError;
 
 use super::read::READ_PAGE_MAX_BYTES;
-use super::send::Prompt;
+use super::send::{Prompt, send_error};
 use super::{
     CallerReference, SessionDirectoryListing, SessionToolExecutor, ToolResult, tool_error,
 };
 use crate::agent_tools::AgentToolError;
+use crate::orchestration::session_messages::send::{
+    FirstCheckout, checkout_changed, require_checkout,
+};
 
-/// The first prompt keeps the requested checkout through wait registration.
+/// The first prompt keeps its checkout through delivery admission.
 pub(super) struct StartedSession {
     /// The session and branch reported when the prompt is accepted.
     pub(super) result: SessionStartResult,
     /// The chosen checkout, including the one a fresh fork already uses.
-    pub(super) checkout: Option<SessionWorkingFolderUpdateRequest>,
-    /// The fork receipt when the request keeps the checkout it created.
-    pub(super) fork_tree: Option<WorktreeId>,
+    pub(super) checkout: Option<FirstCheckout>,
 }
 
 // A reported terminal model or a new selection has no inherited model-specific options.
@@ -290,6 +290,12 @@ impl SessionToolExecutor {
             level: self.stored_level(id).await?,
             level_origin: origin,
         };
+        let checkout = checkout.map(|request| FirstCheckout {
+            folders: Arc::clone(&self.actions.folders),
+            request,
+            branch: result.branch.clone(),
+            fork_tree,
+        });
         self.prompt(
             call,
             listing,
@@ -298,11 +304,7 @@ impl SessionToolExecutor {
                 body: request.message.into_string(),
                 files,
                 wait: request.wait.unwrap_or(false),
-                started: Some(StartedSession {
-                    result,
-                    checkout,
-                    fork_tree,
-                }),
+                started: Some(StartedSession { result, checkout }),
             },
             links,
         )
@@ -464,7 +466,7 @@ impl SessionToolExecutor {
                 };
                 let current = selected(session);
                 if fork_tree.is_some() && current.and_then(|row| row.worktree_id) != fork_tree {
-                    return Err(checkout_changed(session));
+                    return Err(send_error(checkout_changed(session)));
                 }
                 let current =
                     current.map_or_else(|| root.canonical_root.clone(), |row| row.folder.clone());
@@ -480,7 +482,7 @@ impl SessionToolExecutor {
         let worktree = request.worktree.as_ref().map(FreeFormText::as_str);
         let Some((repo, current, parent)) = checkout else {
             if fork_tree.is_some() {
-                return Err(checkout_changed(session));
+                return Err(send_error(checkout_changed(session)));
             }
             if branch.is_some() || worktree.is_some() {
                 return Err(AgentToolError::Refused(
@@ -588,14 +590,16 @@ impl SessionToolExecutor {
         if current != chosen {
             let folders = Arc::clone(&self.actions.folders);
             let request = update.clone();
+            let messages = Arc::clone(&self.actions.messages);
             let result = super::settle_action(call, move |cancel| async move {
+                let _delivery = messages.deliveries.acquire(session).await;
                 folders
                     .set(&request, Some(cancel))
                     .await
                     .map_err(folder_error)
             })
             .await?;
-            require_checkout(session, result.disposition)?;
+            require_checkout(session, result.disposition).map_err(send_error)?;
         }
         Ok((selected_branch, Some(update)))
     }
@@ -666,26 +670,6 @@ fn folder_error(error: SessionWorkingFolderError) -> AgentToolError {
     } else {
         tool_error(error)
     }
-}
-
-/// A move that has not taken effect must leave the new session without its first prompt.
-pub(super) fn require_checkout(
-    session: SessionId,
-    disposition: SessionWorkingFolderDisposition,
-) -> ToolResult<()> {
-    match disposition {
-        SessionWorkingFolderDisposition::Applied => Ok(()),
-        SessionWorkingFolderDisposition::Pending => Err(AgentToolError::Refused(format!(
-            "Session {session} created · First message not sent\nThe folder change is still pending"
-        ))),
-        SessionWorkingFolderDisposition::Dropped => Err(checkout_changed(session)),
-    }
-}
-
-fn checkout_changed(session: SessionId) -> AgentToolError {
-    AgentToolError::Refused(format!(
-        "Session {session} created · First message not sent\nThe selected folder or branch changed"
-    ))
 }
 
 // The fork already exists. Leave it at its original checkout for inspection

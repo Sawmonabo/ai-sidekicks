@@ -16,14 +16,14 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workspace::working_folder::read_working_folder;
 use sidekicks_workspace::wsl::{distribution_place, join};
 
-use super::start::{StartedSession, require_checkout};
+use super::start::StartedSession;
 use super::{
     CallerReference, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
-    ToolResult, tool_error,
+    ToolResult,
 };
 use crate::agent_tools::AgentToolError;
 use crate::orchestration::session_messages::send::{
-    SessionMessageSend, SessionSendAnswer, SessionSendError,
+    SessionMessageSend, SessionSendAnswer, SessionSendError, ToolSender,
 };
 use crate::orchestration::session_messages::states::{SendContext, StopOrigins};
 
@@ -36,7 +36,7 @@ pub(super) struct Prompt {
 }
 
 impl SessionToolExecutor {
-    /// A self-send may join its own turn, but must never wait on that turn's end.
+    /// Resolve the other session before reading any file or opening a wait.
     pub(in crate::agent_tools) async fn send(
         &self,
         call: &CallbackToolInvocation,
@@ -45,11 +45,11 @@ impl SessionToolExecutor {
         links: &mut Vec<CallbackToolSessionLink>,
     ) -> ToolResult {
         let wait = request.wait.unwrap_or(false);
-        let policy = if wait {
-            CallerReference::Refused(not_waiting_self)
+        let policy = CallerReference::Refused(if wait {
+            not_waiting_self
         } else {
-            CallerReference::AnySession
-        };
+            |name| format!("Not sent: {name} is this session.")
+        });
         let target = listing.resolve(call, &request.to, policy)?;
         let prompt = Prompt {
             body: request.message.into_string(),
@@ -89,7 +89,7 @@ impl SessionToolExecutor {
             composer_mentions: None,
             composer_attachments: Vec::new(),
         };
-        let ticket = if prompt.wait {
+        let mut ticket = if prompt.wait {
             Some(
                 self.begin_wait(
                     call,
@@ -100,19 +100,9 @@ impl SessionToolExecutor {
         } else {
             None
         };
-        // Registration can wait while the new session moves. A refusal drops the ticket
-        // through the same path as a failed send.
-        if let Some(start) = &prompt.started
-            && let Some(request) = &start.checkout
-        {
-            let disposition = self
-                .actions
-                .folders
-                .disposition(request, start.result.branch.as_deref(), start.fork_tree)
-                .await
-                .map_err(tool_error)?;
-            require_checkout(target_session_id, disposition)?;
-        }
+        let (checkout, created) = prompt
+            .started
+            .map_or((None, None), |start| (start.checkout, Some(start.result)));
         let send = SessionMessageSend {
             context,
             message_id,
@@ -120,13 +110,22 @@ impl SessionToolExecutor {
             body: prompt.body,
             files: prompt.files,
         };
-        let result = match self
-            .actions
-            .messages
-            .send(send, call.standing.as_ref())
-            .await
-            .map_err(send_error)?
-        {
+        // Once the provider takes the message its receipt must settle even if the
+        // caller disappears. Until then, each copy and handoff checks the original grant.
+        let messages = Arc::clone(&self.actions.messages);
+        let wait = ticket
+            .as_mut()
+            .and_then(|waiting| waiting.ticket.registration.take());
+        let answer = super::settle_action(call, move |cancel| async move {
+            let sender = ToolSender {
+                cancel,
+                checkout,
+                wait,
+            };
+            messages.send(send, Some(&sender)).await.map_err(send_error)
+        })
+        .await?;
+        let result = match answer {
             SessionSendAnswer::NotSent(words) => return Err(AgentToolError::Refused(words)),
             SessionSendAnswer::State { result, .. } => result,
         };
@@ -153,9 +152,7 @@ impl SessionToolExecutor {
         if let Some(ticket) = ticket {
             self.wait_answer(ticket).await
         } else {
-            Ok(prompt
-                .started
-                .map_or_else(|| result.to_string(), |start| start.result.to_string()))
+            Ok(created.map_or_else(|| result.to_string(), |start| start.to_string()))
         }
     }
 
@@ -246,7 +243,7 @@ impl SessionToolExecutor {
     }
 }
 
-fn send_error(error: SessionSendError) -> AgentToolError {
+pub(super) fn send_error(error: SessionSendError) -> AgentToolError {
     match error {
         SessionSendError::Denied => AgentToolError::Denied(error.to_string()),
         SessionSendError::Refused(words) => AgentToolError::Refused(words),

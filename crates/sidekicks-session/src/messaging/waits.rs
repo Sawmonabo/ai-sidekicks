@@ -12,7 +12,6 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::messaging::SessionMessageUpdatedPayload;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::agent_tools::AgentToolWait;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -39,7 +38,7 @@ const RECORD_SQL: &str = "INSERT INTO session_waits
     (session_id, tool_call_id, awaited_session_id, form, created_at, target, message_id)
   SELECT @sessionId, @toolCallId, json_extract(value, '$.session_id'), @form, @createdAt,
     value, json_extract(value, '$.message_id') FROM json_each(@targets) WHERE true
-  ON CONFLICT (session_id, tool_call_id, awaited_session_id) DO NOTHING";
+  ON CONFLICT (session_id, caller_run, tool_call_id, awaited_session_id) DO NOTHING";
 
 const SELECT_OF_SESSION_SQL: &str = "SELECT session_id, tool_call_id, target, form,
     created_at, turn_record, received
@@ -56,7 +55,12 @@ const SELECT_EVERY_SQL: &str = "SELECT session_id, tool_call_id, target, form,
   FROM session_waits ORDER BY created_at, session_id, tool_call_id, awaited_session_id";
 
 const DELETE_CALL_SQL: &str =
-    "DELETE FROM session_waits WHERE session_id = @sessionId AND tool_call_id = @toolCallId";
+    "DELETE FROM session_waits WHERE session_id = @sessionId AND tool_call_id = @toolCallId
+      AND caller_run=COALESCE(@callerRun,'') AND EXISTS (
+        SELECT 1 FROM session_waits AS registered
+        WHERE registered.session_id=@sessionId AND registered.tool_call_id=@toolCallId
+          AND registered.caller_run=COALESCE(@callerRun,'')
+          AND json_extract(registered.target,'$.wake_id')=@wake)";
 
 /// The session a wait follows, kept even if its entry disappears while the service is away.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,16 +102,27 @@ pub struct SessionWait {
 
 /// Commit the receiving turn alongside the receipt. A restart after delivery must not
 /// attach the wait to a newer turn.
-pub fn receive_statement(send: &SessionMessageUpdatedPayload) -> WriteStatement {
-    let run = send.receiver_run_id.map(|id| id.to_string());
+pub fn receive_statement(
+    session: SessionId,
+    call: &ToolCallId,
+    caller_run: Option<RunId>,
+    target: SessionId,
+    message_id: &str,
+    turn: Option<&str>,
+) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
-            "UPDATE session_waits SET turn_record=@turn, received=1
-            WHERE message_id=@message",
+            "UPDATE session_waits SET turn_record=@turn,received=1
+            WHERE session_id=@session AND tool_call_id=@call AND caller_run=COALESCE(@callerRun,'')
+              AND awaited_session_id=@target AND message_id=@message AND received=0",
         ),
         bindings: StatementBindings::Named(vec![
-            nullable_text_binding("@turn", send.turn_record.as_deref().or(run.as_deref())),
-            text_binding("@message", &send.message_id),
+            nullable_text_binding("@turn", turn),
+            text_binding("@session", session.text().as_str()),
+            text_binding("@call", call.as_str()),
+            nullable_text_binding("@callerRun", caller_run.map(|id| id.to_string()).as_deref()),
+            text_binding("@target", target.text().as_str()),
+            text_binding("@message", message_id),
         ]),
         expected_row_count: None,
     }
@@ -137,24 +152,33 @@ impl SessionWaitStore {
         targets: &[WaitTarget],
         is_terminal: bool,
     ) -> Result<(), SessionMessagingError> {
-        let created_at = WireInstant::now();
         let mut statements = Vec::new();
         if !is_terminal {
             statements.push(session_exists_statement(session_id));
         }
-        statements.push(WriteStatement {
+        statements.push(Self::registration(session_id, tool_call_id, form, targets));
+        self.writer.write(statements).await?;
+        Ok(())
+    }
+
+    /// A waiting send commits this with its first accepted delivery or paused queue entry.
+    pub fn registration(
+        session_id: &SessionId,
+        tool_call_id: &ToolCallId,
+        form: AgentToolWait,
+        targets: &[WaitTarget],
+    ) -> WriteStatement {
+        WriteStatement {
             sql: Cow::Borrowed(RECORD_SQL),
             bindings: StatementBindings::Named(vec![
                 text_binding("@sessionId", session_id.text().as_str()),
                 text_binding("@toolCallId", tool_call_id.as_str()),
                 text_binding("@form", <&'static str>::from(form)),
-                text_binding("@createdAt", created_at.as_str()),
+                text_binding("@createdAt", WireInstant::now().as_str()),
                 json_list_binding("@targets", &targets),
             ]),
-            expected_row_count: None,
-        });
-        self.writer.write(statements).await?;
-        Ok(())
+            expected_row_count: Some(targets.len()),
+        }
     }
 
     /// Pin the first run observed by a standalone wait across daemon restarts.
@@ -162,7 +186,7 @@ impl SessionWaitStore {
         &self,
         session: SessionId,
         call: &ToolCallId,
-        target: SessionId,
+        target: &WaitTarget,
         run: RunId,
     ) -> Result<(), SessionMessagingError> {
         self.writer
@@ -170,13 +194,19 @@ impl SessionWaitStore {
                 sql: Cow::Borrowed(
                     "UPDATE session_waits SET turn_record=@run
                 WHERE session_id=@session AND tool_call_id=@call AND awaited_session_id=@target
+                  AND caller_run=COALESCE(@callerRun,'') AND json_extract(target,'$.wake_id')=@wake
                   AND turn_record IS NULL",
                 ),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@run", run.text().as_str()),
                     text_binding("@session", session.text().as_str()),
                     text_binding("@call", call.as_str()),
-                    text_binding("@target", target.text().as_str()),
+                    text_binding("@target", target.session_id.text().as_str()),
+                    nullable_text_binding(
+                        "@callerRun",
+                        target.caller_run.map(|id| id.to_string()).as_deref(),
+                    ),
+                    text_binding("@wake", target.wake_id.text().as_str()),
                 ]),
                 expected_row_count: None,
             }])
@@ -217,6 +247,8 @@ impl SessionWaitStore {
         &self,
         session_id: &SessionId,
         tool_call_id: &ToolCallId,
+        caller_run: Option<RunId>,
+        wake: QueueItemId,
     ) -> Result<usize, SessionMessagingError> {
         let mut results = self
             .writer
@@ -225,6 +257,11 @@ impl SessionWaitStore {
                 bindings: StatementBindings::Named(vec![
                     text_binding("@sessionId", session_id.text().as_str()),
                     text_binding("@toolCallId", tool_call_id.as_str()),
+                    nullable_text_binding(
+                        "@callerRun",
+                        caller_run.map(|id| id.to_string()).as_deref(),
+                    ),
+                    text_binding("@wake", wake.text().as_str()),
                 ]),
                 expected_row_count: None,
             }])

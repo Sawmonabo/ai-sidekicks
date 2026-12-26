@@ -204,7 +204,8 @@ CREATE TABLE session_waits (
   form                TEXT NOT NULL
                       CHECK (form IN ('held', 'answeredThenWoken')),  -- how the caller's provider waits: the call held open and answered with the awaited session's result, or answered at once and the waiting session woken with a new turn
   created_at          TEXT NOT NULL,
-  PRIMARY KEY (session_id, tool_call_id, awaited_session_id)
+  caller_run          TEXT AS (COALESCE(json_extract(target, '$.caller_run'), '')) VIRTUAL,
+  UNIQUE (session_id, caller_run, tool_call_id, awaited_session_id)
 ) STRICT;
 
 CREATE INDEX idx_session_waits_awaited ON session_waits(awaited_session_id);  -- the calls a session's finish or its need of the person wakes

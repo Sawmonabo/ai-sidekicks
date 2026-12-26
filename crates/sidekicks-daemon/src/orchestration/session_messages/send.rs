@@ -2,32 +2,62 @@
 //! files read all or none and staged as the receiving session's own attachments, and the message
 //! handed to the receiving driver, whose `sent` opens the send's entry.
 use std::path::Path;
+use std::sync::Arc;
 
 use sidekicks_agent::tools::session::send::SessionSendResult;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::directory::{
+    SessionWorkingFolderDisposition, SessionWorkingFolderUpdateRequest,
+};
 use sidekicks_contracts::session::draft::{
     SessionAttachmentLimitReason, SessionAttachmentRefusalCause,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::attachments::{ProviderAttachment, compose_attachment_text};
-use sidekicks_provider::driver::callback_tool::{CallbackToolStanding, CallbackWrite};
+use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
     SessionMessageTarget,
 };
 use sidekicks_session::messaging::SessionMessagingError;
+use sidekicks_session::working_folder::SessionWorkingFolders;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
+use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::SessionMessageService;
 use super::states::SendContext;
 use crate::orchestration::session_directory::SessionDirectoryError;
+
+/// A first prompt stays bound to the checkout selected during session creation.
+pub(crate) struct FirstCheckout {
+    /// Owner of the current workspace and pending move.
+    pub(crate) folders: Arc<SessionWorkingFolders>,
+    /// The chosen checkout.
+    pub(crate) request: SessionWorkingFolderUpdateRequest,
+    /// The selected branch, or a detached checkout.
+    pub(crate) branch: Option<String>,
+    /// The worktree created by a context fork.
+    pub(crate) fork_tree: Option<WorktreeId>,
+}
+
+/// The authorization that must survive until a tool message is handed over or queued.
+pub(crate) struct ToolSender {
+    /// A disconnected provider may withdraw only work not yet admitted.
+    pub(crate) cancel: AppendCancellation,
+    /// Only a new session's first prompt has a checkout to retain.
+    pub(crate) checkout: Option<FirstCheckout>,
+    /// Committed with this message only after acceptance.
+    pub(crate) wait: Option<WriteStatement>,
+}
 
 /// An approved message, with paths resolved against the sending session's folder.
 #[derive(Clone, Debug)]
@@ -100,14 +130,51 @@ pub(crate) enum SessionSendAnswer {
     NotSent(String),
 }
 
-/// Check the original route immediately before an independent handoff.
-pub(super) fn require_sender(
-    standing: Option<&CallbackToolStanding>,
+/// The new session remains available if the branch or folder changed.
+pub(crate) fn checkout_changed(session: SessionId) -> SessionSendError {
+    SessionSendError::Refused(format!(
+        "Session {session} created · First message not sent\nThe selected folder or branch changed"
+    ))
+}
+
+/// Refuse an unapplied selection without losing the newly created session.
+pub(crate) fn require_checkout(
+    session: SessionId,
+    disposition: SessionWorkingFolderDisposition,
 ) -> Result<(), SessionSendError> {
-    if standing.is_some_and(|held| !held.is_current()) {
+    let reason = match disposition {
+        SessionWorkingFolderDisposition::Applied => return Ok(()),
+        SessionWorkingFolderDisposition::Pending => "The folder change is still pending",
+        SessionWorkingFolderDisposition::Dropped => return Err(checkout_changed(session)),
+    };
+    Err(SessionSendError::Refused(format!(
+        "Session {session} created · First message not sent\n{reason}"
+    )))
+}
+
+/// Check the original route immediately before an independent handoff.
+pub(super) fn require_sender(sender: Option<&ToolSender>) -> Result<(), SessionSendError> {
+    if sender.is_some_and(|sender| sender.cancel.is_canceled()) {
         return Err(SessionSendError::Denied);
     }
     Ok(())
+}
+
+/// Recheck after earlier deliveries and file copies, under the receiver's delivery hold.
+pub(super) async fn admit_sender(sender: Option<&ToolSender>) -> Result<(), SessionSendError> {
+    if let Some(checkout) = sender.and_then(|sender| sender.checkout.as_ref()) {
+        let disposition = checkout
+            .folders
+            .disposition(
+                &checkout.request,
+                checkout.branch.as_deref(),
+                checkout.fork_tree,
+            )
+            .await
+            .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
+        require_checkout(checkout.request.session_id, disposition)?;
+    }
+    require_sender(sender)
 }
 
 impl SessionMessageService {
@@ -152,7 +219,7 @@ impl SessionMessageService {
     pub(crate) async fn send(
         &self,
         send: SessionMessageSend,
-        standing: Option<&CallbackToolStanding>,
+        sender: Option<&ToolSender>,
     ) -> Result<SessionSendAnswer, SessionSendError> {
         let context = send.context;
         let target_id = context.target_session_id;
@@ -175,16 +242,15 @@ impl SessionMessageService {
             let picture_refusal = driver.picture_refusal();
             let mut copies = Vec::with_capacity(attachments.len());
             for file in &attachments {
-                require_sender(standing)?;
-                let copied = CallbackWrite::Action
-                    .submit(standing, |cancel| {
-                        self.staging.copy_for_message(
-                            target_id,
-                            file.as_str().into(),
-                            picture_refusal.as_ref(),
-                            cancel,
-                        )
-                    })
+                require_sender(sender)?;
+                let copied = self
+                    .staging
+                    .copy_for_message(
+                        target_id,
+                        file.as_str().into(),
+                        picture_refusal.as_ref(),
+                        sender.map(|sender| sender.cancel.clone()),
+                    )
                     .await;
                 match copied.map_err(|error| match error {
                     HandlerError::Canceled => SessionSendError::Denied,
@@ -212,7 +278,7 @@ impl SessionMessageService {
                 .await?;
             if let Some(place) = sidekicks_workspace::wsl::distribution_place(place.as_ref()) {
                 let descriptor = self.directory.providers.descriptor(&target.provider)?;
-                require_sender(standing)?;
+                require_sender(sender)?;
                 let home =
                     sidekicks_provider::wsl::prepare_home(&self.paths.0, place, descriptor, None)
                         .await
@@ -225,7 +291,7 @@ impl SessionMessageService {
                 }
             }
         }
-        require_sender(standing)?;
+        require_sender(sender)?;
         let message_id = send.message_id;
         let id = target_id.to_string();
         let name = context.target_name.clone();
@@ -237,7 +303,7 @@ impl SessionMessageService {
                 .hop_chain(context.sender_session_id, context.run_id),
         };
         let result = match self
-            .dispatch(context, message_id, kind, attachments, standing)
+            .dispatch(context, message_id, kind, attachments, sender)
             .await?
         {
             SessionMessageSent::Sent => SessionSendResult::Sent { name, id },
@@ -295,10 +361,7 @@ impl SessionMessageService {
     /// A held result appears as an incoming message without launching a second turn.
     pub(super) async fn held_reply(
         &self,
-        key: &(
-            SessionId,
-            sidekicks_contracts::provider::tool_call::ToolCallId,
-        ),
+        key: &super::waits::WaitKey,
         source: SessionId,
         name: String,
         body: String,
@@ -347,7 +410,7 @@ impl SessionMessageService {
         message_id: QueueItemId,
         kind: SessionMessageKind,
         attachments: Vec<FilesystemPath>,
-        standing: Option<&CallbackToolStanding>,
+        sender: Option<&ToolSender>,
     ) -> Result<SessionMessageSent, SessionSendError> {
         let delivery = SessionMessageDelivery {
             message_id,
@@ -363,7 +426,7 @@ impl SessionMessageService {
         };
         let target = context.target_session_id;
         let inserted = self.states.open(&delivery, context);
-        let sent = self.deliver(delivery, inserted, standing).await;
+        let sent = self.deliver(delivery, inserted, sender).await;
         if matches!(
             sent,
             Ok(SessionMessageSent::Sent | SessionMessageSent::Queued)

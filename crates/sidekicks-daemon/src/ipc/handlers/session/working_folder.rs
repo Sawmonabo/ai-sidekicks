@@ -21,6 +21,8 @@ use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_session::working_folder::SessionWorkingFolders;
 use sidekicks_workspace::git::worktree::watch::WorkingFolderWatcher;
 
+use crate::orchestration::session_messages::SessionMessageService;
+
 /// Registers `session.workingFolder.update` over `working_folders`, which refuses as its doc
 /// names, and `session.workingFolder.subscribe` on `watcher`; a session this daemon holds no row
 /// for is refused `session.notFound`, leaving nothing open. Fails the start when a method is
@@ -28,12 +30,20 @@ use sidekicks_workspace::git::worktree::watch::WorkingFolderWatcher;
 pub(crate) fn register_session_working_folder(
     registry: &mut MethodRegistryBuilder,
     working_folders: Arc<SessionWorkingFolders>,
+    messages: Arc<SessionMessageService>,
     watcher: Arc<WorkingFolderWatcher>,
 ) -> Result<(), RegistrationError> {
     registry.register::<SessionWorkingFolderUpdate, _>(
         move |request: SessionWorkingFolderUpdateRequest, _context: HandlerContext| {
             let working_folders = Arc::clone(&working_folders);
-            async move { Ok(working_folders.set(&request, None).await?) }.boxed()
+            let messages = Arc::clone(&messages);
+            async move {
+                // The first prompt admits its selection under this same hold. Its run setup
+                // still needs the workspace preparation hold, so take the delivery hold first.
+                let _delivery = messages.deliveries.acquire(request.session_id).await;
+                Ok(working_folders.set(&request, None).await?)
+            }
+            .boxed()
         },
     )?;
     registry.register_subscription::<SessionWorkingFolderSubscribe, _>(

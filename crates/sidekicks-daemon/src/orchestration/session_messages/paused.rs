@@ -15,7 +15,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::callback_tool::{CallbackToolStanding, CallbackWrite};
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
@@ -41,7 +40,7 @@ use sidekicks_store::events::session::appender::{
 };
 
 use super::SessionMessageService;
-use super::send::{SessionSendError, require_sender};
+use super::send::{SessionSendError, ToolSender, admit_sender};
 use super::states::{SendContext, SendMove};
 use crate::daemon::process::session_services::SessionServices;
 
@@ -51,7 +50,7 @@ pub(super) type MessageAppend = (UnsequencedEventEnvelope, EventLogAppendOptions
 #[derive(Clone, Copy)]
 enum Progress<'a> {
     Initial(Option<&'a WriteStatement>),
-    Pending(&'a CallbackToolStanding),
+    Pending(&'a ToolSender),
     Continued(&'a HeldMessage),
     Reading(&'a str),
 }
@@ -264,7 +263,7 @@ impl SessionMessageService {
         &self,
         delivery: SessionMessageDelivery,
         inserted: bool,
-        standing: Option<&CallbackToolStanding>,
+        sender: Option<&ToolSender>,
     ) -> Result<SessionMessageSent, SessionSendError> {
         let id = delivery.message_id.to_string();
         let context = self
@@ -299,20 +298,21 @@ impl SessionMessageService {
                 words: "The receiving session is closed or deleted.".to_owned(),
             }
         } else if !context.is_terminal_target && self.paused(target).await? {
+            admit_sender(sender).await?;
             SessionMessageSent::Queued
         } else {
             // A continue may have moved to running just before the gate opened.
             if !context.is_terminal_target {
                 self.drain_running(target, None).await?;
             }
-            self.hand_over(delivery.clone(), standing).await?
+            self.hand_over(delivery.clone(), sender).await?
         };
         let (state, reason) = initial_state(&result);
         let send = payload_of(delivery, &context, state, reason);
         // After the driver accepts the message its receipt belongs to the delivery.
-        let progress = match standing {
+        let progress = match sender {
             Some(held) if result != SessionMessageSent::Sent => Progress::Pending(held),
-            _ => Progress::Initial(None),
+            _ => Progress::Initial(sender.and_then(|sender| sender.wait.as_ref())),
         };
         self.write_move(send, &context, None, progress).await?;
         if result == SessionMessageSent::Queued {
@@ -324,7 +324,7 @@ impl SessionMessageService {
     async fn hand_over(
         &self,
         delivery: SessionMessageDelivery,
-        standing: Option<&CallbackToolStanding>,
+        sender: Option<&ToolSender>,
     ) -> Result<SessionMessageSent, SessionSendError> {
         let provider = match &delivery.target {
             SessionMessageTarget::Terminal(id) => self
@@ -349,7 +349,7 @@ impl SessionMessageService {
             });
         };
         let driver = self.directory.providers.lookup(&provider)?;
-        require_sender(standing)?;
+        admit_sender(sender).await?;
         let id = delivery.message_id;
         let result = driver.deliver_session_message(delivery).await?;
         if result == SessionMessageSent::Sent {
@@ -604,6 +604,15 @@ impl SessionMessageService {
             !context.is_terminal_target && receiver_exists && (!sender || source != target);
         let mut events = self.delivery_events(&send, sender, receiver, initial, receiver_run_id)?;
         let Some((envelope, options)) = events.first_mut() else {
+            if context.is_terminal_caller
+                && context.is_terminal_target
+                && let Progress::Initial(Some(wait)) = progress
+            {
+                self.writer
+                    .write(vec![wait.clone()])
+                    .await
+                    .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
+            }
             return Ok(());
         };
         let writes = &mut options.transactional_prelude;
@@ -627,14 +636,22 @@ impl SessionMessageService {
                 writes.extend(receipt.cloned());
                 envelope.id.as_str()
             }
-            Progress::Pending(_) => envelope.id.as_str(),
+            Progress::Pending(tool) => {
+                if send.state == SessionMessageState::Queued {
+                    writes.extend(tool.wait.clone());
+                }
+                envelope.id.as_str()
+            }
             Progress::Reading(id) => id,
             Progress::Continued(held) => held.source_event_id.as_str(),
         };
         writes.push(open_send_statement(&send, event_id, envelope.id.as_str()));
-        if send.waiting && send.state == SessionMessageState::Delivered {
-            writes.push(sidekicks_session::messaging::waits::receive_statement(
-                &send,
+        if send.state == SessionMessageState::Delivered {
+            let run = send.receiver_run_id.map(|id| id.to_string());
+            writes.extend(super::waits::wait_receipt(
+                context,
+                &send.message_id,
+                send.turn_record.as_deref().or(run.as_deref()),
             ));
         }
         if send.state == SessionMessageState::Queued {
@@ -676,17 +693,11 @@ impl SessionMessageService {
                 send.reason.as_deref(),
             ));
         }
-        let standing = match progress {
-            Progress::Pending(standing) => Some(standing),
-            _ => None,
-        };
-        CallbackWrite::Action
-            .submit(standing, |cancel| {
-                if let Some(cancel) = cancel {
-                    events[0].1.cancel_before_queue = Some(cancel);
-                }
-                self.log.append_together(events)
-            })
+        if let Progress::Pending(tool) = progress {
+            events[0].1.cancel_before_queue = Some(tool.cancel.clone());
+        }
+        self.log
+            .append_together(events)
             .await
             .map_err(|error| match error {
                 EventAppendError::Canceled => SessionSendError::Denied,

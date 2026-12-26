@@ -10,6 +10,7 @@ use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
@@ -23,11 +24,12 @@ use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_session::agent_tree::read::head::read_run_final_message;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::directory::lookups::session_exists_statement;
-use sidekicks_session::messaging::waits::{SessionWait, WaitTarget};
+use sidekicks_session::messaging::waits::{SessionWait, SessionWaitStore, WaitTarget};
 use sidekicks_session::queue_store::{CurrentLeadRun, QueueItemReader};
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::session_read_bound;
 use tokio::sync::oneshot;
@@ -37,11 +39,31 @@ use super::SessionMessageService;
 use super::send::SessionSendError;
 use super::states::{SendContext, SendMove};
 
-type WaitKey = (SessionId, ToolCallId);
+pub(super) type WaitKey = (SessionId, ToolCallId, Option<RunId>);
 type WaitResult = Result<SessionWaitWording, SessionSendError>;
+
+/// Only the original waiting tool call can acquire this receiving turn.
+pub(super) fn wait_receipt(
+    context: &SendContext,
+    message_id: &str,
+    turn: Option<&str>,
+) -> Option<WriteStatement> {
+    if !context.waiting {
+        return None;
+    }
+    Some(sidekicks_session::messaging::waits::receive_statement(
+        context.sender_session_id,
+        context.tool_call_id.as_ref()?,
+        context.run_id,
+        context.target_session_id,
+        message_id,
+        turn,
+    ))
+}
 
 /// A single winner closes all observations of the same tool call.
 pub(super) struct Pending {
+    wakes: Vec<QueueItemId>,
     stop: CancellationToken,
     held: Option<oneshot::Sender<WaitResult>>,
 }
@@ -55,12 +77,27 @@ pub(crate) struct WaitTicket {
     owner: Weak<SessionMessageService>,
     held: Option<oneshot::Receiver<WaitResult>>,
     names: Vec<String>,
+    /// Only a successful send writes its wait. A standalone wait is already registered.
+    pub(crate) registration: Option<WriteStatement>,
+    after_send: Option<WaitTarget>,
+    wake: QueueItemId,
     attached: bool,
 }
 
 impl WaitTicket {
     /// Transfer an immediate answer's wait to the daemon, or hold until the first outcome.
     pub(crate) async fn answer(mut self) -> WaitResult {
+        if let Some(target) = self.after_send.take()
+            && let Some(service) = self.owner.upgrade()
+        {
+            let stop = lock(&service.pending)
+                .get(&self.key)
+                .filter(|call| call.wakes.contains(&self.wake))
+                .map(|call| call.stop.clone());
+            if let Some(stop) = stop {
+                service.follow(self.key.clone(), stop, target, None, false);
+            }
+        }
         let result = if let Some(held) = self.held.take() {
             held.await
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?
@@ -83,11 +120,16 @@ impl Drop for WaitTicket {
             return;
         };
         let key = self.key.clone();
-        if let Some(pending) = service.take_call(&key) {
+        let wake = self.wake;
+        if let Some(pending) = service.take_call(&key, wake) {
             pending.stop.cancel();
             if !service.stop.is_cancelled() {
                 tokio::spawn(async move {
-                    if let Err(error) = service.waits.remove_call(&key.0, &key.1).await {
+                    // The caller can disappear during a handoff. If already accepted,
+                    // remove the registration only after its receipt has committed.
+                    let _delivery = service.deliveries.acquire(key.0).await;
+                    if let Err(error) = service.waits.remove_call(&key.0, &key.1, key.2, wake).await
+                    {
                         tracing::error!(%error,"canceling a session wait failed");
                     }
                 });
@@ -104,10 +146,14 @@ impl SessionMessageService {
         form: AgentToolWait,
         targets: &[WaitTarget],
     ) -> Result<WaitTicket, SessionSendError> {
-        let key = (call.session_id, call.tool_call_id.clone());
-        self.waits
-            .record(&key.0, &key.1, form, targets, call.terminal.is_some())
-            .await?;
+        let first = targets
+            .first()
+            .ok_or_else(|| SessionSendError::Refused("Choose a session to wait on.".into()))?;
+        let key = (call.session_id, call.tool_call_id.clone(), first.caller_run);
+        let after_send = first.message_id.map(|_| first.clone());
+        let registration = after_send
+            .as_ref()
+            .map(|_| SessionWaitStore::registration(&key.0, &key.1, form, targets));
         let (send, held) = if form == AgentToolWait::Held {
             let (send, receive) = oneshot::channel();
             (Some(send), Some(receive))
@@ -115,22 +161,37 @@ impl SessionMessageService {
             (None, None)
         };
         let stop = self.stop.child_token();
-        lock(&self.pending).insert(
-            key.clone(),
-            Pending {
+        {
+            let mut pending = lock(&self.pending);
+            let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(key.clone())
+            else {
+                return Err(SessionSendError::Refused(
+                    "This call is already waiting.".into(),
+                ));
+            };
+            entry.insert(Pending {
+                wakes: targets.iter().map(|target| target.wake_id).collect(),
                 stop: stop.clone(),
                 held: send,
-            },
-        );
+            });
+        }
         let ticket = WaitTicket {
             key: key.clone(),
             owner: self.own.clone(),
             held,
             names: targets.iter().map(|target| target.name.clone()).collect(),
+            wake: first.wake_id,
+            registration,
+            after_send,
             attached: true,
         };
-        for target in targets {
-            self.follow(key.clone(), stop.clone(), target.clone(), None, false);
+        if ticket.after_send.is_none() {
+            self.waits
+                .record(&key.0, &key.1, form, targets, call.terminal.is_some())
+                .await?;
+            for target in targets {
+                self.follow(key.clone(), stop.clone(), target.clone(), None, false);
+            }
         }
         Ok(ticket)
     }
@@ -141,15 +202,14 @@ impl SessionMessageService {
         let waits = self.waits.every_wait().await?;
         let mut calls = lock(&self.pending);
         for wait in waits {
-            let key = (wait.session_id, wait.tool_call_id);
-            let stop = calls
-                .entry(key.clone())
-                .or_insert_with(|| Pending {
-                    stop: self.stop.child_token(),
-                    held: None,
-                })
-                .stop
-                .clone();
+            let key = (wait.session_id, wait.tool_call_id, wait.target.caller_run);
+            let pending = calls.entry(key.clone()).or_insert_with(|| Pending {
+                wakes: Vec::new(),
+                stop: self.stop.child_token(),
+                held: None,
+            });
+            pending.wakes.push(wait.target.wake_id);
+            let stop = pending.stop.clone();
             self.follow(key, stop, wait.target, wait.turn_record, wait.received);
         }
         Ok(())
@@ -157,7 +217,7 @@ impl SessionMessageService {
 
     /// A deleted caller can no longer consume any wait result.
     pub(super) fn cancel_calls(&self, caller: SessionId) {
-        lock(&self.pending).retain(|(session, _), pending| {
+        lock(&self.pending).retain(|(session, _, _), pending| {
             if *session != caller {
                 return true;
             }
@@ -166,8 +226,12 @@ impl SessionMessageService {
         });
     }
 
-    fn take_call(&self, key: &WaitKey) -> Option<Pending> {
-        lock(&self.pending).remove(key)
+    fn take_call(&self, key: &WaitKey, wake: QueueItemId) -> Option<Pending> {
+        let mut calls = lock(&self.pending);
+        if !calls.get(key)?.wakes.contains(&wake) {
+            return None;
+        }
+        calls.remove(key)
     }
 
     fn follow(
@@ -241,7 +305,7 @@ impl SessionMessageService {
                 && !waiting_for_delivery
                 && let Some(id) = run
             {
-                self.waits.bind_run(key.0, &key.1, session, id).await?;
+                self.waits.bind_run(key.0, &key.1, target, id).await?;
             }
             if end.is_some() {
                 return Ok(end);
@@ -276,9 +340,13 @@ impl SessionMessageService {
             .await?
             .into_iter()
             .find(|row| {
-                row.target
-                    .message_id
-                    .is_some_and(|id| id.to_string() == message_id)
+                row.target.caller_run == context.run_id
+                    && context.tool_call_id.as_ref() == Some(&row.tool_call_id)
+                    && row.target.session_id == context.target_session_id
+                    && row
+                        .target
+                        .message_id
+                        .is_some_and(|id| id.to_string() == message_id)
             }))
     }
 
@@ -292,8 +360,21 @@ impl SessionMessageService {
         let Some(row) = self.waits_for(id, context).await? else {
             return Ok(());
         };
-        let key = (row.session_id, row.tool_call_id);
-        let stop = lock(&self.pending).get(&key).map(|call| call.stop.clone());
+        // Two terminals have no hosted receipt event to carry the original turn.
+        if context.is_terminal_caller
+            && context.is_terminal_target
+            && let Some(receipt) = wait_receipt(context, id, turn.as_deref())
+        {
+            self.writer
+                .write(vec![receipt])
+                .await
+                .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
+        }
+        let key = (row.session_id, row.tool_call_id, row.target.caller_run);
+        let stop = lock(&self.pending)
+            .get(&key)
+            .filter(|call| call.wakes.contains(&row.target.wake_id))
+            .map(|call| call.stop.clone());
         if let Some(stop) = stop {
             self.follow(key, stop, row.target, turn, true);
         }
@@ -307,11 +388,13 @@ impl SessionMessageService {
         context: &SendContext,
     ) -> Result<(), SessionSendError> {
         if let Some(row) = self.waits_for(message_id, context).await? {
-            let key = (row.session_id, row.tool_call_id);
-            if let Some(pending) = self.take_call(&key) {
+            let key = (row.session_id, row.tool_call_id, row.target.caller_run);
+            if let Some(pending) = self.take_call(&key, row.target.wake_id) {
                 pending.stop.cancel();
             }
-            self.waits.remove_call(&key.0, &key.1).await?;
+            self.waits
+                .remove_call(&key.0, &key.1, key.2, row.target.wake_id)
+                .await?;
         }
         Ok(())
     }
@@ -325,7 +408,7 @@ impl SessionMessageService {
     ) -> Result<(), SessionSendError> {
         if let Some(row) = self.waits_for(message_id, context).await? {
             self.complete(
-                (row.session_id, row.tool_call_id),
+                (row.session_id, row.tool_call_id, row.target.caller_run),
                 row.target,
                 SessionWaitEnd::Failed {
                     notice: reason.to_owned(),
@@ -361,8 +444,12 @@ impl SessionMessageService {
         let Some(row) = self.waits_for(&change.message_id, &change.context).await? else {
             return Ok(false);
         };
-        self.complete((row.session_id, row.tool_call_id), row.target, end)
-            .await?;
+        self.complete(
+            (row.session_id, row.tool_call_id, row.target.caller_run),
+            row.target,
+            end,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -394,7 +481,7 @@ impl SessionMessageService {
             .waits_of(key.0)
             .await?
             .into_iter()
-            .filter(|row| row.tool_call_id == key.1)
+            .filter(|row| row.tool_call_id == key.1 && row.target.caller_run == key.2)
             .map(|row| format!("@{}", row.target.name))
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -426,7 +513,9 @@ impl SessionMessageService {
             },
             failed: matches!(
                 end,
-                SessionWaitEnd::Failed { .. } | SessionWaitEnd::NotFound { .. }
+                SessionWaitEnd::Failed { .. }
+                    | SessionWaitEnd::NotFound { .. }
+                    | SessionWaitEnd::Deleted { .. }
             ),
         };
         let draft = SessionEventDraft::of_session(key.0, &SessionEvent::SessionToolUpdated(row))?;
@@ -448,7 +537,7 @@ impl SessionMessageService {
         target: WaitTarget,
         end: SessionWaitEnd,
     ) -> Result<(), SessionSendError> {
-        let Some(pending) = self.take_call(&key) else {
+        let Some(pending) = self.take_call(&key, target.wake_id) else {
             return Ok(());
         };
         pending.stop.cancel();
@@ -469,7 +558,11 @@ impl SessionMessageService {
                 let _received = held.send(Err(error));
                 return Ok(());
             }
-            let result = match self.waits.remove_call(&key.0, &key.1).await {
+            let result = match self
+                .waits
+                .remove_call(&key.0, &key.1, key.2, target.wake_id)
+                .await
+            {
                 Ok(_) => Ok(SessionWaitWording::Ended { name, end }),
                 Err(error) => Err(error.into()),
             };
@@ -484,7 +577,9 @@ impl SessionMessageService {
                 target.wake_id,
             )
             .await?;
-            self.waits.remove_call(&key.0, &key.1).await?;
+            self.waits
+                .remove_call(&key.0, &key.1, key.2, target.wake_id)
+                .await?;
         }
         Ok(())
     }

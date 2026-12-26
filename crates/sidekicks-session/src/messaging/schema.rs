@@ -91,7 +91,8 @@ CREATE TABLE session_waits (
   -- woken later.
   form                TEXT NOT NULL CHECK (form IN ({wait_forms})),
   created_at          TEXT NOT NULL,
-  PRIMARY KEY (session_id, tool_call_id, awaited_session_id)
+  caller_run          TEXT AS (COALESCE(json_extract(target, '$.caller_run'), '')) VIRTUAL,
+  UNIQUE (session_id, caller_run, tool_call_id, awaited_session_id)
 ) STRICT;
 
 -- The calls waiting on a session, which its finish or its need of the person wakes.
