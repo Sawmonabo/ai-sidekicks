@@ -32,7 +32,7 @@ import { BasePicker } from "../../acts/components/BasePicker.js";
 import { ShipStrip } from "../../acts/components/ShipStrip.js";
 import { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
 import { useCheckoutDiff } from "../hooks/useCheckoutDiff.js";
-import { diffChangeCounts, type DiffModel } from "../model.js";
+import type { DiffModel } from "../model.js";
 import {
   matchesNoteAnchor,
   type HostedReview,
@@ -238,7 +238,7 @@ export function CheckoutReview({
     const files = new Map(diff.files.map((file) => [file.path, file]));
     return notes.filter((note) => matchesNoteAnchor(diff, comparison, files.get(note.path), note));
   }, [notes, comparison, diff]);
-  const counts = useMemo(() => diff && diffChangeCounts(diff.files), [diff]);
+  const counts = diff?.totals;
   function openRequest(changeRequestNumber: number): void {
     select({ scope: "changeRequest", changeRequestNumber, sessionId });
   }

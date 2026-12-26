@@ -10,7 +10,7 @@ use crate::git::shared::{ChangeRequestNumber, GitRefName, GitShortObjectId, Host
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::release_manifest::Sha256Hex;
 use crate::repo::git_reads::{
-    GitDiffRange, GitObjectId, ProjectFileGap, ReviewCheckout, ReviewComparisonTag, ReviewFileOffer,
+    GitDiffRange, GitObjectId, ProjectFileGap, ReviewCheckout, ReviewComparisonTag,
 };
 use crate::run::id::RunId;
 use crate::session::draft::ProviderRefusedReason;
@@ -301,14 +301,6 @@ macro_rules! diff_file {
                 $($own)*
                 /// The path.
                 path: FilesystemPath,
-                /// An editor target on the session's disk, only for a present checkout file.
-                #[serde(
-                    default,
-                    skip_serializing_if = "Option::is_none",
-                    deserialize_with = "crate::wire::present"
-                )]
-                #[schemars(with = "ReviewFileOffer")]
-                open_file: Option<ReviewFileOffer>,
                 /// Whether its mode changed.
                 #[serde(
                     default,
@@ -396,6 +388,15 @@ macro_rules! diff_file {
                 step: Option<DiffFileStep>,
             },
         )+}
+
+        impl DiffFile {
+            /// The destination or the deleted path, exactly as selected.
+            pub fn path(&self) -> &FilesystemPath {
+                match self {
+                    $(Self::$arm {path, ..} => path,)+
+                }
+            }
+        }
     };
 }
 
@@ -500,6 +501,12 @@ pub struct GitDiffFrame {
     pub base_commit_id: Option<GitObjectId>,
     /// Number of changed files.
     pub file_count: SafeInt<0>,
+    /// Layout bands across all files, including closed ones.
+    pub band_count: SafeInt<0>,
+    /// Lines added in this selection.
+    pub additions: SafeInt<0>,
+    /// Lines deleted in this selection.
+    pub deletions: SafeInt<0>,
     /// Number of commits on a branch or change request.
     #[serde(
         default,
@@ -837,6 +844,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DiffCommitAgent>(),
         Definition::read::<DiffCommit>(),
         Definition::read::<GitDiffFrame>(),
+        Definition::read::<pages::DiffCatalogFile>(),
         Definition::read::<pages::DiffBand>(),
         Definition::read::<pages::DiffBlock>(),
         Definition::read::<pages::GitDiffWindow>(),

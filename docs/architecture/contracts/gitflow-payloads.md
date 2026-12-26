@@ -115,13 +115,18 @@ interface GitDiffFrame {
   requestBaseCommitId?: string; // the host's base, even while viewing one commit
   baseCommitId?: string; // exact base commit or tree, including a plain project's session start or an unborn branch's empty tree
   fileCount: number;
+  bandCount: number; // total layout bands across the selection
+  additions: number;
+  deletions: number;
   commitCount?: number; // present on branch and change request comparisons
 }
 interface GitDiffPageRequest {
   sessionId: SessionId;
   subscriptionId: SubscriptionId;
   window:
-    | { kind: "files"; start: number }
+    | { kind: "files"; start: number; count: number }
+    | { kind: "find"; path: string }
+    | { kind: "editor"; file: number }
     | { kind: "commits"; start: number }
     | { kind: "commitSubject"; commit: number; offset: number; length: number }
     | { kind: "layout"; start: number }
@@ -129,12 +134,20 @@ interface GitDiffPageRequest {
     | { kind: "patch"; file: number; offset: number; length: number };
 }
 type GitDiffPageResponse =
-  | { kind: "files"; checkout?: ReviewCheckout; files: DiffFile[] }
+  | { kind: "files"; files: DiffCatalogFile[] }
+  | { kind: "find"; file?: number }
+  | { kind: "editor"; checkout: ReviewCheckout; openFile: ReviewFileOffer }
   | { kind: "commits"; commits: DiffCommit[]; subjectBytes?: number }
   | { kind: "commitSubject"; data: Uint8Array }
   | { kind: "layout"; bands: DiffBand[] }
   | { kind: "blocks"; blocks: DiffBlock[] }
   | { kind: "patch"; data: Uint8Array };
+interface DiffCatalogFile {
+  file: DiffFile;
+  editor: boolean; // whether the selected file has a checked editor target
+  firstBand: number; // zero-based ordinal in the selection's layout
+  bandCount: number; // zero for a file without a text layout
+}
 interface DiffBand {
   file: number;
   start: number;
@@ -170,9 +183,6 @@ interface DiffBlock {
 interface DiffFile {
   path: string;
   oldPath?: string; // present exactly on a rename
-  // A regular file in the session checkout, in that disk's absolute form. Branch and request
-  // comparisons require the checked-out tip and matching blob. Workflow snapshots omit it.
-  openFile?: ReviewFileOffer;
   gap?: ProjectFileGap; // source of unchanged lines, numbered on the new side
   kind: "added" | "deleted" | "renamed" | "modified"; // a copy reads `added`
   modeChanged?: boolean;
@@ -672,7 +682,11 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 
 After the subscription acknowledgment, `git.diff.subscribe` sends one frame and keeps the selected output until cancellation or disconnect. Each `git.diff.page` call uses the same subscription, connection and session. The desktop admits pages only from the port holding the subscription. The daemon rechecks the checkout registration or workflow owner before and after the read. Files and commits start at zero and advance by the number of returned entries. When the final commit’s subject is partial, `subjectBytes` gives its full byte count. A `commitSubject` window reads from the same commit by zero-based ordinal and byte offset.
 
-Layout pages advance by the number of returned bands until an empty page. Each band summarizes complete hunks or part of one hunk. Its zero-based `start` addresses the first block. Read up to `DIFF_BAND_BLOCKS` consecutive blocks at a time. The original hunk numbers and exclusive source bounds survive paging. Body counts omit gaps and continuation rows. The `pieces` array holds the fragment count of each long line in a band of continuations. A block contains complete signed lines, or one UTF-8 piece with a column and both side cursors. A replacement can span several pure deletion and insertion blocks. Their lines pair across boundaries by position.
+The frame gives totals for the entire selection. A `files` window requests between one and `DIFF_FILE_GROUP` entries. The page byte limit can shorten the response. Binary and unreadable files keep their own ordinals. A `find` window matches the exact destination or deleted path. Its reply omits `file` only when the path is absent.
+
+When someone presses Open in editor, the desktop requests an `editor` window by file ordinal. Main pairs the returned offer with the selected checkout. Only regular files in that checkout qualify. Branch and change request comparisons require the checked-out tip and a matching blob. Workflow snapshots have no editor targets.
+
+Each file's layout starts at `firstBand` and spans its own `bandCount` consecutive bands. Layout pages advance by the number of bands returned, up to the frame's `bandCount`. Each band summarizes complete hunks or part of one hunk. Its zero-based `start` addresses the first block. Read up to `DIFF_BAND_BLOCKS` consecutive blocks at a time. The original hunk numbers and exclusive source bounds survive paging. Body counts omit gaps and continuation rows. The `pieces` array holds the fragment count of each long line in a band of continuations. A block contains complete signed lines, or one UTF-8 piece with a column and both side cursors. A replacement can span several pure deletion and insertion blocks. Their lines pair across boundaries by position.
 
 A patch window names the file by zero-based index. Read at most `length` bytes from `offset`, advancing by the returned attachment size until `patchBytes`. A page can end inside a line or UTF-8 character. A failed read never stands for an empty selection.
 

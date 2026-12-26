@@ -7,7 +7,7 @@ import type { SessionDestinations } from "#renderer/registries/screens/hooks/use
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
 import { readComparison } from "#renderer/services/daemon/session/comparison.js";
-import { showReview } from "#renderer/services/daemon/session/open-changes.js";
+import { showSelectedChanges } from "#renderer/services/daemon/session/open-changes.js";
 import { toggleAutoMemory } from "#renderer/services/daemon/session/inspector.js";
 import { voices } from "#renderer/services/voice/controller.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -120,12 +120,12 @@ export function mountedActions(
       const changes = await readComparison(bridge, { sessionId, scope: "changes" }, signal);
       if (isReadAbandoned(signal)) return { status: "not-run" };
       if (changes.status === "refused") return changes;
-      if (changes.value.files.length === 0) {
+      if (changes.value.fileCount === 0) {
         changes.value.release();
         return AS_TYPED;
       }
-      showReview(input.frameStore, sessionStore, workspace.value, changes);
-      return APPLIED;
+      const refusal = showSelectedChanges(input.frameStore, sessionStore, changes.value);
+      return refusal ? { status: "refused", refusal } : APPLIED;
     } finally {
       finish();
     }

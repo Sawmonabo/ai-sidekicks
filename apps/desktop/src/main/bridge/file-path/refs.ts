@@ -50,6 +50,7 @@ export class FilePathRefs {
     path: string,
     location?: SessionId | WslPlace,
     source?: ReviewFileOrigin | "folder",
+    retention: "press" | "path" = "path",
   ): FilePathRef {
     if (owner.isDestroyed()) {
       throw new Error("The window asking for a file reference has closed.");
@@ -58,12 +59,24 @@ export class FilePathRefs {
     const folder = source === "folder";
     const review = folder ? undefined : source;
     const committed = review === undefined ? undefined : review.version.commit !== undefined;
-    const key = JSON.stringify([purpose, location, path, folder, committed]);
+    // A comparison requests its grant on a press. Keep the two overlapping
+    // requests for the page, regardless of how many different paths were visited.
+    const key =
+      retention === "press"
+        ? "press"
+        : JSON.stringify([purpose, location, path, folder, committed]);
     const held = page.refsByMintKey.get(key) ?? [];
     const [current, previous] = held;
-    const known = held.find(
-      (ref) => JSON.stringify(page.mintsByRef.get(ref)?.review) === JSON.stringify(review),
-    );
+    const known = held.find((ref) => {
+      const mint = page.mintsByRef.get(ref);
+      return (
+        mint?.path === path &&
+        mint.purpose === purpose &&
+        mint.folder === folder &&
+        JSON.stringify(mint.location) === JSON.stringify(location) &&
+        JSON.stringify(mint.review) === JSON.stringify(review)
+      );
+    });
     if (known !== undefined) {
       if (current !== undefined && known !== current) {
         page.refsByMintKey.set(key, [known, current]);

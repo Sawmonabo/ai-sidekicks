@@ -125,7 +125,7 @@ const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new M
   [CLONE_PREVIEW, [["folder"]]],
   [MOUNT_READ, [["canonicalRoot"]]],
   [WORKSPACE_LIST, [["workspaces", "*", "fsRoot"]]],
-  [DIFF_PAGE, [["files", "*", "openFile"]]],
+  [DIFF_PAGE, [["openFile"]]],
   [FILE_READ, [["openFile"]]],
   [PATH_RESOLVE, [["paths", "*", "file", "openFile"]]],
   [
@@ -205,9 +205,7 @@ export function replyFileOffers(method: string, value: unknown): unknown {
 export function eventFileOffers(method: string, value: unknown): unknown {
   if (method === DIFF_PAGE) {
     const diff = value as GitDiffPageResponse;
-    if (diff.kind !== "files") return undefined;
-    const files = diff.files.flatMap(({ openFile }) => (openFile ? [{ openFile }] : []));
-    return files.length ? { checkout: diff.checkout, files } : undefined;
+    return diff.kind === "editor" ? diff : undefined;
   }
   const entries = Array.from(settingsNotices(method, value));
   return method === SESSION_EVENT_SUBSCRIBE_METHOD
@@ -297,6 +295,7 @@ export function mintTokensForPaths(
           path,
           purpose === "open" ? location : undefined,
           folder ? "folder" : review,
+          method === DIFF_PAGE ? "press" : "path",
         ),
       );
     }

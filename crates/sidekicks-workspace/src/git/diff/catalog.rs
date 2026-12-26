@@ -6,17 +6,21 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::path::Path;
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
+use sidekicks_contracts::git::local::DiffFile;
+use sidekicks_contracts::git::local::pages::DiffBand;
+use sidekicks_contracts::git::local::summary::GitDiffSummaryResponse;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::git_reads::ReviewFileOffer;
 use sidekicks_std::utf8_stream::Utf8Check;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _};
 
 use super::capture::Sections;
 pub use super::layout::LayoutIndex;
 use super::working::Unreadable;
-use super::{DiffError, FilePatch, OPTIONS, Patch, blob};
+use super::{DiffError, FilePatch, OPTIONS, Patch, Summary, blob};
 use crate::git::process::{
     GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, GitSpool, GitStorage, background_read,
 };
@@ -43,6 +47,96 @@ pub struct FileStream {
     sections: Sections,
     ended: bool,
     unreadable: Option<Unreadable>,
+}
+
+/// Only the selected comparison keeps the checkout offer. Metadata carries eligibility alone.
+#[derive(Serialize, Deserialize)]
+pub struct SelectedFile {
+    /// Relative path and immutable file facts.
+    pub file: DiffFile,
+    /// The original verified target, before checking whether a reviewed tip moved.
+    pub offer: Option<ReviewFileOffer>,
+}
+
+/// Count the exact files admitted to the selection, including binary and unreadable entries.
+pub struct FileWriter {
+    rows: CatalogWriter<SelectedFile>,
+    summary: Summary,
+}
+
+impl FileWriter {
+    /// Start a comparison under the shared scratch budget. Propagate scratch failures.
+    pub async fn new(git: &GitRunner) -> Result<Self, DiffError> {
+        Ok(Self {
+            rows: CatalogWriter::new(git).await?,
+            summary: Summary::new(false),
+        })
+    }
+
+    /// Keep the editor offer and original patch together. Reject overflow and storage failures.
+    pub async fn push(
+        &mut self,
+        (entry, patch): (SelectedFile, Option<Patch>),
+    ) -> Result<(), DiffError> {
+        let (added, deleted) = patch
+            .as_ref()
+            .map_or((0, 0), |patch| (patch.added, patch.removed));
+        self.summary
+            .add(entry.file.path().as_str(), added as u64, deleted as u64)?;
+        self.rows
+            .push(
+                &entry,
+                patch
+                    .as_ref()
+                    .map_or(CatalogLink::Complete, CatalogLink::Patch),
+            )
+            .await
+    }
+
+    /// Seal the catalog and its checked totals. Propagate flush and count failures.
+    pub async fn finish(
+        self,
+    ) -> Result<(Catalog<SelectedFile>, GitDiffSummaryResponse), DiffError> {
+        Ok((self.rows.finish().await?, self.summary.finish()?))
+    }
+}
+
+/// Each file owns a half-open span in the immutable band directory. Empty spans
+/// keep non-text files addressable without making a search over other files' hunks.
+pub struct BandCatalog {
+    /// All layout summaries in global order.
+    pub bands: Catalog<DiffBand>,
+    offsets: GitStorage,
+}
+
+impl BandCatalog {
+    pub(super) fn new(bands: Catalog<DiffBand>, offsets: GitStorage) -> Self {
+        Self { bands, offsets }
+    }
+
+    /// Resolve a selected file page in one read. Reject missing or unordered boundaries.
+    pub async fn spans(&self, start: usize, count: usize) -> Result<Vec<Range<usize>>, DiffError> {
+        let width = size_of::<u64>();
+        let end = start
+            .checked_add(count)
+            .and_then(|end| end.checked_add(1))
+            .filter(|end| *end <= self.offsets.len() / width)
+            .ok_or(DiffError::Incomplete)?;
+        let bytes = self.offsets.bytes(start * width..end * width).await?;
+        let mut first = offset(&bytes)?;
+        bytes[width..]
+            .chunks_exact(width)
+            .map(|bytes| {
+                let last = offset(bytes)?;
+                if last < first || last > self.bands.count() {
+                    return Err(DiffError::Incomplete);
+                }
+                let range = first..last;
+                first = last;
+                Ok(range)
+            })
+            .collect()
+    }
 }
 
 /// Build a typed catalog in submission order. One pair of disk cursors indexes all rows.
@@ -350,6 +444,11 @@ impl<T: Serialize> CatalogWriter<T> {
         Ok(())
     }
 
+    /// Number of complete rows written so far.
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+
     /// Finish the last record. A failed flush leaves no usable catalog.
     pub async fn finish(mut self) -> Result<Catalog<T>, DiffError> {
         self.offsets.write_u64(self.position as u64).await?;
@@ -373,6 +472,15 @@ impl<T: DeserializeOwned> Catalog<T> {
     /// Propagate invalid indexes, decoding and disk errors.
     pub async fn page(&self, start: usize) -> Result<Vec<T>, DiffError> {
         self.read(start, BATCH_SIZE).await
+    }
+
+    /// Seek to a bounded range without reading past the requested window.
+    /// Reject empty and over-budget requests and propagate storage failures.
+    pub async fn window(&self, start: usize, count: usize) -> Result<Vec<T>, DiffError> {
+        if !(1..=BATCH_SIZE).contains(&count) {
+            return Err(DiffError::Incomplete);
+        }
+        self.read(start, count).await
     }
 
     /// Read one catalog record. Out-of-bounds indexes and disk errors propagate.

@@ -113,8 +113,8 @@ export interface DiffFile {
   /** Wire-verbatim path, rendered as received and never re-rooted. */
   readonly path: string;
   readonly change: DiffFileChange;
-  /** Main's editor grant for a current file in this checkout. */
-  readonly fileRef?: FilePathRef | undefined;
+  /** A grant is requested only when this header's editor action is pressed. */
+  readonly editor?: { read: (signal: AbortSignal) => Promise<FilePathRef | undefined> } | undefined;
   /** Each side's own content identity, absent on sides the source did not pin. */
   readonly oldBlobId?: WireDiffFile["oldBlobId"];
   readonly newBlobId?: WireDiffFile["newBlobId"];
@@ -153,6 +153,8 @@ export interface DiffModel {
   readonly requestBaseCommitId?: GitDiffFrame["requestBaseCommitId"];
   readonly baseCommitId?: DiffCommit["commitId"] | undefined;
   readonly commits?: ReviewCommits | undefined;
+  /** Pinned totals include every file, independently of which rows are resident. */
+  readonly totals?: DiffFileChangeCounts;
   readonly baseRef: string;
   readonly headRef: string;
   readonly files: readonly DiffFile[];

@@ -2,8 +2,6 @@
 // a store or mounted pane takes the result. Pages can never re-open a different selection.
 
 import type {
-  DiffBand,
-  DiffFile,
   GitDiffFrame,
   GitDiffReadRequest,
   GitDiffWindow,
@@ -13,9 +11,9 @@ import { PROJECT_FILE_GAP_PIECE_BYTES } from "@ai-sidekicks/contracts/repo/git-r
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 import { requestUnsendable } from "#shared/daemon/forwarding.js";
 import { DIFF_STREAM } from "#shared/daemon/streams.js";
-import type { FilePathRef, Unsubscribe } from "#shared/preload-api.js";
+import type { Unsubscribe } from "#shared/preload-api.js";
 import { ReadScope } from "#renderer/lib/reads/scope.js";
-import { RefusalError } from "#renderer/lib/refusal/contract.js";
+import { RefusalError, refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import type {
   ReviewComparison,
@@ -32,6 +30,13 @@ import {
   type DaemonReply,
   unwrapDaemonReply,
 } from "../reply.js";
+
+/** Keep a page's refusal intact. A malformed or incomplete page fails the read. */
+export function comparisonReadFailure(error?: unknown): Refusal {
+  return error instanceof RefusalError
+    ? error.refusal
+    : refuse("review", "git.readFailed", "Couldn't load changes");
+}
 
 /** Stable identity across menu presses, restored addresses and refreshes of the same request. */
 export function comparisonRequestKey(request: GitDiffReadRequest): string {
@@ -77,6 +82,7 @@ export async function readComparison(
 ): Promise<DaemonReply<ReviewComparison>> {
   const opened = Promise.withResolvers<DaemonReply<GitDiffFrame>>();
   const lifetime = new ReadScope();
+  const editor = new ReadScope();
   const loss = new ReadScope();
   const lost = loss.openRound().signal;
   const connection = bridge.transportReconnect.connection;
@@ -88,6 +94,7 @@ export async function readComparison(
     if (active.aborted) return;
     owner?.removeEventListener("abort", release);
     owner = undefined;
+    editor.abandon();
     lifetime.abandon();
     opened.resolve({ status: "refused", refusal: abandonedReadRefusal() });
     stop?.();
@@ -106,7 +113,7 @@ export async function readComparison(
     loss.abandon();
     release();
   }
-  async function page(window: GitDiffWindow, reader?: AbortSignal) {
+  async function page(window: GitDiffWindow, reader: AbortSignal) {
     if (connection !== bridge.transportReconnect.connection) invalidate();
     if (active.aborted || !subscriptionId) throw new RefusalError(abandonedReadRefusal());
     const reply = await callDaemon(
@@ -117,15 +124,15 @@ export async function readComparison(
         subscriptionId,
         window,
       },
-      { signal: reader ? AbortSignal.any([reader, active]) : active },
+      { signal: AbortSignal.any([reader, active]) },
     );
     if (
       connection !== bridge.transportReconnect.connection ||
-      (reply.status === "refused" && !reader?.aborted)
+      (reply.status === "refused" && !reader.aborted)
     )
       invalidate();
     const value = unwrapDaemonReply(reply);
-    if (active.aborted || reader?.aborted) throw new RefusalError(abandonedReadRefusal());
+    if (active.aborted || reader.aborted) throw new RefusalError(abandonedReadRefusal());
     return { value, fileRefs: reply.status === "served" ? reply.fileRefs : undefined };
   }
   // Include the three possible continuation bytes of the last UTF-8 scalar. Each readable
@@ -202,36 +209,66 @@ export async function readComparison(
       stop = undefined;
     }
     const frame = unwrapDaemonReply(await opened.promise);
-    const files: DiffFile[] = [];
-    const layout: DiffBand[] = [];
-    const refs = new Map<string, FilePathRef>();
-    while (files.length < frame.fileCount) {
-      const { value, fileRefs } = await page({ kind: "files", start: files.length });
-      if (
-        value.kind !== "files" ||
-        !value.files.length ||
-        files.length + value.files.length > frame.fileCount
-      )
-        throw new Error("The file list was incomplete.");
-      files.push(...value.files);
-      for (const [path, ref] of Object.entries(fileRefs ?? {})) refs.set(path, ref);
-    }
-    if (files.length) {
-      for (;;) {
-        const { value } = await page({ kind: "layout", start: layout.length });
-        if (value.kind !== "layout") throw new Error("The comparison layout was unavailable.");
-        if (!value.bands.length) break;
-        for (const band of value.bands) layout.push(band);
-      }
-    }
+    if (!frame.fileCount && (frame.bandCount || frame.additions || frame.deletions))
+      throw new Error("The empty comparison has changes.");
     if (connection !== bridge.transportReconnect.connection) invalidate();
     if (active.aborted || !subscriptionId) throw new RefusalError(abandonedReadRefusal());
     return {
       status: "served",
       value: {
         ...frame,
-        files,
-        layout,
+        files: async (start, count, reader) => {
+          const { value } = await page({ kind: "files", start, count }, reader);
+          if (
+            value.kind !== "files" ||
+            !value.files.length ||
+            value.files.length > count ||
+            start + value.files.length > frame.fileCount
+          )
+            throw new Error("The file list was incomplete.");
+          let next = start === 0 ? 0 : undefined;
+          for (const entry of value.files) {
+            if (next !== undefined && entry.firstBand !== next)
+              throw new Error("The file layouts were out of order.");
+            next = entry.firstBand + entry.bandCount;
+            if (next > frame.bandCount) throw new Error("The file layout was incomplete.");
+          }
+          if (start + value.files.length === frame.fileCount && next !== frame.bandCount)
+            throw new Error("The final file layout was incomplete.");
+          return value.files;
+        },
+        find: async (path, reader) => {
+          const { value } = await page({ kind: "find", path }, reader);
+          if (value.kind !== "find" || (value.file !== undefined && value.file >= frame.fileCount))
+            throw new Error("The changed path could not be checked.");
+          return value.file;
+        },
+        editor: async (file, reader) => {
+          const press = editor.openRound();
+          try {
+            const { value, fileRefs } = await page(
+              { kind: "editor", file },
+              AbortSignal.any([reader, press.signal]),
+            );
+            if (!press.isCurrent || reader.aborted) return;
+            const ref = value.kind === "editor" && fileRefs?.[value.openFile.path];
+            if (!ref) throw new Error("The file could not be opened.");
+            return ref;
+          } catch (error) {
+            if (!press.isCurrent && !lost.aborted) return;
+            throw error;
+          }
+        },
+        layout: async (start, reader) => {
+          const { value } = await page({ kind: "layout", start }, reader);
+          if (
+            value.kind !== "layout" ||
+            !value.bands.length ||
+            start + value.bands.length > frame.bandCount
+          )
+            throw new Error("The comparison layout was incomplete.");
+          return value.bands;
+        },
         lost,
         ...(frame.commitCount !== undefined && { commits: commitReader(frame.commitCount) }),
         transfer,
@@ -249,7 +286,6 @@ export async function readComparison(
           return value.data;
         },
       },
-      ...(refs.size && { fileRefs: Object.fromEntries(refs) }),
     };
   } catch (error) {
     release();

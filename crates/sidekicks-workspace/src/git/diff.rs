@@ -168,7 +168,7 @@ impl FilePatch {
             &FilesystemPath,
             &GitObjectId,
         ) -> Result<Option<ProjectFileGap>, DiffError>,
-    ) -> Result<(DiffFile, Option<Patch>), DiffError> {
+    ) -> Result<(catalog::SelectedFile, Option<Patch>), DiffError> {
         let has_context = self.has_context();
         let path = FilesystemPath::new(self.path)?;
         let patch = (!self.binary && self.unreadable.is_none()).then_some(self.patch);
@@ -190,7 +190,6 @@ impl FilePatch {
                 DiffFile::$kind {
                     path,
                     old_path: $old,
-                    open_file: self.open_file.map(|(offer, _)| offer),
                     mode_changed: self.mode_changed.then_some(true),
                     binary: self.binary.then_some(true),
                     unreadable: self.unreadable,
@@ -215,7 +214,13 @@ impl FilePatch {
             ),
             _ => entry!(Modified, None),
         };
-        Ok((file, patch))
+        Ok((
+            catalog::SelectedFile {
+                file,
+                offer: self.open_file.map(|(offer, _)| offer),
+            },
+            patch,
+        ))
     }
 }
 

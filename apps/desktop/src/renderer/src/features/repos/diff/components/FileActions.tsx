@@ -1,3 +1,5 @@
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import type { DiffFile } from "../model.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -7,22 +9,32 @@ import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboard
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
 /** Open only a file the service offered in the active checkout. Display names alone can be copied. */
-export function FileActions({ path, fileRef, line, reload }: FileActionsProps): React.JSX.Element {
+export function FileActions({
+  path,
+  fileRef,
+  editor,
+  line,
+  reload,
+}: FileActionsProps): React.JSX.Element {
   const bridge = usePlatformBridge();
   const copy = useClipboardCopy({ text: path });
+  const key = JSON.stringify([path, fileRef, line]);
+  const scope = useReadScope(editor ?? bridge, key);
   const { value: state, publish } = useSubjectScopedState<"idle" | "busy" | Refusal>(
-    bridge,
-    JSON.stringify([path, fileRef, line]),
+    scope,
+    undefined,
     () => "idle",
   );
 
   async function open(): Promise<void> {
-    if (fileRef === undefined) return;
+    const press = scope.openRound();
     publish("busy");
     try {
-      await bridge.native.openInEditor(fileRef, line);
-      publish("idle");
+      const ref = editor ? await editor.read(press.signal) : fileRef;
+      if (ref && press.isCurrent) await bridge.native.openInEditor(ref, line);
+      press.settle(() => publish("idle"));
     } catch {
+      if (!press.isCurrent) return;
       publish(
         refuse(
           "review",
@@ -37,7 +49,7 @@ export function FileActions({ path, fileRef, line, reload }: FileActionsProps): 
 
   return (
     <>
-      {fileRef !== undefined && (
+      {(fileRef !== undefined || editor !== undefined) && (
         <button
           type="button"
           className="meridian-clickable-word"
@@ -75,6 +87,7 @@ export function FileActions({ path, fileRef, line, reload }: FileActionsProps): 
 interface FileActionsProps {
   readonly path: string;
   readonly fileRef?: FilePathRef | undefined;
+  readonly editor?: DiffFile["editor"];
   readonly line?: number | undefined;
   readonly reload?: (() => void) | undefined;
 }

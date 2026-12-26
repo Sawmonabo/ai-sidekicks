@@ -4,11 +4,11 @@
 
 use sidekicks_contracts::git::local::pages::DiffBand;
 use sidekicks_contracts::wire::integer::SafeInt;
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::{Block, Cursors, DIFF_BAND_BLOCKS, DiffError, LayoutIndex, WIDTH, positive};
-use crate::git::diff::catalog::{Catalog, CatalogLink, CatalogWriter};
-use crate::git::process::GitRunner;
+use crate::git::diff::catalog::{BandCatalog, CatalogLink, CatalogWriter};
+use crate::git::process::{GitRunner, GitSpool};
 
 // A regular checkpoint or the first checkpoint of a single logical line.
 struct Unit {
@@ -112,6 +112,9 @@ impl Band {
 struct Groups {
     current: Option<Band>,
     output: CatalogWriter<DiffBand>,
+    offsets: GitSpool,
+    next_file: usize,
+    files: usize,
 }
 
 impl Groups {
@@ -160,8 +163,20 @@ impl Groups {
         Ok(())
     }
 
+    async fn through(&mut self, file: usize) -> Result<(), DiffError> {
+        while self.next_file <= file {
+            self.offsets.write_u64(self.output.count() as u64).await?;
+            self.next_file += 1;
+        }
+        Ok(())
+    }
+
     async fn flush(&mut self) -> Result<(), DiffError> {
         if let Some(band) = self.current.take() {
+            if band.first.file >= self.files || band.first.file + 1 < self.next_file {
+                return Err(DiffError::Incomplete);
+            }
+            self.through(band.first.file).await?;
             self.output
                 .push(&band.wire(), CatalogLink::Complete)
                 .await?;
@@ -173,10 +188,13 @@ impl Groups {
 impl LayoutIndex {
     /// Stream a compact directory of the sealed blocks into charged storage.
     /// Propagate scratch failures and reject inconsistent piece sequences.
-    pub async fn bands(&self, git: &GitRunner) -> Result<Catalog<DiffBand>, DiffError> {
+    pub async fn bands(&self, git: &GitRunner, files: usize) -> Result<BandCatalog, DiffError> {
         let mut groups = Groups {
             current: None,
             output: CatalogWriter::new(git).await?,
+            offsets: GitSpool::selection(git).await?,
+            next_file: 0,
+            files,
         };
         let mut reader = self.disk.clone().reader();
         let mut bytes = [0; WIDTH];
@@ -202,6 +220,10 @@ impl LayoutIndex {
             groups.push(unit, true).await?;
         }
         groups.flush().await?;
-        groups.output.finish().await
+        groups.through(files).await?;
+        Ok(BandCatalog::new(
+            groups.output.finish().await?,
+            groups.offsets.finish().await?,
+        ))
     }
 }

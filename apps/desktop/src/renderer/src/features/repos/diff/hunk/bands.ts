@@ -1,6 +1,11 @@
 // A file's summaries stay small even when every edited line is a separate hunk.
 // Hold the individual checkpoints only while a window or direct link uses them.
-import { DIFF_BAND_BLOCKS, type DiffBand, type DiffBlock } from "@ai-sidekicks/contracts/git/local";
+import {
+  DIFF_BAND_BLOCKS,
+  type DiffBand,
+  type DiffBlock,
+  type DiffFile as WireDiffFile,
+} from "@ai-sidekicks/contracts/git/local";
 import { HIGHLIGHT_SOURCE_MAX_BYTES } from "@ai-sidekicks/contracts/highlight";
 import { ReadScope } from "#renderer/lib/reads/scope.js";
 import type { ReviewComparison } from "#renderer/store/session/composer-requests.js";
@@ -30,10 +35,15 @@ export class PatchSource {
   #selection: Selection;
   #lossHandlers: Set<() => void> | undefined;
 
-  public constructor(comparison: ReviewComparison, file: number, bands: readonly DiffBand[]) {
+  public constructor(
+    comparison: ReviewComparison,
+    file: number,
+    selected: WireDiffFile,
+    bands: readonly DiffBand[],
+  ) {
     this.#bands = bands;
-    this.#digest = comparison.files[file]?.patchDigest;
-    this.#length = comparison.files[file]?.patchBytes;
+    this.#digest = selected.patchDigest;
+    this.#length = selected.patchBytes;
     this.#selection = selection(comparison, file, 0);
   }
 
@@ -64,13 +74,12 @@ export class PatchSource {
   public replacement(
     comparison: ReviewComparison,
     file: number,
+    next: WireDiffFile,
     bands: readonly DiffBand[],
   ): (() => void) | undefined {
-    const next = comparison.files[file];
     if (
       this.lost.aborted ||
       !this.#digest ||
-      !next ||
       this.#digest !== next.patchDigest ||
       this.#length !== next.patchBytes ||
       bands.length !== this.#bands.length

@@ -91,7 +91,7 @@ pub(super) fn register(
                     tokio::select! {
                         biased;
                         () = selected.closed.cancelled() => Err(ReviewError::Unavailable),
-                        reply = selected.page(&review, request.window) => reply,
+                        reply = selected.page(&review, request.window.clone()) => reply,
                     }
                 })
                 .await
@@ -183,9 +183,25 @@ impl Selection {
     ) -> Result<GitDiffPageResponse, ReviewError> {
         self.check(review).await?;
         let page = match window {
-            GitDiffWindow::Files { start } => GitDiffPageResponse::Files {
-                checkout: self.frame.checkout.clone(),
-                files: self.catalog.files(index(start)?).await?,
+            GitDiffWindow::Files { start, count } => GitDiffPageResponse::Files {
+                files: self
+                    .catalog
+                    .files(
+                        index(start)?,
+                        usize::try_from(count.get()).map_err(|_| ReviewError::Unavailable)?,
+                    )
+                    .await?,
+            },
+            GitDiffWindow::Find { path } => GitDiffPageResponse::Find {
+                file: self.catalog.find(&path).await?,
+            },
+            GitDiffWindow::Editor { file } => GitDiffPageResponse::Editor {
+                checkout: self
+                    .frame
+                    .checkout
+                    .clone()
+                    .ok_or(ReviewError::Unavailable)?,
+                open_file: self.catalog.editor(index(file)?).await?,
             },
             GitDiffWindow::Commits { start } => {
                 let (commits, subject_bytes) = self.catalog.commits(index(start)?).await?;

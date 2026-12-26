@@ -5,14 +5,19 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{Connection, params};
-use sidekicks_contracts::git::local::pages::{DiffBand, DiffBlock};
-use sidekicks_contracts::git::local::{DiffCommit, DiffCommitAgent, DiffFile};
-use sidekicks_contracts::repo::git_reads::ProjectFileSide;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::git::local::pages::{DiffBand, DiffBlock, DiffCatalogFile};
+use sidekicks_contracts::git::local::summary::GitDiffSummaryResponse;
+use sidekicks_contracts::git::local::{DiffCommit, DiffCommitAgent};
+use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
+use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
+use sidekicks_contracts::repo::git_reads::{ProjectFileSide, ReviewFileOffer};
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_session::agent_tree::store::read_node;
 use sidekicks_session::checkpoints::command_windows::versions::checkout_path;
@@ -27,7 +32,8 @@ use sidekicks_workspace::git::diff::branch::{
     History, HistoryEntry, Subjects, is_current, offer_tip,
 };
 use sidekicks_workspace::git::diff::catalog::{
-    Catalog as Index, CatalogLink, CatalogWriter, FileStream, LayoutIndex,
+    BandCatalog, Catalog as Index, CatalogLink, CatalogWriter, FileStream, FileWriter, LayoutIndex,
+    SelectedFile,
 };
 use sidekicks_workspace::git::diff::editor::offer_paths;
 use sidekicks_workspace::git::process::GitRunner;
@@ -39,17 +45,18 @@ use super::{Project, Review, ReviewError, label};
 
 /// Selection-owned file facts, layout and history. Dropping it releases all source handles.
 pub(super) struct Catalog {
-    files: Index<DiffFile>,
+    files: Index<SelectedFile>,
+    pub(super) totals: GitDiffSummaryResponse,
     blocks: LayoutIndex,
-    bands: Index<DiffBand>,
+    layout: BandCatalog,
     commits: Option<Index<HistoryEntry>>,
     subjects: Option<Subjects>,
     moved: bool,
 }
 
 impl Catalog {
-    pub(super) fn file_count(&self) -> SafeInt<0> {
-        SafeInt::from_usize(self.files.count())
+    pub(super) fn band_count(&self) -> SafeInt<0> {
+        SafeInt::from_usize(self.layout.bands.count())
     }
 
     pub(super) fn commit_count(&self) -> Option<SafeInt<0>> {
@@ -58,22 +65,61 @@ impl Catalog {
             .map(|index| SafeInt::from_usize(index.count()))
     }
 
-    pub(super) async fn files(&self, start: usize) -> Result<Vec<DiffFile>, ReviewError> {
-        let mut files = self.files.page(start).await?;
+    pub(super) async fn files(
+        &self,
+        start: usize,
+        count: usize,
+    ) -> Result<Vec<DiffCatalogFile>, ReviewError> {
+        let files = self.files.window(start, count).await?;
         if files.is_empty() {
             return Err(ReviewError::Unavailable);
         }
+        let spans = self.layout.spans(start, files.len()).await?;
+        let mut entries = files
+            .into_iter()
+            .zip(spans)
+            .map(|(entry, span)| DiffCatalogFile {
+                file: entry.file,
+                editor: !self.moved && entry.offer.is_some(),
+                first_band: SafeInt::from_usize(span.start),
+                band_count: SafeInt::from_usize(span.len()),
+            })
+            .collect::<Vec<_>>();
+        // The serialized metadata includes span addresses absent on disk.
+        entries.truncate(count_entries_fitting_one_frame(
+            &entries,
+            count,
+            PAGE_MAX_BYTES,
+            json_utf8_byte_length,
+        )?);
+        Ok(entries)
+    }
+
+    pub(super) async fn editor(&self, file: usize) -> Result<ReviewFileOffer, ReviewError> {
         if self.moved {
-            for file in &mut files {
-                match file {
-                    DiffFile::Added { open_file, .. }
-                    | DiffFile::Deleted { open_file, .. }
-                    | DiffFile::Modified { open_file, .. }
-                    | DiffFile::Renamed { open_file, .. } => *open_file = None,
-                }
-            }
+            return Err(ReviewError::Unavailable);
         }
-        Ok(files)
+        self.files
+            .entry(file)
+            .await?
+            .offer
+            .ok_or(ReviewError::Unavailable)
+    }
+
+    // Unreadable entries are merged with the Git stream. Do not assume lexical ordering.
+    pub(super) async fn find(
+        &self,
+        path: &FilesystemPath,
+    ) -> Result<Option<SafeInt<0>>, ReviewError> {
+        let mut start = 0;
+        while start < self.files.count() {
+            let page = self.files.page(start).await?;
+            if let Some(found) = page.iter().position(|entry| entry.file.path() == path) {
+                return Ok(Some(SafeInt::from_usize(start + found)));
+            }
+            start += page.len();
+        }
+        Ok(None)
     }
 
     pub(super) async fn patch(&self, file: usize) -> Result<Patch, ReviewError> {
@@ -81,7 +127,7 @@ impl Catalog {
     }
 
     pub(super) async fn bands(&self, start: usize) -> Result<Vec<DiffBand>, ReviewError> {
-        Ok(self.bands.page(start).await?)
+        Ok(self.layout.bands.page(start).await?)
     }
 
     pub(super) async fn blocks(
@@ -130,30 +176,18 @@ impl Catalog {
         }
         Ok(subjects.read(entry.subject, offset, length).await?)
     }
-    async fn push(
-        files: &mut CatalogWriter<DiffFile>,
-        (file, patch): (DiffFile, Option<Patch>),
-    ) -> Result<(), ReviewError> {
-        files
-            .push(
-                &file,
-                patch
-                    .as_ref()
-                    .map_or(CatalogLink::Complete, CatalogLink::Patch),
-            )
-            .await?;
-        Ok(())
-    }
 
     async fn finish(
         git: &GitRunner,
-        files: CatalogWriter<DiffFile>,
+        files: FileWriter,
         patches: FileStream,
     ) -> Result<Catalog, ReviewError> {
         let blocks = patches.finish().await?;
+        let (files, totals) = files.finish().await?;
         Ok(Catalog {
-            files: files.finish().await?,
-            bands: blocks.bands(git).await?,
+            layout: blocks.bands(git, files.count()).await?,
+            files,
+            totals,
             blocks,
             commits: None,
             subjects: None,
@@ -171,7 +205,7 @@ impl Review {
         mut patches: FileStream,
         history: Option<History>,
     ) -> Result<Catalog, ReviewError> {
-        let mut writer = CatalogWriter::new(&self.git).await?;
+        let mut writer = FileWriter::new(&self.git).await?;
         let place = project.place.as_ref();
         let root = &project.root;
         let post_image = history.as_ref().map(|history| &history.post_image);
@@ -218,14 +252,12 @@ impl Review {
                 .await?;
             for (file, turn) in batch.into_iter().zip(turns) {
                 let side = file.gap_side(post_image);
-                Catalog::push(
-                    &mut writer,
-                    file.into_file(turn, None, |path, blob| {
+                writer
+                    .push(file.into_file(turn, None, |path, blob| {
                         side.map(|source| gaps.offer(path, blob, source))
                             .transpose()
-                    })?,
-                )
-                .await?;
+                    })?)
+                    .await?;
             }
         }
         let mut catalog = Catalog::finish(&self.git, writer, patches).await?;
@@ -271,7 +303,7 @@ impl Review {
         side: ProjectFileSide,
         mut compared: WorkflowDiff,
     ) -> Result<Catalog, ReviewError> {
-        let mut writer = CatalogWriter::new(&self.git).await?;
+        let mut writer = FileWriter::new(&self.git).await?;
         loop {
             let batch = compared.patches.next_batch().await?;
             if batch.is_empty() {
@@ -299,13 +331,11 @@ impl Review {
                 })
                 .await?;
             for (file, step) in batch.into_iter().zip(steps) {
-                Catalog::push(
-                    &mut writer,
-                    file.into_file(None, step, |path, blob| {
+                writer
+                    .push(file.into_file(None, step, |path, blob| {
                         gaps.offer(path, blob, side.clone()).map(Some)
-                    })?,
-                )
-                .await?;
+                    })?)
+                    .await?;
             }
         }
     }

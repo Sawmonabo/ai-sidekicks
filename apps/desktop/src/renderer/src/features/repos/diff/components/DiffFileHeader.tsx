@@ -45,7 +45,7 @@ export function DiffFileHeader({
           <span className="meridian-review__removed">{counts.deletions}</span>
         </>
       )}
-      <FileActions path={file.path} reload={reload} line={line} fileRef={file.fileRef} />
+      <FileActions path={file.path} reload={reload} line={line} editor={file.editor} />
     </>
   );
 }

@@ -106,7 +106,7 @@ export function restoredComparison(
   request: GitDiffReadRequest,
   response: ServedDaemonCall<ReviewComparison>,
 ): RestoredReview | false {
-  if (!response.value.files.length) {
+  if (!response.value.fileCount) {
     response.value.release();
     return false;
   }

@@ -6,11 +6,12 @@ use serde::{Deserialize, Serialize};
 use super::DiffFile;
 use crate::agent::definition::{AgentAccentHue, AgentDefinitionId, AgentId};
 use crate::agent::tree::ChildHandle;
+use crate::free_form_string::FilesystemPath;
 use crate::git::shared::GitShortObjectId;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::jsonrpc::streaming::SubscriptionId;
 use crate::provider::id::ProviderId;
-use crate::repo::git_reads::{GitObjectId, ReviewCheckout};
+use crate::repo::git_reads::{GitObjectId, ReviewCheckout, ReviewFileOffer};
 use crate::session::id::SessionId;
 use crate::wire::attachment::Bytes;
 use crate::wire::instant::WireInstant;
@@ -21,6 +22,8 @@ use crate::workflow::definition::document::WorkflowNodeId;
 crate::typescript::ts_constants! {
     /// Maximum checkpoints read into one active band at a time.
     pub const DIFF_BAND_BLOCKS: usize = 128;
+    /// File metadata read together for a viewport. The byte limit can shorten the page.
+    pub const DIFF_FILE_GROUP: usize = 64;
 }
 
 /// The workflow step that changed a file, named as the run's pinned version names it.
@@ -112,14 +115,40 @@ pub struct DiffCommit {
     pub agent: Option<DiffCommitAgent>,
 }
 
+/// A single path and its half-open layout span. Opening is a separate, checked action.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiffCatalogFile {
+    /// The selected file without any absolute checkout path.
+    pub file: DiffFile,
+    /// Whether this file has a checked editor target.
+    pub editor: bool,
+    /// First global band ordinal.
+    pub first_band: SafeInt<0>,
+    /// Number of consecutive bands, zero for a file without a text layout.
+    pub band_count: SafeInt<0>,
+}
+
 /// A zero-based address in the selected comparison.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum GitDiffWindow {
     /// File facts, including the lengths of all text patches.
     Files {
         /// Index of the first file.
         start: SafeInt<0>,
+        /// Requested number of consecutive files.
+        count: BoundedInt<1, { count_bound(DIFF_FILE_GROUP) }>,
+    },
+    /// Find an exact changed path without downloading intervening pages.
+    Find {
+        /// The literal destination or deleted path.
+        path: FilesystemPath,
+    },
+    /// Redeem an editor target only when requested.
+    Editor {
+        /// Index of the selected file.
+        file: SafeInt<0>,
     },
     /// Branch history in the order Git reported.
     Commits {
@@ -178,18 +207,29 @@ pub struct GitDiffPageRequest {
 pub enum GitDiffPageResponse {
     /// The next file records.
     Files {
-        /// Checkout for the file offers. Workflow snapshots have none.
+        /// Changed paths and their pinned sources.
+        #[garde(custom(fits_one_page))]
+        #[schemars(extend("maxJsonBytes" = PAGE_MAX_BYTES))]
+        files: Vec<DiffCatalogFile>,
+    },
+    /// Membership in this exact selection.
+    Find {
+        /// Zero-based file ordinal when present.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::wire::present"
         )]
-        #[schemars(with = "ReviewCheckout")]
-        checkout: Option<ReviewCheckout>,
-        /// Changed paths and their pinned sources.
-        #[garde(custom(fits_one_page))]
-        #[schemars(extend("maxJsonBytes" = PAGE_MAX_BYTES))]
-        files: Vec<DiffFile>,
+        #[schemars(with = "SafeInt<0>")]
+        file: Option<SafeInt<0>>,
+    },
+    /// One checked offer. Workflow snapshots cannot return this page.
+    Editor {
+        /// The selected checkout.
+        checkout: ReviewCheckout,
+        /// Editor target for the selected file.
+        #[serde(rename = "openFile")]
+        open_file: ReviewFileOffer,
     },
     /// The next commits.
     Commits {

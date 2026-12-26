@@ -133,7 +133,16 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
           comparisons.set(subscriptionId, selected);
           const { files, ...frame } = selected;
           const deliver = (): void =>
-            handler({ ...frame, fileCount: files.length } as DaemonWirePayload<Topic>, []);
+            handler(
+              {
+                ...frame,
+                fileCount: files.length,
+                bandCount: files.filter((file) => file.patch).length,
+                additions: files.reduce((sum, file) => sum + file.additions, 0),
+                deletions: files.reduce((sum, file) => sum + file.deletions, 0),
+              } as DaemonWirePayload<Topic>,
+              [],
+            );
           if (comparison?.afterMs) {
             void scenarioEngine.holdReply(comparison.afterMs).then((outcome) => {
               if (!comparisons.has(subscriptionId)) return;
@@ -204,15 +213,29 @@ function comparisonPage(
   { window }: GitDiffPageRequest,
 ): GitDiffPageResponse {
   const encoder = new TextEncoder();
+  if (selected && window.kind === "find") {
+    const file = selected.files.findIndex((item) => item.path === window.path);
+    return { kind: "find", ...(file >= 0 && { file }) };
+  }
   if (selected && window.kind === "files") {
+    let next = selected.files.slice(0, window.start).filter((file) => file.patch).length;
     return {
       kind: "files",
       files: selected.files
-        .slice(window.start)
-        .map(({ patch, firstLine: _firstLine, ...file }) => ({
-          ...file,
-          ...(patch !== undefined && { patchBytes: encoder.encode(patch).length }),
-        })),
+        .slice(window.start, window.start + window.count)
+        .map(({ patch, firstLine: _firstLine, ...file }) => {
+          const firstBand = next;
+          if (patch) next++;
+          return {
+            file: {
+              ...file,
+              ...(patch !== undefined && { patchBytes: encoder.encode(patch).length }),
+            },
+            firstBand,
+            bandCount: next - firstBand,
+            editor: false,
+          };
+        }),
     };
   }
   if (selected && (window.kind === "layout" || window.kind === "blocks")) {

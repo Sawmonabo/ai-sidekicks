@@ -1,20 +1,27 @@
 // Review indexes a pinned Git comparison. Tool patches still arrive as whole text
 // or raw fallback and never grant access to a file.
 import type { ReviewComparison } from "#renderer/store/session/composer-requests.js";
-import { readComparison } from "#renderer/services/daemon/session/comparison.js";
-import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
+import {
+  comparisonReadFailure,
+  readComparison,
+} from "#renderer/services/daemon/session/comparison.js";
+import { sameCheckout } from "#renderer/services/daemon/session/workspace.js";
+import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { indexPatch, PatchSource, patchSource } from "./hunk/bands.js";
-import type {
-  DiffFile as WireDiffFile,
-  GitDiffFrame,
-  GitDiffReadRequest,
+import {
+  DIFF_FILE_GROUP,
+  type DiffBand,
+  type DiffCatalogFile,
+  type DiffFile as WireDiffFile,
+  type GitDiffFrame,
+  type GitDiffReadRequest,
 } from "@ai-sidekicks/contracts/git/local";
 import type {
   TranscriptPatchFile,
   TranscriptPatchListResponse,
 } from "@ai-sidekicks/contracts/transcript/operations";
 
-import type { FilePathRef, ServedDaemonCall } from "#shared/preload-api.js";
+import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import {
@@ -28,8 +35,12 @@ import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import type { DiffFile, DiffFileChange, DiffModel } from "./model.js";
 import { parseFilePatch, unreadablePatch, type ComparedStates } from "./patch-parse.js";
 
-/** A complete catalog projected with bounded inline patches or indexes for the rest. */
-export interface IndexedComparison extends Omit<GitDiffFrame, "fileCount" | "commitCount"> {
+/** The file records chosen for projection, with the selected comparison's own labels. */
+export interface IndexedComparison extends Omit<
+  GitDiffFrame,
+  "fileCount" | "commitCount" | "bandCount" | "additions" | "deletions"
+> {
+  readonly totals?: NonNullable<DiffModel["totals"]>;
   readonly files: readonly IndexedFile[];
   readonly commits?: ReviewComparison["commits"];
 }
@@ -62,50 +73,54 @@ export class ComparisonPages {
     comparison.transfer(signal);
     try {
       const files: IndexedFile[] = [];
-      const sameCheckout =
-        JSON.stringify(previous?.checkout) === JSON.stringify(comparison.checkout);
-      const held = new Map(previous?.files.map((file) => [file.path, file]));
+      // Workflow comparisons have no checkout on either side of a refresh.
+      const prior =
+        previous?.checkout === comparison.checkout ||
+        (previous?.checkout &&
+          comparison.checkout &&
+          sameCheckout(previous.checkout, comparison.checkout))
+          ? previous
+          : undefined;
+      const held = new Map(prior?.files.map((file) => [file.path, file]));
       const replacements: (() => void)[] = [];
       let next = 0;
-      for (const [index, file] of comparison.files.entries()) {
-        const start = next;
-        while (comparison.layout[next]?.file === index) next++;
-        const length = file.patchBytes;
-        if (start === next || !length) {
-          files.push(file.additions || file.deletions ? { ...file, indexed: null } : file);
-          continue;
-        }
-        const bands = comparison.layout.slice(start, next);
-        const prior = held.get(file.path);
-        if (
-          prior &&
-          sameCheckout &&
-          file.oldBlobId === prior.oldBlobId &&
-          file.newBlobId === prior.newBlobId &&
-          JSON.stringify(prior.change) === JSON.stringify(changeOf(file)) &&
-          JSON.stringify(prior.gap) === JSON.stringify(file.gap)
-        ) {
-          const replace = patchSource(prior)?.replacement(comparison, index, bands);
-          if (replace) {
-            replacements.push(replace);
-            files.push({
-              ...file,
-              ...(prior.gap && { gap: prior.gap }),
-              indexed: prior.hunks,
-            });
-            continue;
+      let layout: readonly DiffBand[] = [];
+      let cursor = 0;
+      while (files.length < comparison.fileCount) {
+        const page = await comparison.files(files.length, DIFF_FILE_GROUP, signal);
+        for (const entry of page) {
+          if (entry.firstBand !== next) throw new Error("The file layout is incomplete.");
+          const bands: DiffBand[] = [];
+          while (bands.length < entry.bandCount) {
+            if (cursor === layout.length) {
+              layout = await comparison.layout(next, signal);
+              cursor = 0;
+            }
+            const band = layout[cursor++];
+            if (band?.file !== files.length) throw new Error("The file layout has changed.");
+            bands.push(band);
+            next++;
           }
+          files.push(
+            indexFile(
+              comparison,
+              files.length,
+              entry,
+              bands,
+              held.get(entry.file.path),
+              replacements,
+            ),
+          );
         }
-        const source = new PatchSource(comparison, index, bands);
-        files.push({ ...file, indexed: indexPatch(bands, source) });
       }
-      if (next !== comparison.layout.length || comparison.lost.aborted)
+      if (next !== comparison.bandCount || comparison.lost.aborted)
         throw new Error("The comparison layout is unavailable.");
       if (isReadAbandoned(signal)) throw new RefusalError(abandonedReadRefusal());
-      const model = diffModelFromRead({ ...comparison, files }, reply.fileRefs, previous);
+      const totals = { insertions: comparison.additions, deletions: comparison.deletions };
+      const model = diffModelFromRead({ ...comparison, files, totals }, prior, replacements);
       for (const replace of replacements) replace();
       this.release();
-      if (next || comparison.commits) {
+      if (comparison.fileCount || comparison.commits) {
         comparison.transfer();
         this.#shown = comparison;
       } else comparison.release();
@@ -114,10 +129,7 @@ export class ComparisonPages {
       comparison.release();
       return {
         status: "refused",
-        refusal:
-          error instanceof RefusalError
-            ? error.refusal
-            : refuse("review", "git.readFailed", "Couldn't load changes"),
+        refusal: comparisonReadFailure(error),
       };
     }
   }
@@ -151,16 +163,15 @@ export function createComparisonRead(
 /** Name both ends of the indexed comparison exactly as the daemon did. */
 export function diffModelFromRead(
   response: IndexedComparison,
-  fileRefs?: Readonly<Record<string, FilePathRef>>,
   previous?: DiffModel,
+  replacements?: (() => void)[],
 ): DiffModel {
   const comparedStates: ComparedStates = { baseRef: response.base, headRef: response.head };
   const held = new Map(previous?.files.map((file) => [file.path, file]));
   const files = response.files.map((wire) => {
-    const fileRef = wire.openFile ? fileRefs?.[wire.openFile.path] : undefined;
     const file = held.get(wire.path);
-    // A path match only locates the candidate. A new editor offer or gap source
-    // must replace its file, even when the displayed text is identical.
+    // A path match only locates the candidate. Preserve mounted windows and
+    // editor actions only when the file and its gap source are unchanged.
     if (
       file &&
       (wire.indexed === file.hunks ||
@@ -177,9 +188,19 @@ export function diffModelFromRead(
       file.stepName === wire.step?.nodeName &&
       JSON.stringify(file.change) === JSON.stringify(changeOf(wire)) &&
       JSON.stringify(file.gap) === JSON.stringify(wire.gap)
-    )
-      return file.fileRef === fileRef ? file : { ...file, fileRef };
-    return { ...diffFileFromWire(wire, comparedStates, file), fileRef };
+    ) {
+      const held = file.editor;
+      const next = wire.editor;
+      if (held === next) return file;
+      if (held && next && replacements) {
+        replacements.push(() => {
+          held.read = next.read;
+        });
+        return file;
+      }
+      return { ...file, editor: next };
+    }
+    return { ...diffFileFromWire(wire, comparedStates, file), editor: wire.editor };
   });
   const model: DiffModel = {
     ...comparedStates,
@@ -190,6 +211,7 @@ export function diffModelFromRead(
     requestBaseCommitId: response.requestBaseCommitId,
     baseCommitId: response.baseCommitId,
     commits: response.commits,
+    ...(response.totals && { totals: response.totals }),
     files,
   };
   if (
@@ -203,8 +225,9 @@ export function diffModelFromRead(
     previous.requestUrl === model.requestUrl &&
     previous.requestBaseCommitId === model.requestBaseCommitId &&
     previous.comparisonTag === model.comparisonTag &&
-    JSON.stringify(previous.checkout) === JSON.stringify(model.checkout) &&
-    previous.commits === model.commits
+    previous.commits === model.commits &&
+    previous.totals?.insertions === model.totals?.insertions &&
+    previous.totals?.deletions === model.totals?.deletions
   )
     return previous;
   return model;
@@ -226,9 +249,46 @@ export function diffModelFromPatchList(
 }
 
 type IndexedFile = WireDiffFile & {
+  readonly editor?: DiffFile["editor"];
   readonly patch?: string;
   readonly indexed?: DiffFile["hunks"] | null;
 };
+
+/** Rebind unchanged files only after every read needed by the replacement has succeeded. */
+function indexFile(
+  comparison: ReviewComparison,
+  index: number,
+  entry: DiffCatalogFile,
+  bands: readonly DiffBand[],
+  prior: DiffFile | undefined,
+  replacements: (() => void)[],
+): IndexedFile {
+  const { file } = entry;
+  const editor = entry.editor
+    ? { read: (signal: AbortSignal) => comparison.editor(index, signal) }
+    : undefined;
+  if (!bands.length || !file.patchBytes)
+    return {
+      ...file,
+      editor,
+      ...((file.additions || file.deletions) && { indexed: null }),
+    };
+  if (
+    prior &&
+    file.oldBlobId === prior.oldBlobId &&
+    file.newBlobId === prior.newBlobId &&
+    JSON.stringify(prior.change) === JSON.stringify(changeOf(file)) &&
+    JSON.stringify(prior.gap) === JSON.stringify(file.gap)
+  ) {
+    const replace = patchSource(prior)?.replacement(comparison, index, file, bands);
+    if (replace) {
+      replacements.push(replace);
+      return { ...file, editor, ...(prior.gap && { gap: prior.gap }), indexed: prior.hunks };
+    }
+  }
+  const source = new PatchSource(comparison, index, file, bands);
+  return { ...file, editor, indexed: indexPatch(bands, source) };
+}
 
 function diffFileFromWire(
   file: IndexedFile,

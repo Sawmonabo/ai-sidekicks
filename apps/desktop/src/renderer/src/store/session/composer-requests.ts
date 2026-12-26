@@ -12,7 +12,7 @@ import type {
   DiffBlock,
   DiffBand,
   DiffCommit,
-  DiffFile,
+  DiffCatalogFile,
   GitDiffFrame,
 } from "@ai-sidekicks/contracts/git/local";
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
@@ -52,8 +52,16 @@ export interface ReviewCommits {
 
 /** A selected comparison. The opening intent, restore or displayed pane owns it in turn. */
 export interface ReviewComparison extends GitDiffFrame {
-  readonly files: readonly DiffFile[];
-  readonly layout: readonly DiffBand[];
+  /** One page of consecutive files. Advance by the number received. */
+  readonly files: (
+    start: number,
+    count: number,
+    signal: AbortSignal,
+  ) => Promise<readonly DiffCatalogFile[]>;
+  readonly find: (path: string, signal: AbortSignal) => Promise<number | undefined>;
+  readonly editor: (file: number, signal: AbortSignal) => Promise<FilePathRef | undefined>;
+  /** A bounded slice of the global band directory, beginning at this exact ordinal. */
+  readonly layout: (start: number, signal: AbortSignal) => Promise<readonly DiffBand[]>;
   readonly blocks: (
     start: number,
     count: number,
@@ -77,7 +85,6 @@ export interface ReviewComparison extends GitDiffFrame {
 export type ReviewDestination =
   | {
       readonly value: ReviewComparison;
-      readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
       readonly checkout?: ReviewCheckout;
       readonly file?: ReviewFile;
     }

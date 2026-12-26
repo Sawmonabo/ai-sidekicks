@@ -42,7 +42,10 @@ export interface ScenarioShell {
 }
 
 /** The existing Git patch data behind a scenario's subscription and page replies. */
-export interface ScenarioComparison extends Omit<GitDiffFrame, "fileCount" | "commitCount"> {
+export interface ScenarioComparison extends Omit<
+  GitDiffFrame,
+  "fileCount" | "commitCount" | "bandCount" | "additions" | "deletions"
+> {
   readonly files: readonly (DiffFile & { readonly patch?: string; readonly firstLine?: number })[];
 }
 
