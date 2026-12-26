@@ -61,14 +61,15 @@ fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
     assert_eq!(released_params, [item_started("new").1.get()]);
 
     let item = serde_json::json!({
-        "type": MCP_TOOL_CALL_ITEM_TYPE, "id": "listed", "tool": "read", "result": "listed completed"
+        "type": MCP_TOOL_CALL_ITEM_TYPE, "id": "listed", "tool": "read",
+        "result": "listed completed"
     });
     let completion = read_codex_item_completed_row(
         item.as_object().expect("an item"),
         &run,
         ITEM_COMPLETED_METHOD,
         None,
-        false,
+        None,
         &[],
     )
     .expect("a completion");

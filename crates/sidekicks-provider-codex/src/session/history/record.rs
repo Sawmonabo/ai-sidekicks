@@ -197,7 +197,7 @@ pub(crate) fn recorded_codex_item(
             rows.push(draft(piece).map_err(internal)?);
         }
     } else if let Some(start) = read_codex_tool_start_row(item, run, shells, ITEM_STARTED_METHOD) {
-        let unnamed = start.event.is_invoked_act_unnamed();
+        let opening = start.event.opening_action();
         rows.push(draft(start).map_err(internal)?);
         if recorded_tool_completed(item)
             && let Some(end) = read_codex_item_completed_row(
@@ -205,7 +205,7 @@ pub(crate) fn recorded_codex_item(
                 run,
                 ITEM_COMPLETED_METHOD,
                 read_duration_ms(item, None, None),
-                unnamed,
+                opening,
                 shells,
             )
         {
@@ -228,12 +228,16 @@ fn recorded_tool_completed(item: &Map<String, Value>) -> bool {
     {
         return true;
     }
-    // Older turns can have results without lifecycle times. A search starts with an empty
-    // query and no action or results. An image generation starts with an empty inline result.
+    // Older turns can have results without lifecycle times. An image generation starts
+    // with an empty inline result.
     let present = |key| read_present_member(item, key).is_some();
     let named = |key| read_non_empty_string(item, key).is_some();
     match item_type(item) {
-        Some(WEB_SEARCH_ITEM_TYPE) => present("results") || present("action") || named("query"),
+        // An in-flight search can already have an action. In untimed history only the
+        // end supplies one, even when its query is empty.
+        Some(WEB_SEARCH_ITEM_TYPE) => {
+            present("results") || (!present("startedAtMs") && (present("action") || named("query")))
+        }
         Some(IMAGE_GENERATION_ITEM_TYPE) => {
             present("failure") || named("savedPath") || named("fileId") || named("result")
         }

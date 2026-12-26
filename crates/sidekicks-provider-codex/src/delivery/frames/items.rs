@@ -31,7 +31,7 @@ use crate::app_server_protocol::{
     ITEM_AGENT_MESSAGE_DELTA_METHOD, ITEM_COMPLETED_METHOD, ITEM_PLAN_DELTA_METHOD,
     ITEM_REASONING_SUMMARY_PART_ADDED_METHOD, ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
     ITEM_REASONING_TEXT_DELTA_METHOD, ITEM_STARTED_METHOD, PLAN_ITEM_TYPE, REASONING_ITEM_TYPE,
-    SUB_AGENT_ACTIVITY_ITEM_TYPE, USER_MESSAGE_ITEM_TYPE,
+    SUB_AGENT_ACTIVITY_ITEM_TYPE, USER_MESSAGE_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
 };
 use crate::delivery::children::ChildRunLookup;
 use crate::delivery::children::background::is_codex_wait_call;
@@ -192,7 +192,7 @@ impl CodexFrameDelivery {
                 thread_id,
                 run.turn_id,
                 run.row,
-                row.event.is_invoked_act_unnamed(),
+                row.event.opening_action(),
             );
             self.admit_row(record, Some(row)).await;
         }
@@ -504,10 +504,10 @@ impl CodexFrameDelivery {
             record.settle_spawn_call(thread_id, item_id);
         }
         record.delivery.changed_paths_by_item_id.remove(item_id);
-        let is_act_unnamed = record
+        let opening = record
             .delivery
             .tool_opening(item_id, run.run_id, &run.binding_id)
-            .is_some_and(|call| call.is_act_unnamed);
+            .and_then(|call| call.action);
         if item_type(item) == Some(FUNCTION_CALL_OUTPUT_ITEM_TYPE) {
             report_tool_output_echo(record, item);
         }
@@ -516,7 +516,7 @@ impl CodexFrameDelivery {
             run,
             ITEM_COMPLETED_METHOD,
             duration_ms,
-            is_act_unnamed,
+            opening,
             &self.dependencies.line_shells,
         )
         .filter(|row| {
@@ -604,14 +604,15 @@ impl CodexFrameDelivery {
         {
             match record.child_run_on(thread_id) {
                 ChildRunLookup::Bound { run, .. } => {
-                    if read_codex_frame_item(members).and_then(item_type)
-                        == Some(COMMAND_EXECUTION_ITEM_TYPE)
-                        && record
-                            .delivery
-                            .child_run_by_thread_id
-                            .get(thread_id)
-                            .and_then(|child| child.hook_turn_id.as_deref())
-                            .is_some_and(|turn| turn != turn_id)
+                    if matches!(
+                        read_codex_frame_item(members).and_then(item_type),
+                        Some(COMMAND_EXECUTION_ITEM_TYPE | WEB_SEARCH_ITEM_TYPE)
+                    ) && record
+                        .delivery
+                        .child_run_by_thread_id
+                        .get(thread_id)
+                        .and_then(|child| child.hook_turn_id.as_deref())
+                        .is_some_and(|turn| turn != turn_id)
                     {
                         return None;
                     }

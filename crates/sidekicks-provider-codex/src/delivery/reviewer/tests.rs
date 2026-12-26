@@ -1,9 +1,10 @@
 use rstest::rstest;
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 
 use super::complete_codex_review;
 use crate::delivery::memory::CodexDeliveryMemory;
-use crate::delivery::rows::test_row_run;
+use crate::delivery::rows::{OpeningAction, test_row_run};
 
 // A review's end as Codex sends it on `thread-1` in `turn-1`.
 fn review_end(
@@ -96,7 +97,10 @@ fn a_codex_reviewer_block_goes_once_on_the_reviewed_item_s_run() {
         "thread-1".to_owned(),
         "turn-1".to_owned(),
         item_run.clone(),
-        false,
+        Some(OpeningAction {
+            kind: ToolCallActionKind::Command,
+            has_subject: true,
+        }),
     );
     let params = review_end(
         "review-1",

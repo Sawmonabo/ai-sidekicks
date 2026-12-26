@@ -14,7 +14,7 @@ use sidekicks_contracts::event::declared_variants::{
 };
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::provider::tool_call::{ToolCallActionKind, ToolCallId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -133,6 +133,15 @@ pub(crate) struct CodexRowDelivery {
 /// One row read from an item, with how the reorder buffer pairs it.
 pub(crate) type CodexItemRow = ReorderBufferedEvent<CodexRowDelivery>;
 
+/// The opening facts needed to enrich a tool row without retaining its input.
+#[derive(Clone, Copy)]
+pub(crate) struct OpeningAction {
+    /// The operation already shown on the row.
+    pub(super) kind: ToolCallActionKind,
+    /// Whether the opening already named the subject.
+    pub(super) has_subject: bool,
+}
+
 /// The row type a streamed or finished piece of prose is written as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexProseRowType {
@@ -168,15 +177,13 @@ impl CodexRowDelivery {
         }
     }
 
-    /// Whether the row opens a tool call whose act names no subject yet, which its end may name.
-    pub(crate) fn is_invoked_act_unnamed(&self) -> bool {
-        match &self.row {
-            CodexRow::Late(LateAppendableRow::AgentToolCallInvoked(payload)) => payload
-                .action
-                .as_ref()
-                .is_some_and(|action| action.subject.is_none()),
-            CodexRow::Late(_) | CodexRow::Thinking(_) => false,
-        }
+    /// The operation and subject availability on a live or recorded invocation.
+    pub(crate) fn opening_action(&self) -> Option<OpeningAction> {
+        let action = self.invocation()?.action.as_ref()?;
+        Some(OpeningAction {
+            kind: action.kind,
+            has_subject: action.subject.is_some(),
+        })
     }
 }
 
@@ -268,10 +275,10 @@ pub(crate) fn read_codex_item_completed_row(
     run: &CodexRowRun,
     method: &'static str,
     duration_ms: Option<SafeInt<0>>,
-    is_act_unnamed: bool,
+    opening: Option<OpeningAction>,
     line_shells: &[PathBuf],
 ) -> Option<CodexItemRow> {
-    let phase = ToolRowPhase::Ending { is_act_unnamed };
+    let phase = ToolRowPhase::Ending(opening);
     let mut payload = tool_activity(item, run, line_shells, phase)?;
     let item_id = payload.tool_call_id.as_ref()?.as_str().to_owned();
     let failure_status = read_tool_failure_status(item);
@@ -470,6 +477,7 @@ fn tool_activity(
         | DYNAMIC_TOOL_CALL_ITEM_TYPE
         | COLLAB_AGENT_TOOL_CALL_ITEM_TYPE
         | SLEEP_ITEM_TYPE => read_invocation_member(item).and_then(tool_argument_summary),
+        WEB_SEARCH_ITEM_TYPE if word.is_none() => None,
         _ => read_codex_action_arguments(item),
     };
     Some(ToolActivityPayload {

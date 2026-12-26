@@ -20,7 +20,7 @@ use crate::app_server_protocol::{
     MCP_TOOL_CALL_ITEM_TYPE, SLEEP_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
 };
 use crate::delivery::patches::{CodexFileMove, CodexPatchChangeKind, read_change_kind};
-use crate::delivery::rows::item_type;
+use crate::delivery::rows::{OpeningAction, item_type};
 use crate::tools::{
     CODEX_BUILT_IN_TOOLS, CODEX_COMMAND_TOOL, CODEX_PATCH_TOOL, CODEX_WEB_SEARCH_TOOL,
 };
@@ -30,11 +30,8 @@ use crate::tools::{
 pub(super) enum ToolRowPhase {
     /// Record all available facts.
     Opening,
-    /// Fill a missing subject or report a more specific operation.
-    Ending {
-        /// Whether the opening lacked a subject.
-        is_act_unnamed: bool,
-    },
+    /// A completion can arrive alone or after an invocation imported on resume.
+    Ending(Option<OpeningAction>),
 }
 
 /// The display word and typed action. Only an item's own tool name can supply an unmapped word.
@@ -58,7 +55,7 @@ pub(super) fn read_codex_tool_call_action(
                 read_non_empty_string(item, "path"),
             ),
         ),
-        Some(WEB_SEARCH_ITEM_TYPE) => read_web_search(item, opening),
+        Some(WEB_SEARCH_ITEM_TYPE) => read_web_search(item, phase),
         Some(IMAGE_GENERATION_ITEM_TYPE) => (
             Some("GenerateImage"),
             named_action(ToolCallActionKind::Tool, name),
@@ -71,16 +68,30 @@ pub(super) fn read_codex_tool_call_action(
         ) => (name, named_action(ToolCallActionKind::Tool, name)),
         _ => return (None, None),
     };
-    let action = match phase {
-        ToolRowPhase::Opening => Some(action),
-        ToolRowPhase::Ending { is_act_unnamed } => {
-            // Opening a page can supersede a search even if its query was already known.
-            (action.subject.is_some()
-                && (is_act_unnamed || action.kind == ToolCallActionKind::Network))
-                .then_some(action)
+    let adds_action = match phase {
+        ToolRowPhase::Opening => true,
+        ToolRowPhase::Ending(None) => {
+            item_type(item) == Some(WEB_SEARCH_ITEM_TYPE)
+                && (action.subject.is_some() || action.kind == ToolCallActionKind::Network)
+        }
+        ToolRowPhase::Ending(Some(previous)) => {
+            if previous.kind == ToolCallActionKind::Network
+                && action.kind == ToolCallActionKind::Search
+            {
+                return (None, None);
+            }
+            // A page lookup can refine a search with just a find pattern. Keep a known
+            // subject if the result doesn't name a host.
+            if previous.kind == ToolCallActionKind::Search
+                && action.kind == ToolCallActionKind::Network
+            {
+                !previous.has_subject || action.subject.is_some()
+            } else {
+                !previous.has_subject && action.subject.is_some()
+            }
         }
     };
-    (word.and_then(tool_word), action)
+    (word.and_then(tool_word), adds_action.then_some(action))
 }
 
 /// Inputs Codex can first disclose with the result. The action already carries a single query
@@ -188,14 +199,12 @@ fn read_command(
     }
     // The command's end repeats the line. Only unwrap it when the row needs a subject.
     let line = match phase {
-        ToolRowPhase::Ending {
-            is_act_unnamed: false,
-        } => None,
         ToolRowPhase::Opening
-        | ToolRowPhase::Ending {
-            is_act_unnamed: true,
-        } => read_non_empty_string(item, "command")
+        | ToolRowPhase::Ending(Some(OpeningAction {
+            has_subject: false, ..
+        })) => read_non_empty_string(item, "command")
             .map(|command| unwrap_shell_command_line(command, line_shells)),
+        ToolRowPhase::Ending(_) => None,
     };
     (
         word,
@@ -228,7 +237,7 @@ fn read_file_change(
 
 fn read_web_search(
     item: &Map<String, Value>,
-    opening: bool,
+    phase: ToolRowPhase,
 ) -> (Option<&'static str>, ToolCallAction) {
     let action = item.get("action").and_then(Value::as_object);
     let kind = action.and_then(|action| read_non_empty_string(action, "type"));
@@ -242,7 +251,10 @@ fn read_web_search(
     let query = read_non_empty_string(item, "query")
         .or_else(|| read_non_empty_string(action?, "query"))
         .map(scrub_input);
-    let word = (opening || kind == Some("search")).then(|| builtin_word(CODEX_WEB_SEARCH_TOOL));
+    let word = (matches!(phase, ToolRowPhase::Opening)
+        || kind == Some("search")
+        || (matches!(phase, ToolRowPhase::Ending(None)) && query.is_some()))
+    .then(|| builtin_word(CODEX_WEB_SEARCH_TOOL));
     (
         word,
         named_action(ToolCallActionKind::Search, query.as_deref()),

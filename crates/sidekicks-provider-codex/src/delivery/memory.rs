@@ -31,7 +31,7 @@ use crate::compaction::item::CodexCompactionItem;
 use crate::compaction::turn::CodexCompaction;
 use crate::delivery::children::background::CodexHelperWaits;
 use crate::delivery::file_tool_writes::CodexOpenFileChanges;
-use crate::delivery::rows::{CodexProseRowType, CodexRowDelivery, CodexRowRun};
+use crate::delivery::rows::{CodexProseRowType, CodexRowDelivery, CodexRowRun, OpeningAction};
 use crate::delivery::turn_readings::CodexTurnReadings;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
@@ -206,8 +206,8 @@ pub(super) struct CodexToolOpening {
     turn_id: String,
     /// The run and binding that opened this call.
     pub(super) run: CodexRowRun,
-    /// Whether the end may supply the action's missing subject.
-    pub(super) is_act_unnamed: bool,
+    /// What the opening already reported before the result became available.
+    pub(super) action: Option<OpeningAction>,
     /// The event a reviewer flag points to, once the start is stored.
     pub(super) event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     /// Only generic tool calls can return a task handle. The body stays on the event.
@@ -421,7 +421,7 @@ impl CodexDeliveryMemory {
         thread_id: String,
         turn_id: String,
         run: CodexRowRun,
-        is_act_unnamed: bool,
+        action: Option<OpeningAction>,
     ) {
         let openings = self.tool_openings.entry(id).or_default();
         if !openings
@@ -432,7 +432,7 @@ impl CodexDeliveryMemory {
                 thread_id,
                 turn_id,
                 run,
-                is_act_unnamed,
+                action,
                 event_id: None,
                 activity: None,
             });
