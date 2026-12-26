@@ -122,20 +122,7 @@ async fn page(
     {
         return Ok(ProjectFileReadResponse::Stale {});
     }
-    let command = |arguments: &[&str]| {
-        match &repository {
-            Repository::Checkout(root) => pinned_read(root, arguments),
-            Repository::Workflow(folder) => {
-                let mut call =
-                    GitCall::read(in_git_folder(root, &[&USE_REPLACE_REFS_PIN], arguments));
-                for (key, value) in folder.write_environment() {
-                    call = call.with_environment(key, value);
-                }
-                call
-            }
-        }
-        .with_environment("GIT_NO_LAZY_FETCH", "1")
-    };
+    let command = |arguments: &[&str]| command(&repository, arguments);
     // A full commit id followed by a colon takes the exact tree path, without a pathspec.
     let name = format!("{}:{}", commit.as_str(), path.as_str());
     let lookup = command(&[
@@ -178,6 +165,24 @@ async fn page(
             snapshot.index.page(file, path, range)
         })
         .await?)
+}
+
+pub(super) fn command(repository: &Repository, arguments: &[&str]) -> GitCall {
+    match repository {
+        Repository::Checkout(root) => pinned_read(root, arguments),
+        Repository::Workflow(folder) => {
+            let mut call = GitCall::read(in_git_folder(
+                folder.folder(),
+                &[&USE_REPLACE_REFS_PIN],
+                arguments,
+            ));
+            for (key, value) in folder.write_environment() {
+                call = call.with_environment(key, value);
+            }
+            call
+        }
+    }
+    .with_environment("GIT_NO_LAZY_FETCH", "1")
 }
 
 fn read_working(

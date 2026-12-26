@@ -18,6 +18,7 @@ export interface AllFilesEntry {
 export interface ChangedFileEntry {
   readonly kind: "file";
   readonly ordinal?: number;
+  readonly picture?: DiffFile["change"]["kind"];
   /** Wire-verbatim path, rendered as received and never re-rooted. */
   readonly path: string;
   /** Absent for a file with no lines to count, whose zero counts are left off. */
@@ -93,6 +94,7 @@ export function changedFileEntry(file: DiffFile): ChangedFileEntry {
     path: file.path,
     counts: diffFileCountLabels(file),
     changeNotes: diffFileChangeNotes(file, "row"),
+    ...(file.picture && { picture: file.change.kind }),
     ...(file.newestTurn === undefined ? {} : { turn: `turn ${formatCount(file.newestTurn)}` }),
     ...(file.stepName === undefined ? {} : { stepName: file.stepName }),
   };

@@ -274,19 +274,27 @@ impl GitStorage {
         if range.start > range.end || range.end > self.length {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let disk = Arc::clone(&self.disk);
+        let stored = self.clone();
         read_within_ceiling(&std::env::temp_dir(), move |_| {
             let mut bytes = vec![0; range.len()];
-            match &mut *lock(&disk) {
-                Disk::Standalone(disk) => {
-                    disk.file.seek(SeekFrom::Start(range.start as u64))?;
-                    disk.file.read_exact(&mut bytes)?;
-                }
-                Disk::Selection(capture) => capture.read(range.start, &mut bytes)?,
-            }
+            stored.read_at(range.start, &mut bytes)?;
             Ok(bytes)
         })
         .await
+    }
+
+    /// Read from an immutable range inside a bounded disk operation.
+    pub(in crate::git) fn read_at(&self, start: usize, bytes: &mut [u8]) -> io::Result<()> {
+        if start > self.length || bytes.len() > self.length - start {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        match &mut *lock(&self.disk) {
+            Disk::Standalone(disk) => {
+                disk.file.seek(SeekFrom::Start(start as u64))?;
+                disk.file.read_exact(bytes)
+            }
+            Disk::Selection(capture) => capture.read(start, bytes),
+        }
     }
 
     /// Stream the selection in bounded reads. Each disk error ends the stream.

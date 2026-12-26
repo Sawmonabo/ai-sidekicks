@@ -13,7 +13,7 @@ pub mod ingest_worker;
 pub mod list;
 pub(crate) mod manifest_write;
 pub mod payload_store;
-pub(crate) mod picture_size;
+pub mod picture_size;
 pub mod plans;
 pub mod publish;
 pub mod read;

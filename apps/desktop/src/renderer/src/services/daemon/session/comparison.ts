@@ -7,6 +7,8 @@ import type {
   GitDiffWindow,
   WorkflowRunSnapshotPoint,
 } from "@ai-sidekicks/contracts/git/local";
+import { PAGE_MAX_BYTES } from "@ai-sidekicks/contracts/jsonrpc/page";
+import { pictureCacheByteCap } from "#renderer/lib/picture-cache-cap.js";
 import { PROJECT_FILE_GAP_PIECE_BYTES } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 import { requestUnsendable } from "#shared/daemon/forwarding.js";
@@ -128,13 +130,55 @@ export async function readComparison(
     );
     if (
       connection !== bridge.transportReconnect.connection ||
-      (reply.status === "refused" && !reader.aborted)
+      (reply.status === "refused" && window.kind !== "picture" && !reader.aborted)
     )
       invalidate();
     const value = unwrapDaemonReply(reply);
     if (active.aborted || reader.aborted) throw new RefusalError(abandonedReadRefusal());
     return { value, fileRefs: reply.status === "served" ? reply.fileRefs : undefined };
   }
+  // A file can change between comparison and quick look. A refused picture
+  // leaves the rest of that selection and its note and editor actions intact.
+  const picture: ReviewComparison["picture"] = async (file, change, reader) => {
+    let remaining = pictureCacheByteCap(bridge.app.physicalMemoryBytes);
+    async function side(before: boolean): Promise<Uint8Array> {
+      let bytes: Uint8Array | undefined;
+      let offset = 0;
+      let cost: number | undefined;
+      do {
+        const { value } = await page(
+          { kind: "picture", file, before, offset, budget: remaining },
+          reader,
+        );
+        if (value.kind === "pictureTooLarge")
+          throw new RefusalError(
+            refuse("review", "git.readFailed", "This picture is too large to preview."),
+          );
+        if (
+          value.kind !== "picture" ||
+          value.size > value.cost ||
+          value.cost > remaining ||
+          (cost !== undefined && cost !== value.cost) ||
+          (bytes && value.size !== bytes.length) ||
+          value.data.length !== Math.min(value.size - offset, PAGE_MAX_BYTES)
+        )
+          throw new Error("The picture was incomplete.");
+        cost = value.cost;
+        bytes ??= new Uint8Array(value.size);
+        bytes.set(value.data, offset);
+        offset += value.data.length;
+      } while (offset < bytes.length);
+      remaining -= cost;
+      return bytes;
+    }
+    try {
+      const before = change === "added" ? undefined : await side(true);
+      if (change === "deleted" && before) return { status: "served", value: { bytes: before } };
+      return { status: "served", value: { bytes: await side(false), before } };
+    } catch (error) {
+      return { status: "refused", refusal: comparisonReadFailure(error) };
+    }
+  };
   // Include the three possible continuation bytes of the last UTF-8 scalar. Each readable
   // piece starts where the preceding one ended, even when read in the opposite order.
   const subject: ReviewCommits["subject"] = async (commit, piece, entry, reader) => {
@@ -243,6 +287,7 @@ export async function readComparison(
             throw new Error("The changed path could not be checked.");
           return value.file;
         },
+        picture,
         editor: async (file, reader) => {
           const press = editor.openRound();
           try {

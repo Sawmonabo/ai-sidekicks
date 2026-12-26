@@ -17,7 +17,7 @@ import { DIFF_FILE_ROW_HEIGHT_PX } from "../measures.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { HIDDEN_SELECTION_COPY } from "../file-entries.js";
 import type { DiffModel } from "../model.js";
-import { DiffFileEntryButton } from "./DiffFileEntryButton.js";
+import { DiffFileEntryButton, type DiffFileEntryButtonProps } from "./DiffFileEntryButton.js";
 
 /** What the changed-file list is drawn from. */
 export interface DiffFileListProps {
@@ -26,7 +26,7 @@ export interface DiffFileListProps {
   readonly reload?: (() => void) | undefined;
   /** The last file chosen for navigation, or `undefined` at All files. */
   readonly selectedFilePath: string | undefined;
-  readonly onSelectFilePath: (path: string | undefined, ordinal?: number) => void;
+  readonly onSelectFilePath: DiffFileEntryButtonProps["onSelectFilePath"];
 }
 
 /** The filter and windowed list of a change set's changed files, with the reset row first. */

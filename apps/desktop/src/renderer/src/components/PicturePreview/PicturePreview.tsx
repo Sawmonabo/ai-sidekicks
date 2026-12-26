@@ -19,6 +19,7 @@ export type PictureCover = (
 export function PicturePreview({
   name,
   bytes,
+  before,
   pageCount,
   naturalSize,
   cover,
@@ -41,6 +42,17 @@ export function PicturePreview({
       },
     );
   };
+  if (before !== undefined) {
+    return (
+      <>
+        <div className="meridian-reader__comparison">
+          <PicturePreview name="before" bytes={before} />
+          <PicturePreview name="after" bytes={bytes} />
+        </div>
+        <span className="meridian-reader__name">{name}</span>
+      </>
+    );
+  }
   return (
     <>
       <div
@@ -145,6 +157,7 @@ export function PicturePreview({
 interface PicturePreviewProps {
   readonly name: string;
   readonly bytes: Uint8Array;
+  readonly before?: Uint8Array | undefined;
   readonly naturalSize?: ArtifactPictureSize | undefined;
   readonly pageCount?: number | undefined;
   readonly cover?: PictureCover | undefined;

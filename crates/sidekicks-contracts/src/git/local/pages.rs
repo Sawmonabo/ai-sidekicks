@@ -123,6 +123,8 @@ pub struct DiffCatalogFile {
     pub file: DiffFile,
     /// Whether this file has a checked editor target.
     pub editor: bool,
+    /// Whether this row offers a picture read. The actual format is checked on open.
+    pub picture: bool,
     /// First global band ordinal.
     pub first_band: SafeInt<0>,
     /// Number of consecutive bands, zero for a file without a text layout.
@@ -149,6 +151,17 @@ pub enum GitDiffWindow {
     Editor {
         /// Index of the selected file.
         file: SafeInt<0>,
+    },
+    /// Read the selected picture, one side at a time.
+    Picture {
+        /// The immutable file ordinal.
+        file: SafeInt<0>,
+        /// The original when true, the replacement otherwise.
+        before: bool,
+        /// Remaining preview budget for encoded bytes and decoded pixels.
+        budget: SafeInt<0>,
+        /// Byte offset on this side.
+        offset: SafeInt<0>,
     },
     /// Branch history in the order Git reported.
     Commits {
@@ -231,6 +244,17 @@ pub enum GitDiffPageResponse {
         #[serde(rename = "openFile")]
         open_file: ReviewFileOffer,
     },
+    /// Part of one verified picture.
+    Picture {
+        /// Cost of the complete side, including its decoded pixels.
+        cost: SafeInt<1>,
+        /// Total bytes of this side.
+        size: SafeInt<1>,
+        /// The next bytes in order.
+        data: Bytes<1, PAGE_MAX_BYTES>,
+    },
+    /// This side would exceed the caller's remaining picture memory.
+    PictureTooLarge {},
     /// The next commits.
     Commits {
         /// Commit headers.

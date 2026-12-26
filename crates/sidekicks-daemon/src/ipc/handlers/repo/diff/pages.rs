@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_artifact::picture_size::inspect_picture;
 use sidekicks_contracts::git::local::pages::{
     GitDiffPageRequest, GitDiffPageResponse, GitDiffWindow,
 };
@@ -23,7 +24,9 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_session::run::checkout::RunCheckout;
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::OnceCell;
+use sidekicks_store::data_folder::workflow_run_folder;
+use sidekicks_workspace::git::diff::document::picture::Picture;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 
 use super::catalog::Catalog;
@@ -49,6 +52,15 @@ pub(super) struct Selection {
     owner: Owner,
     frame: GitDiffFrame,
     catalog: Catalog,
+    // A quick look reads one side to completion before starting the next.
+    picture: AsyncMutex<Option<Preview>>,
+}
+
+struct Preview {
+    file: usize,
+    before: bool,
+    picture: Picture,
+    pixels: u64,
     closed: CancellationToken,
 }
 
@@ -157,6 +169,7 @@ impl Selection {
             frame,
             catalog,
             closed: CancellationToken::new(),
+            picture: AsyncMutex::new(None),
         }
     }
 
@@ -174,6 +187,75 @@ impl Selection {
                 Ok(())
             }
         }
+    }
+
+    async fn picture(
+        &self,
+        review: &Review,
+        file: usize,
+        before: bool,
+        offset: usize,
+        budget: u64,
+    ) -> Result<GitDiffPageResponse, ReviewError> {
+        let mut held = self.picture.lock().await;
+        let preview = if offset == 0 {
+            *held = None;
+            let selected = self.catalog.picture(file).await?;
+            let blob = selected.file.blob(before).ok_or(ReviewError::Unavailable)?;
+            let picture = match &self.owner {
+                Owner::Project(origin) => {
+                    let project = review.project_in(self.session, &origin.folder)?;
+                    Picture::project(
+                        &review.git,
+                        project.place.as_ref(),
+                        &project.root,
+                        project.capture,
+                        &selected,
+                        before,
+                        self.frame.commit_count.is_none(),
+                    )
+                    .await?
+                }
+                Owner::Workflow(run, (definition, checkout)) => {
+                    let folder = workflow_run_folder(&review.data_folder, definition, run);
+                    review
+                        .snapshots
+                        .workflow_picture(checkout.place.as_ref(), &folder, *run, blob)
+                        .await?
+                }
+            };
+            let dimensions = picture
+                .inspect(inspect_picture)
+                .await?
+                .ok_or(ReviewError::Unavailable)?;
+            let pixels = dimensions
+                .width
+                .get()
+                .saturating_mul(dimensions.height.get());
+            Preview {
+                file,
+                before,
+                picture,
+                pixels,
+            }
+        } else {
+            held.take()
+                .filter(|preview| preview.file == file && preview.before == before)
+                .ok_or(ReviewError::Unavailable)?
+        };
+        let (size, bytes) = preview.picture.page(offset).await?;
+        let cost = preview.pixels.saturating_mul(4).saturating_add(size as u64);
+        if cost > budget {
+            return Ok(GitDiffPageResponse::PictureTooLarge {});
+        }
+        if offset + bytes.len() < size {
+            *held = Some(preview);
+        }
+        Ok(GitDiffPageResponse::Picture {
+            cost: SafeInt::new(cost).ok_or(ReviewError::Unavailable)?,
+            data: Bytes::new(bytes.into()).ok_or(ReviewError::Unavailable)?,
+            size: SafeInt::new(size as u64).ok_or(ReviewError::Unavailable)?,
+        })
     }
 
     async fn page(
@@ -203,6 +285,15 @@ impl Selection {
                     .ok_or(ReviewError::Unavailable)?,
                 open_file: self.catalog.editor(index(file)?).await?,
             },
+            GitDiffWindow::Picture {
+                file,
+                before,
+                offset,
+                budget,
+            } => {
+                self.picture(review, index(file)?, before, index(offset)?, budget.get())
+                    .await?
+            }
             GitDiffWindow::Commits { start } => {
                 let (commits, subject_bytes) = self.catalog.commits(index(start)?).await?;
                 GitDiffPageResponse::Commits {

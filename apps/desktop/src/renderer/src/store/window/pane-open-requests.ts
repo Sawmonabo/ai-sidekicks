@@ -4,6 +4,7 @@
 // arrangement is restored. One request is held per session. A toggle acts on that request even
 // before the layout can say whether the inspector was saved open.
 
+import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PictureCover } from "#renderer/components/PicturePreview/PicturePreview.js";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { PlanState } from "@ai-sidekicks/contracts/plan";
@@ -26,6 +27,26 @@ export interface ArtifactRequest {
   readonly cover?: PictureCover | undefined;
   readonly restoreFocus?: (() => void) | undefined;
 }
+
+/** A comparison supplies one original or replacement, or the two together. */
+export interface ReviewPicture {
+  readonly bytes: Uint8Array;
+  readonly before?: Uint8Array | undefined;
+}
+
+/** Read through a live Review selection without minting a stored artifact or editor grant. */
+export interface PictureRequest {
+  readonly sessionId: string;
+  readonly name: string;
+  readonly visit: string;
+  readonly read: (signal: AbortSignal) => Promise<DaemonReply<ReviewPicture>>;
+  readonly plan?: never;
+  readonly cover?: never;
+  readonly restoreFocus?: never;
+}
+
+/** Documents share a single quick look and the same focus and dismissal lifetime. */
+export type ReaderRequest = ArtifactRequest | PictureRequest;
 
 /** The provider answers these sections only when they open. */
 export type InspectorSection = "memory" | "hooks" | "rules";
@@ -61,8 +82,8 @@ export interface PendingFileOpen {
 
 /** Requests follow a session across all windows while its view mounts. */
 export class PaneOpenRequests {
-  readonly #artifactRequests = new Emitter<ArtifactRequest>("artifact reader request");
-  readonly #waitingForReader = new Map<string, ArtifactRequest>();
+  readonly #artifactRequests = new Emitter<ReaderRequest>("artifact reader request");
+  readonly #waitingForReader = new Map<string, ReaderRequest>();
 
   readonly #arrivals = new Emitter<PaneOpenRequest>("pane open request");
 
@@ -111,7 +132,7 @@ export class PaneOpenRequests {
   }
 
   /** Retain the latest press until a newly raised session has mounted its reader. */
-  public openArtifact(request: ArtifactRequest): void {
+  public openArtifact(request: ReaderRequest): void {
     this.cancelFileOpen(request.sessionId);
     const held = this.#held.get(request.sessionId);
     if (held?.address.kind === "diff" || held?.address.kind === "file") {
@@ -121,7 +142,7 @@ export class PaneOpenRequests {
     this.#artifactRequests.emit(request);
   }
   /** Only the owning conversation may take a document pressed in its detached inspector. */
-  public onArtifact(sessionId: string, open: (request: ArtifactRequest) => void): Unsubscribe {
+  public onArtifact(sessionId: string, open: (request: ReaderRequest) => void): Unsubscribe {
     const take = (): void => {
       const request = this.#waitingForReader.get(sessionId);
       if (!request) return;

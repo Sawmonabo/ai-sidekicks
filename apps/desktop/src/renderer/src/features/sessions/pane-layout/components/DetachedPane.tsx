@@ -17,6 +17,7 @@ import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
 import { paneWindowSizePx } from "../widths.js";
+import { ArtifactReader } from "../../components/ArtifactReader/ArtifactReader.js";
 import { RunningCommands } from "../../components/RunningCommands.js";
 import { PaneBody } from "./PaneBody.js";
 
@@ -113,6 +114,14 @@ export function DetachedPane({
                 isSessionOpen={sessionStore !== undefined}
               />
             </RunningCommands>
+            {address.kind === "diff" && sessionStore && (
+              <ArtifactReader
+                key={sessionStore.sessionId}
+                session={sessionStore}
+                frameStore={frameStore}
+                bridge={bridge}
+              />
+            )}
           </ViewDismissalsContext>
         </PaneControlsContext>
       </PaneEdgeDragContext>

@@ -20,7 +20,7 @@ import { CloudAttemptReview } from "./CloudAttemptReview.js";
 import { DiffChangeSet } from "./DiffChangeSet.js";
 import { RUN_DIFF_LOADING_TITLE, WorkflowRunReview } from "./WorkflowRunReview.js";
 import { type DiffModel } from "../model.js";
-import { comparisonKey } from "../history.js";
+import { comparisonKey, type ReviewView } from "../history.js";
 import { useReviewHistory } from "../hooks/useReviewHistory.js";
 
 /**
@@ -77,11 +77,20 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
     entity.kind === "artifact" ? undefined : context.sessionStore,
     context.uiStateStore,
   );
-  const view = {
+  const view: ReviewView = {
     store: context.uiStateStore,
     history,
     bridge: context.bridge,
     restoredReview: context.restoredReview,
+    openPicture: (name, read) => {
+      if (!sessionId) return;
+      context.frameStore.paneOpenRequests.openArtifact({
+        sessionId,
+        name,
+        read,
+        visit: crypto.randomUUID(),
+      });
+    },
   };
 
   return (

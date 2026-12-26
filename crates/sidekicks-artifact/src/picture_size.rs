@@ -21,7 +21,7 @@
 //! size: the type was read from their leading bytes, and nothing is refused for its type.
 
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read as _};
+use std::io::{self, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 use file_format::FileFormat;
@@ -37,6 +37,37 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 /// A read holds at most the prefix and two copies of one metadata chunk at once (PNG's chunk buffer
 /// and its EXIF clone), about three times this many bytes.
 const PICTURE_METADATA_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// A filename hint for offering a picture read. Never sufficient to serve bytes.
+pub fn picture_name(name: &str) -> bool {
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let extension = if extension.eq_ignore_ascii_case("jpeg") {
+        "jpg"
+    } else {
+        extension
+    };
+    FileFormat::from_extension(extension)
+        .iter()
+        .any(|format| PictureFormat::from_file_format(*format).is_some())
+}
+
+/// Inspect a checked byte source without publishing it. Returns no size for
+/// unsupported or damaged headers. The caller owns the blocking disk read.
+pub fn inspect_picture(mut file: impl Read + Seek) -> io::Result<Option<ArtifactPictureSize>> {
+    let mut prefix = Vec::new();
+    file.by_ref()
+        .take(crate::detection::DETECTION_PREFIX_BYTES as u64)
+        .read_to_end(&mut prefix)?;
+    let Some(format) =
+        crate::detection::detect_media_type(&prefix).and_then(PictureFormat::from_file_format)
+    else {
+        return Ok(None);
+    };
+    file.rewind()?;
+    Ok(header(file, format)?.map(|picture| picture.size))
+}
 
 /// A picture format whose header the size read takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +114,10 @@ pub(crate) fn read_picture_header(
     path: &Path,
     format: PictureFormat,
 ) -> io::Result<Option<PictureHeader>> {
-    let file = File::open(path)?;
+    header(File::open(path)?, format)
+}
+
+fn header(file: impl Read + Seek, format: PictureFormat) -> io::Result<Option<PictureHeader>> {
     let size = match format {
         PictureFormat::Png => read_png_size(read_prefix(file)?),
         PictureFormat::Gif => read_gif_size(read_prefix(file)?),
@@ -119,7 +153,7 @@ impl PictureFormat {
 }
 
 // The file's first [`PICTURE_METADATA_MAX_BYTES`] bytes, held in memory.
-fn read_prefix(file: File) -> io::Result<Cursor<Vec<u8>>> {
+fn read_prefix(file: impl Read) -> io::Result<Cursor<Vec<u8>>> {
     let mut prefix = Vec::new();
     file.take(u64::try_from(PICTURE_METADATA_MAX_BYTES).expect("a few MiB fits a u64"))
         .read_to_end(&mut prefix)?;
@@ -190,7 +224,7 @@ fn read_gif_size(prefix: Cursor<Vec<u8>>) -> Option<ArtifactPictureSize> {
 
 // A WebP's size from its header, oriented by its EXIF chunk when it has one. The chunk scan seeks
 // through the file reading only chunk headers, and only the EXIF read holds bytes, under the limit.
-fn read_webp_header(reader: BufReader<File>) -> Option<PictureHeader> {
+fn read_webp_header(reader: BufReader<impl Read + Seek>) -> Option<PictureHeader> {
     let mut decoder = WebPDecoder::new(reader).ok()?;
     decoder.set_memory_limit(PICTURE_METADATA_MAX_BYTES);
     let (width, height) = decoder.dimensions();

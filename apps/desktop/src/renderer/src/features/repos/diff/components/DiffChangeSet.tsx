@@ -25,7 +25,7 @@ import { DiffToolbar } from "./DiffToolbar.js";
 import { ReviewDraft } from "./ReviewDraft.js";
 import { useDiffViewControls } from "../hooks/useDiffViewControls.js";
 import { useHunkLines } from "../hooks/useHunkWindows.js";
-import { fileCount, type DiffModel } from "../model.js";
+import { fileCount, type DiffFileChange, type DiffModel } from "../model.js";
 import { useDiffModelViewState } from "../hooks/useDiffModelViewState.js";
 import { useLineNotes } from "../hooks/useLineNotes.js";
 
@@ -150,8 +150,18 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
   const membership = useHunkLines(diff, lookup);
   const [onChange] = membership.matches;
   const clock = useBridgeClock();
-  function chooseFile(path: string | undefined, ordinal?: number): void {
+  function openPicture(path: string, ordinal: number, change: DiffFileChange["kind"]): void {
+    const comparison = diff.catalog?.comparison;
+    if (comparison)
+      props.view.openPicture?.(path, (signal) => comparison.picture(ordinal, change, signal));
+  }
+  function chooseFile(
+    path: string | undefined,
+    ordinal?: number,
+    picture?: DiffFileChange["kind"],
+  ): void {
     selectFilePath(path, undefined, ordinal);
+    if (path && ordinal !== undefined && picture) openPicture(path, ordinal, picture);
   }
   const subject = useMemo(() => ({ diff, selectedFilePath }), [diff, selectedFilePath]);
   // A tool can name an unchanged line outside the patch. Keep the file selected and
@@ -260,6 +270,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
                 navigation={diff.catalog ? navigation : undefined}
                 reload={props.reload}
                 model={diff}
+                openPicture={props.view.openPicture && openPicture}
                 editor={editor}
                 onDraftVisible={showDraft}
                 visit={modelViewState.visit}

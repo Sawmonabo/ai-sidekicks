@@ -127,6 +127,7 @@ interface GitDiffPageRequest {
     | { kind: "files"; start: number; count: number }
     | { kind: "find"; path: string }
     | { kind: "editor"; file: number }
+    | { kind: "picture"; file: number; before: boolean; offset: number; budget: number }
     | { kind: "commits"; start: number }
     | { kind: "commitSubject"; commit: number; offset: number; length: number }
     | { kind: "layout"; start: number }
@@ -137,6 +138,8 @@ type GitDiffPageResponse =
   | { kind: "files"; files: DiffCatalogFile[] }
   | { kind: "find"; file?: number }
   | { kind: "editor"; checkout: ReviewCheckout; openFile: ReviewFileOffer }
+  | { kind: "picture"; size: number; cost: number; data: Uint8Array }
+  | { kind: "pictureTooLarge" }
   | { kind: "commits"; commits: DiffCommit[]; subjectBytes?: number }
   | { kind: "commitSubject"; data: Uint8Array }
   | { kind: "layout"; bands: DiffBand[] }
@@ -145,6 +148,7 @@ type GitDiffPageResponse =
 interface DiffCatalogFile {
   file: DiffFile;
   editor: boolean; // whether the selected file has a checked editor target
+  picture: boolean; // the path suggests a supported picture, verified on open
   firstBand: number; // zero-based ordinal in the selection's layout
   bandCount: number; // zero for a file without a text layout
 }
@@ -679,6 +683,10 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 **Interrupted submissions.** The session saves a receipt before publishing, including for a verdict or summary without notes. A repeated submission key with the same request returns the recorded result once settled. While the outcome is unknown, the daemon refuses new submissions to that request and edits or removal of the selected notes. `git.review.recover` checks the original host identifiers and can discard unchanged unpublished drafts without posting a second review. If the host cannot establish the outcome, the reviewer checks the original request in a browser and supplies `resolution` to settle only the confirmed items locally.
 
 **The held-note store and its verbs.** Until the reviewer presses Add note, the session keeps unsaved words available across pane changes in memory. The daemon holds each added note beside the session's composer draft and staged files so a half-written review reaches the person's other devices. A press on the note returns to the original comparison, path, side and line or range. On a rename the note keeps both paths.
+
+A picture window selects one file ordinal and one side of the same subscription. Offset zero starts a fresh read. The service takes the full blob identifier from the selection, verifies the bytes and inspects the picture header. Working files must also match the checked regular entry on the owning disk. Originals in plain projects use the session capture. Workflow pictures use that run’s capture folder. The request grants no editor access and takes no path from the renderer.
+
+The quick look reads one side to completion before the next. Each page echoes that side’s encoded size and its cost including four bytes per pixel. The caller supplies the remaining picture budget. An over-budget side returns `pictureTooLarge`, and a failed or incomplete read never displays a partial pair. The final page releases the side’s scratch storage. A new read or a closed subscription drops an interrupted side. Changed pictures appear side by side with the original on the left. Added and deleted pictures show their one available side. Closing the session’s reader cancels outstanding calls.
 
 After the subscription acknowledgment, `git.diff.subscribe` sends one frame and keeps the selected output until cancellation or disconnect. Each `git.diff.page` call uses the same subscription, connection and session. The desktop admits pages only from the port holding the subscription. The daemon rechecks the checkout registration or workflow owner before and after the read. Files and commits start at zero and advance by the number of returned entries. When the final commit’s subject is partial, `subjectBytes` gives its full byte count. A `commitSubject` window reads from the same commit by zero-based ordinal and byte offset.
 

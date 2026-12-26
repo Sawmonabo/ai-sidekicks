@@ -18,7 +18,7 @@ import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLo
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { DIFF_FILE_ROW_HEIGHT_PX, DIFF_ROW_HEIGHT_REM } from "../measures.js";
 import type { FileNavigation } from "../hooks/useCatalogWindow.js";
-import { fileCount, type DiffModel, type DiffViewMode } from "../model.js";
+import { fileCount, type DiffModel, type DiffFileChange, type DiffViewMode } from "../model.js";
 import type { ReviewAnnotations } from "../review.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { ReviewSource, ReviewVisit } from "../history.js";
@@ -38,6 +38,9 @@ import { useDiffSyntax } from "../hooks/useDiffSyntax.js";
 /** Props for `DiffRenderer`. */
 export interface DiffRendererProps {
   readonly model: DiffModel;
+  readonly openPicture?:
+    | ((path: string, ordinal: number, change: DiffFileChange["kind"]) => void)
+    | undefined;
   readonly navigation?: FileNavigation | undefined;
   readonly review?: ReviewAnnotations | undefined;
   readonly editor?: ReturnType<typeof useLineNotes>;
@@ -322,6 +325,16 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         viewMode={props.viewMode}
         look="review"
         review={props.review}
+        openPicture={
+          props.openPicture && file?.picture && row.kind === "unshown-reason"
+            ? () =>
+                props.openPicture?.(
+                  file.path,
+                  (props.model.firstFile ?? 0) + fileIndex,
+                  file.change.kind,
+                )
+            : undefined
+        }
         editor={props.editor}
         visible={visible}
         onDraftVisible={visible ? props.onDraftVisible : undefined}

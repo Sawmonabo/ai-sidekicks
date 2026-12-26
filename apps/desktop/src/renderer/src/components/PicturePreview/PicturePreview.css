@@ -1,3 +1,14 @@
+.meridian-reader__comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-auto-flow: column;
+  gap: var(--meridian-space-2);
+  justify-items: center;
+  align-items: center;
+  min-block-size: 0;
+  max-inline-size: 100%;
+}
 .meridian-reader__picture {
   display: grid;
   place-items: center;

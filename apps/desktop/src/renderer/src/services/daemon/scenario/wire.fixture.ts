@@ -234,6 +234,7 @@ function comparisonPage(
             firstBand,
             bandCount: next - firstBand,
             editor: false,
+            picture: false,
           };
         }),
     };

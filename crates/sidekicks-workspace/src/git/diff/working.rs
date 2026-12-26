@@ -67,7 +67,7 @@ pub struct PlainCapture {
 }
 
 impl PlainCapture {
-    fn folder(&self, data_folder: &Path) -> PathBuf {
+    pub(super) fn folder(&self, data_folder: &Path) -> PathBuf {
         plain_capture_folder(
             &session_storage_folder(data_folder, &self.session_id),
             self.lineage_id,

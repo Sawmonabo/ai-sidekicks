@@ -390,6 +390,15 @@ macro_rules! diff_file {
         )+}
 
         impl DiffFile {
+            /// The full blob id on the selected side, if present in the patch.
+            pub fn blob(&self, before: bool) -> Option<&GitObjectId> {
+                match self {
+                    $(Self::$arm {old_blob_id, new_blob_id, ..} => {
+                        if before { old_blob_id.as_ref() } else { new_blob_id.as_ref() }
+                    },)+
+                }
+            }
+
             /// The destination or the deleted path, exactly as selected.
             pub fn path(&self) -> &FilesystemPath {
                 match self {

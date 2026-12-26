@@ -55,6 +55,7 @@ export type DiffRowLook =
       readonly review?: ReviewAnnotations | undefined;
       readonly editor?: ReturnType<typeof useLineNotes> | undefined;
       readonly folded?: boolean | undefined;
+      readonly openPicture?: (() => void) | undefined;
       readonly toggleFile?: ((path: string) => void) | undefined;
       readonly highlighted?: boolean;
       /** Reveal one more band of this row's gap. Only a `gap` row calls it. */
@@ -163,10 +164,22 @@ export const DiffRowView: React.MemoExoticComponent<
 
   if (row.kind === "unshown-reason") {
     const file = index.model.files[row.fileIndex];
+    const reason = row.words ?? (file === undefined ? "" : diffFileUnshownReason(file));
     return (
       <div {...rowProps} className="meridian-diff__row meridian-diff__row--unshown">
         <span role="cell">
-          {row.words ?? (file === undefined ? "" : diffFileUnshownReason(file))}
+          {!row.words && props.look === "review" && props.openPicture ? (
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              className="meridian-clickable-word"
+              onClick={props.openPicture}
+            >
+              {reason}
+            </button>
+          ) : (
+            reason
+          )}
         </span>
       </div>
     );

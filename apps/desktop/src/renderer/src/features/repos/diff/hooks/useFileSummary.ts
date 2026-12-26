@@ -52,7 +52,7 @@ export function useFileSummary(
       try {
         if (catalog && initial.files.length !== fileCount(initial)) {
           for await (const group of catalog.scan(clock, signal)) {
-            include(group.files.map((entry) => catalogFile(entry.file)));
+            include(group.files.map((entry) => catalogFile(entry.file, entry.picture)));
           }
         } else {
           for (let i = 0; i < initial.files.length; i += DIFF_FILE_GROUP)

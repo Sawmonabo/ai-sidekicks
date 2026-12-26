@@ -47,6 +47,7 @@ use crate::working_folder::{SessionWorkingFolder, WorkingFolderRepository};
 use crate::wsl::{Request, Work, distribution_place, require_absolute};
 
 mod gap;
+pub mod picture;
 mod working;
 
 pub(crate) use gap::snapshot::Snapshots;

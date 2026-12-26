@@ -118,6 +118,8 @@ export interface DiffFile {
   /** Wire-verbatim path, rendered as received and never re-rooted. */
   readonly path: string;
   readonly change: DiffFileChange;
+  /** This selection offers a checked picture read, independently of the editor action. */
+  readonly picture?: boolean;
   /** A grant is requested only when this header's editor action is pressed. */
   readonly editor?: { read: (signal: AbortSignal) => Promise<FilePathRef | undefined> } | undefined;
   /** Each side's own content identity, absent on sides the source did not pin. */
@@ -265,7 +267,8 @@ export function diffFileChangeNotes(file: DiffFile, place: DiffFileNotePlace): s
   if (file.modeChanged === true) {
     notes.push("mode changed");
   }
-  if (file.binary || place === "flow") {
+  if (file.picture) notes.push("picture");
+  else if (file.binary || place === "flow") {
     const reason = diffFileUnshownReason(file);
     if (reason !== undefined) notes.push(reason);
   }
@@ -278,6 +281,7 @@ export function diffFileChangeNotes(file: DiffFile, place: DiffFileNotePlace): s
  * cannot be drawn; absent for a file whose lines can be drawn.
  */
 export function diffFileUnshownReason(file: DiffFile): string | undefined {
+  if (file.picture && !file.hunks.length) return "View picture";
   if (file.binary === true) {
     return NO_PREVIEW_LINE;
   }

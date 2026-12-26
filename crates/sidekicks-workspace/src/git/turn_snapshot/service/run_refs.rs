@@ -16,6 +16,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::git::cat_file::{CatFileAnswerError, read_commit_refs};
 use crate::git::diff::catalog::{FileStream, stream};
+use crate::git::diff::document::picture::{Picture, read_blob};
 use crate::git::diff::document::{Document, Repository};
 use crate::git::diff::{self, DiffError};
 use crate::git::process::{GitCall, GitError};
@@ -85,6 +86,28 @@ pub enum RunDiffError {
 }
 
 impl TurnSnapshotService {
+    /// Read the admitted comparison's blob from this run's own capture folder.
+    /// A missing run, a moved folder or an incomplete transfer fails the read.
+    pub async fn workflow_picture(
+        &self,
+        place: Option<&Place>,
+        owner_folder: &Path,
+        run: WorkflowRunId,
+        blob: &GitObjectId,
+    ) -> Result<Picture, RunDiffError> {
+        let folder = self
+            .run_folder(place, RunContextKey::from(run), owner_folder)
+            .await?
+            .ok_or(RunDiffError::Missing)?;
+        Ok(read_blob(
+            &self.recorder.git,
+            place,
+            Repository::Workflow(Box::new(folder)),
+            blob,
+        )
+        .await?)
+    }
+
     /// Reopen only the capture that supplied this run's comparison. A missing or moved
     /// point is stale. Other Git, storage and transport failures propagate.
     pub async fn read_workflow_gap(

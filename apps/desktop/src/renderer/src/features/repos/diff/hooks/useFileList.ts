@@ -112,11 +112,11 @@ export function useFileEntries(list: List, first: number, last: number) {
             const base = group * DIFF_FILE_GROUP;
             const page = await catalog.group(base, signal);
             let at = prefix?.[group] ?? base;
-            for (const [offset, { file }] of page.entries()) {
+            for (const [offset, { file, picture }] of page.entries()) {
               if (!matches(file)) continue;
               if (at >= rank && at < end)
                 rows.set(at + 1, {
-                  ...changedFileEntry(catalogFile(file)),
+                  ...changedFileEntry(catalogFile(file, picture)),
                   ordinal: base + offset,
                 });
               at++;

@@ -55,6 +55,7 @@ pub(crate) enum Work {
     Changes(crate::git::diff::working::Query),
     ReviewFiles(PathBuf, Vec<FilesystemPath>),
     Document(Box<Document>),
+    Picture(Box<crate::git::diff::document::picture::Query>),
     ReplyPaths(
         PathBuf,
         PathBuf,
@@ -90,6 +91,7 @@ pub async fn serve(
     let Request(work) = serde_json::from_value(arguments)?;
     let resolver = RepoRootResolver::new(git.clone());
     match work {
+        Work::Picture(query) => query.serve(git, stream).await,
         Work::Changes(query) => crate::git::diff::working::serve(git, query, stream).await,
         Work::Clone(task) => crate::clone::storage::serve(git, task, stream).await,
         Work::Managed(task) => crate::managed::serve(git, task, stream).await,

@@ -43,15 +43,33 @@ pub(super) async fn checked(
     reopening: bool,
     read: impl FnOnce(CheckedFile<'_>) -> io::Result<ProjectFileReadResponse> + Send + 'static,
 ) -> io::Result<ProjectFileReadResponse> {
+    match with_file(root, relative, ProjectFileReadResponse::Stale {}, read).await {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => Ok(unavailable(reopening)),
+        Err(error) if is_missing_entry(&error) => Ok(unavailable(reopening)),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(unreadable(DiffFileUnreadableReason::PermissionDenied))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Check the same regular file before and after a read on its owning disk.
+pub(super) async fn with_file<T: Send + 'static>(
+    root: &Path,
+    relative: FilesystemPath,
+    stale: T,
+    read: impl FnOnce(CheckedFile<'_>) -> io::Result<T> + Send + 'static,
+) -> io::Result<Option<T>> {
     let stop = CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
-    let result = read_within_ceiling(root, move |root| {
+    read_within_ceiling(root, move |root| {
         if !crate::git::is_checkout_path(Path::new(relative.as_str())) || real_path(root)? != root {
-            return Ok(unavailable(reopening));
+            return Ok(None);
         }
         let path = root.join(relative.as_str());
         let Some(mut file) = open_checkout_file(root, &path)? else {
-            return Ok(unavailable(reopening));
+            return Ok(None);
         };
         let facts = file_facts_of(&file)?;
         let response = read(CheckedFile {
@@ -62,18 +80,11 @@ pub(super) async fn checked(
             stop: &stop,
         })?;
         if file_facts_of(&file)? != facts || entry_identity(&path)?.identity != facts.identity {
-            return Ok(ProjectFileReadResponse::Stale {});
+            return Ok(Some(stale));
         }
-        Ok(response)
+        Ok(Some(response))
     })
-    .await;
-    match result {
-        Err(error) if is_missing_entry(&error) => Ok(unavailable(reopening)),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            Ok(unreadable(DiffFileUnreadableReason::PermissionDenied))
-        }
-        other => other,
-    }
+    .await
 }
 
 /// Read a byte range or verify the requested digests on the selected handle.
@@ -155,7 +166,16 @@ pub(super) fn read_window(
     )
 }
 
-fn read_range(mut file: &File, size: u64, offset: u64) -> io::Result<Option<(Vec<u8>, Sha256Hex)>> {
+fn read_range(file: &File, size: u64, offset: u64) -> io::Result<Option<(Vec<u8>, Sha256Hex)>> {
+    let Some(bytes) = read_bytes(file, size, offset)? else {
+        return Ok(None);
+    };
+    let digest = Sha256Hex::new(base16ct::lower::encode_string(&Sha256::digest(&bytes)))
+        .expect("a SHA-256 digest in lowercase hex");
+    Ok(Some((bytes, digest)))
+}
+
+pub(super) fn read_bytes(mut file: &File, size: u64, offset: u64) -> io::Result<Option<Vec<u8>>> {
     let Some(remaining) = size.checked_sub(offset) else {
         return Ok(None);
     };
@@ -169,9 +189,7 @@ fn read_range(mut file: &File, size: u64, offset: u64) -> io::Result<Option<(Vec
             Err(error)
         };
     }
-    let digest = Sha256Hex::new(base16ct::lower::encode_string(&Sha256::digest(&bytes)))
-        .expect("a SHA-256 digest in lowercase hex");
-    Ok(Some((bytes, digest)))
+    Ok(Some(bytes))
 }
 
 fn unavailable(reopening: bool) -> ProjectFileReadResponse {

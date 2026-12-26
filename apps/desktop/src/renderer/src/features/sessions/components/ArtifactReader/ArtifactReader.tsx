@@ -19,7 +19,7 @@ import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import type { ArtifactRequest } from "#renderer/store/window/pane-open-requests.js";
+import type { ReaderRequest } from "#renderer/store/window/pane-open-requests.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 
 /** The conversation stays mounted while the inspector can open another document in its place. */
@@ -28,7 +28,7 @@ export function ArtifactReader({
   frameStore,
   bridge,
 }: ReaderProps): React.JSX.Element | null {
-  const [request, setRequest] = useState<ArtifactRequest>();
+  const [request, setRequest] = useState<ReaderRequest>();
   useLayoutEffect(
     () => frameStore.paneOpenRequests.onArtifact(session.sessionId, setRequest),
     [frameStore, session],
@@ -37,7 +37,7 @@ export function ArtifactReader({
   if (request === undefined) return null;
   return (
     <ReaderDialog
-      key={request.artifactId}
+      key={"read" in request ? request.visit : request.artifactId}
       request={request}
       session={session}
       bridge={bridge}
@@ -57,14 +57,25 @@ type Contents =
   | {
       readonly kind: "picture";
       readonly bytes: Uint8Array;
+      readonly before?: Uint8Array | undefined;
       readonly pageCount: number | undefined;
       readonly naturalSize: ArtifactPictureSize | undefined;
     };
 
 async function readContents(
   read: ArtifactReadCall,
-  request: ArtifactRequest,
+  request: ReaderRequest,
+  signal: AbortSignal,
 ): Promise<DaemonReply<Contents>> {
+  if ("read" in request) {
+    const result = await request.read(signal);
+    return result.status === "refused"
+      ? result
+      : {
+          status: "served",
+          value: { kind: "picture", ...result.value, naturalSize: undefined, pageCount: undefined },
+        };
+  }
   if (request.plan === true) return readStoredPlan(read, request.artifactId);
   const result = await readArtifactPage(read, request.artifactId, 0, undefined);
   if (result.status === "refused") return result;
@@ -84,7 +95,7 @@ async function readContents(
 }
 
 interface DialogProps extends Pick<ReaderProps, "session" | "bridge"> {
-  readonly request: ArtifactRequest;
+  readonly request: ReaderRequest;
   readonly close: () => void;
 }
 
@@ -93,7 +104,11 @@ function ReaderDialog({ request, session, bridge, close }: DialogProps): React.J
   const restoreFocus = useRef(true);
   const read = useCallback(
     (signal: AbortSignal) =>
-      readContents((params) => callDaemon(bridge, "artifact.read", params, { signal }), request),
+      readContents(
+        (params) => callDaemon(bridge, "artifact.read", params, { signal }),
+        request,
+        signal,
+      ),
     [bridge, request],
   );
   const { reply, retry } = useDaemonRead(read);
@@ -123,6 +138,7 @@ function ReaderDialog({ request, session, bridge, close }: DialogProps): React.J
         <PicturePreview
           naturalSize={reply.value.naturalSize}
           bytes={reply.value.bytes}
+          before={reply.value.before}
           name={request.name}
           pageCount={reply.value.pageCount}
           cover={request.cover}

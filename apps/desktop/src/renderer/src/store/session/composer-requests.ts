@@ -7,12 +7,14 @@
 // cleared waits here the same way, so the session's composer draws it whenever it is in view,
 // until the person's next key or edit in its line or its next act.
 
+import type { PictureRequest } from "../window/pane-open-requests.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import type {
   DiffBlock,
   DiffBand,
   DiffCommit,
   DiffCatalogFile,
+  DiffFile,
   GitDiffFrame,
 } from "@ai-sidekicks/contracts/git/local";
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
@@ -64,6 +66,11 @@ export interface ReviewComparison extends GitDiffFrame {
     signal: AbortSignal,
   ) => Promise<readonly DiffCatalogFile[]>;
   readonly find: (path: string, signal: AbortSignal) => Promise<number | undefined>;
+  readonly picture: (
+    file: number,
+    change: DiffFile["kind"],
+    signal: AbortSignal,
+  ) => ReturnType<PictureRequest["read"]>;
   readonly editor: (file: number, signal: AbortSignal) => Promise<FilePathRef | undefined>;
   /** A bounded slice of the global band directory, beginning at this exact ordinal. */
   readonly layout: (start: number, signal: AbortSignal) => Promise<readonly DiffBand[]>;

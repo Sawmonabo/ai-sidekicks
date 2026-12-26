@@ -183,6 +183,7 @@ export function diffModelFromRead(
       file.counts?.insertions === wire.additions &&
       file.counts.deletions === wire.deletions &&
       file.newestTurn === wire.newestTurn &&
+      file.picture === (wire.picture || undefined) &&
       file.binary === (wire.binary || undefined) &&
       file.modeChanged === (wire.modeChanged || undefined) &&
       file.unreadable === wire.unreadable &&
@@ -274,7 +275,12 @@ export async function projectFiles(
       const index = first + files.length;
       const existing = held.get(entry.file.path);
       if (existing && prior?.catalog === catalog) {
-        files.push({ ...entry.file, editor: existing.editor, indexed: existing.hunks });
+        files.push({
+          ...entry.file,
+          picture: entry.picture,
+          editor: existing.editor,
+          indexed: existing.hunks,
+        });
         continue;
       }
       const bands: DiffBand[] = [];
@@ -302,8 +308,9 @@ export async function projectFiles(
 }
 
 /** List rows and off-screen notes use the same change and count projection without any hunks. */
-export function catalogFile(file: WireDiffFile): DiffFile {
+export function catalogFile(file: WireDiffFile, picture?: boolean): DiffFile {
   return {
+    ...(picture && { picture: true }),
     path: file.path,
     change: changeOf(file),
     newestTurn: file.newestTurn,
@@ -319,6 +326,7 @@ export function catalogFile(file: WireDiffFile): DiffFile {
 }
 
 type IndexedFile = WireDiffFile & {
+  readonly picture?: boolean;
   readonly editor?: DiffFile["editor"];
   readonly patch?: string;
   readonly indexed?: DiffFile["hunks"] | null;
@@ -333,7 +341,7 @@ function indexFile(
   prior: DiffFile | undefined,
   replacements: (() => void)[],
 ): IndexedFile {
-  const { file } = entry;
+  const file = { ...entry.file, picture: entry.picture };
   const editor = entry.editor
     ? { read: (signal: AbortSignal) => comparison.editor(index, signal) }
     : undefined;
@@ -368,7 +376,7 @@ function diffFileFromWire(
   // Git can represent a change of type with two patches in one wire file.
   const parsed = file.patch ? parseFilePatch(file.patch, comparedStates) : [];
   return {
-    ...catalogFile(file),
+    ...catalogFile(file, file.picture),
     ...(file.patch === undefined ? {} : { patch: file.patch }),
     ...(file.indexed === null
       ? { hunks: [], patchUnavailable: { reason: "damaged" as const } }

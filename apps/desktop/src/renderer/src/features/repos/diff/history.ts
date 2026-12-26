@@ -12,6 +12,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { PERSISTENCE_RECORD_BYTE_CAP } from "#renderer/store/persistence/caps.js";
 import { DurableViewState } from "#renderer/store/persistence/durable-view-state.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
+import type { PictureRequest } from "#renderer/store/window/pane-open-requests.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { measureRecordByteLength } from "#renderer/store/persistence/value-classes.js";
@@ -49,6 +50,7 @@ export type ReviewLayout = Readonly<Record<string, string | number | boolean>>;
 export interface ReviewView {
   readonly store: UiStateStore;
   readonly history: ReviewHistory | undefined;
+  readonly openPicture?: (name: string, read: PictureRequest["read"]) => void;
   readonly restoredReview?: RestoredReview | undefined;
   readonly bridge: PlatformBridge;
 }

@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{Connection, params};
+use sidekicks_artifact::picture_size::picture_name;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::pages::{DiffBand, DiffBlock, DiffCatalogFile};
 use sidekicks_contracts::git::local::summary::GitDiffSummaryResponse;
-use sidekicks_contracts::git::local::{DiffCommit, DiffCommitAgent};
+use sidekicks_contracts::git::local::{DiffCommit, DiffCommitAgent, DiffFile};
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
 use sidekicks_contracts::repo::git_reads::{ProjectFileSide, ReviewFileOffer};
@@ -79,6 +80,7 @@ impl Catalog {
             .into_iter()
             .zip(spans)
             .map(|(entry, span)| DiffCatalogFile {
+                picture: offers_picture(&entry.file),
                 file: entry.file,
                 editor: !self.moved && entry.offer.is_some(),
                 first_band: SafeInt::from_usize(span.start),
@@ -93,6 +95,14 @@ impl Catalog {
             json_utf8_byte_length,
         )?);
         Ok(entries)
+    }
+
+    pub(super) async fn picture(&self, file: usize) -> Result<SelectedFile, ReviewError> {
+        let selected = self.files.entry(file).await?;
+        if !offers_picture(&selected.file) {
+            return Err(ReviewError::Unavailable);
+        }
+        Ok(selected)
     }
 
     pub(super) async fn editor(&self, file: usize) -> Result<ReviewFileOffer, ReviewError> {
@@ -194,6 +204,12 @@ impl Catalog {
             moved: false,
         })
     }
+}
+
+fn offers_picture(file: &DiffFile) -> bool {
+    (file.blob(false).is_some() || file.blob(true).is_some())
+        && (picture_name(file.path().as_str())
+            || matches!(file, DiffFile::Renamed { old_path, .. } if picture_name(old_path.as_str())))
 }
 
 impl Review {

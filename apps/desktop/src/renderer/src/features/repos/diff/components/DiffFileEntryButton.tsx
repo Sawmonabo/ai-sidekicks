@@ -3,7 +3,7 @@ import { useMemo } from "react";
 import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { type WindowedRowTargetProps } from "#renderer/components/WindowedListRow/WindowedListRow.js";
-import { type DiffFileListEntry } from "../file-entries.js";
+import { type ChangedFileEntry, type DiffFileListEntry } from "../file-entries.js";
 import { FilePathLabel } from "./FilePathLabel.js";
 import { DiffStepMark } from "./DiffStepMark.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -14,7 +14,11 @@ export type DiffFileEntryButtonProps = {
   readonly grouped: boolean;
   readonly failed: boolean;
   readonly isSelected: boolean;
-  readonly onSelectFilePath: (path: string | undefined, ordinal?: number) => void;
+  readonly onSelectFilePath: (
+    path: string | undefined,
+    ordinal?: number,
+    picture?: ChangedFileEntry["picture"],
+  ) => void;
 } & WindowedRowTargetProps;
 
 /**
@@ -44,13 +48,18 @@ export function DiffFileEntryButton({
         type="button"
         className="meridian-diff-files__entry meridian-focus-inset"
         aria-current={isSelected}
+        aria-haspopup={entry?.kind === "file" && entry.picture ? "dialog" : undefined}
         aria-disabled={!entry}
         aria-busy={!entry && !failed}
         aria-label={entry ? undefined : failed ? "File unavailable" : "Loading file"}
         {...targetProps}
         onClick={() => {
           if (entry)
-            onSelectFilePath(selectedPath, entry.kind === "file" ? entry.ordinal : undefined);
+            onSelectFilePath(
+              selectedPath,
+              entry.kind === "file" ? entry.ordinal : undefined,
+              entry.kind === "file" ? entry.picture : undefined,
+            );
         }}
       >
         {entryFace}
