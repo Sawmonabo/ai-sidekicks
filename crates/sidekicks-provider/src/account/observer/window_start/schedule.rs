@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::{WakeRefusal, WakeReply, WakeTimer, WallClock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::armed_instant::{ARM_RETRY_DELAY, ArmedInstant, InstantJob};
@@ -17,6 +18,7 @@ use sidekicks_std::scheduler::{
 };
 use tokio::sync::Notify;
 
+use super::resets::AccountWindows;
 use super::{ObserverShared, TurnPurpose, WINDOW_START_JOB};
 use crate::account::registry::HealthObserver;
 use crate::account::registry::read_hold::ReadHold;
@@ -33,14 +35,14 @@ struct ResetJob {
     armed: ArmedInstant,
     observer: Weak<ObserverShared>,
     account: ProviderAccountId,
-    reset: SystemTime,
+    check_at: SystemTime,
 }
 
 #[derive(Default)]
 struct Timers {
     accounts: HashMap<ProviderAccountId, Timer>,
     // The account's home serializes paid reads. A later one always gets a new identity.
-    admissions: HashMap<ProviderAccountId, (TurnPurpose, Arc<()>)>,
+    admissions: HashMap<ProviderAccountId, (TurnPurpose, Option<Arc<()>>)>,
     pending: BTreeSet<u64>,
     reconcile: bool,
     recovery: Option<ScheduledJobHandle>,
@@ -50,6 +52,20 @@ struct Timers {
 }
 
 impl Timers {
+    // A newer observation can make an unsent start unnecessary during provider setup.
+    // A pasted token's ordinary limits check has separate consent.
+    fn withdraw_window(
+        &mut self,
+        id: &ProviderAccountId,
+        generation: Option<CredentialGeneration>,
+    ) {
+        if let Some((TurnPurpose::Window(admitted), claim)) = self.admissions.get_mut(id)
+            && generation.is_none_or(|generation| generation == *admitted)
+        {
+            *claim = None;
+        }
+    }
+
     fn withdraw(&mut self, previous: Timer) {
         ArmedInstant::arm(&previous.job, None);
         if previous.wake {
@@ -92,8 +108,8 @@ fn booking_second(reset: SystemTime) -> u64 {
         .as_secs()
 }
 
-fn release_held_resets(resets: &mut BTreeSet<SystemTime>, hold: &ReadHold) {
-    if let Some(until) = hold.held_until.as_ref().and_then(|until| until.timestamp()) {
+fn release_held_resets(resets: &mut BTreeSet<SystemTime>, held_until: Option<&WireInstant>) {
+    if let Some(until) = held_until.and_then(WireInstant::timestamp) {
         *resets = resets.split_off(&SystemTime::from(until));
     }
 }
@@ -120,19 +136,21 @@ impl WindowSchedule {
         &self,
         id: &ProviderAccountId,
         wake: bool,
-        hold: &ReadHold,
-        resets: impl Iterator<Item = SystemTime>,
+        windows: &AccountWindows,
+        now: jiff::Timestamp,
     ) -> Result<(), ScheduleError> {
-        // Keep the ordinary check at the earliest reset. Only a reset outside the
-        // account's durable hold can warrant waking the machine.
-        let mut wake_resets: BTreeSet<_> = resets.collect();
-        let next = wake_resets.first().copied();
-        release_held_resets(&mut wake_resets, hold);
+        // A reset may be behind us while its check still lies ahead.
+        let mut wake_resets: BTreeSet<_> = windows.wake_resets(now).collect();
+        let next = windows.next_check(now);
+        release_held_resets(&mut wake_resets, windows.held_until.as_ref());
         let mut timers = lock(&self.timers);
         let timers = timers.as_mut().ok_or(ScheduleError::Stopped {
             job: WINDOW_START_JOB,
         })?;
-        let Some(reset) = next else {
+        if windows.due_at(now).is_none() {
+            timers.withdraw_window(id, None);
+        }
+        let Some(check_at) = next else {
             if let Some(previous) = timers.accounts.remove(id) {
                 timers.withdraw(previous);
             }
@@ -144,7 +162,7 @@ impl WindowSchedule {
                 .extend(wake_resets.iter().copied().map(booking_second));
         }
         if let Some(timer) = timers.accounts.get_mut(id)
-            && timer.job.reset == reset
+            && timer.job.check_at == check_at
         {
             if timer.wake {
                 timers
@@ -155,7 +173,7 @@ impl WindowSchedule {
             timer.wake = wake;
             // A fire may have disarmed the job just before the clock moved back.
             // Reusing the same owner leaves an already armed instant alone.
-            ArmedInstant::arm(&timer.job, Some(reset));
+            ArmedInstant::arm(&timer.job, Some(check_at));
             return Ok(());
         }
         if let Some(previous) = timers.accounts.remove(id) {
@@ -169,9 +187,9 @@ impl WindowSchedule {
             ),
             observer: self.observer.clone(),
             account: id.clone(),
-            reset,
+            check_at,
         });
-        ArmedInstant::arm(&job, Some(reset));
+        ArmedInstant::arm(&job, Some(check_at));
         timers.accounts.insert(
             id.clone(),
             Timer {
@@ -186,15 +204,17 @@ impl WindowSchedule {
     /// Remove only this account's affected bookings as its stored hold advances.
     pub(in crate::account::observer) fn apply_hold(&self, id: &ProviderAccountId, hold: &ReadHold) {
         let mut timers = lock(&self.timers);
-        if let Some(timers) = timers.as_mut()
-            && let Some(timer) = timers.accounts.get_mut(id)
-        {
+        let Some(timers) = timers.as_mut() else {
+            return;
+        };
+        timers.withdraw_window(id, None);
+        if let Some(timer) = timers.accounts.get_mut(id) {
             if timer.wake {
                 timers
                     .pending
                     .extend(timer.wake_resets.iter().copied().map(booking_second));
             }
-            release_held_resets(&mut timer.wake_resets, hold);
+            release_held_resets(&mut timer.wake_resets, hold.held_until.as_ref());
         }
     }
 
@@ -224,10 +244,11 @@ impl WindowSchedule {
 
     /// Withdraw a timer and its wake before a detached task can reapply an earlier setting.
     pub(in crate::account::observer) fn forget(&self, id: &ProviderAccountId) {
-        if let Some(timers) = lock(&self.timers).as_mut()
-            && let Some(timer) = timers.accounts.remove(id)
-        {
-            timers.withdraw(timer);
+        if let Some(timers) = lock(&self.timers).as_mut() {
+            timers.withdraw_window(id, None);
+            if let Some(timer) = timers.accounts.remove(id) {
+                timers.withdraw(timer);
+            }
         }
     }
 
@@ -257,8 +278,31 @@ impl WindowSchedule {
         let timers = timers.as_mut()?;
         let claim = Arc::new(());
         let admission = Arc::downgrade(&claim);
-        timers.admissions.insert(id.clone(), (purpose, claim));
+        timers.admissions.insert(id.clone(), (purpose, Some(claim)));
         Some(admission)
+    }
+
+    /// Withdraw an unsent start without dropping future wakes. A committed push
+    /// can withdraw only a start on the credential it observed.
+    pub(in crate::account::observer) fn withdraw_window(
+        &self,
+        id: &ProviderAccountId,
+        generation: Option<CredentialGeneration>,
+    ) {
+        if let Some(timers) = lock(&self.timers).as_mut() {
+            timers.withdraw_window(id, generation);
+        }
+    }
+
+    /// Only a withdrawn window check may be revisited. Opt-out and credential
+    /// replacement remove the entire admission, including its purpose.
+    pub(super) fn needs_recheck(&self, id: &ProviderAccountId) -> bool {
+        lock(&self.timers).as_ref().is_some_and(|timers| {
+            matches!(
+                timers.admissions.get(id),
+                Some((TurnPurpose::Window(_), None))
+            )
+        })
     }
 
     /// A retired credential withdraws any unsent request.
@@ -274,7 +318,7 @@ impl WindowSchedule {
         if let Some(timers) = lock(&self.timers).as_mut() {
             timers.admissions.retain(|_, (purpose, _)| match purpose {
                 TurnPurpose::Limits(writer, _) => keep_checks || *writer == HealthObserver::Probe,
-                TurnPurpose::Window => false,
+                TurnPurpose::Window(_) => false,
             });
         }
     }
@@ -623,8 +667,8 @@ impl InstantJob for ResetJob {
         async move {
             self.while_current(|observer| {
                 // The clock can move back between the signal and this handoff.
-                if self.reset > observer.wall_clock.now() {
-                    ArmedInstant::arm(&self, Some(self.reset));
+                if self.check_at > observer.wall_clock.now() {
+                    ArmedInstant::arm(&self, Some(self.check_at));
                 } else {
                     Arc::clone(observer).spawn_window_start(self.account.clone());
                 }
@@ -637,7 +681,7 @@ impl InstantJob for ResetJob {
     fn rearm(self: Arc<Self>) -> BoxFuture<'static, ()> {
         async move {
             self.while_current(|_| {
-                ArmedInstant::arm(&self, Some(self.reset));
+                ArmedInstant::arm(&self, Some(self.check_at));
             });
         }
         .boxed()

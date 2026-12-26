@@ -24,7 +24,7 @@ use sidekicks_store::database::statement::{
 
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observer::window_store::query_usage_windows;
-use crate::account::observer::{ObserverShared, ProviderAccountObserverError};
+use crate::account::observer::{ObserverShared, ProviderAccountObserverError, log_read_failure};
 use crate::account::registry::{RegisteredAccount, refusal_or_failure};
 use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::contract::account::ProviderAccountFigures;
@@ -100,14 +100,15 @@ impl ObserverShared {
     }
 
     /// Publish the committed projection under the same hold as sign-in and removal.
-    /// A push only moves the timers. It never asks the provider for another turn.
+    /// A push can move timers and withdraw an unsent start, never request another turn.
     /// Fails on a registry or quota read or when scheduling has stopped.
     pub(super) async fn publish_push(
         self: &Arc<Self>,
         updated: &UsageRateLimitUpdatedPayload,
     ) -> Result<(), ProviderAccountObserverError> {
         let publication = self.registry.publication().await;
-        let account = match publication.read(updated.provider_account_id.clone()).await {
+        let id = &updated.provider_account_id;
+        let account = match publication.read(id.clone()).await {
             Ok(account) => account,
             Err(ProviderAccountRegistryError::NotFound) => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -117,11 +118,17 @@ impl ObserverShared {
         {
             return Ok(());
         }
-        self.publish_windows(&account.account_id, Some(updated))
-            .await?;
+        // An unrelated display read failure must not leave a redundant start authorized.
         let armed = self.arm_windows(&account).await;
+        let published = self.publish_windows(id, Some(updated)).await;
         drop(publication);
         Arc::clone(self).spawn_wake_update();
+        if let Err(error) = published {
+            if let Err(failure) = armed {
+                log_read_failure(&failure);
+            }
+            return Err(error.into());
+        }
         armed.map(drop)
     }
 

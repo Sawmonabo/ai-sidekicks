@@ -1,17 +1,10 @@
-//! The window start: a provider counts each usage window from the first message after its reset,
-//! so while nobody works the window's clock stands still. At an account's reset the daemon spends
-//! one smallest turn there, in a throwaway process outside every session, so the new window runs
-//! from then.
+//! Start an account's usage windows with a small turn outside every session.
 //!
-//! - Every stored window counts, of every length: one is closed when its reset has passed or none
-//!   is stored, and one whose reset lies ahead is running.
-//! - A closed window is started when the account's last window-start turn came at or after its
-//!   reset. A missing reset never re-arms a window. One turn covers every closed window and its
-//!   time is written on the account's row in the write of its usage row, so a restart or a second
-//!   trigger spends no second turn on one reset.
-//! - It is looked at on the timer armed for the account's earliest reset ahead, re-armed at each
-//!   look, at the observer's start, at an account's registration, at each wake of the machine and
-//!   after each limits read.
+//! - Only a reported reset can make a window due. A reading without a reset preserves the last
+//!   one reported for that window on this credential. A future reset means the window is running.
+//! - One attempt covers all due windows. Its time is written with confirmed usage, so a restart
+//!   skips resets at or before that turn. Only the provider reports the next countdown.
+//! - Check at startup, registration, wake, each limits read and shortly after each known reset.
 //! - It runs only under the machine's freshness and window switches, and never while a
 //!   turn is live on the account, a turn that starts the window itself, nor on a login or a home
 //!   gone. A pasted token uses its own limits read for the turn and restarts its cadence.
@@ -23,24 +16,21 @@
 
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use futures::FutureExt as _;
-use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::account::record::{
-    ProviderAccountHealthState, ProviderAccountId,
+    CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
 };
-use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
 };
-use sidekicks_store::database::stored_column::optional_text_column;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, timeout_at};
 
 use crate::account::errors::ProviderAccountRegistryError;
+use crate::account::observer::window_start::resets::AccountWindows;
 use crate::account::observer::{
     ClosedWindow, ObserverShared, ProviderAccountObserver, ProviderAccountObserverError,
     READ_BOUND, ladder, log_read_failure, signed_out_token,
@@ -56,14 +46,15 @@ use crate::driver::contract::account::{
 use crate::driver::contract::error::DriverError;
 use crate::driver::ports::HeldRequest;
 
+mod resets;
 pub(super) mod schedule;
 
 /// A scheduled reset requires both switches. A token read follows the same consent
 /// as other limits reads, including the person's deliberate request.
 #[derive(Clone)]
 pub(super) enum TurnPurpose {
-    /// A window reset, including one started by a pasted token's limits read.
-    Window,
+    /// A window reset on this credential, including a pasted token's turn.
+    Window(CredentialGeneration),
     /// A limits read on the account's cadence or a deliberate check.
     Limits(HealthObserver, Option<Weak<()>>),
 }
@@ -72,7 +63,7 @@ impl TurnPurpose {
     /// Preserve the writer that asked for this observation through settlement.
     pub(super) fn writer(&self) -> HealthObserver {
         match self {
-            Self::Window => HealthObserver::Background,
+            Self::Window(_) => HealthObserver::Background,
             Self::Limits(writer, _) => *writer,
         }
     }
@@ -81,7 +72,7 @@ impl TurnPurpose {
     // when no explicit settings write has withdrawn the dispatch identity.
     fn is_current(&self, settings: &MachineSettings) -> bool {
         match self {
-            Self::Window => super::windows_enabled(settings),
+            Self::Window(_) => super::windows_enabled(settings),
             Self::Limits(writer, interval) => {
                 (*writer == HealthObserver::Probe || settings.keep_accounts_fresh)
                     && interval
@@ -98,17 +89,6 @@ const WINDOW_START_JOB: &str = "provider account window start";
 // for the driver to collect the final buffered usage before releasing the home.
 const WINDOW_TURN_SETTLEMENT: Duration = Duration::from_secs(35);
 
-const SELECT_WINDOW_RESETS_SQL: &str = "SELECT COALESCE(windows.resets_at, windows.last_reset_at)
-       FROM provider_account_usage_windows AS windows
-       JOIN provider_accounts AS accounts USING (account_id)
-      WHERE account_id = ?
-        AND windows.observed_credential_generation = accounts.credential_generation";
-
-const SELECT_WINDOW_START_SENT_SQL: &str = "
-  SELECT window_start_sent_at
-    FROM provider_accounts
-   WHERE account_id = ? AND removal_intent = 0";
-
 static RECORD_WINDOW_START_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
@@ -118,63 +98,6 @@ static RECORD_WINDOW_START_SQL: LazyLock<String> = LazyLock::new(|| {
    WHERE account_id = @account_id AND removal_intent = 0"
     )
 });
-
-// An account's stored windows' resets, `None` where none is stored, and its last window-start
-// turn.
-struct AccountWindows {
-    resets: Vec<Option<jiff::Timestamp>>,
-    last_sent: Option<jiff::Timestamp>,
-}
-
-impl AccountWindows {
-    async fn read(
-        reads: &DatabaseReadPool,
-        account_id: ProviderAccountId,
-    ) -> Result<Self, ProviderAccountRegistryError> {
-        reads
-            .read(ReadLength::Short, move |connection| {
-                let last_sent = connection
-                    .prepare_cached(SELECT_WINDOW_START_SENT_SQL)?
-                    .query_row([account_id.as_str()], |row| {
-                        optional_text_column(row, 0, WireInstant::try_from)
-                    })
-                    .optional()?
-                    .ok_or(ProviderAccountRegistryError::NotFound)?;
-                let resets = connection
-                    .prepare_cached(SELECT_WINDOW_RESETS_SQL)?
-                    .query_map([account_id.as_str()], |row| {
-                        optional_text_column(row, 0, WireInstant::try_from)
-                    })?
-                    .map(|reset| Ok(reset?.and_then(|reset| reset.timestamp())))
-                    .collect::<Result<_, rusqlite::Error>>()?;
-                Ok(Self {
-                    resets,
-                    last_sent: last_sent.and_then(|sent| sent.timestamp()),
-                })
-            })
-            .await
-    }
-
-    // Whether a window is closed at `now` and no window-start turn started it.
-    fn has_unstarted_closed_window(&self, now: jiff::Timestamp) -> bool {
-        self.resets
-            .iter()
-            .any(|reset| match (*reset, self.last_sent) {
-                (Some(reset), _) if reset > now => false,
-                (Some(reset), Some(sent)) => sent < reset,
-                (None, Some(_)) => false,
-                (_, None) => true,
-            })
-    }
-
-    fn upcoming(&self, now: jiff::Timestamp) -> impl Iterator<Item = SystemTime> {
-        self.resets
-            .iter()
-            .flatten()
-            .filter(move |reset| **reset > now)
-            .map(|reset| SystemTime::from(*reset))
-    }
-}
 
 impl ProviderAccountObserver {
     /// Wait out any booking already in progress and cancel all outstanding wakes before
@@ -324,7 +247,10 @@ impl ObserverShared {
                     self.windows.forget(id);
                     return Ok(None);
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    self.windows.withdraw_window(id, None);
+                    return Err(error.into());
+                }
             };
             self.arm_windows(&account).await
         }
@@ -347,18 +273,20 @@ impl ObserverShared {
             self.windows.forget(id);
             return Ok(None);
         };
-        let windows = AccountWindows::read(&self.database_reads, id.clone()).await?;
-        let hold = self.registry.read_hold(id.clone()).await?;
+        let windows = AccountWindows::read(self, id).await.inspect_err(|_| {
+            self.windows
+                .withdraw_window(id, Some(account.credential_generation))
+        })?;
         let now = ladder::timestamp(self.wall_clock.now());
         self.windows.arm(
             id,
             self.settings.borrow().wake_for_window_start,
-            &hold,
-            windows.upcoming(now),
+            &windows,
+            now,
         )?;
         Ok(windows
-            .has_unstarted_closed_window(now)
-            .then(|| (account.clone(), Arc::clone(legs))))
+            .due_at(now)
+            .map(|_| (account.clone(), Arc::clone(legs))))
     }
 
     /// Whether the machine's switches and this login permit window starts.
@@ -400,10 +328,12 @@ impl ObserverShared {
     // so the dispatch decision is ordered with the latest opt-out and no driver work
     // happens inside the hold.
     async fn admit_turn(
-        &self,
+        self: &Arc<Self>,
         payer: &RegisteredAccount,
-        purpose: TurnPurpose,
-    ) -> Result<Option<Weak<()>>, ProviderAccountRegistryError> {
+        purpose: &TurnPurpose,
+        recheck: bool,
+        deadline: Instant,
+    ) -> Result<Option<WindowTurnReceipt>, ProviderAccountRegistryError> {
         let _publication = self.registry.publication().await;
         let account = match self.registry.read(payer.account_id.clone()).await {
             Ok(account) => account,
@@ -413,27 +343,46 @@ impl ObserverShared {
         if !Self::same_payer(payer, &account) || !purpose.is_current(&self.settings.borrow()) {
             return Ok(None);
         }
-        match purpose {
-            TurnPurpose::Window => {
+        let id = account.account_id.clone();
+        if !self.can_read_account(&account, purpose.writer())
+            || (recheck && !self.windows.needs_recheck(&id))
+        {
+            return Ok(None);
+        }
+        // A committed push can revoke this identity without waiting for publication.
+        // Install it before opening the snapshot so an older read cannot outlive the push.
+        let Some(claim) = self.windows.admit(&id, purpose.clone()) else {
+            return Ok(None);
+        };
+        let check_at = match purpose {
+            TurnPurpose::Window(_) => {
                 if !self.can_start_windows(&account) {
                     return Ok(None);
                 }
-                let windows =
-                    AccountWindows::read(&self.database_reads, account.account_id.clone()).await?;
-                if !windows.has_unstarted_closed_window(ladder::timestamp(self.wall_clock.now())) {
+                let windows = AccountWindows::read(self, &id).await?;
+                let Some(at) = windows.due_at(ladder::timestamp(self.wall_clock.now())) else {
                     return Ok(None);
-                }
+                };
+                Some(at)
             }
             TurnPurpose::Limits(..) => {
                 if signed_out_token(&account).is_some() {
                     return Ok(None);
                 }
+                None
             }
-        }
-        if !self.can_read_account(&account, purpose.writer()) {
-            return Ok(None);
-        }
-        Ok(self.windows.admit(&account.account_id, purpose))
+        };
+        let purpose = purpose.clone();
+        let shared = Arc::downgrade(self);
+        Ok(Some(WindowTurnReceipt::until(deadline, move || {
+            let observer = shared.upgrade()?;
+            let now = observer.wall_clock.now();
+            (check_at.is_none_or(|at| ladder::timestamp(now) >= at)
+                && observer.account_is_idle(&id)
+                && purpose.is_current(&observer.settings.borrow())
+                && claim.strong_count() != 0)
+                .then_some(now)
+        })))
     }
 
     // Under the home's hold: the windows read again, since a turn that ended since the look may
@@ -456,22 +405,22 @@ impl ObserverShared {
         {
             return Ok(());
         }
-        let windows = AccountWindows::read(&self.database_reads, payer.account_id).await?;
-        if !windows.has_unstarted_closed_window(ladder::timestamp(self.wall_clock.now()))
-            || ladder::hold_in_force(&self.registry, &account.account_id, self.wall_clock.now())
-                .await?
-                .is_some()
+        let windows = AccountWindows::read(self, &account.account_id).await?;
+        if windows
+            .due_at(ladder::timestamp(self.wall_clock.now()))
+            .is_none()
         {
-            return Ok(());
+            return self.refresh_windows(&account.account_id).await.map(drop);
         }
         let folders = self
             .account_reader
             .resolve_account_folders(account.account_id.clone())
             .await
             .map_err(ProviderAccountObserverError::Folders)?;
+        let purpose = TurnPurpose::Window(account.credential_generation);
         if let Some(token_legs) = self.token_limits_legs_of(&account) {
             if self
-                .read_token_limits(&account, token_legs, folders, TurnPurpose::Window)
+                .read_token_limits(&account, token_legs, folders, purpose)
                 .await?
                 .is_none()
             {
@@ -481,10 +430,10 @@ impl ObserverShared {
             return self.refresh_windows(&account.account_id).await.map(drop);
         }
         let answer = self
-            .read_window_turn(&account, TurnPurpose::Window, |receipt| {
+            .read_window_turn(&account, purpose, |receipt| {
                 legs.start_window(
                     account.account_id.clone(),
-                    folders,
+                    folders.clone(),
                     account.observed_auth_mode,
                     receipt,
                 )
@@ -503,56 +452,70 @@ impl ObserverShared {
         self: &Arc<Self>,
         account: &RegisteredAccount,
         purpose: TurnPurpose,
-        start: impl FnOnce(WindowTurnReceipt) -> F,
+        start: impl Fn(WindowTurnReceipt) -> F,
     ) -> Result<ControlFlow<(), (Option<T>, WindowTurnReceipt)>, ProviderAccountObserverError>
     where
         F: Future<Output = Result<T, DriverError>>,
     {
         let deadline = Instant::now() + READ_BOUND;
-        let Some(claim) = self.admit_turn(account, purpose.clone()).await? else {
-            return Ok(ControlFlow::Break(()));
-        };
-        let shared = Arc::downgrade(self);
-        let id = account.account_id.clone();
-        let receipt = WindowTurnReceipt::until(deadline, move || {
-            let observer = shared.upgrade()?;
-            (observer.account_is_idle(&id)
-                && purpose.is_current(&observer.settings.borrow())
-                && claim.strong_count() != 0)
-                .then(|| observer.wall_clock.now())
-        });
-        let answer = {
-            let mut read = std::pin::pin!(start(receipt.clone()));
-            match timeout_at(deadline, &mut read).await {
-                Ok(Ok(answer)) => (Instant::now() < deadline).then_some(answer),
-                Ok(Err(_)) if receipt.was_withdrawn() => None,
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        "an account's window-start turn failed"
-                    );
-                    None
-                }
-                Err(_elapsed) => {
-                    tracing::warn!("an account's window-start turn took too long");
-                    if receipt.sent_at().is_some()
-                        && receipt.answer().is_none()
-                        && timeout_at(deadline + WINDOW_TURN_SETTLEMENT, read)
-                            .await
-                            .is_err()
-                    {
-                        tracing::warn!("a window-start turn did not settle after its deadline");
-                    }
-                    None
-                }
+        for recheck in [false, true] {
+            let Some(receipt) = self
+                .admit_turn(account, &purpose, recheck, deadline)
+                .await?
+            else {
+                break;
+            };
+            if Instant::now() >= deadline {
+                break;
             }
-        };
-        if receipt.answer().is_none()
-            && (receipt.was_withdrawn() || (receipt.sent_at().is_none() && receipt.is_withdrawn()))
-        {
-            return Ok(ControlFlow::Break(()));
+            let answer = if receipt.is_withdrawn() {
+                None
+            } else {
+                let mut read = std::pin::pin!(start(receipt.clone()));
+                match timeout_at(deadline, &mut read).await {
+                    Ok(Ok(answer)) => (Instant::now() < deadline).then_some(answer),
+                    Ok(Err(_)) if receipt.was_withdrawn() => None,
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "an account's window-start turn failed"
+                        );
+                        None
+                    }
+                    Err(_elapsed) => {
+                        tracing::warn!("an account's window-start turn took too long");
+                        if receipt.sent_at().is_some()
+                            && receipt.answer().is_none()
+                            && timeout_at(deadline + WINDOW_TURN_SETTLEMENT, read)
+                                .await
+                                .is_err()
+                        {
+                            tracing::warn!("a window-start turn did not settle after its deadline");
+                        }
+                        None
+                    }
+                }
+            };
+            let withdrawn =
+                receipt.was_withdrawn() || (receipt.sent_at().is_none() && receipt.is_withdrawn());
+            if receipt.answer().is_some() || !withdrawn {
+                return Ok(ControlFlow::Continue((answer, receipt)));
+            }
+            // A sparse usage push can leave other windows due. Recheck only a definitely
+            // unsent start in this home, with the original deadline and settings.
+            if receipt.sent_at().is_some()
+                || !matches!(purpose, TurnPurpose::Window(_))
+                || Instant::now() >= deadline
+                || !self.windows.needs_recheck(&account.account_id)
+            {
+                break;
+            }
         }
-        Ok(ControlFlow::Continue((answer, receipt)))
+        if matches!(purpose, TurnPurpose::Window(_)) {
+            // A clock rollback during provider setup can put this check in the future again.
+            self.refresh_windows(&account.account_id).await.map(drop)?;
+        }
+        Ok(ControlFlow::Break(()))
     }
 
     /// Writes a confirmed turn even when the rest of the read failed or expired. One write
@@ -728,14 +691,11 @@ mod tests {
         fixture.turns[provider].window_starts()
     }
 
-    // Every closed window, of either length on either provider, takes one turn, written as one
-    // usage row with no session, handed to the repricing, and a second look spends none; a running
-    // window takes none and arms the timer for its reset. Killed by a running window read as closed
-    // (a turn on the running cases), by a weekly window skipped (none on the weekly cases), by a
-    // turn sent again for one reset (two), and by a row never handed over.
+    // A passed reset spends once and hands the sessionless usage to repricing. A future
+    // reset only arms the timer. An unknown reset does neither.
     #[rstest]
     #[case::a_passed_weekly_reset_on_the_first_provider(first_provider(), WEEK, Reset::Passed, 1)]
-    #[case::no_stored_reset_on_the_second_provider(second_provider(), FIVE_HOURS, Reset::Absent, 1)]
+    #[case::no_stored_reset_on_the_second_provider(second_provider(), FIVE_HOURS, Reset::Absent, 0)]
     #[case::a_reset_within_five_hours_reads_as_started(
         second_provider(),
         FIVE_HOURS,

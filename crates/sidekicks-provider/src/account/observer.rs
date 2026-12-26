@@ -554,6 +554,11 @@ impl ProviderAccountObserver {
 
 impl AccountTurnObserver for ProviderAccountObserver {
     fn quota_pushed(&self, updated: UsageRateLimitUpdatedPayload) {
+        // The committed reading supersedes a pending launch before the task can run.
+        self.shared.windows.withdraw_window(
+            &updated.provider_account_id,
+            Some(updated.credential_generation),
+        );
         let shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
             if let Err(error) = shared.publish_push(&updated).await {

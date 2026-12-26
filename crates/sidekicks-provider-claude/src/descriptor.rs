@@ -136,7 +136,8 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     settings_file_word: "settings",
     allows_extended_goal_spelling: false,
     token_limits_line: Some(
-        "With automatic checks on, a short message checks limits every 5 minutes. Each check adds to spend.",
+        "With automatic checks on, a short message checks limits every 5 minutes. \
+         Each check adds to spend.",
     ),
     release_notes_address,
     plan_words: &[],
