@@ -6,15 +6,20 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 export function FilePathLabel({
   path,
   rowHasLabel = false,
+  nameOnly = false,
 }: {
   readonly path: string;
   readonly rowHasLabel?: boolean;
+  readonly nameOnly?: boolean;
 }): React.JSX.Element {
   const split = path.lastIndexOf("/") + 1;
   const label = (
     <span className="meridian-file-path">
       {split > 0 && (
-        <span className="meridian-file-path__folder" data-hover-label-overflow="">
+        <span
+          className={nameOnly ? "meridian-visually-hidden" : "meridian-file-path__folder"}
+          data-hover-label-overflow=""
+        >
           <bdi>{path.slice(0, split)}</bdi>
         </span>
       )}

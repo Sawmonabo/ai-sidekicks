@@ -11,6 +11,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 /** What one file-list row's control is drawn from, plus the row's target props. */
 export type DiffFileEntryButtonProps = {
   readonly entry: DiffFileListEntry | undefined;
+  readonly grouped: boolean;
   readonly failed: boolean;
   readonly isSelected: boolean;
   readonly onSelectFilePath: (path: string | undefined, ordinal?: number) => void;
@@ -24,13 +25,17 @@ export type DiffFileEntryButtonProps = {
  */
 export function DiffFileEntryButton({
   entry,
+  grouped,
   failed,
   isSelected,
   onSelectFilePath,
   ...targetProps
 }: DiffFileEntryButtonProps): React.JSX.Element {
   const selectedPath = entry?.kind === "file" ? entry.path : undefined;
-  const entryFace = useMemo(() => (entry ? renderEntryFace(entry) : undefined), [entry]);
+  const entryFace = useMemo(
+    () => (entry ? renderEntryFace(entry, grouped) : undefined),
+    [entry, grouped],
+  );
   // The path is the button's hover label, so the keyboard on the button shows a truncated path
   // whole, as the pointer anywhere on it does.
   return (
@@ -55,7 +60,7 @@ export function DiffFileEntryButton({
 }
 
 /** A row's words and figures: the reset's file count, or one file's path, notes and counts. */
-function renderEntryFace(entry: DiffFileListEntry): React.JSX.Element {
+function renderEntryFace(entry: DiffFileListEntry, grouped: boolean): React.JSX.Element {
   return entry.kind === "all-files" ? (
     <>
       <span className="meridian-diff-files__all">All files</span>
@@ -63,7 +68,7 @@ function renderEntryFace(entry: DiffFileListEntry): React.JSX.Element {
     </>
   ) : (
     <>
-      <FilePathLabel path={entry.path} rowHasLabel />
+      <FilePathLabel path={entry.path} nameOnly={grouped} rowHasLabel />
       {entry.turn === undefined ? null : <span>{entry.turn}</span>}
       {entry.stepName === undefined ? null : <DiffStepMark stepName={entry.stepName} />}
       {entry.changeNotes.length === 0 ? null : (

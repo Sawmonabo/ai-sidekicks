@@ -84,7 +84,11 @@ export interface DiffHunk {
   readonly pages?: HunkPages;
   /** Original hunk address, unchanged when adjacent summaries become readable. */
   readonly ordinal?: number;
-  /** Consecutive complete hunks whose checkpoints share one visible read. */
+  /** A continuation within one hunk has no separator or extra logical ordinal. */
+  readonly fragment?: number;
+  /** Mounted ancestors retain the readers supplying this interval. */
+  readonly parents?: readonly HunkBatch[] | undefined;
+  /** Consecutive layout summaries or complete hunks sharing one visible read. */
   readonly batch?: HunkBatch;
 }
 
@@ -198,6 +202,7 @@ export function diffLineText(line: DiffLine): string {
 /** Check either side without loading line text to resolve a note or file press. */
 export function hasDiffLine(hunk: DiffHunk, side: DiffSide, line: number): boolean {
   if (!hunk.pages && hunk.batch) {
+    if (hunk.batch.deferred) return true;
     const { band } = hunk.batch;
     return side === "base"
       ? line >= band.oldStart && line < band.oldEnd

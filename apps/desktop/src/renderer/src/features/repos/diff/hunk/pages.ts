@@ -10,6 +10,7 @@ import {
 } from "../model.js";
 import type { HunkRange } from "../patch-parse.js";
 import type { DiffRowIndex } from "../rows/flat-index.js";
+import type { Replacement } from "./replacement.js";
 import type { PatchSource } from "./bands.js";
 import { hunkLines } from "./lines.js";
 import { HunkLayouts, hunkBodyRowAt, type HunkBodyRow } from "./row-layout.js";
@@ -104,6 +105,7 @@ export class WindowFailure extends Error {
 /** Layout measurements are independent of the selected byte reader. */
 export class HunkPages {
   public readonly geometry: Geometry;
+  public readonly replacement: Replacement | undefined;
   public readonly source: PatchSource;
   readonly #bands: readonly DiffBand[];
   readonly #known: readonly DiffBlock[] | undefined;
@@ -115,7 +117,13 @@ export class HunkPages {
     WeakMap<readonly DiffLine[], readonly DiffLine[]>
   >();
 
-  public constructor(bands: readonly DiffBand[], source: PatchSource, known?: DiffBlock) {
+  public constructor(
+    bands: readonly DiffBand[],
+    source: PatchSource,
+    known?: DiffBlock,
+    replacement?: Replacement,
+  ) {
+    this.replacement = replacement;
     this.#bands = bands;
     this.source = source;
     this.#known = known ? [known] : undefined;
@@ -130,6 +138,10 @@ export class HunkPages {
   }
 
   public pieceCount(index: number): number {
+    if (this.replacement) {
+      const extra = this.replacement.unified.at(index, true);
+      return extra?.logical === index ? extra.extra + 1 : 1;
+    }
     const entry = this.geometry.at(index);
     return entry?.band.pieces[index - entry.first] ?? 1;
   }
@@ -297,11 +309,14 @@ export class HunkPages {
   async #side(index: number, piece: number, signal: AbortSignal): Promise<Side | undefined> {
     const entry = this.geometry.at(index);
     if (!entry || piece >= this.pieceCount(index)) return;
-    const blocks = await this.#blocks(entry, signal, piece);
-    let local = index - entry.first;
-    if (entry.band.pieces.length) {
+    const { band, first } = this.replacement
+      ? await this.replacement.locate(this.source, index, signal)
+      : entry;
+    const blocks = this.#known ?? (await this.source.blocks(band, signal, piece));
+    let local = index - first;
+    if (band.pieces.length) {
       let part = piece % DIFF_BAND_BLOCKS;
-      for (let n = 0; n < local; n++) part += entry.band.pieces[n] ?? 0;
+      for (let n = 0; n < local; n++) part += band.pieces[n] ?? 0;
       const block = blocks[part];
       if (!block) throw new Error("No such continuation in this window.");
       return { lines: await this.#load(block, signal), index: 0, first: index };

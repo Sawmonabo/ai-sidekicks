@@ -474,7 +474,15 @@ export function CheckoutReview({
           foldSlot={foldSlot}
           state={state}
           readAgain={checkout.retry}
-          empty="nothing to review"
+          empty={(model) =>
+            comparison.scope === "changes"
+              ? "No uncommitted changes"
+              : comparison.commitId
+                ? "No changes in this commit"
+                : comparison.scope === "changeRequest"
+                  ? `No changes in this ${words.name.toLowerCase()}`
+                  : `No changes against ${model.baseRef}`
+          }
           review={{
             session: review,
             comparison,

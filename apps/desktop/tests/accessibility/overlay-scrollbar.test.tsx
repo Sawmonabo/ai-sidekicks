@@ -22,7 +22,6 @@ import { ArtifactPayloadSection } from "#renderer/features/inspector/artifacts/c
 import { DiffFileList } from "#renderer/features/repos/diff/components/DiffFileList.js";
 import { DiffRenderer } from "#renderer/features/repos/diff/components/DiffRenderer.js";
 import { diffRendererProps } from "#renderer/features/repos/diff/components/DiffRenderer.test-support.js";
-import { DIFF_FILE_LIST_SCROLL_THRESHOLD } from "#renderer/features/repos/diff/caps.js";
 import {
   installOverlayScrollbarLibrary,
   waitForOverlayScrollbarLibrary,
@@ -100,7 +99,7 @@ describe("accessibility — the overlay scrollbar", () => {
     // Past the threshold, so the file list scrolls and attaches its bar.
     const diff = buildDiffFixture({
       ...SMALL_DIFF_SHAPE,
-      fileCount: DIFF_FILE_LIST_SCROLL_THRESHOLD * 3,
+      fileCount: 36,
     });
     const { container } = await renderSettled(
       <PlatformBridgeProvider bridge={bridge} clock={clock}>

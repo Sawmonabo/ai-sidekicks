@@ -4,7 +4,7 @@ import {
   DIFF_BAND_BLOCKS,
   type DiffBand,
   type DiffBlock,
-  type DiffFile as WireDiffFile,
+  type DiffCatalogFile,
 } from "@ai-sidekicks/contracts/git/local";
 import { HIGHLIGHT_SOURCE_MAX_BYTES } from "@ai-sidekicks/contracts/highlight";
 import { ReadScope } from "#renderer/lib/reads/scope.js";
@@ -30,6 +30,7 @@ export interface PatchRegion extends HunkRange {
 export class PatchSource {
   readonly #blocks = new MountedWindows<readonly DiffBlock[]>();
   readonly #bands: readonly DiffBand[];
+  readonly #count: number;
   readonly #digest: string | undefined;
   readonly #length: number | undefined;
   #selection: Selection;
@@ -38,13 +39,14 @@ export class PatchSource {
   public constructor(
     comparison: ReviewComparison,
     file: number,
-    selected: WireDiffFile,
+    entry: DiffCatalogFile,
     bands: readonly DiffBand[],
   ) {
     this.#bands = bands;
-    this.#digest = selected.patchDigest;
-    this.#length = selected.patchBytes;
-    this.#selection = selection(comparison, file, 0);
+    this.#count = entry.bandCount;
+    this.#digest = entry.file.patchDigest;
+    this.#length = entry.file.patchBytes;
+    this.#selection = selection(comparison, file, entry.firstBand, 0);
   }
 
   public get lost(): AbortSignal {
@@ -74,10 +76,12 @@ export class PatchSource {
   public replacement(
     comparison: ReviewComparison,
     file: number,
-    next: WireDiffFile,
+    entry: DiffCatalogFile,
     bands: readonly DiffBand[],
   ): (() => void) | undefined {
+    const next = entry.file;
     if (
+      this.#count !== entry.bandCount ||
       this.lost.aborted ||
       !this.#digest ||
       this.#digest !== next.patchDigest ||
@@ -112,7 +116,7 @@ export class PatchSource {
       return;
     return () => {
       const previous = this.lost;
-      this.#selection = selection(comparison, file, shift);
+      this.#selection = selection(comparison, file, entry.firstBand, shift);
       if (this.#lossHandlers) {
         for (const cancel of this.#lossHandlers) {
           previous.removeEventListener("abort", cancel);
@@ -120,6 +124,33 @@ export class PatchSource {
         }
       }
     };
+  }
+
+  /** Layout starts are file-relative. A rebind moves both the band and block origins. */
+  public async *bands(first: number, count: number, signal: AbortSignal): AsyncGenerator<DiffBand> {
+    const end = first + count;
+    if (end > this.#count) throw new Error("The layout is incomplete.");
+    while (first < end) {
+      signal.throwIfAborted();
+      const page =
+        this.#count === this.#bands.length
+          ? this.#bands.slice(first)
+          : await this.#read(signal, async ({ layout, file, shift, origin }) => {
+              const page = await layout(origin + first, signal);
+              const entries = page.slice(0, end - first);
+              if (entries.some((band) => band.file !== file))
+                throw new Error("The layout has changed.");
+              return shift
+                ? entries.map((band) => ({ ...band, start: band.start - shift }))
+                : entries;
+            });
+      if (!page.length) throw new Error("The layout is incomplete.");
+      for (const band of page) {
+        signal.throwIfAborted();
+        yield band;
+        if (++first === end) return;
+      }
+    }
   }
 
   public read(offset: number, length: number, signal: AbortSignal): Promise<Uint8Array> {
@@ -147,7 +178,7 @@ export class PatchSource {
   /** Reuse mounted checkpoints one band at a time. The optional color pass never
    * holds a reader for the entire file or seeks through an oversized insertion. */
   public async *regions(skipInsertions: boolean, signal: AbortSignal): AsyncGenerator<PatchRegion> {
-    for (const band of this.#bands) {
+    for await (const band of this.bands(0, this.#count, signal)) {
       signal.throwIfAborted();
       if ((skipInsertions && band.oldEnd === band.oldStart) || band.count > DIFF_BAND_BLOCKS) {
         // Only one oversized logical line can span more than a page of checkpoints.
@@ -232,13 +263,22 @@ export class PatchSource {
   }
 }
 
-/** Adjacent complete hunks. Each has one block, with no cross-boundary pairing. */
+/** One visible read, either a layout interval or a band of complete hunks. */
 export class HunkBatch {
   public readonly band: DiffBand;
   public readonly source: PatchSource;
+  public readonly deferred: boolean;
   readonly #windows = new MountedWindows<readonly DiffHunk[]>();
+  readonly #open: ((signal: AbortSignal) => Promise<readonly DiffHunk[]>) | undefined;
 
-  public constructor(band: DiffBand, source: PatchSource) {
+  public constructor(
+    band: DiffBand,
+    source: PatchSource,
+    open?: (signal: AbortSignal) => Promise<readonly DiffHunk[]>,
+    deferred = false,
+  ) {
+    this.#open = open;
+    this.deferred = deferred;
     this.band = band;
     this.source = source;
   }
@@ -252,12 +292,10 @@ export class HunkBatch {
 
   public load(signal: AbortSignal): Promise<readonly DiffHunk[]> {
     return this.#windows.read(this.band.start, signal, async (reader) => {
+      if (this.#open) return this.#open(reader);
       const blocks = await this.source.blocks(this.band, reader);
-      let head = this.band.newStart,
-        base = this.band.oldStart;
       return blocks.map((block, index) => {
         const first = block.newStart;
-        const gap = first - head;
         const band: DiffBand = {
           file: block.file,
           start: this.band.start + index,
@@ -280,12 +318,8 @@ export class HunkBatch {
           lines: [],
           precedingContext: [],
           ordinal: band.hunk,
-          batch: this,
           pages: new HunkPages([band], this.source, block),
-          ...(gap > 0 && { gap: { head, base, count: gap } }),
         };
-        head = band.newEnd;
-        base = band.oldEnd;
         return hunk;
       });
     });
@@ -298,17 +332,54 @@ export function patchSource(file: DiffFile): PatchSource | undefined {
   return (first?.pages ?? first?.batch)?.source;
 }
 
-/** Each mounted group substitutes its real hunk coordinates in the same file. */
-export function expandBatch(
-  original: DiffHunk,
-  loaded: readonly DiffHunk[],
+/** Advance only the sides of each hunk that are present. Loading a group
+ * inherits the original gap, so a continuation cannot add a separator. */
+export function contextRanges(
+  hunks: readonly DiffHunk[],
   hasContext: boolean,
-): readonly DiffHunk[] {
-  return loaded.map((part, index) => {
-    const { gap, ...body } = part;
-    const before = index === 0 ? original.gap : gap;
-    return hasContext && before ? { ...body, gap: before } : body;
+  original?: DiffHunk,
+) {
+  let head = 1,
+    base = 1;
+  const parents = original?.batch ? [...(original.parents ?? []), original.batch] : undefined;
+  const indexed = hunks.map((part, index) => {
+    const range = part.pages?.range;
+    const band = part.batch?.band;
+    const first = part.lines[0];
+    const start =
+      range?.newStart ??
+      band?.newStart ??
+      first?.headLineNumber ??
+      head + (first?.baseLineNumber ?? base) - base;
+    const before =
+      index === 0 && original
+        ? original.gap
+        : start > head
+          ? { base, head, count: start - head }
+          : undefined;
+    if (range) {
+      head = range.newStart + range.newLines;
+      base = range.oldStart + range.oldLines;
+    } else if (band) {
+      head = band.newEnd;
+      base = band.oldEnd;
+    } else {
+      base += start - head;
+      head = start;
+      for (const line of part.lines) {
+        if (line.headLineNumber !== undefined) head++;
+        if (line.baseLineNumber !== undefined) base++;
+      }
+    }
+    if (!parents && (!hasContext || !before)) return part;
+    return {
+      ...part,
+      ...(parents && { parents }),
+      ...(index === 0 && original?.fragment !== undefined && { fragment: original.fragment }),
+      ...(hasContext && before && { gap: before }),
+    };
   });
+  return { hunks: indexed, tail: { head, base } };
 }
 
 /** Only the outer summaries are needed to project folded files. */
@@ -330,17 +401,19 @@ export function indexPatch(bands: readonly DiffBand[], source: PatchSource): rea
   return hunks;
 }
 
-interface Selection extends Pick<ReviewComparison, "bytes" | "blocks" | "lost"> {
+interface Selection extends Pick<ReviewComparison, "bytes" | "blocks" | "layout" | "lost"> {
+  readonly origin: number;
   readonly file: number;
   readonly shift: number;
 }
 
 function selection(
-  { bytes, blocks, lost }: ReviewComparison,
+  { bytes, blocks, layout, lost }: ReviewComparison,
   file: number,
+  origin: number,
   shift: number,
 ): Selection {
-  return { bytes, blocks, lost, file, shift };
+  return { bytes, blocks, layout, lost, file, origin, shift };
 }
 
 function regionLines(

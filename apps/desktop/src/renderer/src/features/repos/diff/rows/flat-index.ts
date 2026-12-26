@@ -17,6 +17,7 @@ import {
   type DiffLine,
   type DiffViewMode,
 } from "../model.js";
+import { widestHunkLine, diffGutterDigitCount } from "./gutter.js";
 import type { GapSize } from "../gap-pages.js";
 import { DIFF_WINDOW_OVERSCAN_ROWS } from "../measures.js";
 import {
@@ -39,9 +40,19 @@ import {
 export class DiffMeasurements {
   public readonly layouts = new HunkLayouts();
   /** Rows added by explicitly opened gaps inside an otherwise skippable band. */
-  public readonly expansions = new WeakMap<object, number>();
+  public readonly expansions = new WeakMap<object, Map<string, number>>();
+  readonly #widths = new WeakMap<DiffHunk, number>();
   readonly #ids = new WeakMap<object, number>();
   #next = 1;
+
+  public widest(hunk: DiffHunk): number {
+    if (hunk.pages || hunk.batch) return widestHunkLine(hunk);
+    const held = this.#widths.get(hunk);
+    if (held !== undefined) return held;
+    const width = widestHunkLine(hunk);
+    this.#widths.set(hunk, width);
+    return width;
+  }
 
   /** Reserve one address per file, its hunks and a possible tail, per view mode. */
   public address(file: DiffFile, mode: DiffViewMode): number {
@@ -73,6 +84,7 @@ export class DiffRowIndex {
   readonly #model: DiffModel;
   readonly #fileSpans: readonly FileRowSpan[];
   readonly #rowCount: number;
+  public readonly exact: boolean;
   #bodyLayoutBuildCount = 0;
 
   public constructor(
@@ -97,6 +109,7 @@ export class DiffRowIndex {
 
     const fileSpans: FileRowSpan[] = [];
     let rowCursor = 0;
+    let exact = true;
     model.files.forEach((file, fileIndex) => {
       const startRowIndex = rowCursor;
       const id = measurements.address(source.files[fileIndex] ?? file, viewMode);
@@ -109,6 +122,7 @@ export class DiffRowIndex {
           id,
           startRowIndex,
           rowCount: 1,
+          gutter: 0,
           hasUnshownReason: false,
           probe: false,
           hunkSpans: [],
@@ -127,25 +141,32 @@ export class DiffRowIndex {
         const available = size?.unavailable
           ? 0
           : (hunk?.gap?.count ?? hunk?.precedingContext.length ?? tailCount);
-        const key = available > 0 ? diffGapKey(file, hunkIndex) : "";
+        const key = available > 0 && expansion.size ? diffGapKey(file, hunkIndex) : "";
         const { spans, rows } = contextRanges(available, expansion.get(key), gap, pieces);
-        const batch = hunk?.batch;
-        const pending = batch && !hunk?.pages ? batch : undefined;
+        const pending = hunk?.batch;
         const context = !!file.gap && !size?.unavailable;
-        if (batch && hunk?.pages) {
-          if (hunk.ordinal === batch.band.hunk) measurements.expansions.delete(batch);
-          else if (rows > 1)
-            measurements.expansions.set(
-              batch,
-              (measurements.expansions.get(batch) ?? 0) + rows - 1,
-            );
+        const parents = hunk?.parents ?? [];
+        const source = pending?.source ?? parents[0]?.source;
+        const changes = source && measurements.expansions.get(source);
+        const hidden =
+          context && pending ? (changes?.get(batchKey(pending, parents.length)) ?? 0) : 0;
+        if (context && source && parents.length && (changes || rows > 1)) {
+          const extras = changes ?? new Map<string, number>();
+          for (const [depth, parent] of parents.entries()) {
+            const key = batchKey(parent, depth);
+            const first =
+              parent.band.hunk === hunk?.ordinal &&
+              (hunk?.fragment === undefined || parent.band.start === hunk.fragment);
+            const extra = (first ? 0 : (extras.get(key) ?? 0) + Math.max(0, rows - 1)) + hidden;
+            if (extra) extras.set(key, extra);
+            else extras.delete(key);
+          }
+          if (!changes && extras.size) measurements.expansions.set(source, extras);
         }
         const bodyLayout: HunkBodyLayout = pending
           ? {
               kind: "identity",
-              rowCount:
-                pending.length(viewMode === "split", context) +
-                (context ? (measurements.expansions.get(pending) ?? 0) : 0),
+              rowCount: pending.length(viewMode === "split", context) + hidden,
             }
           : measurements.layouts.for(hunk?.pages ?? hunk?.lines ?? [], viewMode);
         const bodyExtras = hunk?.pages
@@ -153,7 +174,11 @@ export class DiffRowIndex {
           : undefined;
         const prior = bodyExtras?.total ?? 0;
         const separate = Boolean(
-          hunk && (!file.gap || size?.unavailable) && !available && hunkIndex > 0,
+          hunk &&
+          hunk.fragment === undefined &&
+          (!file.gap || size?.unavailable) &&
+          !available &&
+          hunkIndex > 0,
         );
         const hunkRowCount = (separate ? 1 : 0) + rows + hunkBodyRowCount(bodyLayout) + prior;
         if (hunkRowCount === 0) return;
@@ -173,7 +198,11 @@ export class DiffRowIndex {
         });
         fileRowCount += hunkRowCount;
       }
+      let widest =
+        total !== undefined && file.tail ? total + Math.max(0, file.tail.base - file.tail.head) : 0;
       file.hunks.forEach((hunk, index) => {
+        if (hunk.batch?.deferred) exact = false;
+        widest = Math.max(widest, measurements.widest(hunk));
         this.#bodyLayoutBuildCount += 1;
         append(hunk, index);
       });
@@ -187,6 +216,7 @@ export class DiffRowIndex {
         id,
         startRowIndex,
         rowCount: fileRowCount,
+        gutter: diffGutterDigitCount(widest),
         hasUnshownReason,
         ...(size?.unavailable && { unavailable: size.unavailable }),
         probe,
@@ -195,6 +225,7 @@ export class DiffRowIndex {
       rowCursor += fileRowCount;
     });
 
+    this.exact = exact;
     this.#fileSpans = fileSpans;
     this.#rowCount = rowCursor;
   }
@@ -256,15 +287,15 @@ export class DiffRowIndex {
       const context = spanAt(hunkSpan.context, withinHunk);
       if (!context) return;
       if (!context.shown) {
-        const foot =
-          hunkIndex === this.#model.files[fileIndex]?.hunks.length &&
-          context.end === hunkSpan.available;
+        const file = this.#model.files[fileIndex];
+        if (!file) return;
+        const foot = hunkIndex === file.hunks.length && context.end === hunkSpan.available;
         const top = hunkIndex === 0 && context.offset === 0;
         return {
           kind: "gap",
           fileIndex,
           hunkIndex,
-          key: hunkSpan.key,
+          key: hunkSpan.key || diffGapKey(file, hunkIndex),
           start: context.offset,
           edge: foot ? "foot" : top ? "top" : "middle",
           hiddenLineCount: context.end - context.offset,
@@ -380,7 +411,12 @@ export class DiffRowIndex {
     const span = spanAt(file.hunkSpans, local);
     if (!span) return position;
     const offset = local - span.startRowIndex;
-    if (offset >= span.contextRows) return address(span.id, offset - span.contextRows + 1);
+    if (offset >= span.contextRows) {
+      const fragment = this.#model.files[file.fileIndex]?.hunks[span.hunkIndex]?.fragment;
+      return fragment === undefined
+        ? address(span.id, offset - span.contextRows + 1)
+        : [span.id, "fragment", fragment, offset].join("/");
+    }
     const context = spanAt(span.context, offset);
     if (!context || !context.shown) return [span.id, context?.offset].join(":");
     const localRow = offset - context.startRowIndex;
@@ -481,6 +517,11 @@ export class DiffRowIndex {
     return;
   }
 
+  /** One width for both sides, independent of which checkpoints are mounted. */
+  public gutter(file: number): number {
+    return this.#fileSpans[file]?.gutter ?? 0;
+  }
+
   /** A folded, failed or expanded file always occupies one span. */
   public rowIndexOfFile(fileIndex: number): number | undefined {
     return this.#fileSpans[fileIndex]?.startRowIndex;
@@ -522,8 +563,13 @@ export function hunkOrdinal(file: DiffFile, index: number): number {
   return (last?.ordinal ?? 0) + (last?.batch && !last.pages ? last.batch.band.hunks : 1);
 }
 
+function batchKey(batch: NonNullable<DiffHunk["batch"]>, depth: number): string {
+  return [batch.band.start, depth].join("/");
+}
+
 /** A file span retains its original file index regardless of the row count before it. */
 interface FileRowSpan {
+  readonly gutter: number;
   readonly id: number;
   readonly fileIndex: number;
   readonly startRowIndex: number;

@@ -42,11 +42,12 @@ export class HunkLayouts {
 
   /** Numeric offsets stay proportional to oversized source lines. */
   public extras(pages: HunkPages, mode: DiffViewMode): Continuations | undefined {
+    if (pages.replacement) return pages.replacement[mode];
     if (!pages.geometry.continuations) return;
     const cache = mode === "split" ? this.#split : this.#unified;
     let held = cache.get(pages.geometry);
     if (!held) {
-      held = new Continuations(pages, this, mode);
+      held = continuedRows(pages, this, mode);
       cache.set(pages.geometry, held);
     }
     return held;
@@ -65,6 +66,52 @@ export class HunkLayouts {
         ? lines.offset(run.lineIndex, mode, signedLine)
         : number - run.number;
     return (mode === "split" ? run.row : run.lineIndex) + local;
+  }
+}
+
+/** Ordered exceptions to one row per logical line, built as layout pages arrive. */
+export class Continuations {
+  readonly #rows: number[] = [];
+  readonly #prior = [0];
+
+  public get total(): number {
+    return this.#prior.at(-1) ?? 0;
+  }
+
+  public append(row: number, parts: number): void {
+    if (parts < 2) return;
+    if (this.#rows.at(-1) === row) {
+      // A split pair adds only the longer side's continuations.
+      this.#prior[this.#rows.length] = Math.max(this.total, (this.#prior.at(-2) ?? 0) + parts - 1);
+    } else {
+      this.#rows.push(row);
+      this.#prior.push(this.total + parts - 1);
+    }
+  }
+
+  public at(offset: number, logical = false) {
+    let low = 0,
+      high = this.#rows.length;
+    while (low < high) {
+      const index = Math.floor((low + high) / 2);
+      if ((this.#rows[index] ?? 0) + (logical ? 0 : (this.#prior[index] ?? 0)) <= offset)
+        low = index + 1;
+      else high = index;
+    }
+    if (!low) return;
+    return this.entry(low - 1);
+  }
+
+  public entry(index: number) {
+    const first = this.#rows[index];
+    if (first === undefined) return;
+    const prior = this.#prior[index] ?? 0;
+    return {
+      logical: first,
+      startRowIndex: first + prior,
+      prior,
+      extra: (this.#prior[index + 1] ?? 0) - prior,
+    };
   }
 }
 
@@ -188,60 +235,18 @@ export function hunkLinePartners(lines: readonly DiffLine[]): Int32Array {
 
 type Body = readonly DiffLine[] | HunkPages;
 
-// The same split row may carry two long lines. Only the longer side adds rows.
-class Continuations {
-  public readonly total: number;
-  readonly #offsets: Uint32Array;
-  readonly #prior: Uint32Array;
-  public constructor(pages: HunkPages, layouts: HunkLayouts, mode: DiffViewMode) {
-    const count = pages.geometry.continuations;
-    const rows = new Uint32Array(count),
-      lengths = new Uint32Array(count);
-    let cursor = 0;
-    pages.geometry.pieces((index, parts) => {
-      const line = pages.position(index);
-      const signed = line?.headLineNumber ?? -(line?.baseLineNumber ?? 0);
-      const row = layouts.offset(pages, mode, signed);
-      if (row === undefined || parts < 2) return;
-      rows[cursor] = row;
-      lengths[cursor++] = parts - 1;
-    });
-    const order = Uint32Array.from({ length: cursor }, (_, i) => i);
-    order.sort((a, b) => (rows[a] ?? 0) - (rows[b] ?? 0));
-    this.#offsets = new Uint32Array(cursor);
-    this.#prior = new Uint32Array(cursor + 1);
-    let filled = 0;
-    for (const index of order) {
-      const row = rows[index] ?? 0;
-      if (filled === 0 || this.#offsets[filled - 1] !== row) this.#offsets[filled++] = row;
-      this.#prior[filled] = Math.max(
-        this.#prior[filled] ?? 0,
-        (this.#prior[filled - 1] ?? 0) + (lengths[index] ?? 0),
-      );
-    }
-    this.#offsets = this.#offsets.subarray(0, filled);
-    this.total = this.#prior[filled] ?? 0;
-  }
-
-  public at(offset: number, logical = false) {
-    let low = 0,
-      high = this.#offsets.length;
-    while (low < high) {
-      const index = Math.floor((low + high) / 2);
-      if ((this.#offsets[index] ?? 0) + (logical ? 0 : (this.#prior[index] ?? 0)) <= offset)
-        low = index + 1;
-      else high = index;
-    }
-    if (!low) return;
-    const first = this.#offsets[low - 1] ?? 0,
-      prior = this.#prior[low - 1] ?? 0;
-    return {
-      logical: first,
-      startRowIndex: first + prior,
-      prior,
-      extra: (this.#prior[low] ?? 0) - prior,
-    };
-  }
+function continuedRows(pages: HunkPages, layouts: HunkLayouts, mode: DiffViewMode): Continuations {
+  const result = new Continuations();
+  const rows: { row: number; parts: number }[] = [];
+  pages.geometry.pieces((index, parts) => {
+    const line = pages.position(index);
+    const signed = line?.headLineNumber ?? -(line?.baseLineNumber ?? 0);
+    const row = layouts.offset(pages, mode, signed);
+    if (row !== undefined && parts > 1) rows.push({ row, parts });
+  });
+  rows.sort((left, right) => left.row - right.row);
+  for (const { row, parts } of rows) result.append(row, parts);
+  return result;
 }
 
 interface NumberedRun {

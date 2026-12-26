@@ -34,7 +34,6 @@ import { DiffRowView } from "./DiffRowView.js";
 import { DiffMeasurements, DiffRowIndex } from "../rows/flat-index.js";
 import { useIntralineSegmentCache } from "../hooks/useIntralineSegmentCache.js";
 import { useDiffSyntax } from "../hooks/useDiffSyntax.js";
-import { diffFileGutterDigitCount, diffGutterDigitCount } from "../rows/gutter.js";
 
 /** Props for `DiffRenderer`. */
 export interface DiffRendererProps {
@@ -72,7 +71,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
     return failed;
   });
 
-  const windows = useHunkWindows(props.model);
+  const windows = useHunkWindows(props.model, props.folded);
   const { expansion, expand, totals, pages } = useDiffGaps(
     props.model,
     props.visit,
@@ -109,14 +108,6 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
 
   const intraline = useIntralineSegmentCache(props.model);
   const syntax = useDiffSyntax(props.model, pages?.syntax);
-  // Each file's line-number columns, read once per model.
-  const gutterDigitCounts = useMemo(
-    () =>
-      props.model.files.map((file) =>
-        props.folded?.has(file.path) ? 0 : diffFileGutterDigitCount(file),
-      ),
-    [props.model, props.folded],
-  );
   const {
     destination,
     moving,
@@ -196,7 +187,11 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   if (index.rowCount === 0) {
     return (
       <div className="meridian-diff meridian-diff--empty">
-        <Nothing kind="empty" placement="block" title="nothing to review" />
+        <Nothing
+          kind="empty"
+          placement="block"
+          title={`No changes against ${props.model.baseRef}`}
+        />
       </div>
     );
   }
@@ -256,11 +251,15 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
       continue;
     }
     const file = index.model.files[fileIndex];
+    const directory = file?.hunks[0]?.batch;
+    if (directory?.deferred && file && !props.folded?.has(file.path))
+      windows.visible.add(directory);
     const hunk = "hunkIndex" in row ? file?.hunks[row.hunkIndex] : undefined;
     const batch = hunk?.batch;
+    for (const parent of hunk?.parents ?? []) windows.visible.add(parent);
     if (batch) windows.visible.add(batch);
-    if (batch && !hunk.pages && row.kind === "line") {
-      const key = JSON.stringify([fileIndex, batch.band.hunk]);
+    if (batch && row.kind === "line") {
+      const key = JSON.stringify([fileIndex, batch.band.start]);
       const announce =
         virtualRow.index >= (virtualizer.range?.startIndex ?? 0) && !announced.has(key);
       if (announce) announced.add(key);
@@ -311,9 +310,6 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
     const visible =
       virtualRow.index >= (virtualizer.range?.startIndex ?? 0) &&
       virtualRow.index <= (virtualizer.range?.endIndex ?? -1);
-    const total = file?.gap && totals.get(file.gap)?.total;
-    const widest =
-      total === undefined || !file?.tail ? 0 : total + Math.max(0, file.tail.base - file.tail.head);
     rows.push(
       <DiffRowView
         key={virtualRow.key}
@@ -348,10 +344,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         pages={pages}
         announceGap={announceGap}
         onContextReady={onContextReady}
-        gutterDigitCount={Math.max(
-          gutterDigitCounts[row.fileIndex] ?? 0,
-          diffGutterDigitCount(widest),
-        )}
+        gutterDigitCount={index.gutter(row.fileIndex)}
         {...(measure && { rowElementRef: measure })}
       />,
     );
@@ -390,7 +383,9 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         className="meridian-diff__content"
         role="table"
         aria-labelledby={scrollerId}
-        aria-rowcount={fileCount(props.model) === props.model.files.length ? index.rowCount : -1}
+        aria-rowcount={
+          index.exact && fileCount(props.model) === props.model.files.length ? index.rowCount : -1
+        }
         style={{ blockSize }}
       >
         <div {...(continuation === undefined && windowOffset)}>

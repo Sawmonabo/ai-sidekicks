@@ -152,7 +152,16 @@ export function useDiffPosition(
       before.index.model !== index.model &&
       before.index.rowCount === index.rowCount &&
       !pending.current;
-    const row = openingJump ? landing : stay || projectionOnly ? undefined : restore(index, point);
+    // End follows the last file through a directory, its final band and any
+    // trailing context probe. Manual movement withdraws that intent immediately.
+    const end = openingJump ? !!jump?.end : !!pending.current?.end;
+    const row = end
+      ? index.rowCount - 1
+      : openingJump
+        ? landing
+        : stay || projectionOnly
+          ? undefined
+          : restore(index, point);
     if (openingJump || before?.index !== index) pending.current = undefined;
     if (row !== undefined && (openingJump || before?.index !== index)) {
       const target = index.rowAt(row);
@@ -160,12 +169,13 @@ export function useDiffPosition(
       const reveal =
         target?.kind === "gap" && typeof line === "number" ? index.reveal(target, line) : undefined;
       const waiting =
+        (end &&
+          target?.kind !== "file-header" &&
+          target &&
+          index.model.files[target.fileIndex]?.hunks[0]?.batch?.deferred) ||
         target?.kind === "probe" ||
         (target?.kind === "line" &&
-          Boolean(
-            index.model.files[target.fileIndex]?.hunks[target.hunkIndex]?.batch &&
-            !index.model.files[target.fileIndex]?.hunks[target.hunkIndex]?.pages,
-          )) ||
+          (end || Boolean(index.model.files[target.fileIndex]?.hunks[target.hunkIndex]?.batch))) ||
         (target?.kind === "line" &&
           typeof line === "number" &&
           Boolean(
@@ -180,14 +190,15 @@ export function useDiffPosition(
       const belowHeader =
         point === opening && Boolean(jump?.target) && target?.kind !== "file-header";
       if (waiting || belowHeader || (typeof offset === "number" && offset > 0))
-        pending.current = { index, row, point, belowHeader };
+        pending.current = { index, row, point, belowHeader, end };
       if (
         openingJump ||
+        end ||
         foldedHeader.current !== undefined ||
         !current ||
         start + current.index !== row
       )
-        move({ row, within: 0, end: openingJump && Boolean(jump?.end) });
+        move({ row, within: 0, end });
       if (reveal !== undefined && target?.kind === "gap") expand(target, reveal, screen);
     }
     const save = (): void => {
@@ -269,6 +280,13 @@ export function useDiffPosition(
         (row?.kind === "context" &&
           (!element.classList.contains("meridian-diff__row--line") ||
             (typeof piece === "number" && Math.min(piece, (parts ?? Infinity) - 1) > row.piece)));
+      if (held.end) {
+        if (waiting || (row && index.model.files[row.fileIndex]?.hunks[0]?.batch?.deferred)) return;
+        pending.current = undefined;
+        virtualizer.scrollToIndex(held.row - start, { align: "end" });
+        remember();
+        return;
+      }
       if (held.belowHeader) {
         // Explicit jumps keep the target (including a pending read or retry) clear of
         // the wrapped header. Saved offsets already describe the scroller itself.
@@ -357,6 +375,7 @@ function restore(index: DiffRowIndex, saved: ReviewLayout): number | undefined {
 }
 
 interface Placement {
+  readonly end: boolean;
   readonly belowHeader: boolean;
   readonly point: ReviewLayout;
   readonly row: number;

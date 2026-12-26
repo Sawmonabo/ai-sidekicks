@@ -61,6 +61,7 @@ export function useDiffGaps(
     });
   }, [model, publish]);
   const active = useMemo(() => {
+    if (model.catalog) return;
     const keys = new Set<string>();
     for (const file of model.files) {
       if (file.gap && totals.get(file.gap)?.unavailable) continue;
@@ -75,10 +76,7 @@ export function useDiffGaps(
   useLayoutEffect(() => {
     // An evicted batch still owns its expanded ranges. Only the mounted
     // checkpoints can enumerate all of its keys.
-    if (
-      model.catalog ||
-      model.files.some((file) => file.gap && file.hunks.some((hunk) => hunk.batch))
-    ) {
+    if (!active || model.files.some((file) => file.gap && file.hunks.some((hunk) => hunk.batch))) {
       visit?.rememberGaps(expansion);
       return;
     }

@@ -8,9 +8,11 @@ import {
 import { sameCheckout } from "#renderer/services/daemon/session/workspace.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { FileCatalog, groupStart } from "./catalog.js";
-import { indexPatch, PatchSource, patchSource } from "./hunk/bands.js";
+import { contextRanges, PatchSource, patchSource } from "./hunk/bands.js";
+import { indexDirectory } from "./hunk/directory.js";
 import {
   DIFF_FILE_GROUP,
+  DIFF_BAND_BLOCKS,
   type DiffBand,
   type DiffCatalogFile,
   type DiffFile as WireDiffFile,
@@ -276,7 +278,10 @@ export async function projectFiles(
         continue;
       }
       const bands: DiffBand[] = [];
-      for (let ordinal = entry.firstBand; ordinal < next; ordinal++) {
+      // The endpoints locate a large file and its tail. The body stays on the
+      // selection until someone unfolds the file or follows a link into it.
+      const stride = entry.bandCount > DIFF_BAND_BLOCKS ? entry.bandCount - 1 : 1;
+      for (let ordinal = entry.firstBand; ordinal < next; ordinal += stride) {
         if (ordinal >= start + layout.length) {
           start = ordinal;
           layout = await comparison.layout(ordinal, signal);
@@ -345,14 +350,14 @@ function indexFile(
     JSON.stringify(prior.change) === JSON.stringify(changeOf(file)) &&
     JSON.stringify(prior.gap) === JSON.stringify(file.gap)
   ) {
-    const replace = patchSource(prior)?.replacement(comparison, index, file, bands);
+    const replace = patchSource(prior)?.replacement(comparison, index, entry, bands);
     if (replace) {
       replacements.push(replace);
       return { ...file, editor, ...(prior.gap && { gap: prior.gap }), indexed: prior.hunks };
     }
   }
-  const source = new PatchSource(comparison, index, file, bands);
-  return { ...file, editor, indexed: indexPatch(bands, source) };
+  const source = new PatchSource(comparison, index, entry, bands);
+  return { ...file, editor, indexed: indexDirectory(bands, source, entry.bandCount) };
 }
 
 function diffFileFromWire(
@@ -374,52 +379,21 @@ function diffFileFromWire(
               ...(previous.gap && { gap: previous.gap }),
               ...(previous.tail && { tail: previous.tail }),
             }
-          : contextRanges(file, file.indexed)
+          : withContext(file, file.indexed)
         : parsed === undefined
           ? unreadablePatch(file.patch ?? "")
-          : contextRanges(
+          : withContext(
               file,
               parsed.flatMap((part) => part.hunks),
             )),
   };
 }
 
-/** A deletion can have no head line, and an insertion no base line. Advance only the
- * sides a hunk actually holds. Provider text alone never authorizes a disk read. */
-function contextRanges(
+function withContext(
   file: WireDiffFile,
   hunks: DiffFile["hunks"],
 ): Pick<DiffFile, "hunks" | "gap" | "tail"> {
-  if (!file.gap || !hunks.length) return { hunks };
-  let base = 1;
-  let head = 1;
-  const indexed = hunks.map((hunk) => {
-    const first = hunk.lines[0];
-    const count =
-      hunk.batch && !hunk.pages
-        ? hunk.batch.band.newStart - head
-        : hunk.pages
-          ? hunk.pages.range.newStart - head
-          : first?.headLineNumber !== undefined
-            ? first.headLineNumber - head
-            : (first?.baseLineNumber ?? base) - base;
-    const gap = { base, head, count };
-    head += count;
-    base += count;
-    if (hunk.batch && !hunk.pages) {
-      head = hunk.batch.band.newEnd;
-      base = hunk.batch.band.oldEnd;
-    } else if (hunk.pages) {
-      head += hunk.pages.range.newLines;
-      base += hunk.pages.range.oldLines;
-    }
-    for (const line of hunk.lines) {
-      if (line.headLineNumber !== undefined) head += 1;
-      if (line.baseLineNumber !== undefined) base += 1;
-    }
-    return count > 0 ? { ...hunk, gap } : hunk;
-  });
-  return { gap: file.gap, hunks: indexed, tail: { base, head } };
+  return file.gap && hunks.length ? { gap: file.gap, ...contextRanges(hunks, true) } : { hunks };
 }
 
 /** The wire file's kind, with the path a rename came from, which the wire sends exactly then. */

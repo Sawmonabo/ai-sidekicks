@@ -27,7 +27,7 @@ export function ComparisonChanges({
   readonly state: PushDrivenReadState<DiffModel>;
   readonly paused?: boolean;
   readonly readAgain: () => void;
-  readonly empty: string;
+  readonly empty: string | ((model: DiffModel) => string);
   readonly review?: ReviewAnnotations;
   readonly source: ReviewSource;
   readonly view: ReviewView;
@@ -90,7 +90,7 @@ export function ComparisonChanges({
         foldSlot={foldSlot}
         diff={model}
         review={review}
-        empty={empty}
+        empty={typeof empty === "string" ? empty : empty(model)}
       />
     </>
   );

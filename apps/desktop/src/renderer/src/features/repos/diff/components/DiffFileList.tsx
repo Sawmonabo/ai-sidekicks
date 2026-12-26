@@ -14,9 +14,9 @@ import {
   useWindowedRovingIndex,
 } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { DIFF_FILE_ROW_HEIGHT_PX } from "../measures.js";
-import { DIFF_FILE_LIST_SCROLL_THRESHOLD } from "../caps.js";
+import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { HIDDEN_SELECTION_COPY } from "../file-entries.js";
-import { fileCount, type DiffModel } from "../model.js";
+import type { DiffModel } from "../model.js";
 import { DiffFileEntryButton } from "./DiffFileEntryButton.js";
 
 /** What the changed-file list is drawn from. */
@@ -34,9 +34,8 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
   const filterId = useId();
   const [filterText, publishFilterText] = useState("");
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const scrollerScrollbarRef = useDrawOverlayScrollbar(scrollerRef, {
-    isEnabled: fileCount(props.diff) > DIFF_FILE_LIST_SCROLL_THRESHOLD,
-  });
+  const scrollerScrollbarRef = useDrawOverlayScrollbar(scrollerRef);
+  const rowHeight = Math.max(DIFF_FILE_ROW_HEIGHT_PX, Math.ceil(1.5 * useRootFontSizePx()));
   const { list, position } = useFileList(props.diff, filterText, props.selectedFilePath);
   const { matchCount } = list;
   const rowCount = (matchCount ?? 0) + 1;
@@ -52,7 +51,7 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
     start,
     advance,
     move,
-  } = useRowBand(list, rowCount, openingIndex, scrollerRef, undefined, DIFF_FILE_ROW_HEIGHT_PX);
+  } = useRowBand(list, rowCount, openingIndex, scrollerRef, undefined, rowHeight);
   useLayoutEffect(() => advance(() => undefined));
   const virtualRows = entryWindow.getVirtualItems();
   const entries = useFileEntries(
@@ -60,6 +59,31 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
     start + (virtualRows[0]?.index ?? 0),
     start + (virtualRows.at(-1)?.index ?? 0),
   );
+  // Folder headings add height to their first button without becoming keyboard stops.
+  // Test the flat height so grouping cannot keep itself active after the column grows.
+  const grouped = rowCount * rowHeight > (entryWindow.scrollRect?.height ?? Infinity);
+  useLayoutEffect(() => {
+    entryWindow.measure();
+  }, [entryWindow, rowHeight, grouped, list]);
+  const headings = new Map<number, string>();
+  if (grouped) {
+    for (const row of virtualRows) {
+      const index = start + row.index;
+      const entry = entries.at(index);
+      if (entry?.kind !== "file") continue;
+      const folder = parentDirectory(entry.path);
+      const prior = entries.at(index - 1);
+      if (folder && (prior?.kind !== "file" || parentDirectory(prior.path) !== folder))
+        headings.set(index, folder);
+    }
+  }
+  useLayoutEffect(() => {
+    for (const row of virtualRows) {
+      if (!entries.at(start + row.index)) continue;
+      const height = headings.has(start + row.index) ? rowHeight * 2 : rowHeight;
+      if (row.size !== height) entryWindow.resizeItem(row.index, height);
+    }
+  });
   const failure = list.failure ?? position.failure ?? entries.failure;
   // Programmatic selection reveals once. Scrolling past that row must leave
   // the nearest mounted stop in place until another keyboard or selection move.
@@ -106,15 +130,14 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
         />
       </label>
       <div className="meridian-diff-files__scroller" ref={scrollerScrollbarRef}>
-        {/* Only the measured band contributes to the scroll box. Each row sits at
-            its own offset. Row height lives in `measures.ts`, and the sheet reads it. */}
+        {/* Only the measured band contributes to the scroll box. */}
         <ul
           className="meridian-diff-files__list"
           aria-busy={matchCount === undefined && !failure}
           style={
             {
               blockSize: entryWindow.getTotalSize(),
-              "--meridian-diff-file-row-height": `${String(DIFF_FILE_ROW_HEIGHT_PX)}px`,
+              "--meridian-diff-file-row-height": `${String(rowHeight)}px`,
             } as React.CSSProperties
           }
           onKeyDown={(event) => {
@@ -128,6 +151,7 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
           {virtualRows.map((virtualRow) => {
             const index = start + virtualRow.index;
             const entry = entries.at(index);
+            const heading = headings.get(index);
             return (
               // Each row says how long the list is and where it sits, since the window mounts
               // only a slice. The tab stop is the button inside, not the `<li>`: the row is
@@ -143,13 +167,21 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
                 style={{ transform: `translateY(${String(virtualRow.start)}px)` }}
               >
                 {(targetProps) => (
-                  <DiffFileEntryButton
-                    entry={entry}
-                    failed={!!failure}
-                    isSelected={index === currentIndex}
-                    onSelectFilePath={props.onSelectFilePath}
-                    {...targetProps}
-                  />
+                  <>
+                    {heading && (
+                      <span role="heading" aria-level={3} className="meridian-diff-files__folder">
+                        <bdi>{heading}</bdi>
+                      </span>
+                    )}
+                    <DiffFileEntryButton
+                      grouped={grouped}
+                      entry={entry}
+                      failed={!!failure}
+                      isSelected={index === currentIndex}
+                      onSelectFilePath={props.onSelectFilePath}
+                      {...targetProps}
+                    />
+                  </>
                 )}
               </WindowedListRow>
             );
@@ -165,4 +197,9 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
       ) : null}
     </div>
   );
+}
+
+function parentDirectory(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash < 0 ? "" : path.slice(0, slash);
 }

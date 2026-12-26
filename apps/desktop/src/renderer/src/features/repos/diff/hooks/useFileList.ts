@@ -94,7 +94,8 @@ export function useFileList(diff: DiffModel, text: string, selected: string | un
 
 /** Read by visible rank. A single rare match can skip many complete source groups. */
 export function useFileEntries(list: List, first: number, last: number) {
-  const start = groupStart(Math.max(0, first - 1));
+  // Keep the preceding match at a page boundary so one folder run gets one heading.
+  const start = Math.max(0, groupStart(Math.max(0, first - 1)) - 1);
   const end = Math.min(list.matchCount ?? 0, groupStart(Math.max(0, last - 1)) + DIFF_FILE_GROUP);
   const revision = useMemo(() => ({ start, end }), [start, end]);
   const { value } = useSubjectRead<Rows, Rows>(

@@ -6,6 +6,8 @@ import { comparisonReadFailure } from "#renderer/services/daemon/session/compari
 import { PERSISTENCE_RECORD_BYTE_CAP } from "#renderer/store/persistence/caps.js";
 import { wideHashOf } from "#renderer/lib/text/hash.js";
 import { type ReviewHistory, type ReviewLayout, ReviewVisit } from "../history.js";
+import { ReadScope } from "#renderer/lib/reads/scope.js";
+import { contextRanges } from "../hunk/bands.js";
 import { HunkLayouts, hunkBodyRowCount } from "../hunk/row-layout.js";
 import { type FileNavigation, useCatalogWindow } from "./useCatalogWindow.js";
 import { useFileSummary } from "./useFileSummary.js";
@@ -74,11 +76,13 @@ export function useDiffModelViewState(
       saved: visit.folds,
     }),
   );
+  const measured = useDeferredFolds(diff, defaults, folds);
   const folded = useMemo(() => {
     const paths = new Set<string>();
-    for (const file of diff.files) if (closed(file, folds, defaults)) paths.add(file.path);
+    for (const file of diff.files)
+      if (closed(file, folds, defaults, measured.paths)) paths.add(file.path);
     return paths;
-  }, [diff, folds, defaults]);
+  }, [diff, folds, defaults, measured.paths]);
   const collective = useAllFolded(initial, folds, defaults, folded.size === diff.files.length);
   const restoring = !restored && (!!openingLayout["anchor"] || !!request);
 
@@ -102,7 +106,8 @@ export function useDiffModelViewState(
     setRestored(true);
     setSelected(file?.path);
     setJump(destination);
-    if (file && (!defaults || closed(file, folds, defaults))) chooseFold(file.path, false);
+    if (file && (!defaults || file.hunks[0]?.batch?.deferred || closed(file, folds, defaults)))
+      chooseFold(file.path, false);
   }
   function interrupt(): void {
     opening?.cancelPendingOpen();
@@ -209,7 +214,7 @@ export function useDiffModelViewState(
         : opening,
     allFolded: collective.all,
     defaultWidth: summary.width,
-    failure: failure ?? summary.failure ?? collective.failure,
+    failure: failure ?? summary.failure ?? measured.failure ?? collective.failure,
     selectFilePath: (path: string | undefined, target?: ReviewLine, ordinal?: number) => {
       interrupt();
       seek(ordinal ?? path ?? 0, (file) =>
@@ -255,11 +260,82 @@ function choice(path: string, folds: Folds): boolean | undefined {
   return folds.manual.get(hash) ?? folds.all ?? (typeof saved === "boolean" ? saved : undefined);
 }
 
-function closed(file: DiffFile, folds: Folds, defaults: Defaults | undefined): boolean {
+function closed(
+  file: DiffFile,
+  folds: Folds,
+  defaults: Defaults | undefined,
+  measured?: ReadonlySet<string>,
+): boolean {
   return (
     choice(file.path, folds) ??
-    !!(defaults && initiallyFolded(file, defaults.screen, defaults.mode))
+    (measured?.has(file.path) ||
+      !!(defaults && initiallyFolded(file, defaults.screen, defaults.mode)))
   );
+}
+
+interface DeferredFolds {
+  readonly paths: ReadonlySet<string>;
+  readonly failure?: ReturnType<typeof comparisonReadFailure>;
+}
+
+// On a tall display the minimum row count may fit while the full file does not.
+function useDeferredFolds(
+  diff: DiffModel,
+  defaults: Defaults | undefined,
+  folds: Folds,
+): DeferredFolds {
+  const ambiguous = useMemo(
+    () =>
+      diff.files.filter(
+        (file) =>
+          defaults &&
+          file.hunks[0]?.batch?.deferred &&
+          choice(file.path, folds) === undefined &&
+          !initiallyFolded(file, defaults.screen, defaults.mode),
+      ),
+    [diff, defaults, folds],
+  );
+  return useSubjectRead<DeferredFolds, DeferredFolds>(
+    ambiguous,
+    undefined,
+    (_key, signal) => {
+      if (!defaults || !ambiguous.length) return;
+      return (async () => {
+        const paths = new Set(ambiguous.map((file) => file.path));
+        try {
+          for (const file of ambiguous)
+            if (!(await measureDeferred(file, defaults, signal))) paths.delete(file.path);
+          return { paths };
+        } catch (error) {
+          return { paths, failure: comparisonReadFailure(error) };
+        }
+      })();
+    },
+    {
+      unsettled: () => ({ paths: new Set(ambiguous.map((file) => file.path)) }),
+      settled: (value) => value,
+    },
+  ).value;
+}
+
+async function measureDeferred(
+  file: DiffFile,
+  defaults: Defaults,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const root = file.hunks[0];
+  if (!root?.batch?.deferred) return false;
+  const scope = new ReadScope();
+  try {
+    const hunks = await root.batch.load(AbortSignal.any([signal, scope.openRound().signal]));
+    return initiallyFolded(
+      { ...file, hunks: contextRanges(hunks, !!file.gap, root).hunks },
+      defaults.screen,
+      defaults.mode,
+    );
+  } finally {
+    scope.abandon();
+  }
 }
 
 /** One open file decides the aggregate. Only an otherwise completely folded
@@ -309,7 +385,11 @@ function useAllFolded(
                 catalog.current,
               );
               const file = projected.files[offset];
-              if (!file || !closed(file, folds, defaults)) return { all: false };
+              if (
+                !file ||
+                (!closed(file, folds, defaults) && !(await measureDeferred(file, defaults, signal)))
+              )
+                return { all: false };
             }
           }
           return { all: true };
@@ -357,13 +437,24 @@ function initiallyFolded(file: DiffFile, screen: number, mode: DiffViewMode): bo
       )
   )
     return true;
+  if (
+    file.counts &&
+    !file.patchUnavailable &&
+    Math.max(file.counts.insertions, file.counts.deletions) > screen
+  )
+    return true;
   const layouts = new HunkLayouts();
   let count = 0;
   for (const [index, hunk] of file.hunks.entries()) {
     // A type change can put the opening lines of the new file in the second hunk.
     if (hunk.batch?.band.generated || hunk.pages?.geometry.generated) return true;
-    if (hunk.gap || hunk.precedingContext.length || (!file.gap && index > 0)) count++;
-    if (hunk.batch && !hunk.pages) {
+    if (
+      hunk.gap ||
+      hunk.precedingContext.length ||
+      (!file.gap && index > 0 && hunk.fragment === undefined)
+    )
+      count++;
+    if (hunk.batch) {
       count += hunk.batch.length(mode === "split", !!file.gap);
       if (count > screen) return true;
       continue;

@@ -5,33 +5,38 @@ import { comparisonReadFailure } from "#renderer/services/daemon/session/compari
 import { WindowFailure } from "../hunk/pages.js";
 import { ReadScope } from "#renderer/lib/reads/scope.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
-import { type HunkBatch, expandBatch } from "../hunk/bands.js";
+import { type HunkBatch, contextRanges } from "../hunk/bands.js";
 import { projectFiles } from "../read-model.js";
 import { fileCount, hasDiffLine, type DiffHunk, type DiffModel } from "../model.js";
 import type { ReviewLine } from "../review.js";
 
 /** Only mounted batches are substituted into the sparse comparison. */
-export function useHunkWindows(model: DiffModel) {
+export function useHunkWindows(model: DiffModel, folded?: ReadonlySet<string>) {
   const windows = useMemo(() => new Windows(), []);
   const held = useSyncExternalStore(windows.subscribe, windows.snapshot);
   const visible = new Set<HunkBatch>();
+  // A directory supplies exact counts even when the viewport has scrolled past
+  // the file. Its individual layout pages leave as soon as their rows unmount.
+  for (const file of model.files) {
+    const root = file.hunks[0]?.batch;
+    if (root?.deferred && held.has(root) && !folded?.has(file.path)) visible.add(root);
+  }
   useEffect(() => {
     windows.show(visible);
   });
   useEffect(() => () => windows.clear(), [windows]);
   const shown = useMemo(() => {
     if (!held.size) return model;
+    function project(hunk: DiffHunk, context: boolean): DiffHunk | readonly DiffHunk[] {
+      const loaded = hunk.batch && held.get(hunk.batch);
+      if (!loaded) return hunk;
+      return contextRanges(loaded, context, hunk).hunks.flatMap((child) => project(child, context));
+    }
     return {
       ...model,
       files: model.files.map((file) => {
         if (!file.hunks.some((hunk) => hunk.batch && held.has(hunk.batch))) return file;
-        return {
-          ...file,
-          hunks: file.hunks.flatMap((hunk) => {
-            const loaded = hunk.batch && held.get(hunk.batch);
-            return loaded ? expandBatch(hunk, loaded, Boolean(file.gap)) : hunk;
-          }),
-        };
+        return { ...file, hunks: file.hunks.flatMap((hunk) => project(hunk, !!file.gap)) };
       }),
     };
   }, [held, model]);
@@ -176,10 +181,12 @@ async function resolveGroups(
     const scope = new ReadScope();
     try {
       const hunks = await batch.load(AbortSignal.any([signal, scope.openRound().signal]));
+      const children = new Map<HunkBatch, number[]>();
       for (const index of indices) {
         const line = lines[index];
-        if (line) result[index] = hunks.some((hunk) => matches(hunk, line));
+        if (line) result[index] = classify(children, hunks, line, index);
       }
+      if (children.size) await resolveGroups(children, result, lines, signal, failed);
     } catch (error) {
       failed(error);
       if (batch.source.lost.aborted) break;
