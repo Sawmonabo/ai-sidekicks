@@ -6,8 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_platforms::{
-    DirectoryIdentity, HeldFolder, check_mount_path, create_new_private_folder, flush_folder,
-    real_path, rename_without_replacing,
+    DirectoryIdentity, HeldFolder, check_mount_path, flush_folder, real_path,
+    rename_without_replacing,
 };
 
 use super::has_folder;
@@ -32,22 +32,30 @@ impl StagedFolder {
         self.parent.is_ambiguous() || self.entry.is_ambiguous()
     }
 
-    /// Create an empty private sibling and pin its entry through the move.
-    pub(super) fn create(target: &Path) -> io::Result<(Self, HeldFolder)> {
+    /// Create an empty private sibling and pin its entry through the move. For a
+    /// separate credential store, refuse a changed home before creating the entry.
+    pub(super) fn create(
+        target: &Path,
+        original_parent: Option<DirectoryIdentity>,
+    ) -> io::Result<(Self, HeldFolder)> {
         let parent = parent_of(target)?;
         if has_folder(target)? {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let owner = DirectoryIdentity::read(parent)?;
+        let directory = HeldFolder::open(parent)?;
+        let owner = match original_parent {
+            Some(original) => original,
+            None => DirectoryIdentity::read(parent)?,
+        };
         if owner.is_ambiguous() {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        directory.require_identity(parent, owner)?;
         let suffix = getrandom::u64().map_err(io::Error::other)?;
         let stage = stage_path(parent, suffix);
-        create_new_private_folder(&stage)?;
-        let held = HeldFolder::open(&stage)?;
+        let name = stage.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let held = directory.create_held_private_child(parent, name)?;
         let entry = DirectoryIdentity::read(&stage)?;
-        held.require_named_entry(&stage)?;
         if entry.is_ambiguous() {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -124,10 +132,13 @@ impl StagedFolder {
     /// Retire only the empty directory made by this interrupted preparation.
     pub(super) fn retire(&self, target: &Path) -> io::Result<()> {
         if let Some(path) = self.locate(target)? {
+            let parent = parent_of(target)?;
+            let directory = HeldFolder::open(parent)?;
+            directory.require_identity(parent, self.parent)?;
             let held = HeldFolder::open(&path)?;
             self.require(&path, &held)?;
-            fs::remove_dir(&path)?;
-            flush_folder(parent_of(target)?)?;
+            held.remove_empty(&path)?;
+            directory.flush(parent)?;
         }
         Ok(())
     }
@@ -145,7 +156,7 @@ impl StagedFolder {
 
     fn require(&self, path: &Path, held: &HeldFolder) -> io::Result<()> {
         self.check(path)?;
-        held.require_named_entry(path)
+        held.require_identity(path, self.entry)
     }
 }
 

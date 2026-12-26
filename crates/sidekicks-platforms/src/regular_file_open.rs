@@ -5,6 +5,12 @@ use std::fs::File;
 use std::io;
 use std::path::{Component, Path};
 
+#[cfg(unix)]
+use crate::posix::file_system::open_selected_child;
+#[cfg(target_os = "windows")]
+use crate::windows::file_system::open_selected_child;
+use crate::{DirectoryIdentity, FileFacts};
+
 /// How to set permissions on a replacement file before making it visible.
 #[derive(Clone, Copy, Debug)]
 pub enum ReplacementMode {
@@ -27,21 +33,58 @@ pub enum RegularFileOpen {
     Gone,
 }
 
+impl DirectoryIdentity {
+    /// Open a private file in this exact directory and return the facts checked
+    /// on the handle. Only an absent child returns `None`. Refuse a changed
+    /// directory, a link, a second name or a special file.
+    pub fn open_isolated_file(
+        &self,
+        folder: &Path,
+        name: &Path,
+    ) -> io::Result<Option<(File, FileFacts)>> {
+        crate::held_folder::check_child_name(name.as_os_str())?;
+        if self.is_ambiguous() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let opened = open_selected_child(folder, name, |parent| {
+            if crate::open_file_identity(parent)? != self.identity || Self::read(folder)? != *self {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        })?;
+        isolated_file(opened, || io::ErrorKind::InvalidData.into())
+    }
+}
+
 /// Requires an isolated service file to be absent or a regular file with no other names.
 /// Fails if a link, shared file, special entry or unreadable file occupies the path.
 pub fn check_isolated_file(folder: &Path, relative: &Path) -> io::Result<()> {
-    match crate::open_regular_file(folder, relative)? {
-        RegularFileOpen::Gone => Ok(()),
-        RegularFileOpen::Opened(file) if crate::file_facts_of(&file)?.link_count == 1 => Ok(()),
-        RegularFileOpen::Opened(_) | RegularFileOpen::Link | RegularFileOpen::SpecialFile => {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "the isolated service entry {} is not a private regular file",
-                    folder.join(relative).display()
-                ),
-            ))
+    isolated_file(crate::open_regular_file(folder, relative)?, || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the isolated service entry {} is not a private regular file",
+                folder.join(relative).display()
+            ),
+        )
+    })
+    .map(drop)
+}
+
+fn isolated_file(
+    opened: RegularFileOpen,
+    invalid: impl FnOnce() -> io::Error,
+) -> io::Result<Option<(File, FileFacts)>> {
+    match opened {
+        RegularFileOpen::Gone => Ok(None),
+        RegularFileOpen::Opened(file) => {
+            let facts = crate::file_facts_of(&file)?;
+            if facts.link_count != 1 {
+                return Err(invalid());
+            }
+            Ok(Some((file, facts)))
         }
+        RegularFileOpen::Link | RegularFileOpen::SpecialFile => Err(invalid()),
     }
 }
 

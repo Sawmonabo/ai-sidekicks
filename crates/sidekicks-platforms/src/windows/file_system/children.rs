@@ -1,0 +1,210 @@
+//! Single-component operations relative to a directory handle. A rename of a parent
+//! cannot redirect a child read, creation or removal through the old path.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_DIRECTORY_INFORMATION, FILE_OPEN,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileDirectoryInformation, NtCreateFile,
+    NtQueryDirectoryFile,
+};
+use windows_sys::Win32::Foundation::{
+    NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_NO_MORE_FILES,
+    UNICODE_STRING,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+use crate::windows::wide_text::wide_text;
+
+enum ChildAccess {
+    CreateDirectory,
+    Read,
+    CheckReserved,
+    Remove { list: bool },
+}
+
+/// Create a directory inheriting its parent's access list and return the creating handle.
+/// Refuse an occupied name without opening it as a new selection.
+pub(crate) fn create_held_child(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_child(parent, &mut wide_text(name)?, ChildAccess::CreateDirectory)
+}
+
+/// Open the child for reading without following a reparse point. Return the open error
+/// for a missing or unreadable entry.
+pub(super) fn open_for_read(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_child(parent, &mut wide_text(name)?, ChildAccess::Read)
+}
+
+// Both enumeration and the child open use the same directory handle.
+pub(super) fn next_child(
+    folder: &File,
+    records: &mut [FILE_DIRECTORY_INFORMATION],
+    reserved_child: Option<&OsStr>,
+) -> io::Result<Option<File>> {
+    let capacity = size_of_val(records);
+    let offset = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, FileName);
+    loop {
+        let mut result = IO_STATUS_BLOCK::default();
+        // SAFETY: the synchronous directory handle, output record and aligned storage
+        // remain live until the single-entry query completes.
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                folder.as_raw_handle(),
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null(),
+                &raw mut result,
+                records.as_mut_ptr().cast(),
+                u32::try_from(capacity).expect("one directory entry"),
+                FileDirectoryInformation,
+                true,
+                std::ptr::null(),
+                false,
+            )
+        };
+        if status == STATUS_NO_MORE_FILES {
+            return Ok(None);
+        }
+        check_directory_status(status)?;
+        let bytes = usize::try_from(records[0].FileNameLength).expect("a 32-bit length");
+        if bytes == 0
+            || !bytes.is_multiple_of(2)
+            || bytes > result.Information.saturating_sub(offset)
+            || result.Information > capacity
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let attributes = records[0].FileAttributes;
+        // SAFETY: FileName starts on a UTF-16 boundary and the entire name fits the buffer.
+        let name = unsafe {
+            std::slice::from_raw_parts_mut(
+                records.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+                bytes / 2,
+            )
+        };
+        // Skip "." and ".." in the directory stream.
+        if matches!(name, [46] | [46, 46]) {
+            continue;
+        }
+        if let Some(reserved) = reserved_child
+            && OsString::from_wide(name).eq_ignore_ascii_case(reserved)
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let list = attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            == FILE_ATTRIBUTE_DIRECTORY;
+        let child = open_child(folder, name, ChildAccess::Remove { list })?;
+        if let Some(reserved) = reserved_child {
+            // Check short names and case aliases while the entry is pinned, before
+            // descending into a directory or setting a delete disposition.
+            match open_child(
+                folder,
+                &mut wide_text(reserved)?,
+                ChildAccess::CheckReserved,
+            ) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            }
+        }
+        return Ok(Some(child));
+    }
+}
+
+fn open_child(folder: &File, name: &mut [u16], mode: ChildAccess) -> io::Result<File> {
+    if name.is_empty()
+        || matches!(name, [46] | [46, 46])
+        || name.iter().any(|unit| matches!(*unit, 0 | 47 | 58 | 92))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let length = u16::try_from(size_of_val(name)).map_err(io::Error::other)?;
+    let text = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let (access, share, disposition, options, attributes) = match mode {
+        ChildAccess::CreateDirectory => (
+            0,
+            sharing,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ),
+        ChildAccess::Read | ChildAccess::CheckReserved => (
+            if matches!(mode, ChildAccess::Read) {
+                FILE_GENERIC_READ
+            } else {
+                0
+            },
+            sharing,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT,
+            OBJ_CASE_INSENSITIVE,
+        ),
+        ChildAccess::Remove { list } => {
+            let access = if list {
+                DELETE | FILE_LIST_DIRECTORY
+            } else {
+                DELETE
+            };
+            (
+                access,
+                FILE_SHARE_READ,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT,
+                0,
+            )
+        }
+    };
+    let object = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("an attributes record"),
+        RootDirectory: folder.as_raw_handle(),
+        ObjectName: &raw const text,
+        Attributes: attributes,
+        ..OBJECT_ATTRIBUTES::default()
+    };
+    let mut result = IO_STATUS_BLOCK::default();
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: the live directory and single relative component remain valid for
+    // the synchronous call. Creation refuses reparses and opens take the entry itself.
+    let status = unsafe {
+        NtCreateFile(
+            &raw mut handle,
+            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &raw const object,
+            &raw mut result,
+            std::ptr::null(),
+            0,
+            share,
+            disposition,
+            options | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    check_directory_status(status)?;
+    // SAFETY: the successful open transferred ownership of one new handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+fn check_directory_status(status: NTSTATUS) -> io::Result<()> {
+    if status < 0 {
+        // SAFETY: this only converts the status value.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+    }
+    Ok(())
+}

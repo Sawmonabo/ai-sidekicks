@@ -95,6 +95,7 @@ windows.features = [
 windows-native-keyring-store.workspace = true
 windows-sys.workspace = true
 windows-sys.features = [
+  "Wdk_Foundation",
   "Wdk_Storage_FileSystem",
   "Wdk_System_SystemServices",
   "Wdk_System_Threading",
@@ -128,7 +129,7 @@ windows-sys.features = [
 
 [target."cfg(unix)".dependencies]
 libc.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["dir"] }
 rustix-openpty.workspace = true
 signal-hook.workspace = true
 

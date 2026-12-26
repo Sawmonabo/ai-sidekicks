@@ -13,7 +13,7 @@ use std::path::Path;
 
 use walkdir::WalkDir;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_RENAME_POSIX_SEMANTICS,
+    FILE_DIRECTORY_INFORMATION, FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_RENAME_POSIX_SEMANTICS,
     FILE_RENAME_REPLACE_IF_EXISTS,
 };
 use windows_sys::Win32::Foundation::{
@@ -22,18 +22,22 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
-    FileRenameInfoEx, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW, SetFileInformationByHandle,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
+    FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx, MOVE_FILE_FLAGS,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SYNCHRONIZE,
+    SetFileInformationByHandle,
 };
 
+use crate::held_folder::FolderRemoval;
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
 use crate::regular_write::{finish_regular_write, staging_name, verify_parent};
 use crate::windows::error_codes::win32_code;
 use crate::windows::real_path::verbatim_path;
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
+
+pub(crate) mod children;
 
 /// Makes a new file at `path`, open for writing; `mode` is unused, since every mode a caller passes
 /// leaves the file writable. Fails with `AlreadyExists` when anything is at `path`, or with the
@@ -64,6 +68,22 @@ pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFile
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(root.join(relative));
+    classify_file(opened)
+}
+
+/// Open the child relative to the directory handle that passed the caller's check.
+pub(crate) fn open_selected_child(
+    root: &Path,
+    name: &Path,
+    check: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<RegularFileOpen> {
+    let parents = hold_parents(root, name, false)?;
+    let folder = parents.last().expect("the open includes the root folder");
+    check(folder)?;
+    classify_file(children::open_for_read(folder, name.as_os_str()))
+}
+
+fn classify_file(opened: io::Result<File>) -> io::Result<RegularFileOpen> {
     let file = match opened {
         Ok(file) => file,
         Err(error)
@@ -107,7 +127,7 @@ pub fn is_folder_beneath(root: &Path, relative: &Path) -> io::Result<bool> {
 /// Keeps every folder from `root` through the parent of `relative` in place. Refuses junctions
 /// and links, and makes missing parents only when `create` is set.
 pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Result<Vec<File>> {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
     check_stays_beneath(relative)?;
     let parent = relative.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut folder = root.to_path_buf();
@@ -424,6 +444,54 @@ fn move_entry(from: &Path, to: &Path, flags: MOVE_FILE_FLAGS) -> io::Result<()> 
     };
     if moved == 0 {
         return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Pin the selected directory against rename and dispose of permitted entries by handle.
+/// A changed root or failed traversal or disposition leaves cleanup incomplete.
+pub(crate) fn remove_held_folder(
+    selected: &HeldFolder,
+    path: &Path,
+    removal: FolderRemoval<'_>,
+) -> io::Result<()> {
+    let root = OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let metadata = root.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    verify_parent(Some(selected), path, &root)?;
+    let FolderRemoval::Tree(reserved_child) = removal else {
+        // The directory disposition itself refuses contents, including a late creation.
+        return discard_open_file(&root, None, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS);
+    };
+    let mut stack = vec![root];
+    // One aligned buffer for the directory record and its variable-length UTF-16 name.
+    let mut records = vec![FILE_DIRECTORY_INFORMATION::default(); 64];
+    while let Some(folder) = stack.last() {
+        let reserved = if stack.len() == 1 {
+            reserved_child
+        } else {
+            None
+        };
+        if let Some(child) = children::next_child(folder, &mut records, reserved)? {
+            let metadata = child.metadata()?;
+            if metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                stack.push(child);
+            } else {
+                discard_open_file(&child, None, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS)?;
+            }
+        } else {
+            if stack.len() == 1 {
+                selected.require_named_entry(path)?;
+            }
+            discard_open_file(folder, None, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS)?;
+            drop(stack.pop());
+        }
     }
     Ok(())
 }

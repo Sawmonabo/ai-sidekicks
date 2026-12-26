@@ -148,7 +148,7 @@ impl MarkedHome {
             ),
             Some(_) => return Err(io::ErrorKind::InvalidData.into()),
             None => {
-                let (stage, held) = StagedFolder::create(home.path())?;
+                let (stage, held) = StagedFolder::create(home.path(), None)?;
                 (State::Publishing(stage), held)
             }
         };
@@ -225,10 +225,7 @@ impl MarkedHome {
         };
         self.require_mint(data, descriptor)?;
         let identity = if let Some(target) = self.home.separate_store(descriptor) {
-            let (stage, held) = StagedFolder::create(&target)?;
-            if stage.parent != root {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
+            let (stage, held) = StagedFolder::create(&target, Some(root))?;
             let previous = self.state;
             self.state = State::Installing(stage);
             write_mark(data, self, Some(previous), descriptor)?;

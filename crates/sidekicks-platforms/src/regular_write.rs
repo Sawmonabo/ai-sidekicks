@@ -6,6 +6,7 @@ use std::io;
 use std::path::Path;
 
 use crate::atomic_write::TEMPORARY_SUFFIX;
+use crate::held_folder::check_child_name;
 #[cfg(unix)]
 use crate::posix::file_system::remove_selected_file;
 #[cfg(unix)]
@@ -61,10 +62,11 @@ pub(crate) fn verify_parent(
     path: &Path,
     opened: &File,
 ) -> io::Result<()> {
-    if let Some(parent) = selected
-        && parent.identity()? != crate::open_file_identity(opened)?
-    {
-        return Err(io::ErrorKind::NotFound.into());
+    if let Some(parent) = selected {
+        if parent.identity()? != crate::open_file_identity(opened)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        return parent.require_named_entry(path);
     }
     crate::entry_identity::require_named_entry(path, opened)
 }
@@ -93,7 +95,7 @@ impl HeldFolder {
         write: impl FnOnce(&mut File) -> io::Result<()>,
         check: impl FnOnce() -> io::Result<RegularFileChange>,
     ) -> io::Result<bool> {
-        check_file_name(name)?;
+        check_child_name(name.as_os_str())?;
         regular_result(write_regular_file(
             parent,
             name,
@@ -113,7 +115,7 @@ impl HeldFolder {
         file: &File,
         check: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<bool> {
-        check_file_name(name)?;
+        check_child_name(name.as_os_str())?;
         if !file.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -133,13 +135,6 @@ impl HeldFolder {
         crate::flush_folder(path)?;
         self.require_named_entry(path)
     }
-}
-
-fn check_file_name(name: &Path) -> io::Result<()> {
-    if name.file_name() != Some(name.as_os_str()) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(())
 }
 
 fn regular_result(result: Result<bool, AtomicWriteError>) -> io::Result<bool> {

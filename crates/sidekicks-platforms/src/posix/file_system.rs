@@ -3,22 +3,32 @@
 //! `rename_replacing` renames over what is at the destination, and `remove_tree` removes a path
 //! and everything under it, as `rm -rf` does.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat, renameat};
 use nix::sys::stat::{Mode, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
+use crate::held_folder::{FolderRemoval, check_child_name};
 use crate::posix::c_string::c_string;
 use crate::posix::private_folder::verify_private_parent;
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
 use crate::regular_write::{finish_regular_write, staging_name, verify_parent};
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
+
+#[derive(Clone, Copy)]
+enum MountPolicy {
+    Allow,
+    StayOnMount,
+}
 
 /// Makes a new file at `path`, open for writing, with `mode` less the process's umask. Fails with
 /// `AlreadyExists` when anything is at `path`, a link included, or with the open's error.
@@ -41,8 +51,27 @@ pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFile
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(root)?;
+    open_in_folder(&root, relative, MountPolicy::Allow)
+}
+
+/// Bind a child read to the same directory descriptor that passed the caller's check.
+pub(crate) fn open_selected_child(
+    root: &Path,
+    name: &Path,
+    check: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<RegularFileOpen> {
+    let (folder, name) = open_parent(root, name, false)?;
+    check(&folder)?;
+    open_in_folder(&folder, name, MountPolicy::StayOnMount)
+}
+
+fn open_in_folder(
+    root: &File,
+    relative: &Path,
+    mounts: MountPolicy,
+) -> io::Result<RegularFileOpen> {
     let flags = OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-    let file = match open_through_no_link(&root, relative, flags) {
+    let file = match open_through_no_link(root, relative, flags, mounts) {
         Ok(descriptor) => File::from(descriptor),
         Err(error)
             if matches!(
@@ -157,8 +186,7 @@ impl<'a> StagingFolder<'a> {
             self.folder.as_raw_fd(),
             retired,
         )?;
-        let removed = require_entry(&self.folder, retired, file)
-            .and_then(|()| unlinkat(&self.folder, retired, flags).map_err(io::Error::from));
+        let removed = unlink_entry(&self.folder, retired, file, flags);
         if removed.is_err()
             && let Err(error) = rename_exclusive(
                 self.folder.as_raw_fd(),
@@ -181,15 +209,15 @@ impl Drop for StagingFolder<'_> {
     fn drop(&mut self) {
         // The file's publication is already decided. Never turn a successful rename
         // into a repeatable failure because removal of the empty directory failed.
-        let remove = || -> io::Result<()> {
-            require_entry(self.parent, &self.name, &self.folder)?;
-            unlinkat(self.parent, self.name.as_str(), UnlinkatFlags::RemoveDir)?;
-            Ok(())
-        };
-        if let Err(error) = remove() {
+        if let Err(error) = unlink_entry(
+            self.parent,
+            &self.name,
+            &self.folder,
+            UnlinkatFlags::RemoveDir,
+        ) {
             tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),
-                "could not remove a temporary write directory"
+                "could not remove a temporary staging directory"
             );
         }
     }
@@ -202,6 +230,126 @@ fn require_entry(parent: &File, name: impl AsRef<Path>, file: &File) -> io::Resu
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(())
+}
+
+fn unlink_entry(
+    parent: &File,
+    name: impl AsRef<Path>,
+    file: &File,
+    flags: UnlinkatFlags,
+) -> io::Result<()> {
+    let name = name.as_ref();
+    require_entry(parent, name, file)?;
+    unlinkat(parent, name, flags)?;
+    Ok(())
+}
+
+/// Open the new directory inside private staging before exposing it to other writers.
+/// A concurrent creation at the requested name wins without becoming our selection.
+pub(crate) fn create_held_child(parent: &File, name: &OsStr) -> io::Result<File> {
+    let staging = StagingFolder::create(parent)?;
+    let temporary = Path::new("child");
+    mkdirat(&staging.folder, temporary, Mode::S_IRWXU)?;
+    let child = open_tree_folder(&staging.folder, temporary)?;
+    let publish = || {
+        verify_private_parent(&child)?;
+        verify_private_parent(&staging.folder)?;
+        require_entry(&staging.folder, temporary, &child)?;
+        rename_exclusive(
+            staging.folder.as_raw_fd(),
+            temporary,
+            parent.as_raw_fd(),
+            Path::new(name),
+        )
+    };
+    if let Err(error) = publish() {
+        if let Err(cleanup) =
+            unlink_entry(&staging.folder, temporary, &child, UnlinkatFlags::RemoveDir)
+        {
+            tracing::warn!(
+                kind = ?cleanup.kind(),
+                "an unpublished private directory could not be removed"
+            );
+        }
+        return Err(error);
+    }
+    require_entry(parent, name, &child)?;
+    Ok(child)
+}
+
+/// Retire only the selected directory via its checked descriptor. Refuse a changed
+/// name or disallowed contents and propagate failures to the owner for recovery.
+pub(crate) fn remove_held_folder(
+    selected: &HeldFolder,
+    path: &Path,
+    removal: FolderRemoval<'_>,
+) -> io::Result<()> {
+    let parent_path = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let (parent, name) = open_parent(parent_path, name, false)?;
+    let root = open_tree_folder(&parent, name)?;
+    require_entry(&parent, name, &root)?;
+    verify_parent(Some(selected), path, &root)?;
+    let staging = StagingFolder::create(&parent)?;
+    selected.require_named_entry(path)?;
+    empty_tree(&root, removal)?;
+    // Keep contents at the recoverable name until only the empty directory remains.
+    selected.require_named_entry(path)?;
+    staging.retire(name, &root, UnlinkatFlags::RemoveDir)
+}
+
+// Walk one entry at a time without recursing on the process stack. Directory streams
+// own a second descriptor so every child operation can use the same open directory.
+fn empty_tree(root: &File, removal: FolderRemoval<'_>) -> io::Result<()> {
+    let entries = Dir::from_fd(root.try_clone()?.into())?;
+    let mut stack = vec![(None::<PathBuf>, root.try_clone()?, entries.into_iter())];
+    while let Some((directory, folder, entries)) = stack.last_mut() {
+        let Some(entry) = entries.next().transpose()? else {
+            let (name, finished, _) = stack.pop().expect("the open directory");
+            if let Some(name) = name {
+                let (_, parent, _) = stack.last().expect("a child has a parent");
+                unlink_entry(parent, &name, &finished, UnlinkatFlags::RemoveDir)?;
+            }
+            continue;
+        };
+        let bytes = entry.file_name().to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            continue;
+        }
+        let FolderRemoval::Tree(reserved_child) = removal else {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        };
+        let name = Path::new(OsStr::from_bytes(bytes));
+        check_child_name(name.as_os_str())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if directory.is_none()
+            && let Some(reserved) = reserved_child
+        {
+            // Also ask the file system about aliases, including on case-folding volumes.
+            if name.as_os_str().eq_ignore_ascii_case(reserved) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            match fstatat(&*folder, reserved, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Err(Errno::ENOENT) => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            }
+        }
+        let stat = fstatat(&*folder, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let child = open_tree_folder(folder, name)?;
+            let entries = Dir::from_fd(child.try_clone()?.into())?;
+            stack.push((Some(name.to_owned()), child, entries.into_iter()));
+        } else {
+            unlinkat(&*folder, name, UnlinkatFlags::NoRemoveDir)?;
+        }
+    }
+    Ok(())
+}
+
+fn open_tree_folder(parent: &File, name: &Path) -> io::Result<File> {
+    let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC;
+    open_through_no_link(parent, name, flags, MountPolicy::StayOnMount).map(File::from)
 }
 
 /// Keep the destination and private staging directories open through publication or cleanup.
@@ -264,9 +412,12 @@ pub(crate) fn write_regular_file(
         Ok(true)
     })();
     finish_regular_write(written, || {
-        require_entry(&staging.folder, temporary, &file)?;
-        unlinkat(&staging.folder, temporary, UnlinkatFlags::NoRemoveDir)?;
-        Ok(())
+        unlink_entry(
+            &staging.folder,
+            temporary,
+            &file,
+            UnlinkatFlags::NoRemoveDir,
+        )
     })
 }
 
@@ -524,25 +675,39 @@ impl Drop for ChangedMode {
 
 // Opens `relative` under `root` with `flags`, refusing a link at any component with `ELOOP`.
 #[cfg(target_os = "macos")]
-fn open_through_no_link(root: &File, relative: &Path, flags: OFlag) -> io::Result<OwnedFd> {
+fn open_through_no_link(
+    root: &File,
+    relative: &Path,
+    flags: OFlag,
+    mounts: MountPolicy,
+) -> io::Result<OwnedFd> {
     let no_link = OFlag::from_bits_retain(libc::O_NOFOLLOW_ANY);
-    Ok(nix::fcntl::openat(
-        root,
-        relative,
-        flags | no_link,
-        nix::sys::stat::Mode::empty(),
-    )?)
+    let child = openat(root, relative, flags | no_link, Mode::empty())?;
+    if matches!(mounts, MountPolicy::StayOnMount) && fstat(&child)?.st_dev != fstat(root)?.st_dev {
+        return Err(io::ErrorKind::CrossesDevices.into());
+    }
+    Ok(child)
 }
 
 // Opens `relative` under `root` with `flags`, refusing a link at any component with `ELOOP` and a
 // path that leaves `root`.
 #[cfg(target_os = "linux")]
-fn open_through_no_link(root: &File, relative: &Path, flags: OFlag) -> io::Result<OwnedFd> {
+fn open_through_no_link(
+    root: &File,
+    relative: &Path,
+    flags: OFlag,
+    mounts: MountPolicy,
+) -> io::Result<OwnedFd> {
     use nix::fcntl::{OpenHow, ResolveFlag};
 
+    let mut resolve = ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH;
+    if matches!(mounts, MountPolicy::StayOnMount) {
+        // The device number alone cannot detect a bind mount over a single file.
+        resolve |= ResolveFlag::RESOLVE_NO_XDEV;
+    }
     let how = OpenHow::new()
         .flags(flags | OFlag::O_NOFOLLOW)
-        .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH);
+        .resolve(resolve);
     Ok(nix::fcntl::openat2(root, relative, how)?)
 }
 

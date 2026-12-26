@@ -4,6 +4,7 @@
 //! and one whose trash could not be read reads as not readable, never as standing: following it
 //! could put its owner in the trash.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -16,10 +17,16 @@ use crate::linux::trash::is_in_trash;
 use crate::macos::descriptor_path::open_held_folder;
 #[cfg(target_os = "macos")]
 use crate::macos::trash::is_in_trash;
+#[cfg(unix)]
+use crate::posix::file_system::{create_held_child, remove_held_folder};
 use crate::read_descriptor_path;
 // The entry's own open, shared so the folder can still be renamed and deleted while it is held.
 #[cfg(target_os = "windows")]
 use crate::windows::entry_identity::open_entry as open_held_folder;
+#[cfg(target_os = "windows")]
+use crate::windows::file_system::children::create_held_child;
+#[cfg(target_os = "windows")]
+use crate::windows::file_system::remove_held_folder;
 #[cfg(target_os = "windows")]
 use crate::windows::recycle_bin::is_in_trash;
 
@@ -28,6 +35,15 @@ use crate::windows::recycle_bin::is_in_trash;
 #[derive(Debug)]
 pub struct HeldFolder {
     folder: File,
+}
+
+/// Which contents, if any, the owner permits the native operation to remove.
+#[derive(Clone, Copy)]
+pub(crate) enum FolderRemoval<'a> {
+    /// Refuse any child, including one created during removal.
+    EmptyOnly,
+    /// Remove descendants, refusing an optional reserved child of the root.
+    Tree(Option<&'a OsStr>),
 }
 
 /// Where a held folder is now, as [`HeldFolder::read_place`] reads it.
@@ -75,28 +91,80 @@ impl HeldFolder {
         Ok(())
     }
 
-    /// Create a single private child of this folder while it still names
-    /// `parent`. Fails if the child already exists, the parent moved or a
-    /// system operation failed. No replacement parent receives the child.
-    pub fn create_private_child(&self, parent: &Path, name: &std::ffi::OsStr) -> io::Result<()> {
-        if Path::new(name).file_name() != Some(name) {
+    /// Require the open directory and its named entry to match the recorded identity.
+    /// Refuse a mismatch or unreadable entry. Without a continuous hold, reject
+    /// ambiguous records before selecting the directory.
+    pub fn require_identity(
+        &self,
+        path: &Path,
+        expected: crate::DirectoryIdentity,
+    ) -> io::Result<()> {
+        if self.identity()? != expected.identity
+            || crate::DirectoryIdentity::read(path)? != expected
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    fn require_removable(&self, path: &Path) -> io::Result<()> {
+        if path.file_name().is_none() {
             return Err(ErrorKind::InvalidInput.into());
         }
+        self.require_named_entry(path)
+    }
+
+    /// Remove only this empty directory. Refuse a changed entry or any contents.
+    pub fn remove_empty(&self, path: &Path) -> io::Result<()> {
+        self.require_removable(path)?;
+        remove_held_folder(self, path, FolderRemoval::EmptyOnly)
+    }
+
+    /// Remove this directory and its contents without following links or crossing mounts.
+    /// A changed root, a reserved child reappearing at its top level or any removal failure errs.
+    pub fn remove_tree(&self, path: &Path, reserved_child: Option<&OsStr>) -> io::Result<()> {
+        self.require_removable(path)?;
+        if let Some(name) = reserved_child {
+            check_child_name(name)?;
+            match crate::entry_identity(&path.join(name)) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+            }
+        }
+        crate::check_no_nested_mounts(&crate::real_path(path)?)?;
+        remove_held_folder(self, path, FolderRemoval::Tree(reserved_child))
+    }
+
+    /// Create a private directory and retain its original handle through publication.
+    /// Refuse an occupied name, a displaced parent or a replacement child.
+    pub fn create_held_private_child(&self, parent: &Path, name: &OsStr) -> io::Result<Self> {
+        check_child_name(name)?;
         self.require_named_entry(parent)?;
+        let child = Self {
+            folder: create_held_child(&self.folder, name)?,
+        };
+        self.require_named_entry(parent)?;
+        child.require_named_entry(&parent.join(name))?;
+        Ok(child)
+    }
+
+    /// Create a private child in one step without leaving staging entries beside it.
+    /// Refuse an occupied name, a displaced parent or a system failure.
+    pub fn create_private_child(&self, parent: &Path, name: &OsStr) -> io::Result<()> {
         #[cfg(unix)]
         {
             use nix::sys::stat::{Mode, mkdirat};
 
+            check_child_name(name)?;
+            self.require_named_entry(parent)?;
             mkdirat(&self.folder, name, Mode::S_IRWXU)?;
+            self.require_named_entry(parent)
         }
         #[cfg(target_os = "windows")]
         {
-            let guards = crate::windows::file_system::hold_parents(parent, Path::new(name), false)?;
-            let opened = guards.last().expect("the parent is held");
-            crate::regular_write::verify_parent(Some(self), parent, opened)?;
-            crate::create_new_private_folder(&parent.join(name))?;
+            self.create_held_private_child(parent, name).map(drop)
         }
-        self.require_named_entry(parent)
     }
 
     /// Where the held folder is now: a read of its handle's path and, where it stands, of whether
@@ -117,4 +185,12 @@ impl HeldFolder {
             )),
         }
     }
+}
+
+/// Refuse anything other than one direct entry name in a selected directory.
+pub(crate) fn check_child_name(name: &OsStr) -> io::Result<()> {
+    if Path::new(name).file_name() != Some(name) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(())
 }
