@@ -22,12 +22,12 @@ use super::file::{ClaudeProcessGoal, read_new_records};
 use super::records::GoalStatusRecord;
 use crate::delivery::system::ClaudeProviderWords;
 
-// The lead's line once `/goal <condition>` set or replaced the goal.
-const GOAL_SET_PREFIX: &str = "Goal set: ";
+/// The lead's line once `/goal <condition>` set or replaced the goal.
+pub(super) const GOAL_SET_PREFIX: &str = "Goal set: ";
 
-// The lead's line once the goal was cleared: by `/goal clear` (`Goal cleared: <condition>`) or
-// after an unrecoverable error (`Goal cleared after an unrecoverable error`).
-const GOAL_CLEARED_PREFIX: &str = "Goal cleared";
+/// The lead's line once the goal was cleared: by `/goal clear` (`Goal cleared: <condition>`) or
+/// after an unrecoverable error (`Goal cleared after an unrecoverable error`).
+pub(super) const GOAL_CLEARED_PREFIX: &str = "Goal cleared";
 
 /// The lead's line for `/goal` or `/goal clear` with no goal set.
 pub(crate) const NO_GOAL_SET_PREFIX: &str = "No goal set";

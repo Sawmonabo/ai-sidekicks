@@ -83,7 +83,7 @@ static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
             AND report.run_id IS NULL AND report.target_run_id IS NULL
             AND (report.type IN ('{updated}', '{cleared}')
               OR (report.type = '{notice}' AND json_extract(report.payload, '$.kind')
-                  IN ('settingsIgnored', 'goalNotMet', 'goalCheckUnfinished')))
+                  IN ('settingsIgnored', 'goalRead', 'goalNotMet', 'goalCheckUnfinished')))
             AND @run_id = (
                SELECT start.run_id FROM session_events AS start
                JOIN runs ON runs.run_id = start.run_id

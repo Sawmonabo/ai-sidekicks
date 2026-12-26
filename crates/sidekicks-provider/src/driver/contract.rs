@@ -76,9 +76,9 @@ use crate::driver::session_control::{
     ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionAccountPin, SessionGoalTarget, SetSessionGoalParams, SettleHeldToolCallsParams,
-    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    SessionAccountPin, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams,
 };
 use crate::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -441,18 +441,11 @@ pub trait ProviderDriver:
     /// tried.
     fn purge_session(&self, params: PurgeSessionParams) -> BoxFuture<'_, Result<(), DriverError>>;
 
-    /// Sets the session goal on the target agent's live binding (gated on `sessionGoals`); a
-    /// provider that did not take it answers `Degraded`.
-    fn set_session_goal(
+    /// Runs one native goal command on the addressed conversation (gated on `sessionGoals`).
+    /// A read returns the provider's answer. Unconfirmed commands return `Degraded`.
+    fn run_session_goal(
         &self,
-        params: SetSessionGoalParams,
-    ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>>;
-
-    /// Clears the session goal on one live binding (gated on `sessionGoals`); a provider that did
-    /// not clear it answers `Degraded`.
-    fn clear_session_goal(
-        &self,
-        params: SessionGoalTarget,
+        params: SessionGoalParams,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>>;
 
     /// Closes one session.

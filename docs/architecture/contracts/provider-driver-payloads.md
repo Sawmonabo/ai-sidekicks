@@ -72,8 +72,7 @@ interface ProviderDriver {
   // once and starts a turn when none is running. It retries nothing itself: the agent decides
   // whether to try again.
   overrideDenial(params: OverrideDenialParams): Promise<void>;
-  setSessionGoal(params: SetSessionGoalParams): Promise<DriverGoalResult>;
-  clearSessionGoal(params: SessionGoalTarget): Promise<DriverGoalResult>;
+  runSessionGoal(params: SessionGoalParams): Promise<DriverGoalResult>;
   closeSession(params: CloseSessionParams): Promise<void>;
   // The provider's catalog for a session's model control, read against the account the params
   // name, or the provider's default account where they name none.
@@ -728,12 +727,12 @@ type MoveSessionToForkResult =
 // daemon-internal ([Spec-004 §Interfaces And
 // Contracts](../../specs/004-provider-driver-contract-and-capabilities.md#interfaces-and-contracts)).
 
-// Goal delivery. A goal is a command sent to one agent, never what the session is: `goalText` is
-// the condition the person typed after `/goal` (not blank, no NUL, no length cap of the app's own),
-// sent to the agent the command targets. Codex leg: `thread/goal/set` / `thread/goal/clear` (the
-// `objective` field), live, each with `origin: "user"`, the person's own act. Claude Code leg: its
-// own `/goal <condition>` and `/goal clear`, sent as user messages. Neither leg writes goal text
-// into a system prompt. The provider checks the goal each time the agent would stop, and the daemon
+// Goal delivery. Saved objectives are literal. A set from a slash command carries
+// the condition typed after `/goal` (nonblank, no NUL, no app length limit).
+// Codex reads the addressed thread with `thread/goal/get`. Its set and clear use
+// `origin: "user"`. Pause and resume set only status, preserving usage and budget.
+// Claude Code runs its builtin `/goal` to read, set or clear and declines pause and resume.
+// The provider checks the goal when the agent would stop. The daemon
 // folds what each provider reports into `session.goal.updated`, whose status is one of `active`,
 // `paused`, `blocked`, `usageLimited`, `budgetLimited`, `complete` or `impossible` (`complete` and
 // `impossible` are final; only Claude Code sends `impossible`, with its reason); clearing is
@@ -747,18 +746,22 @@ interface SessionGoalTarget {
   independentAgent?: AgentId;
 }
 
-interface SetSessionGoalParams {
+interface SessionGoalParams {
   target: SessionGoalTarget;
-  goalText: string;
+  action:
+    | { set: { text: string; isSaved: boolean } }
+    | "clear"
+    | { control: "read" | "pause" | "resume" };
 }
 
 type DriverGoalResult =
+  | { status: "read"; output: string } // Only the requested read posts a transcript notice.
   // `applied` = the provider took the change for the target agent, and for a set a turn works on
   // the goal, the one running or the one the goal starts (both V1 legs deliver it natively) — a
   // fallback narrative on a successful application is unrepresentable.
   | { status: "applied" } // success carries no fallback field
   // `degraded` = it did not, Codex answering a set whose turn never starts within the turn start's
-  // time limit included; the goal stays as it was.
+  // time limit included. An unconfirmed result never supplies an objective.
   | { status: "degraded"; fallbackAction?: string };
 
 // Return shape of `ProviderDriver.resumeSession()`. Discriminated union over `status` makes

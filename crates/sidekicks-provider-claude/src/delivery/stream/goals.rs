@@ -53,6 +53,15 @@ impl ClaudeDeliveryStream {
         change: Option<&RunStateReport>,
         has_record: bool,
     ) -> GoalEnding {
+        // Claude Code answers a local command such as bare /goal with zero model turns.
+        // No stop hook could have run. Keep real errors and capped checks visible.
+        if frame.get("num_turns").and_then(Value::as_u64) == Some(0)
+            && *kind == ClaudeWireFrameKind::ResultSuccess
+            && frame.get("is_error").and_then(Value::as_bool) != Some(true)
+            && !session.lock().is_goal_check_capped
+        {
+            return GoalEnding::Nothing;
+        }
         let is_step_bound = *kind == ClaudeWireFrameKind::ResultErrorMaxTurns;
         let has_child_run = self
             .dependencies

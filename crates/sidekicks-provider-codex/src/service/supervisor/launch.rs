@@ -4,6 +4,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_platforms::PathRules;
+use sidekicks_platforms::wsl::LaunchPolicy;
 use sidekicks_provider::service_log::RunningServiceLog;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
@@ -11,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::native_program::CodexNativeCommand;
 use crate::service::command_line::CodexHookCommands;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
+use crate::service::process::LaunchFolders;
 use crate::service::supervisor::transition::event::SupervisorEvent;
 use crate::service::supervisor::transition::state::SupervisorState;
 use crate::service::supervisor::{CodexService, LiveService};
@@ -62,6 +66,52 @@ impl LiveService {
 }
 
 impl CodexService {
+    /// The selected conversation home as spelled on the service's own filesystem. A guest
+    /// launch must still identify the same directory as the service's host-side key.
+    pub(crate) async fn conversation_home_path(
+        &self,
+        account: &ProviderAccountId,
+        connection: &CodexAppServerConnection,
+    ) -> Result<(PathRules, String, LaunchFolders, CancellationToken), CodexError> {
+        let folders = self
+            .verify_launch_folders(LaunchPolicy::RunningOnly)
+            .await?;
+        let unavailable = || CodexError::Transport {
+            detail: "The selected Codex folder is no longer available.".to_owned(),
+            cause: None,
+        };
+        let payment = self
+            .current_payment(account, connection)
+            .ok_or_else(unavailable)?;
+        let (rules, path) = self.selected_home_path(&folders).ok_or_else(unavailable)?;
+        Ok((rules, path, folders, payment))
+    }
+
+    fn selected_home_path(&self, folders: &LaunchFolders) -> Option<(PathRules, String)> {
+        let home = &self.home.codex_home;
+        if let Some(guest) = &self.dependencies.guest {
+            let selected = match folders {
+                LaunchFolders::Switching(target) => target.path(),
+                LaunchFolders::Account(_, None) => guest.account.as_ref()?.local.as_path(),
+                _ => return None,
+            };
+            selected.to_str()?;
+            let path = PathRules::NATIVE.posix_form(selected);
+            return (PathRules::Posix.is_absolute(&path)
+                && guest.host_path(Path::new(&path)) == *home)
+                .then_some((PathRules::Posix, path));
+        }
+        let selected = match folders {
+            LaunchFolders::Switching(target) => target.host_path(),
+            LaunchFolders::Account(account, None) => account.configuration_folder.as_path(),
+            _ => return None,
+        };
+        if selected != home || !home.is_absolute() {
+            return None;
+        }
+        Some((PathRules::NATIVE, home.to_str()?.to_owned()))
+    }
+
     /// Only a transient credential operation uses a Windows home from a distribution. Every
     /// other guest service has a home on the distribution's disk.
     pub(crate) fn uses_mounted_home(&self) -> bool {

@@ -228,7 +228,7 @@ pub(crate) struct MethodTableServices {
     pub(crate) session_snapshots: SessionSnapshotSources,
     /// The session and file search methods' inputs.
     pub(crate) session_search: SessionSearchMethods,
-    /// Sets and clears the goal of a session's lead agent.
+    /// Reads and changes the goal of one addressed agent.
     pub(crate) session_goals: Arc<SessionGoals>,
     /// The session controls' inputs: the level, the mode, side questions, reviews and the
     /// command list.
@@ -404,7 +404,11 @@ pub(crate) fn register_method_tables(
         builder,
         Arc::clone(&services.session_controls.provider_sessions),
     )?;
-    let run_queue = Arc::clone(&services.session_controls.run_queue);
+    register_session_goal_methods(
+        builder,
+        services.session_goals,
+        Arc::clone(&services.session_controls.provider_sessions),
+    )?;
     register_session_controls(
         builder,
         services.session_controls,
@@ -414,7 +418,6 @@ pub(crate) fn register_method_tables(
     register_session_inspector(builder, services.session_inspector)?;
     register_session_max_steps(builder, services.session_max_steps)?;
     register_mcp_servers(builder, mcp_servers)?;
-    register_session_goal_methods(builder, services.session_goals, run_queue)?;
     register_session_tags(builder, services.tags)?;
     register_session_groups(builder, services.session_groups)?;
     register_session_links(builder, services.links, services.related_ranking)?;

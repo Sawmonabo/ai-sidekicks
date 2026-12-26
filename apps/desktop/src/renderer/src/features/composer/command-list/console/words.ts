@@ -1,3 +1,5 @@
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+
 /** The primary words and their help lines. Only the primary spelling appears in the list. */
 export const CONSOLE_WORDS = [
   ["help", "Show commands"],
@@ -29,7 +31,7 @@ export const CONSOLE_WORDS = [
   ["tasks", "Show running commands", "bashes", "ps"],
   ["stop", "Stop commands", "clean"],
   ["background", "Move a command to the background", "bg"],
-  ["goal", "Set or clear a goal"],
+  ["goal", "View or change the goal"],
   ["review", "Ask for a code review"],
   ["reload", "Reload sidekicks and skills", "reload-skills", "reload-plugins"],
   ["btw", "Ask a side question", "side"],
@@ -41,7 +43,8 @@ export const CONSOLE_WORDS = [
 export type ConsoleWord = (typeof CONSOLE_WORDS)[number][0];
 
 /** The word a typed spelling resolves to, excluding every other palette id. */
-export function consoleWord(spelling: string): ConsoleWord | undefined {
+export function consoleWord(spelling: string, provider?: ProviderSection): ConsoleWord | undefined {
+  if (provider?.allowsExtendedGoalSpelling && /^goo+al$/u.test(spelling)) return "goal";
   return CONSOLE_WORDS.find(
     ([name, , ...aliases]) => name === spelling || aliases.some((alias) => alias === spelling),
   )?.[0];

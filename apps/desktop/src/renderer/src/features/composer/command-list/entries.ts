@@ -51,6 +51,8 @@ export interface CommandSources {
 
 /** A project or user command may take a name the app normally claims. */
 export function providerOwns(list: SessionProviderCommandList | undefined, word: string): boolean {
+  // Only the driver can confirm that the native goal command is available.
+  if (word === "goal") return false;
   return (
     list?.commands.some(
       (entry) =>

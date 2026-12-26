@@ -11,15 +11,15 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::agent_run::{
-    AgentConversationStart, AgentRunDriver, OpenAgentRunParams, require_agent_goal,
+    AgentConversationStart, AgentRunDriver, OpenAgentRunParams, report_initial_goal,
     resumed_agent_handle,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, ProviderSessionHandle, SessionGoalTarget, SetSessionGoalParams,
-    UpdatePermissionLevelParams,
+    CreateSessionParams, ProviderSessionHandle, SessionGoalAction, SessionGoalParams,
+    SessionGoalTarget, UpdatePermissionLevelParams,
 };
 use sidekicks_provider::run::posture::compose_execution_posture;
 
@@ -69,6 +69,7 @@ impl CodexDriver {
         // The service reports connection and process changes through the shared driver link.
         self.parts()?;
         let binding = params.binding_id.clone();
+        let has_initial_goal = params.goal.is_some();
         self.agents
             .open(params, |agent, start, existing| async move {
                 // The thread accepts the new schema on turn/start.
@@ -140,8 +141,19 @@ impl CodexDriver {
                 link.set(&parts);
                 let handle = match start {
                     AgentConversationStart::Create(params) => {
-                        self.create_conversation(&parts, *params, Some(binding))
-                            .await?
+                        let session_id = params.session_id;
+                        let handle = self
+                            .create_conversation(&parts, *params, Some(binding))
+                            .await?;
+                        // A refused first attempt must leave no resumable binding. The actual
+                        // goal still checks the settled thread at the moment of mutation.
+                        if has_initial_goal
+                            && let Err(error) = parts.goals.check_initial_goal(session_id).await
+                        {
+                            self.close_conversation(&parts, session_id).await;
+                            return Err(error.into());
+                        }
+                        handle
                     }
                     AgentConversationStart::Resume(resume) => {
                         let (params, handle) = *resume;
@@ -230,17 +242,25 @@ impl CodexDriver {
         };
         let run_id = params.run_id;
         let parts = self.run_parts(run_id)?;
+        let dispatch = parts
+            .ports
+            .inbound_dispatch
+            .require_port()
+            .map_err(internal)?;
         parts.run_start.start_run(params).await?;
         if let Some(goal) = self.agents.take_goal(run_id) {
-            require_agent_goal(
-                parts
-                    .goals
-                    .set(SetSessionGoalParams {
-                        target,
-                        goal_text: goal,
-                    })
-                    .await?,
-            )?;
+            let result = parts
+                .goals
+                .run(SessionGoalParams {
+                    target,
+                    action: SessionGoalAction::Set {
+                        text: goal,
+                        is_saved: true,
+                    },
+                })
+                .await
+                .map_err(DriverError::from);
+            report_initial_goal(dispatch.as_ref(), target.session_id, result).await;
         }
         Ok(())
     }

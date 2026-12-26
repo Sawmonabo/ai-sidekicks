@@ -4,11 +4,9 @@
 //! Code runs it when that turn ends, and the run carries into it. On a session with no live process
 //! the command's run opens the session's process first, and the command is written only where that
 //! process lists it; a turn that process starts by itself before the command's run holds the turn
-//! takes the command as a working lead's run does. The goal is applied once Claude Code started
-//! the command (`command_lifecycle` `started` under its message's uuid) and answered it: its
-//! command output, or a `result` that reports no error. A command started with no answer in time
-//! is settled by a bare `/goal`, which prints the goal Claude Code holds. One command waits per
-//! session; a second replaces the first, which then reads unanswered.
+//! takes the command as a working lead's run does. Each conversation runs one command through
+//! its receipt and any read-back before the next command can write. An explicit bare command
+//! returns the provider's words to the addressed transcript.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -18,19 +16,27 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::goal::SessionGoalControl;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::error_causes::{RequestUnanswered, provider_failure_refusal};
-use sidekicks_provider::driver::session_control::DriverGoalResult;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
+use sidekicks_provider::driver::error_causes::{
+    RequestUnanswered, goal_failure_refusal, provider_failure_refusal,
+};
+use sidekicks_provider::driver::session_control::{
+    DriverGoalResult, SessionGoalAction, SessionGoalTarget,
+};
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
 use self::endings::{
-    ClaudeGoalEndings, GOAL_ACTIVE_PREFIX, GoalSetMark, NO_GOAL_SET_PREFIX, is_goal_line,
+    ClaudeGoalEndings, GOAL_ACTIVE_PREFIX, GOAL_CLEARED_PREFIX, GOAL_SET_PREFIX, GoalSetMark,
+    NO_GOAL_SET_PREFIX, is_goal_line,
 };
 use crate::DESCRIPTOR;
 use crate::delivery::messages::ClaudeMessageFrame;
@@ -48,6 +54,37 @@ pub(crate) mod records;
 
 // Bare, as `system/init` lists `slash_commands`.
 const CLAUDE_GOAL_COMMAND_NAME: &str = "goal";
+
+fn clears_goal(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "clear" | "stop" | "off" | "reset" | "none" | "cancel"
+    )
+}
+
+/// A saved condition is literal. The native slash command cannot express one of its
+/// own clear aliases as an objective.
+pub(crate) fn check_saved_goal(
+    text: &str,
+    live: Option<&LiveClaudeSession>,
+    controls: &ClaudeRunControls,
+) -> Result<(), DriverError> {
+    let reason = if clears_goal(text) {
+        "Claude Code treats this saved goal as a clear command"
+    } else if live.is_some_and(|live| !controls.start.lists_command(live, CLAUDE_GOAL_COMMAND_NAME))
+    {
+        "Claude Code doesn’t offer /goal in this conversation"
+    } else {
+        return Ok(());
+    };
+    Err(goal_failure_refusal(
+        &DESCRIPTOR.provider_id(),
+        reason,
+        RefusalCode::ProviderUnavailable,
+        io::Error::other(reason),
+    )
+    .into())
+}
 
 // How Claude Code answered one goal command: with the text it printed, where it printed any, or
 // refused.
@@ -83,6 +120,7 @@ struct WaitingGoalCommand {
 
 /// Sends goal commands and reads each one's answer off the session's own stream.
 pub(crate) struct ClaudeGoalCommands {
+    commands: KeyedLock<SessionId>,
     waiting_by_session: Mutex<HashMap<SessionId, WaitingGoalCommand>>,
     // Each session's goal as its stream last showed it, which a read-back tells the set's from.
     endings: Arc<ClaudeGoalEndings>,
@@ -92,32 +130,41 @@ impl ClaudeGoalCommands {
     /// Goal commands whose read-backs tell a set from the goal `endings` held before it.
     pub(crate) fn new(endings: Arc<ClaudeGoalEndings>) -> Self {
         Self {
+            commands: KeyedLock::new(),
             waiting_by_session: Mutex::default(),
             endings,
         }
     }
 
-    /// Sends `/goal <goal_text>`, or `/goal clear` for `None`, on `session_id`, whose live process
-    /// is `live`: as the session's own run while nothing holds its turn, written onto the lead's
-    /// run while that run works, which Claude Code runs when its turn ends, and after a command's
-    /// turn is released. With no live process the command's own run opens the session's process and
-    /// writes it there, or, where that process started a turn by itself first, gives way to it and
-    /// the command is written onto that turn's run as onto a working lead's. Answers `Applied` once
-    /// Claude Code started the command and answered it, and `Degraded` when Claude Code dropped it,
-    /// reported an error, a command's turn outlasted the request deadline, or the process's
-    /// handshake lists no `goal` command, in which case nothing is sent. A started command with no
-    /// answer within that deadline is read back with a bare `/goal`: `Applied` when it shows the
-    /// goal asked for, `Degraded` when it shows the goal as it was before, unless no goal was held
-    /// and the conversation file recorded the goal set since, which Claude Code then met. Fails as
-    /// the write or the run's start fails, and when the read-back is unanswered within the
-    /// deadline, taken back then, or shows neither goal.
+    /// Sends the native command to the addressed conversation. Only the lead may open a
+    /// new process. A change with no conclusive answer is checked once with a bare command.
     pub(crate) async fn send(
         &self,
-        session_id: SessionId,
+        target: SessionGoalTarget,
         live: Option<&LiveClaudeSession>,
         controls: &ClaudeRunControls,
-        goal_text: Option<&str>,
+        action: SessionGoalAction,
     ) -> Result<DriverGoalResult, DriverError> {
+        let session_id = target.session_id;
+        let action = action.resolve_status();
+        let reading = matches!(action, SessionGoalAction::Control(SessionGoalControl::Read));
+        let goal_text = match &action {
+            SessionGoalAction::Control(SessionGoalControl::Pause | SessionGoalControl::Resume) => {
+                return Ok(DriverGoalResult::Degraded {
+                    fallback_action: bound_provider_words(
+                        "Claude Code doesn’t support pausing or resuming goals",
+                    ),
+                });
+            }
+            SessionGoalAction::Control(SessionGoalControl::Read) | SessionGoalAction::Clear => None,
+            SessionGoalAction::Set { text, is_saved } => {
+                if *is_saved {
+                    check_saved_goal(text, live, controls)?;
+                }
+                (!clears_goal(text)).then_some(text.trim())
+            }
+        };
+        let _command = self.commands.acquire(session_id).await;
         let start = &controls.start;
         if let Some(live) = live {
             if !start.lists_command(live, CLAUDE_GOAL_COMMAND_NAME) {
@@ -142,10 +189,14 @@ impl ClaudeGoalCommands {
         let message_uuid = mint_uuid_v7().to_string();
         let (started, reply) = self.wait_for(session_id, &message_uuid);
         let text = || OutboundText {
-            text: format!(
-                "/{CLAUDE_GOAL_COMMAND_NAME} {}",
-                goal_text.unwrap_or("clear")
-            ),
+            text: if reading {
+                format!("/{CLAUDE_GOAL_COMMAND_NAME}")
+            } else {
+                format!(
+                    "/{CLAUDE_GOAL_COMMAND_NAME} {}",
+                    goal_text.unwrap_or("clear")
+                )
+            },
             // The person set the goal, so Claude Code counts it as theirs and runs it.
             origin: OutboundTextOrigin::HumanText,
         };
@@ -155,7 +206,7 @@ impl ClaudeGoalCommands {
                     session_id,
                     text(),
                     message_uuid.clone(),
-                    Some(CLAUDE_GOAL_COMMAND_NAME),
+                    Some((CLAUDE_GOAL_COMMAND_NAME, target.independent_agent)),
                 )
                 .await
         } else {
@@ -189,7 +240,7 @@ impl ClaudeGoalCommands {
                                     session_id,
                                     text(),
                                     message_uuid.clone(),
-                                    Some(CLAUDE_GOAL_COMMAND_NAME),
+                                    Some((CLAUDE_GOAL_COMMAND_NAME, target.independent_agent)),
                                 )
                                 .await
                         }
@@ -206,25 +257,60 @@ impl ClaudeGoalCommands {
             }
             return Err(error);
         }
-        // Written onto the lead's run, the command starts only when that turn ends, so only its
-        // answer is bounded. A command dropped, replaced or let go before it started has its
-        // answer, or none, waiting already.
-        started.await.unwrap_or(());
-        match tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, reply).await {
-            Ok(Ok(ClaudeGoalReply::Answered { .. })) => Ok(DriverGoalResult::Applied {}),
-            Ok(Ok(ClaudeGoalReply::Refused) | Err(_)) => Ok(degraded()),
-            // Claude Code may have set the goal without a word, so the goal it holds decides.
-            Err(_elapsed) => {
-                self.read_back(
-                    session_id,
-                    controls,
-                    goal_text.map(str::trim),
-                    goal_before.as_deref(),
-                    set_mark,
-                )
+        // A change on a working turn waits for it to finish. A read can be withdrawn
+        // without risking an unseen change to the objective.
+        if reading {
+            if tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, started)
                 .await
+                .is_err()
+            {
+                self.let_go(session_id, &message_uuid);
+                withdraw_read(session_id, controls, &message_uuid).await;
+                return Ok(degraded());
             }
+        } else {
+            started.await.unwrap_or(());
         }
+        let answer = tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, reply).await;
+        let output = match answer {
+            Ok(Ok(ClaudeGoalReply::Answered { output })) => output,
+            Ok(Ok(ClaudeGoalReply::Refused) | Err(_)) => return Ok(degraded()),
+            Err(_elapsed) => {
+                self.let_go(session_id, &message_uuid);
+                None
+            }
+        };
+        if reading {
+            // The reply may also describe the most recently met goal. Keep its exact words.
+            return Ok(
+                match output.and_then(|value| FreeFormText::new(value).ok()) {
+                    Some(output) => DriverGoalResult::Read { output },
+                    None => degraded(),
+                },
+            );
+        }
+        if output.as_deref().is_some_and(|answer| {
+            let line = answer.trim();
+            match goal_text {
+                Some(condition) => line.strip_prefix(GOAL_SET_PREFIX) == Some(condition),
+                None => {
+                    line.starts_with(NO_GOAL_SET_PREFIX)
+                        || line
+                            .strip_prefix(GOAL_CLEARED_PREFIX)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with(": "))
+                }
+            }
+        }) {
+            return Ok(DriverGoalResult::Applied {});
+        }
+        self.read_back(
+            target,
+            controls,
+            goal_text,
+            goal_before.as_deref(),
+            set_mark,
+        )
+        .await
     }
 
     // Writes a bare `/goal` onto the session's lead and answers by the goal it prints: `Applied`
@@ -235,12 +321,13 @@ impl ClaudeGoalCommands {
     // unanswered then is taken back, so Claude Code never runs it later.
     async fn read_back(
         &self,
-        session_id: SessionId,
+        target: SessionGoalTarget,
         controls: &ClaudeRunControls,
         goal_asked: Option<&str>,
         goal_before: Option<&str>,
         set_mark: GoalSetMark,
     ) -> Result<DriverGoalResult, DriverError> {
+        let session_id = target.session_id;
         let message_uuid = mint_uuid_v7().to_string();
         let (started, reply) = self.wait_for(session_id, &message_uuid);
         let text = OutboundText {
@@ -252,7 +339,7 @@ impl ClaudeGoalCommands {
                 session_id,
                 text,
                 message_uuid.clone(),
-                Some(CLAUDE_GOAL_COMMAND_NAME),
+                Some((CLAUDE_GOAL_COMMAND_NAME, target.independent_agent)),
             )
             .await
         {
@@ -277,7 +364,7 @@ impl ClaudeGoalCommands {
             }
             Err(_elapsed) => {
                 self.let_go(session_id, &message_uuid);
-                take_back_read_back(session_id, controls, &message_uuid).await;
+                withdraw_read(session_id, controls, &message_uuid).await;
                 return Err(read_back_failure(
                     "The Claude Code process did not answer the goal's read-back in time",
                     RefusalCode::ProviderTimeout,
@@ -392,7 +479,7 @@ impl ClaudeGoalCommands {
 
     // Makes `message_uuid` the command the session waits on, answering its start and its answer.
     // Waiting comes before the write, since Claude Code may start the command before it returns;
-    // a command already waiting reads unanswered once it is replaced.
+    // the conversation lock keeps the next command behind this one.
     fn wait_for(
         &self,
         session_id: SessionId,
@@ -427,13 +514,9 @@ impl ClaudeGoalCommands {
     }
 }
 
-// Takes back a read-back still queued on the session's live process; a take-back that fails is
+// Takes back a bare goal read still queued on the session's live process; a take-back that fails is
 // logged, since the read-back's own timeout is what the set answers.
-async fn take_back_read_back(
-    session_id: SessionId,
-    controls: &ClaudeRunControls,
-    message_uuid: &str,
-) {
+async fn withdraw_read(session_id: SessionId, controls: &ClaudeRunControls, message_uuid: &str) {
     let Ok(live) = controls.start.live_session(session_id) else {
         return;
     };
@@ -441,7 +524,7 @@ async fn take_back_read_back(
         tracing::warn!(
             %session_id,
             error = &error as &(dyn Error + 'static),
-            "a goal read-back Claude Code never answered could not be taken back"
+            "a goal read Claude Code never answered could not be taken back"
         );
     }
 }

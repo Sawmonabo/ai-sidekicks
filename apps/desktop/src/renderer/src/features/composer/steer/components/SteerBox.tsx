@@ -11,6 +11,7 @@
 // anything typed since, and the line under the box reads `Send failed · <cause>`.
 
 import { useCallback, useSyncExternalStore } from "react";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { mountedTranscript } from "#renderer/registries/transcript/registry.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
@@ -18,7 +19,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import { goalCommand } from "../../command-list/goal.js";
+import { blockedGoalCommand, goalCommand } from "../../command-list/goal.js";
 import { instantOf } from "../../draft-line/send/delivery.js";
 import { leaveMessageEdit } from "../../draft-line/returned-words.js";
 import { STEER_FORMS, SteerForms } from "../forms.js";
@@ -42,6 +43,7 @@ export interface SteerBoxProps {
   readonly onSteerQueued?: (() => void) | undefined;
   /** A provider's own helper shares its parent's process and has no agent of its own. */
   readonly agent?: { readonly id: string; readonly bridge: PlatformBridge } | undefined;
+  readonly provider?: ProviderSection | undefined;
   /** The agent the box steers, as the transcript names it: `Steer <name>`. */
   readonly agentName: string | null;
   readonly dispatcher: RunControlDispatcher;
@@ -52,7 +54,8 @@ export interface SteerBoxProps {
 
 /** The box that sends a steer to one child. */
 export function SteerBox(props: SteerBoxProps): React.JSX.Element {
-  const { sessionStore, childHandle, agentName, agent, dispatcher, draftStore, clock } = props;
+  const { sessionStore, childHandle, agentName, agent, dispatcher, draftStore, clock, provider } =
+    props;
   const { onSteerQueued } = props;
   const { sessionId, heldValues, sentMessages, composerRequests } = sessionStore;
   const matchesSend = useLocalKeybinding("composer.send");
@@ -77,10 +80,21 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       const clientIdempotencyKey = crypto.randomUUID();
       const current = composerRequests.editSnapshot();
       const edit = current?.queueItemId === undefined ? undefined : current;
+      if (edit !== undefined || agent === undefined) {
+        const refusal = blockedGoalCommand(
+          content,
+          edit !== undefined ? "editing" : "shared",
+          provider,
+        );
+        if (refusal !== undefined) {
+          forms.refuse(childHandle, refusal);
+          return;
+        }
+      }
       const command =
-        edit === undefined && agent !== undefined
-          ? goalCommand(agent.bridge, sessionId, agent.id, content)
-          : undefined;
+        agent === undefined
+          ? undefined
+          : goalCommand(agent.bridge, sessionId, agent.id, content, provider);
       const key = edit?.rowKey ?? clientIdempotencyKey;
       const sentAt = instantOf(clock);
       const undoEdit =
@@ -103,7 +117,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
             if (reply.status === "refused") {
               forms.returnRefused(
                 childHandle,
-                { store: draftStore, key: draftKey },
+                { store: activeDraft, key: draftKey },
                 content,
                 reply.refusal,
               );
@@ -128,7 +142,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
             undoEdit();
           }
           const refusal = steerSendFailedRefusal(rejection);
-          forms.returnRefused(childHandle, { store: draftStore, key: draftKey }, content, refusal);
+          forms.returnRefused(childHandle, { store: activeDraft, key: draftKey }, content, refusal);
           return false;
         })
         .then((accepted) => {
@@ -138,10 +152,10 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
     [
       clock,
       agent,
+      provider,
       activeDraft,
       sentMessages,
       composerRequests,
-      draftStore,
       draftKey,
       forms,
       sessionId,

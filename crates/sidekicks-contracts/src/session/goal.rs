@@ -1,7 +1,6 @@
 //! A goal inside a session: the condition one agent works toward until it is met, cleared or
-//! stopped unmet, set with `session.goal.update` and removed with `session.goal.clear`, and the two
-//! events that record each change. A goal is a command used inside a session, never what the
-//! session is. The transcript draws every goal row from the two events; there is no goal store.
+//! stopped unmet. The transcript draws changes from the provider's events and explicit reads
+//! from its replies. There is no separate goal store.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -59,17 +58,6 @@ pub struct SessionGoalUpdateRequest {
     pub goal: SessionGoal,
 }
 
-/// The accepted goal, echoed exactly as the `session.goal.updated` event carries it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct SessionGoalUpdateResponse {
-    /// The session.
-    pub session_id: SessionId,
-    /// The goal.
-    pub goal: SessionGoal,
-}
-
 /// Removes one agent's goal. With no goal set it succeeds, as a provider's own clear does.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,6 +67,31 @@ pub struct SessionGoalClearRequest {
     pub session_id: SessionId,
     /// The agent.
     pub agent_id: AgentId,
+}
+
+/// An explicit goal command that never supplies a new objective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionGoalControl {
+    /// Show the provider's reply in this agent's transcript.
+    Read,
+    /// Pause pursuit without pausing the agent.
+    Pause,
+    /// Resume pursuit with the same objective and budget.
+    Resume,
+}
+
+/// Reads or changes the status of one agent's native goal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionGoalControlRequest {
+    /// The session.
+    pub session_id: SessionId,
+    /// The addressed agent.
+    pub agent_id: AgentId,
+    /// The requested operation.
+    pub control: SessionGoalControl,
 }
 
 /// The `session.goal.updated` payload: the goal and where it now stands. `reason` is the provider's
@@ -136,7 +149,7 @@ methods! {
         SessionGoalUpdate = mutation "session.goal.update" {
             mutating: true,
             params: SessionGoalUpdateRequest,
-            result: SessionGoalUpdateResponse,
+            result: SessionAcknowledgment,
             refusals: [
                 SessionNotFound,
                 AgentNotFound,
@@ -156,20 +169,32 @@ methods! {
                 SessionGoalNotApplied,
             ],
         },
+        /// Reads, pauses or resumes a goal. A read posts the result to the transcript.
+        SessionGoalCommand = mutation "session.goal.control" {
+            mutating: true,
+            params: SessionGoalControlRequest,
+            result: SessionAcknowledgment,
+            refusals: [
+                SessionNotFound,
+                AgentNotFound,
+                ProviderCapabilityUnsupported,
+                SessionGoalNotApplied,
+            ],
+        },
     ];
 }
 
 /// The module's TypeScript face.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/goal",
-    doc: "A goal inside a session: the condition one agent works toward, the two methods that set \
-          and clear it, and the two events that record each change.",
+    doc: "An agent's native goal, its commands and the events recording each change.",
     definitions: &[
         Definition::read::<SessionGoal>(),
         Definition::read::<SessionGoalStatus>(),
         Definition::read::<SessionGoalUpdateRequest>(),
-        Definition::read::<SessionGoalUpdateResponse>(),
         Definition::read::<SessionGoalClearRequest>(),
+        Definition::read::<SessionGoalControl>(),
+        Definition::read::<SessionGoalControlRequest>(),
         Definition::read::<SessionGoalUpdatedPayload>(),
         Definition::read::<SessionGoalClearedPayload>(),
     ],

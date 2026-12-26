@@ -11,18 +11,15 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::controls::events::{ProviderWarningSource, SessionNotice};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::agent_run::OpenAgentRunParams;
+use sidekicks_provider::driver::agent_run::{OpenAgentRunParams, initial_goal_warning};
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::contract::params_and_results::{
     ObservedBinding, SpawnedVersionBindingCarriers,
 };
-use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverGoalResult, ProviderSessionHandle, SessionGoalTarget,
-    SetSessionGoalParams,
+    CreateSessionParams, ProviderSessionHandle, SessionGoalAction, SessionGoalParams,
+    SessionGoalTarget,
 };
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, mint_runtime_binding_id,
@@ -111,35 +108,16 @@ impl ProviderSessions {
         driver: &dyn ProviderDriver,
         goal: String,
     ) {
-        let params = SetSessionGoalParams {
+        let params = SessionGoalParams {
             target: SessionGoalTarget::lead(session_id),
-            goal_text: goal,
+            action: SessionGoalAction::Set {
+                text: goal,
+                is_saved: true,
+            },
         };
-        let details = match driver.set_session_goal(params).await {
-            Ok(DriverGoalResult::Applied {}) => return,
-            Ok(DriverGoalResult::Degraded { fallback_action }) => {
-                fallback_action.and_then(|words| read_provider_words(words.as_str()))
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %session_id,
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "the saved lead's goal failed"
-                );
-                read_provider_failure_words(&error).cloned().or_else(|| {
-                    if let DriverError::Refused(refusal) = &error {
-                        read_provider_words(&refusal.message)
-                    } else {
-                        None
-                    }
-                })
-            }
-        };
-        let notice = SessionNotice::ProviderWarning {
-            session_id,
-            source: ProviderWarningSource::Warning,
-            text: read_provider_words("The saved sidekick’s goal could not be set."),
-            details,
+        let Some(notice) = initial_goal_warning(session_id, driver.run_session_goal(params).await)
+        else {
+            return;
         };
         if let Err(error) = self
             .append_notice(session_id, notice, Vec::new(), None)

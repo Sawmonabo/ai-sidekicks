@@ -7,12 +7,13 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
     DaemonTurnProcess,
 };
 use sidekicks_provider::driver::session_control::{
-    DriverGoalResult, SessionGoalTarget, SetSessionGoalParams,
+    DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
 };
 
 use super::{CodexSessionGoals, no_turn_words};
@@ -147,14 +148,22 @@ async fn a_goal_set_whose_turn_never_starts_is_not_applied_and_puts_the_goal_bac
     let mut session = TestCodexSession::start().await;
     let goals = goals_for(&session, path).await;
     let session_id = session.task.record.session_id;
-    let set = goals.set(SetSessionGoalParams {
+    let set = goals.run(SessionGoalParams {
         target: SessionGoalTarget::lead(session_id),
-        goal_text: "ship the checkout fix".to_owned(),
+        action: SessionGoalAction::Set {
+            text: "ship the checkout fix".to_owned(),
+            is_saved: false,
+        },
     });
     let previous = had_goal.then(previous_goal);
     let task = &mut session.task;
     let script = &mut session.scripted.script;
     let service = async {
+        let features = script.next_sent().await;
+        script.answer(
+            &features,
+            &json!({"data": [{"name": "goals", "enabled": true}]}),
+        );
         let read = script.next_sent().await;
         assert_eq!(read["method"], "thread/goal/get");
         assert_eq!(read["params"]["threadId"], TEST_THREAD);
@@ -178,7 +187,12 @@ async fn a_goal_set_whose_turn_never_starts_is_not_applied_and_puts_the_goal_bac
         );
         let restore = script.next_sent().await;
         let mark = goals.run_routes.goal_replace(session_id);
-        script.answer(&restore, &json!({}));
+        let receipt = if had_goal {
+            json!({ "goal": previous })
+        } else {
+            json!({ "cleared": true })
+        };
+        script.answer(&restore, &receipt);
         (restore, mark)
     };
     let bound = CODEX_TURN_START_TIMEOUT * 2;
@@ -238,9 +252,12 @@ fn previous_goal() -> Value {
 async fn a_replace_whose_set_is_refused_puts_the_old_goal_back_and_draws_no_row() {
     let mut session = TestCodexSession::start().await;
     let goals = goals_for(&session, SetPath::Open).await;
-    let set = goals.set(SetSessionGoalParams {
+    let set = goals.run(SessionGoalParams {
         target: SessionGoalTarget::lead(session.task.record.session_id),
-        goal_text: "ship the checkout fix".to_owned(),
+        action: SessionGoalAction::Set {
+            text: "ship the checkout fix".to_owned(),
+            is_saved: false,
+        },
     });
     let mut put_back_goal = previous_goal();
     put_back_goal["tokensUsed"] = json!(0);
@@ -250,6 +267,11 @@ async fn a_replace_whose_set_is_refused_puts_the_old_goal_back_and_draws_no_row(
     let task = &mut session.task;
     let script = &mut session.scripted.script;
     let service = async {
+        let features = script.next_sent().await;
+        script.answer(
+            &features,
+            &json!({"data": [{"name": "goals", "enabled": true}]}),
+        );
         let read = script.next_sent().await;
         script.answer(&read, &json!({ "goal": previous_goal() }));
         let clear = script.next_sent().await;
@@ -291,9 +313,17 @@ async fn a_replace_whose_set_is_refused_puts_the_old_goal_back_and_draws_no_row(
     .await
     .expect("the refused replace settles");
 
-    assert!(
-        matches!(&answered, Err(CodexError::ProviderRequest { .. })),
-        "{answered:?}"
+    let Err(CodexError::Driver(DriverError::Refused(refusal))) = &answered else {
+        panic!("expected a refused replacement, got {answered:?}");
+    };
+    let fields = refusal
+        .detail
+        .as_deref()
+        .expect("the refusal explains the recovery");
+    assert_eq!(fields["providerFailureDetail"], "the goal is refused");
+    assert_eq!(
+        fields["fallbackAction"],
+        "Previous goal restored · Usage may have reset"
     );
     assert_eq!(put_back["method"], "thread/goal/set");
     assert_eq!(put_back["params"]["objective"], "keep the build green");

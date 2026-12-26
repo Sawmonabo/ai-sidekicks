@@ -10,18 +10,23 @@ use sidekicks_contracts::agent::definition::{AgentHooks, AgentId, ToolName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::controls::events::{
+    ProviderWarningSource, SessionNotice, SessionNoticePostedPayload,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::callback_tools::tasks;
-use crate::driver::contract::error::DriverError;
-use crate::driver::error_causes::session_process_unavailable;
+use crate::driver::contract::error::{DriverError, read_provider_words};
+use crate::driver::error_causes::{read_provider_failure_words, session_process_unavailable};
 use crate::driver::session_control::{
     CreateSessionParams, DriverGoalResult, DriverResumeResult, ProviderSessionHandle,
     ResumeSessionParams, SessionGoalTarget,
 };
+use crate::port::inbound_dispatch::InboundDispatch;
+use crate::run::delivery::InboundDelivery;
 
 pub mod memory;
 
@@ -254,18 +259,71 @@ pub fn resumed_agent_handle(
     }
 }
 
-/// A provider that did not set the requested goal cannot run the agent as configured.
-pub fn require_agent_goal(result: DriverGoalResult) -> Result<(), DriverError> {
-    match result {
-        DriverGoalResult::Applied {} => Ok(()),
-        DriverGoalResult::Degraded { fallback_action } => Err(DriverError::Internal(
-            fallback_action
-                .map_or_else(
-                    || "The provider did not set the agent's goal.".to_owned(),
-                    sidekicks_contracts::wire::text::FreeFormText::into_string,
-                )
-                .into(),
-        )),
+/// Both leads and independent conversations have already taken their first message
+/// when the goal is installed. A goal failure is a warning about that conversation.
+pub fn initial_goal_warning(
+    session_id: SessionId,
+    result: Result<DriverGoalResult, DriverError>,
+) -> Option<SessionNotice> {
+    let (explanation, details) = match result {
+        Ok(DriverGoalResult::Applied {}) => return None,
+        Ok(DriverGoalResult::Read { .. }) => (None, None),
+        Ok(DriverGoalResult::Degraded { fallback_action }) => {
+            (fallback_action.map(|words| words.into_string()), None)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %session_id,
+                error = &error as &(dyn std::error::Error + 'static),
+                "the saved agent's goal failed"
+            );
+            let details = read_provider_failure_words(&error).cloned();
+            let refusal = match &error {
+                DriverError::Refused(refusal) => Some(refusal.as_ref()),
+                DriverError::Unanswered(error) => Some(&error.refusal),
+                _ => None,
+            };
+            let explanation = refusal.and_then(|refusal| {
+                refusal
+                    .detail
+                    .as_ref()
+                    .and_then(|fields| fields.get("fallbackAction"))
+                    .and_then(|action| action.as_str())
+                    .map(str::to_owned)
+                    .or_else(|| details.is_none().then(|| refusal.message.clone()))
+            });
+            (explanation, details)
+        }
+    };
+    let mut text = "Couldn’t set the saved Sidekick’s goal".to_owned();
+    if let Some(reason) = explanation {
+        text.push_str(" · ");
+        text.push_str(&reason);
+    }
+    Some(SessionNotice::ProviderWarning {
+        session_id,
+        source: ProviderWarningSource::Warning,
+        text: read_provider_words(&text),
+        details,
+    })
+}
+
+/// Post a late refusal on the session. Returning a start failure would offer the already
+/// accepted message for delivery again.
+pub async fn report_initial_goal(
+    dispatch: &dyn InboundDispatch,
+    session_id: SessionId,
+    result: Result<DriverGoalResult, DriverError>,
+) {
+    if let Some(warning) = initial_goal_warning(session_id, result)
+        && let Err(error) = dispatch
+            .dispatch(InboundDelivery::SessionNotice {
+                session_id,
+                notice: SessionNoticePostedPayload::Notice(warning),
+            })
+            .await
+    {
+        tracing::warn!(%session_id, %error, "could not report the saved goal failure");
     }
 }
 
@@ -513,7 +571,7 @@ impl<Parts> AgentRuns<Parts> {
             .find_map(|live| read(&live.parts))
     }
 
-    /// Takes the new conversation's goal once its first turn has actually started.
+    /// Takes the preflighted objective for installation once the first turn has started.
     pub fn take_goal(&self, run_id: RunId) -> Option<String> {
         let mut routes = lock(&self.routes);
         let agent_id = routes.runs.get(&run_id)?.0;

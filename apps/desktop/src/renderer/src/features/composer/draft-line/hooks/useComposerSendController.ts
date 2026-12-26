@@ -41,6 +41,7 @@ export function useComposerSendController(input: ComposerSendControllerInput): S
   const readTarget = useCallback(() => readComposerTarget(sessionStore), [sessionStore]);
   // Recognizer and executor are supplied together by the zone that owns both.
   const commandZone = useCommandHandling({
+    readTarget,
     route: input.route,
     commandLineHandlers: input.commandLineHandlers,
     commandEnumeration: input.commandEnumeration,

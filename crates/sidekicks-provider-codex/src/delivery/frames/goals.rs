@@ -15,6 +15,7 @@ use sidekicks_provider::run::delivery::{InboundDelivery, SessionScopedRow};
 
 use crate::app_server_protocol::{THREAD_GOAL_CLEARED_METHOD, ThreadGoalStatus};
 use crate::delivery::frames::CodexFrameDelivery;
+use crate::goals::HeldGoal;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::diagnostics::{CodexGoalDropReason, CodexTransportDiagnostic};
 
@@ -38,7 +39,8 @@ impl CodexFrameDelivery {
             }
             let awaited = members
                 .get("goal")
-                .and_then(|goal| run_routes.settle_awaited_goal_update(record.session_id, goal));
+                .and_then(|goal| HeldGoal::read(goal, &record.thread_id))
+                .and_then(|goal| run_routes.settle_awaited_goal_update(record.session_id, &goal));
             match awaited {
                 Some(true) => {}
                 Some(false) => return,

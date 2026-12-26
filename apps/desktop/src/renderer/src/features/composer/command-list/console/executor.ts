@@ -2,6 +2,7 @@
 // words. The provider receives an unrecognized line.
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { commandFailure } from "#renderer/registries/commands/refusal.js";
@@ -27,6 +28,7 @@ import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax
  * over the composer's address, which moves.
  */
 export function createConsoleCommandExecutor(options: {
+  readonly readProvider?: () => ProviderSection | undefined;
   readonly readCommands: () => {
     readonly runnableCommands: readonly Pick<CommandDefinition, "id" | "title" | "name">[];
     readonly invoke: ComposerCommands["invoke"];
@@ -40,12 +42,11 @@ export function createConsoleCommandExecutor(options: {
 }): CommandExecutor {
   return async (line: ComposerCommandLine): Promise<CommandOutcome> => {
     const commands = options.readCommands();
-    const command = commands.runnableCommands.find(
-      (candidate) => candidate.id === (consoleWord(line.commandName) ?? line.commandName),
-    );
+    const name = consoleWord(line.commandName, options.readProvider?.()) ?? line.commandName;
+    const command = commands.runnableCommands.find((candidate) => candidate.id === name);
     if (command === undefined) {
       // The registry changed since the router claimed the name or the list was drawn.
-      return { status: "send-as-typed" };
+      return name === "goal" ? { status: "not-run" } : { status: "send-as-typed" };
     }
     const refused = (failure: unknown): CommandOutcome => ({
       status: "refused",
@@ -58,7 +59,7 @@ export function createConsoleCommandExecutor(options: {
         const result = await handler(line);
         return result.status === "refused" ? refused(result.refusal) : result;
       }
-      if (options.lineReadingCommandIds.includes(command.id)) {
+      if (command.id === "goal" || options.lineReadingCommandIds.includes(command.id)) {
         return { status: "not-run" };
       }
       if (splitFirstWord(line.text).rest.length !== 0) return { status: "send-as-typed" };
@@ -81,6 +82,7 @@ export function firstLineCommand(
   text: string,
   lead: () => string | undefined,
   target: Pick<ComposerProps, "frameStore" | "sessionStore">,
+  provider: ProviderSection | undefined,
 ): (() => Promise<CommandOutcome>) | undefined {
   const commandName = readSlashCommandName(text);
   if (commandName === undefined || commandName.length === 0) {
@@ -95,8 +97,9 @@ export function firstLineCommand(
   const actions = sessionActions({ bridge, sessionId, lead, sessionStore: target.sessionStore });
   for (const [word, handler] of actions) handlers.set(word, handler);
   // A palette id typed before a session mounts is just text.
-  if (!handlers.has(consoleWord(commandName) ?? commandName)) return undefined;
+  if (!handlers.has(consoleWord(commandName, provider) ?? commandName)) return undefined;
   const execute = createConsoleCommandExecutor({
+    readProvider: () => provider,
     readCommands: () => {
       const commands = readComposerCommands({ kind: "session", sessionId }, handlers);
       return {

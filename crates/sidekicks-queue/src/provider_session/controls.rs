@@ -847,7 +847,7 @@ impl ProviderSessions {
     /// instant. Fails with [`NoticeWriteError::Refused`], `session.notFound`, for a session gone,
     /// or its history's own refusal, and with [`NoticeWriteError::Emit`] when the notice was not
     /// drafted or its write not kept.
-    pub(super) async fn append_notice(
+    pub async fn append_notice(
         &self,
         session_id: SessionId,
         notice: SessionNotice,

@@ -76,9 +76,8 @@ use sidekicks_provider::driver::session_control::{
     ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionGoalTarget, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
-    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
-    UpdateSessionModeParams,
+    SessionGoalParams, SettleHeldToolCallsParams, StartingLevel, StartingLevelParams,
+    SubscribeProviderCommandsParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -448,21 +447,11 @@ impl ProviderDriver for ClaudeDriver {
         self.purge_session(params).boxed()
     }
 
-    // Sent as Claude Code's own `/goal` at once, even while the lead's run works, and Claude Code
-    // runs it when that turn ends; a session with no live process has one opened for it.
-    fn set_session_goal(
+    fn run_session_goal(
         &self,
-        params: SetSessionGoalParams,
+        params: SessionGoalParams,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
-        async move { self.send_goal(params.target, Some(&params.goal_text)).await }.boxed()
-    }
-
-    // A goal can be cleared while the lead works or by starting a resting session.
-    fn clear_session_goal(
-        &self,
-        params: SessionGoalTarget,
-    ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
-        self.send_goal(params, None).boxed()
+        self.send_goal(params).boxed()
     }
 
     fn close_session(&self, params: CloseSessionParams) -> BoxFuture<'_, Result<(), DriverError>> {

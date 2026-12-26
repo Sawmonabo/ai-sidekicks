@@ -1,6 +1,6 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useState } from "react";
-import type { AgentDefinitionListEntry, AgentId } from "@ai-sidekicks/contracts/agent/definition";
+import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import type {
   AgentQueueItemCreateResponse,
   AgentQueueItemCreateRequest,
@@ -37,7 +37,7 @@ export function TryIt(props: {
   const controls = scratchControls.renderer();
   const [content, setContent] = useState("");
   const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<{ detail: string; retry: Attempt }>();
+  const [failure, setFailure] = useState<{ detail: string; retry?: Attempt }>();
   const [scratch, setScratch] = useState<SessionCreateResponse>();
   const [item, setItem] = useState<AgentQueueItemCreateResponse>();
   const sessionStore = useActiveSessionStore(sessionStoreRegistry, scratch?.sessionId);
@@ -48,10 +48,9 @@ export function TryIt(props: {
     ? scratch.lead
     : (scratch?.resolvedConfiguration?.resolvedBinding ?? scratch?.lead);
   async function attempt(request: Attempt): Promise<void> {
-    if (definition === undefined || busy) return;
+    if (definition === undefined || controls === undefined || busy) return;
     setBusy(true);
     setFailure(undefined);
-    let agentId: AgentId;
     let message: AgentQueueItemCreateRequest;
     if (request.step === "start") {
       const created = await callDaemon(bridge, "session.create", {
@@ -70,34 +69,37 @@ export function TryIt(props: {
       }
       setScratch(created.value);
       setItem(undefined);
-      agentId = created.value.agentId;
       message = {
         sessionId: created.value.sessionId,
         content: request.content,
         clientIdempotencyKey: crypto.randomUUID(),
       };
-    } else {
-      agentId = request.agentId;
-      message = request.message;
-    }
-    const command = controls?.goalCommand(bridge, message.sessionId, agentId, message.content);
-    if (command !== undefined) {
-      const reply = await command();
-      setBusy(false);
-      if (reply.status === "refused") {
-        setFailure({
-          detail: refusedActWords("change goal", reply.refusal),
-          retry: { step: "send", agentId, message },
-        });
+      const command = controls.goalCommand(
+        bridge,
+        message.sessionId,
+        created.value.agentId,
+        message.content,
+        reading.sections.find((section) => section.provider === created.value.lead.providerName),
+      );
+      if (command !== undefined) {
+        const reply = await command();
+        setBusy(false);
+        if (reply.status === "refused") {
+          // A lost receipt can mean the provider took the goal. Keep the words and the
+          // scratch session available without offering to replace it again.
+          setFailure({ detail: reply.refusal.detail });
+        }
+        return;
       }
-      return;
+    } else {
+      message = request.message;
     }
     const sent = await callDaemon(bridge, "agent.queueItem.create", message);
     setBusy(false);
     if (sent.status === "refused") {
       setFailure({
         detail: refusedActWords("send message", sent.refusal),
-        retry: { step: "send", agentId, message },
+        retry: { step: "send", message },
       });
       return;
     }
@@ -109,7 +111,14 @@ export function TryIt(props: {
       <button
         type="button"
         className="meridian-action-button meridian-action-button--raised meridian-action-button--compact"
-        disabled={definition === undefined || busy || running || !content.trim()}
+        disabled={
+          definition === undefined ||
+          controls === undefined ||
+          busy ||
+          running ||
+          !content.trim() ||
+          (failure !== undefined && retry === undefined)
+        }
         onClick={() => {
           void attempt(
             retry ?? { step: "start", clientIdempotencyKey: crypto.randomUUID(), content },
@@ -213,6 +222,5 @@ type Attempt =
   | { readonly step: "start"; readonly clientIdempotencyKey: string; readonly content: string }
   | {
       readonly step: "send";
-      readonly agentId: AgentId;
       readonly message: AgentQueueItemCreateRequest;
     };

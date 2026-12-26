@@ -34,6 +34,8 @@ function ComposerCommandZoneHarness(props: {
 }): React.JSX.Element {
   const zone = useCommandHandling({
     route: DEFAULT_ROUTE,
+    readTarget: () =>
+      props.sessionId === undefined ? undefined : { kind: "session", sessionId: props.sessionId },
     commandEnumeration: new ProviderCommandEnumeration(),
     commandLineHandlers: composerLineHandlers({
       operations: props.operations,

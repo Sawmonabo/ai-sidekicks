@@ -15,6 +15,7 @@ use sidekicks_contracts::provider::driver::commands::{
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::agent_run::report_initial_goal;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::{
     KnownNamesParams, ProviderAgent, ProviderKnownNames,
@@ -28,7 +29,7 @@ use sidekicks_provider::driver::contract::plan_verdict::{
 };
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
-    DriverGoalResult, SessionGoalTarget, SubagentDefinition,
+    DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget, SubagentDefinition,
 };
 use sidekicks_provider::outbound_text::OutboundText;
 
@@ -56,12 +57,7 @@ impl ClaudeDriver {
                 .streams
                 .get(session_id)
                 .map(|stream| stream.step_bound());
-            if started_bound.is_some_and(|started| started != params.step_bound)
-                || parts
-                    .establishment
-                    .inspector_reads
-                    .needs_memory_relaunch(&live)
-            {
+            if started_bound.is_some_and(|started| started != params.step_bound) {
                 parts.restarts.relaunch_for_start_change(&live).await?;
             } else {
                 parts.restarts.relaunch_owed_before_turn(session_id).await?;
@@ -87,12 +83,19 @@ impl ClaudeDriver {
             }
         }?;
         if let Some(goal) = self.agents.take_goal(params.run_id) {
-            let live = parts.run_start.live_session(session_id)?;
-            let answer = parts
-                .goals
-                .send(session_id, Some(&live), &parts.run_controls, Some(&goal))
-                .await?;
-            sidekicks_provider::driver::agent_run::require_agent_goal(answer)?;
+            let result = self
+                .send_goal(SessionGoalParams {
+                    target: SessionGoalTarget {
+                        session_id,
+                        independent_agent: Some(params.opening.agent_id),
+                    },
+                    action: SessionGoalAction::Set {
+                        text: goal,
+                        is_saved: true,
+                    },
+                })
+                .await;
+            report_initial_goal(parts.run_start.dispatch.as_ref(), session_id, result).await;
         }
         Ok(())
     }
@@ -295,9 +298,9 @@ impl ClaudeDriver {
     /// resting session for the command.
     pub(crate) async fn send_goal(
         &self,
-        target: SessionGoalTarget,
-        goal_text: Option<&str>,
+        params: SessionGoalParams,
     ) -> Result<DriverGoalResult, DriverError> {
+        let SessionGoalParams { target, action } = params;
         let session_id = target.session_id;
         let parts = self.agents.goal_conversation(target, self.parts()?)?;
         let live = parts.run_start.slots.live_session(session_id);
@@ -310,7 +313,7 @@ impl ClaudeDriver {
         }
         parts
             .goals
-            .send(session_id, live.as_deref(), &parts.run_controls, goal_text)
+            .send(target, live.as_deref(), &parts.run_controls, action)
             .await
     }
 }

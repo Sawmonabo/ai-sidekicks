@@ -673,7 +673,7 @@ impl CodexService {
 
     /// Check the bound host entries and the guest's original selection, including a
     /// guest-local account. Return the same entries for a final blocking check.
-    pub(super) async fn verify_launch_folders(
+    pub(in crate::service) async fn verify_launch_folders(
         &self,
         policy: LaunchPolicy,
     ) -> Result<LaunchFolders, CodexError> {

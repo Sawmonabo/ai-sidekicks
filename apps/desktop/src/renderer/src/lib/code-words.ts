@@ -209,10 +209,13 @@ export function refusedActCause(refusal: {
   readonly detail?: string | undefined;
   readonly reason?: string | undefined;
   readonly providerFailureDetail?: string | undefined;
+  readonly fallbackAction?: string | undefined;
 }): string | undefined {
   const { code, reason, providerFailureDetail } = refusal;
   if (code === "memory-unavailable" && refusal.origin === "inspector") return refusal.detail;
   const words = providerFailureDetail === undefined ? "" : providerSentences(providerFailureDetail);
+  const fallback = refusal.fallbackAction?.trim();
+  if (fallback) return words.length > 0 && words !== fallback ? fallback + " · " + words : fallback;
   if (code === "session.changeRefused" && reason !== undefined) {
     const failure = readFrozenRecord(MEMORY_FAILURES, reason);
     if (failure !== undefined) return words.length > 0 ? failure + " · " + words : failure;

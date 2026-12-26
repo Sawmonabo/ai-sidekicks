@@ -14,8 +14,8 @@ import type { ScenarioReply } from "#renderer/services/daemon/scenario/reply.fix
 
 /** The two providers' sections, Claude Code first, then Codex, each plan word its driver's own. */
 export const PROVIDER_SECTIONS: readonly ProviderSection[] = [
-  providerSection("claude" as ProviderId, "Claude Code", "settings", "claude", false, []),
-  providerSection("codex" as ProviderId, "Codex", "config file", "codex", true, [
+  providerSection("claude" as ProviderId, "Claude Code", "settings", "claude", false, false, []),
+  providerSection("codex" as ProviderId, "Codex", "config file", "codex", true, true, [
     { plan: "team", word: "Business" },
   ]),
 ];
@@ -35,6 +35,7 @@ function providerSection(
   name: string,
   settingsFileWord: string,
   commandWord: string,
+  allowsExtendedGoalSpelling: boolean,
   isLocalScopeEmulated: boolean,
   planWords: readonly ProviderPlanWord[],
 ): ProviderSection {
@@ -42,6 +43,7 @@ function providerSection(
     provider,
     name,
     commandWord,
+    allowsExtendedGoalSpelling,
     settingsFileWord,
     planWords: [...planWords],
     builtInTools: [],

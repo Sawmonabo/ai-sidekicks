@@ -130,6 +130,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     // Its own word for its settings files together, as its error report says it (`Invalid
     // settings`).
     settings_file_word: "settings",
+    allows_extended_goal_spelling: false,
     token_limits_line: Some(
         "With automatic checks on, a short message checks limits every 5 minutes. Each check adds to spend.",
     ),

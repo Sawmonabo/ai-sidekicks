@@ -1,4 +1,5 @@
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { Clock } from "#renderer/lib/clock.js";
@@ -72,8 +73,9 @@ export async function sendFirstMessage(
   composition: FirstComposition,
   lineCaret: DraftLineCaret,
   clock: Clock,
-  providerName: (provider: string) => string | undefined,
+  providerSection: (provider: string) => ProviderSection | undefined,
 ): Promise<void> {
+  const providerName = (provider: string): string | undefined => providerSection(provider)?.name;
   const { start, draftStore, draftId, bridge } = props;
   const { heldDraft, staging, messages } = composition;
   const line = draftStore.read(draftId);
@@ -117,7 +119,7 @@ export async function sendFirstMessage(
   const row = { key, content, sentAt: instantOf(clock), files: sentFiles(taken.files, copies) };
   messages.press(row);
   let delivery: Promise<void> | undefined;
-  const ready: ReturnType<typeof start> = start((sessionStore, agentId) => {
+  const ready: ReturnType<typeof start> = start((sessionStore, agentId, provider) => {
     const sessionId = heldIdAsWireId<SessionId>(sessionStore.sessionId);
     const session = sessionComposition(bridge, sessionStore, draftStore, clock);
     sessionStore.sentMessages.press(row);
@@ -140,6 +142,7 @@ export async function sendFirstMessage(
         // The create reply names the lead before its standing events reach the store.
         () => agentId,
         { frameStore: props.frameStore, sessionStore },
+        providerSection(provider),
       ),
       providerName,
     });

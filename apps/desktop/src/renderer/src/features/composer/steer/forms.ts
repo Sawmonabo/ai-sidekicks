@@ -25,6 +25,12 @@ export class SteerForms {
     return this.#forms.get(childHandle)?.localRefusal;
   }
 
+  /** Show a local refusal without taking the draft or closing a message edit. */
+  public refuse(childHandle: string, refusal: Refusal): void {
+    this.#forms.set(childHandle, { localRefusal: refusal, returnedWords: "" });
+    this.#changes.emit();
+  }
+
   /** The order the steers to `childHandle` leave in. */
   public sendOrderOf(childHandle: string): SendOrder {
     let order = this.#orders.get(childHandle);

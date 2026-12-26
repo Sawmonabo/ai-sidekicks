@@ -77,6 +77,7 @@ impl ClaudeDriver {
     ) -> Result<ProviderSessionHandle, DriverError> {
         let session_id = params.session.session_id;
         let run_id = params.run_id;
+        let initial_goal = params.goal.clone();
         self.agents
             .open(params, |agent, start, existing| async move {
                 let parts = if let Some(parts) = existing {
@@ -107,7 +108,36 @@ impl ClaudeDriver {
                 };
                 let handle = match start {
                     AgentConversationStart::Create(params) => {
-                        parts.establishment.create(*params).await?
+                        if let Some(goal) = &initial_goal {
+                            crate::goals::check_saved_goal(goal, None, &parts.run_controls)?;
+                        }
+                        let handle = parts.establishment.create(*params).await?;
+                        // Check the actual handshake before the binding can be recorded.
+                        // A refused opening must still be fresh on the next attempt.
+                        if let Some(goal) = &initial_goal
+                            && let Err(error) = parts
+                                .run_start
+                                .live_session(session_id)
+                                .map_err(DriverError::from)
+                                .and_then(|live| {
+                                    crate::goals::check_saved_goal(
+                                        goal,
+                                        Some(&live),
+                                        &parts.run_controls,
+                                    )
+                                })
+                        {
+                            self.close_conversation(
+                                &parts,
+                                CloseSessionParams {
+                                    session_id,
+                                    cause: SessionCloseCause::UnrecordedOpening,
+                                },
+                            )
+                            .await;
+                            return Err(error);
+                        }
+                        handle
                     }
                     AgentConversationStart::Resume(resume) => {
                         let (params, handle) = *resume;

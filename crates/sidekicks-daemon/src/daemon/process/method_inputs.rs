@@ -7,7 +7,6 @@ use sidekicks_contracts::wire::{instant::WireInstant, text::BoundedText};
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_mcp::client::dispatch::workflow_step::{McpStepToolCaller, WorkflowToolServices};
 use sidekicks_mcp::client::{McpClient, dispatch::McpToolDispatch};
-use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_queue::provider_session::auto_memory::SessionInspector;
 use sidekicks_queue::run_token_limit::RunTokenLimitReader;
 use sidekicks_queue::service::answer_continue::HaltedRunRecord;
@@ -818,7 +817,7 @@ pub(crate) async fn register_method_inputs(
                 read_damaged_from_sequence: Arc::clone(&database.read_damaged_from_sequence),
                 pool: Arc::clone(&reads),
                 providers: Arc::clone(&registry),
-                session_wakes: Arc::clone(&session.idle_sleep) as Arc<dyn SessionWaker>,
+                lead_free_runner: session.queue.lead_free_runner(),
             }),
             session_controls: SessionControlMethods {
                 sources: driver_methods,

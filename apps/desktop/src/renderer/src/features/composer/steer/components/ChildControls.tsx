@@ -5,6 +5,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
+import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { childActivityWords, runFailureWords } from "#renderer/lib/child-run-words.js";
@@ -46,6 +47,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     controls.length > 0 ? child.childRunId : undefined,
   );
   const canMoveHelpers = useCanMoveHelpers(bridge, sessionId, child.head.providerName);
+  const sections = useContext(ProviderSectionsContext)?.state;
   const commands = useContext(RunningCommandsContext);
   const moveHelper = commands?.moveHelper;
   const { isCommandTarget } = useSessionViews();
@@ -175,6 +177,11 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
           sessionStore={sessionStore}
           clock={clock}
           childHandle={child.childHandle}
+          provider={
+            sections?.status === "served"
+              ? sections.sections.find((section) => section.provider === child.head.providerName)
+              : undefined
+          }
           onSteerQueued={props.onSteerQueued}
           agent={child.kind === "run" ? { id: child.agentId, bridge } : undefined}
           agentName={child.head.agentName}

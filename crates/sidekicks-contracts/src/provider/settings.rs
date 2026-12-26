@@ -351,6 +351,8 @@ pub struct ProviderSection {
     pub name: ProviderDeclarationText,
     /// The word a person types to run the provider, such as `codex`.
     pub command_word: ProviderDeclarationText,
+    /// Whether extra `o` characters in `/goal` still address this provider's goal command.
+    pub allows_extended_goal_spelling: bool,
     /// The provider's own word for its settings file, such as `config file`, which the
     /// conversation's ignored-settings line names when the provider's report names no file.
     pub settings_file_word: ProviderDeclarationText,

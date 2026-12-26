@@ -302,6 +302,15 @@ pub enum SessionNotice {
         /// The session.
         session_id: SessionId,
     },
+    /// The provider's answer to an explicit goal read. This changes no goal.
+    GoalRead {
+        /// The session.
+        session_id: SessionId,
+        /// The agent whose conversation answered.
+        agent_id: AgentId,
+        /// The provider's current status and objective, or its report of no goal.
+        output: FreeFormText<{ usize::MAX }>,
+    },
     /// The provider ended the turn at its cap on unmet goal checks; the goal stays active.
     GoalNotMet {
         /// The session.
@@ -323,7 +332,7 @@ pub enum SessionNotice {
         session_id: SessionId,
         /// Which kind of notice it came from.
         source: ProviderWarningSource,
-        /// The provider's words, absent only on a refusal it gave none for.
+        /// The warning or the driver's explanation, absent on a refusal without words.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -601,6 +610,7 @@ impl SessionNotice {
             | Self::ReviewFinished { .. }
             | Self::VoiceStarted { .. }
             | Self::VoiceEnded { .. }
+            | Self::GoalRead { .. }
             | Self::GoalNotMet { .. }
             | Self::GoalCheckUnfinished { .. }
             | Self::ProviderWarning { .. }

@@ -126,6 +126,7 @@ export type SystemMessageKind =
   | "side-question"
   | "goal-updated"
   | "goal-cleared"
+  | "goal-read"
   | "goal-not-met"
   | "goal-check-unfinished"
   | "conversation-reloaded"
@@ -354,6 +355,14 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     read: (row, context) => {
       const { agentId } = row.payload as unknown as SessionGoalClearedPayload;
       return agentId === context.agentId ? { label: GOAL_CLEARED_LABEL } : undefined;
+    },
+  },
+  "goal-read": {
+    noticeKind: "goalRead",
+    tone: "quiet",
+    read: (row, context) => {
+      const { agentId, output } = row.payload as unknown as Notice<"goalRead">;
+      return agentId === context.agentId ? { label: output } : undefined;
     },
   },
   "goal-not-met": {

@@ -24,6 +24,7 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
+use crate::goals::HeldGoal;
 use crate::hooks::call_checks::CodexHookCallRun;
 use crate::hooks::pause::PauseState;
 use crate::permission_level::CodexApprovalPolicy;
@@ -85,7 +86,7 @@ pub(crate) struct CodexGoalReplace {
     pub(crate) absorbed_objectives: Vec<String>,
     /// The goal the set or the put-back answered, once it answered and until its update went by;
     /// Codex's update carries the same value.
-    pub(crate) awaited_goal: Option<Value>,
+    pub(crate) awaited_goal: Option<HeldGoal>,
     /// What the awaited goal's update does.
     pub(crate) end: CodexGoalReplaceEnd,
 }
@@ -753,7 +754,7 @@ impl CodexRunRoutes {
 
     /// Records `goal`, the goal a replace's set or put-back answered, as the update that ends
     /// `session_id`'s replace.
-    pub(crate) fn await_goal_replace_update(&self, session_id: SessionId, goal: Value) {
+    pub(crate) fn await_goal_replace_update(&self, session_id: SessionId, goal: HeldGoal) {
         if let Some(replace) = self.lock().goal_replaces.get_mut(&session_id) {
             replace.awaited_goal = Some(goal);
         }
@@ -765,7 +766,7 @@ impl CodexRunRoutes {
     pub(crate) fn settle_awaited_goal_update(
         &self,
         session_id: SessionId,
-        goal: &Value,
+        goal: &HeldGoal,
     ) -> Option<bool> {
         let mut routes = self.lock();
         let replace = routes.goal_replaces.get_mut(&session_id)?;
@@ -784,7 +785,7 @@ impl CodexRunRoutes {
     /// Lets `session_id`'s set draw its row once its turn started: the update carrying `goal`
     /// ends the change and draws. `true` when Codex's own update of it already went by, so the
     /// caller hands the update to the session again.
-    pub(crate) fn draw_goal_set_at_turn(&self, session_id: SessionId, goal: Value) -> bool {
+    pub(crate) fn draw_goal_set_at_turn(&self, session_id: SessionId, goal: HeldGoal) -> bool {
         let mut routes = self.lock();
         let Some(replace) = routes.goal_replaces.get_mut(&session_id) else {
             return false;

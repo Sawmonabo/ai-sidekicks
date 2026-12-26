@@ -72,6 +72,7 @@ export function useChildTranscript(
       const notice = payloadOf(event, "session.notice.posted");
       return (
         notice?.kind === "settingsIgnored" ||
+        notice?.kind === "goalRead" ||
         notice?.kind === "goalNotMet" ||
         notice?.kind === "goalCheckUnfinished"
       );

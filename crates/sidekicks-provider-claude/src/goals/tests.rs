@@ -4,7 +4,9 @@ use std::time::Duration;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::session_control::DriverGoalResult;
+use sidekicks_provider::driver::session_control::{
+    DriverGoalResult, SessionGoalAction, SessionGoalTarget,
+};
 use tokio::task::JoinHandle;
 
 use super::degraded;
@@ -77,10 +79,13 @@ fn set_goal(session: &Arc<ScriptedSession>) -> JoinHandle<Result<DriverGoalResul
             .task_services
             .goals
             .send(
-                session.session_id,
+                SessionGoalTarget::lead(session.session_id),
                 Some(&session.live),
                 &session.parts.run_controls,
-                Some("ship it"),
+                SessionGoalAction::Set {
+                    text: "ship it".to_owned(),
+                    is_saved: false,
+                },
             )
             .await
     })

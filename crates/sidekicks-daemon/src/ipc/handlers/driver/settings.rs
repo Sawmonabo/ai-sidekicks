@@ -263,6 +263,7 @@ async fn read_section(
         provider: id.clone(),
         name: declaration_text(descriptor.name),
         command_word: declaration_text(descriptor.command_word()),
+        allows_extended_goal_spelling: descriptor.allows_extended_goal_spelling,
         settings_file_word: declaration_text(descriptor.settings_file_word),
         token_limits_line: descriptor.token_limits_line.map(declaration_text),
         plan_words: UniqueList::new(descriptor.plan_words())

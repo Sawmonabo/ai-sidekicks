@@ -192,6 +192,22 @@ pub fn provider_failure_refusal(
         .with_source(source)
 }
 
+/// A goal command's local explanation belongs in `fallbackAction`. Only the provider's
+/// words already carried by the failure can populate `providerFailureDetail`.
+pub fn goal_failure_refusal(
+    provider: &ProviderId,
+    explanation: &'static str,
+    code: RefusalCode,
+    error: impl Error + Send + Sync + 'static,
+) -> DomainError {
+    let mut refusal = provider_failure_refusal(provider, explanation, code, None, error);
+    refusal
+        .detail
+        .get_or_insert_with(Default::default)
+        .insert("fallbackAction".into(), Value::from(explanation));
+    refusal
+}
+
 /// A fresh attempt to restart a failed provider ended in another process exit.
 pub fn provider_process_ended(
     provider: &ProviderId,

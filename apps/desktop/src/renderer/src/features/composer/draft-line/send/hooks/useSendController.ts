@@ -37,6 +37,7 @@ import { selectTranscript } from "#renderer/store/session/selectors.js";
 import { callDaemon, CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { composerDraftKey } from "../../draft-key.js";
+import { blockedGoalCommand } from "#renderer/features/composer/command-list/goal.js";
 import type { DraftEdit } from "#renderer/store/session/composer-requests.js";
 import type { ComposerTarget } from "#renderer/features/composer/target.js";
 import { useComposerActState } from "../../hooks/useComposerActState.js";
@@ -376,6 +377,21 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     const body = readDraftText();
     const copies = staging?.snapshot().pending ?? [];
     const edit = sessionStore.composerRequests.editSnapshot();
+    // An edit replaces a message or cuts back the conversation. A goal can do neither.
+    if (edit !== undefined) {
+      const provider = readTarget().providerName;
+      const refusal = blockedGoalCommand(
+        body,
+        "editing",
+        sections?.status === "served"
+          ? sections.sections.find((section) => section.provider === provider)
+          : undefined,
+      );
+      if (refusal !== undefined) {
+        settle(issueSettlementIdentity("send"), refusal);
+        return;
+      }
+    }
     if (edit?.resend !== undefined) {
       if (copies.length > 0) {
         const results = await Promise.all(copies.map((copy) => copy.copy));
@@ -450,6 +466,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     router,
     readTarget,
     readDraftText,
+    sections,
     runCommand,
     sendMessage,
     settle,

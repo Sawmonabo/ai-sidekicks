@@ -5,10 +5,12 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::ContinueReceipt;
 use sidekicks_provider::driver::session_control::held_run_continue::ContinueDispatch;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
@@ -166,6 +168,7 @@ impl ClaudeRunControls {
     /// Writes `text` under `message_uuid` into the lead's running turn as a steer, or starts the
     /// session's own run with it while no run holds its turn. A start refused because the turn is
     /// held waits, within the request deadline, for the turn's next change and writes once more.
+    /// A command for an independent agent may only steer that agent's existing run.
     /// Fails `NoLiveSession`, `SessionTurnInFlight` when the turn does not change in time or is
     /// still held after that one change, and as the write or the start fails.
     pub(crate) async fn write_to_lead(
@@ -173,7 +176,7 @@ impl ClaudeRunControls {
         session_id: SessionId,
         text: OutboundText,
         message_uuid: String,
-        command: Option<&'static str>,
+        command: Option<(&'static str, Option<AgentId>)>,
     ) -> Result<(), DriverError> {
         self.start
             .retry_after_turn_change(session_id, move || {
@@ -198,18 +201,22 @@ impl ClaudeRunControls {
         text: OutboundText,
         message_uuid: String,
         target: Option<ClaudeNarrationTarget>,
-        command: Option<&'static str>,
+        command: Option<(&'static str, Option<AgentId>)>,
     ) -> Result<(), DriverError> {
+        let independent = command.and_then(|(_, agent)| agent);
         let lead = if let Some(lead) = self.start.routes.lead_run_on(session_id) {
             lead
         } else {
+            if independent.is_some() {
+                return Err(session_process_unavailable(session_id).into());
+            }
             let opening = if let Some(target) = target.clone() {
                 ClaudeDaemonTurnOpening::Narration {
                     target,
                     text: text.clone(),
                     message_id: message_uuid.clone(),
                 }
-            } else if let Some(name) = command {
+            } else if let Some((name, _)) = command {
                 ClaudeDaemonTurnOpening::Command {
                     name,
                     text: text.clone(),
@@ -233,6 +240,9 @@ impl ClaudeRunControls {
         };
         // Written into the turn running, it is a steer and opens no turn of its own.
         let live = self.start.live_session(session_id)?;
+        if independent.is_some_and(|agent| agent != live.agent_id) {
+            return Err(session_process_unavailable(session_id).into());
+        }
         let mut frame = compose_claude_user_frame(&text, message_uuid, Vec::new());
         if let Some(target) = target {
             let start = self.start.clone();
@@ -242,7 +252,7 @@ impl ClaudeRunControls {
                 move || target.owns_turn(&start, session_id, run_id),
                 self.settle_guarded_message(session_id, &frame.uuid),
             ));
-        } else if let Some(name) = command {
+        } else if let Some((name, _)) = command {
             let required = ClaudeCommandCheck::Builtin(name);
             required.check(&live)?;
             frame.continuation = required.guard(

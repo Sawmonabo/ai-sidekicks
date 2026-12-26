@@ -37,6 +37,7 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::controls::methods::{
     PermissionLevel, SessionMode, SideQuestionId,
 };
+use sidekicks_contracts::session::goal::SessionGoalControl;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -429,10 +430,14 @@ pub struct RevokeRuleParams {
     pub project_folder: Option<PathBuf>,
 }
 
-/// What a goal operation did: the provider took it for the target agent, or it did not and the
-/// goal stays as it was.
+/// The provider's reply to one addressed goal command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DriverGoalResult {
+    /// A confirmed read for the addressed transcript, without a goal change.
+    Read {
+        /// The provider's answer.
+        output: FreeFormText<{ usize::MAX }>,
+    },
     /// The provider took the change for the target agent; for a set, a turn works on the goal too:
     /// the one running, or the one the goal starts.
     Applied {},
@@ -454,13 +459,50 @@ pub struct SessionGoalTarget {
     pub independent_agent: Option<AgentId>,
 }
 
-/// The condition the person typed after `/goal` and the conversation it was sent to.
+/// A native goal operation. Only a set can supply a new objective.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SetSessionGoalParams {
+pub enum SessionGoalAction {
+    /// A new or replacement objective.
+    Set {
+        /// The condition supplied to the provider.
+        text: String,
+        /// A saved definition always supplies a literal objective, never a slash control.
+        is_saved: bool,
+    },
+    /// Remove the goal.
+    Clear,
+    /// Read or change the status of the existing goal.
+    Control(SessionGoalControl),
+}
+
+impl SessionGoalAction {
+    /// Direct updates and slash commands address the same status controls. Saved conditions
+    /// are always literals. Provider-specific aliases are left to the driver.
+    #[must_use]
+    pub fn resolve_status(self) -> Self {
+        if let Self::Set {
+            text,
+            is_saved: false,
+        } = &self
+        {
+            if text.trim().eq_ignore_ascii_case("pause") {
+                return Self::Control(SessionGoalControl::Pause);
+            }
+            if text.trim().eq_ignore_ascii_case("resume") {
+                return Self::Control(SessionGoalControl::Resume);
+            }
+        }
+        self
+    }
+}
+
+/// The operation and original conversation addressed by a goal command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionGoalParams {
     /// The addressed conversation.
     pub target: SessionGoalTarget,
-    /// The condition as typed.
-    pub goal_text: String,
+    /// The requested operation.
+    pub action: SessionGoalAction,
 }
 
 /// The provider build a driver's sessions move from and to, as each build printed its version.

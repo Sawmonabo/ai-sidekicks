@@ -78,9 +78,9 @@ use sidekicks_provider::driver::session_control::{
     ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    RuleFileChange, SessionGoalTarget, SetSessionGoalParams, SettleHeldToolCallsParams,
-    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    RuleFileChange, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -413,26 +413,15 @@ impl ProviderDriver for CodexDriver {
         self.purge_session(params).boxed()
     }
 
-    fn set_session_goal(
+    fn run_session_goal(
         &self,
-        params: SetSessionGoalParams,
+        params: SessionGoalParams,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
         async move {
             let parts = self
                 .agents
                 .goal_conversation(params.target, self.parts()?)?;
-            Ok(parts.goals.set(params).await?)
-        }
-        .boxed()
-    }
-
-    fn clear_session_goal(
-        &self,
-        params: SessionGoalTarget,
-    ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
-        async move {
-            let parts = self.agents.goal_conversation(params, self.parts()?)?;
-            Ok(parts.goals.clear(params).await?)
+            Ok(parts.goals.run(params).await?)
         }
         .boxed()
     }

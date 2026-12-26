@@ -452,7 +452,7 @@ function FirstMessage(
     }
     await sendFirstMessage(props, composition, lineCaret, clock, (provider) =>
       sections?.status === "served"
-        ? sections.sections.find((section) => section.provider === provider)?.name
+        ? sections.sections.find((section) => section.provider === provider)
         : undefined,
     );
   }, [props, composition, lineCaret, clock, sections, controls, draftStore, draftId]);

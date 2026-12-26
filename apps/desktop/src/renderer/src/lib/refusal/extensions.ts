@@ -104,6 +104,8 @@ export interface RefusalExtensions {
   readonly cause?: string;
   /** The provider's own refusal, without the service's message or a submitted value. */
   readonly providerFailureDetail?: string;
+  /** What the driver did after a goal failure, including any recovery warning. */
+  readonly fallbackAction?: string;
   /**
    * Registered by `wire/rejection.ts`: which of the code's listed reasons applies, such as
    * `accountUnavailable`; a refusal shape reads it as words after the code's.
@@ -162,12 +164,8 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
   const providerFailureDetail =
     code === "session.sideQuestion.refused"
       ? sideQuestionRefusal(rawCause)
-      : readCause(
-          readGuardedProperty(
-            source,
-            code === "session.goal.notApplied" ? "fallbackAction" : "providerFailureDetail",
-          ),
-        );
+      : readCause(readGuardedProperty(source, "providerFailureDetail"));
+  const fallbackAction = readCause(readGuardedProperty(source, "fallbackAction"));
   const reason = readListedReason(readGuardedProperty(source, "reason"));
   // One read of `runningHolder`, so a getter answering differently cannot mix two runs.
   const runningHolder = readGuardedProperty(source, "runningHolder");
@@ -182,6 +180,7 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
     ...(cause === undefined ? {} : { cause }),
     ...(signOutOutcome === undefined ? {} : { signOutOutcome }),
     ...(providerFailureDetail === undefined ? {} : { providerFailureDetail }),
+    ...(fallbackAction === undefined ? {} : { fallbackAction }),
     ...(reason === undefined ? {} : { reason }),
     ...(holder === undefined ? {} : { holder }),
     ...(clashingProjectId === undefined ? {} : { clashingProjectId }),
@@ -448,6 +447,7 @@ const REFUSAL_EXTENSION_READERS: {
   cause: (candidate) => readCause(readGuardedProperty(candidate, "cause")),
   providerFailureDetail: (candidate) =>
     readCause(readGuardedProperty(candidate, "providerFailureDetail")),
+  fallbackAction: (candidate) => readCause(readGuardedProperty(candidate, "fallbackAction")),
   reason: (candidate) => readListedReason(readGuardedProperty(candidate, "reason")),
   holder: carriedHolder,
   folder: (candidate, code) => readFolder(code, readGuardedProperty(candidate, "folder")),

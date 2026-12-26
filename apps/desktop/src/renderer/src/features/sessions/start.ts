@@ -32,7 +32,11 @@ export interface SessionStart {
   readonly flight: SessionStartFlight;
   readonly request: PendingCreate;
   readonly recheckDirectory: () => void;
-  readonly promote: (store: SessionStore, agentId: SessionCreateResponse["agentId"]) => void;
+  readonly promote: (
+    store: SessionStore,
+    agentId: SessionCreateResponse["agentId"],
+    provider: SessionCreateResponse["lead"]["providerName"],
+  ) => void;
 }
 
 /** Which project to follow, and the readiness check shared by messages sent while it clones. */
@@ -143,7 +147,7 @@ async function settleSessionStart(
   }
   recheckDirectory();
   // Reserve the first position before the new screen can accept another message.
-  promote(store, session.agentId);
+  promote(store, session.agentId, session.lead.providerName);
   frameStore.promoteDraft(draft.draftId, sessionId);
 
   if (draft.isClone) {

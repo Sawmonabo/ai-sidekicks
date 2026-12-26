@@ -418,6 +418,7 @@ mod tests {
         id: "first",
         name: "First",
         settings_file_word: "settings",
+        allows_extended_goal_spelling: false,
         token_limits_line: None,
         release_notes_address: |_version| String::new(),
         plan_words: &[],

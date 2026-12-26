@@ -252,6 +252,7 @@ fn notice(event: &Value, for_lead: bool, provider: Option<&str>, settings: &str)
             text("mode")?
         ),
         "voiceEnded" => words::VOICE_ENDED_LABEL.into(),
+        "goalRead" if for_lead => text("output")?.into(),
         "goalNotMet" if for_lead => words::GOAL_NOT_MET_LABEL.into(),
         "goalCheckUnfinished" if for_lead => words::GOAL_CHECK_UNFINISHED_LABEL.into(),
         "conversationReloaded" => words::CONVERSATION_RELOADED_LABEL.into(),

@@ -16,7 +16,7 @@ import { splitFirstWord } from "../../slash-command-syntax.js";
 import { readComposerTarget } from "../../target.js";
 import type { CommandExecutor, CommandOutcome } from "../../types.js";
 import type { CompactionInput } from "../compaction.js";
-import { goalCommand } from "../goal.js";
+import { runGoalCommand } from "../goal.js";
 import { inspectFromComposer } from "../registry-view.js";
 import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
 import type { ConsoleWord } from "./words.js";
@@ -44,10 +44,9 @@ export function sessionActions({
         : voices.acquire(bridge).command(sessionId, argument);
     return applied ? APPLIED : AS_TYPED;
   });
-  actions.set("goal", async (line) => {
-    const command = goalCommand(bridge, sessionId, lead(), line.text);
-    return command === undefined ? AS_TYPED : settled(await command());
-  });
+  actions.set("goal", async (line) =>
+    settled(await runGoalCommand(bridge, sessionId, lead(), line.text)),
+  );
   actions.set("btw", async (line) => {
     const question = splitFirstWord(line.text).rest.trim();
     return question === ""

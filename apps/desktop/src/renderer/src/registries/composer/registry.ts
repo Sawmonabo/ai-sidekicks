@@ -11,6 +11,7 @@ import type {
 // session, so the conversation above it is already at the height it keeps.
 
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 import type { Clock } from "#renderer/lib/clock.js";
@@ -63,7 +64,7 @@ export interface DraftComposerProps
   /** Promote the message into the store before navigating. Only a served start permits delivery. */
   readonly start:
     | ((
-        promote: (store: SessionStore, agentId: AgentId) => void,
+        promote: (store: SessionStore, agentId: AgentId, provider: ProviderId) => void,
       ) => Promise<DaemonReply<FirstSendDestination | undefined>>)
     | undefined;
 }
@@ -154,5 +155,6 @@ export const scratchControls: SingleEntryRegistry<{
     sessionId: SessionId,
     agentId: AgentId,
     line: string,
+    provider: ProviderSection | undefined,
   ) => (() => Promise<DaemonReply<unknown>>) | undefined;
 }> = new SingleEntryRegistry("scratch controls", "one composer controls a scratch turn");

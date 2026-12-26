@@ -72,7 +72,8 @@ static SELECT_RUN_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The first running turn consumes the saved lead's goal. A fork already has a conversation,
+// Only a running lead with a queue opening reaches saved-goal installation. A daemon command
+// such as a local goal read may run before that first send. A fork already has a conversation,
 // and a goal the person changed or cleared takes precedence over the original definition.
 static NEEDS_INITIAL_GOAL_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -81,6 +82,12 @@ static NEEDS_INITIAL_GOAL_SQL: LazyLock<String> = LazyLock::new(|| {
                JOIN runs ON runs.run_id = started.run_id
               WHERE started.session_id = @session_id AND started.type = '{running}'
                 AND runs.parent_run_id IS NULL
+                AND EXISTS (
+                    SELECT 1 FROM queue_items AS opening
+                     WHERE opening.session_id = started.session_id
+                       AND opening.target_run_id = started.run_id
+                       AND opening.child_handle IS NULL
+                )
          ) AND NOT EXISTS (
              SELECT 1 FROM session_events
               WHERE session_id = @session_id AND type IN ('{updated}', '{cleared}')
