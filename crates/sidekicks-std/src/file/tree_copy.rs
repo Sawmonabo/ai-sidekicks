@@ -36,11 +36,11 @@ pub enum TreeCopyPolicy {
     IntoEmpty,
 }
 
-/// What a copy tells its follower as it goes, so a progress figure can read how much of the file
-/// under way has reached its destination.
+/// The selected stage of a copy, for tracking progress or recording ownership.
 pub trait TreeCopyFollower: Sync {
-    /// The active stage of a file. Read progress from this selection alone.
-    fn file_began(&self, destination: &Path, stage: &File);
+    /// Observe the active file before rename. An error stops publication
+    /// and the copy owner discards its selected stage.
+    fn file_began(&self, destination: &Path, stage: &File) -> io::Result<()>;
 
     /// The file last begun is copied whole, `bytes` long as the source read when it began.
     fn file_copied(&self, bytes: u64);
@@ -182,10 +182,11 @@ pub fn copy_tree_beneath(
                 .transpose()?;
             let report = |staged: &File| {
                 if let Some(follower) = follower {
-                    follower.file_began(target, staged);
+                    follower.file_began(target, staged)?;
                 }
+                Ok(())
             };
-            let progress = follower.map(|_| &report as &(dyn Fn(&File) + Sync));
+            let progress = follower.map(|_| &report as &(dyn Fn(&File) -> io::Result<()> + Sync));
             let file = from.tree_source(path, entry, times, progress)?;
             file.clone_or_copy(&to, target, CopyPolicy::Create, check)
                 .map(|_| {
@@ -585,11 +586,12 @@ mod tests {
     }
 
     impl TreeCopyFollower for RecordedFiles {
-        fn file_began(&self, destination: &Path, _stage: &fs::File) {
+        fn file_began(&self, destination: &Path, _stage: &fs::File) -> io::Result<()> {
             self.began
                 .lock()
                 .expect("the record is not poisoned")
                 .push(destination.to_path_buf());
+            Ok(())
         }
 
         fn file_copied(&self, bytes: u64) {

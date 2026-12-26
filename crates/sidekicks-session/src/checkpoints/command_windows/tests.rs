@@ -1,6 +1,16 @@
 use std::path::Path;
 use std::time::Duration;
 
+use rstest::rstest;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
+use sidekicks_platforms::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, real_path};
+use sidekicks_provider::port::command_capture::{
+    CommandCapture as _, CommandWindowEnd, CommandWindowId as PortWindowId, CommandWindowStart,
+};
+use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
+use sidekicks_workspace::git::process::test_git_runner;
+
 use super::bare_opening;
 use super::test_fixture::Fixture;
 use crate::checkpoints::restore_cuts::FilesPutBack;
@@ -12,15 +22,6 @@ use crate::checkpoints::store::shadows::{
     Shadow, ShadowContent, ShadowId, insert_current_shadow_statement, link_window_shadow_statement,
 };
 use crate::checkpoints::store::{CommandWindowId, open_command_window_statement};
-use rstest::rstest;
-use sidekicks_contracts::provider::tool_call::ToolCallId;
-use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
-use sidekicks_platforms::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, real_path};
-use sidekicks_provider::port::command_capture::{
-    CommandCapture as _, CommandWindowEnd, CommandWindowId as PortWindowId, CommandWindowStart,
-};
-use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
-use sidekicks_workspace::git::process::test_git_runner;
 
 /// The size a large file takes in these tests, past the 10 MiB bound.
 const LARGE_FILE_BYTES: usize = 11 * 1024 * 1024;

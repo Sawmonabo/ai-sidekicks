@@ -11,10 +11,11 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_platforms::{HeldFolder, path_from_program_output};
+use sidekicks_platforms::HeldFolder;
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyPolicy, copy_tree, copy_tree_beneath};
 use sidekicks_std::missing_entry::MissingEntry;
@@ -27,18 +28,22 @@ use crate::git::cat_file::{
     object_lines, read_batch_check_answers, read_blob_batch, read_commit_refs,
 };
 use crate::git::index_objects::read_stage_entry;
-use crate::git::operations::{MERGE_HEAD, REBASE_FOLDER_NAMES};
-use crate::git::process::{
-    CONFIG_UNSET_EXIT_CODE, GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read,
-};
+use crate::git::operations::MERGE_HEAD;
+use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read};
 use crate::git::turn_snapshot::capture::INDEX_COPY_GUARDS;
 use crate::git::turn_snapshot::capture_steps::DiffTreeReadError;
 use crate::git::turn_snapshot::command_capture::{RawChange, TreeChange, read_raw_change};
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
+use crate::git::worktree::flush::FolderWrites;
 use crate::git::worktree::kept_copy::identity::ChildFolderIdentity;
 use crate::git::worktree::kept_copy::pins::{KeptPin, KeptWorktreePins};
 use crate::git::worktree::kept_copy::{KEPT_LFS_ENTRY, KEPT_REF_STORE_ENTRY};
-use crate::git::worktree::reads::{LINKED_RECORDS_FOLDER_NAME, read_current_branch};
+use crate::git::worktree::reads::read_current_branch;
+
+pub(in super::super) mod record;
+pub(in super::super) mod settings;
+
+pub(in super::super) use settings::{RefStore, RefStorePayload, RepositoryStoreSettings};
 
 // A git LFS pointer is a small text blob; anything larger is never one.
 const LFS_POINTER_MAX_BYTES: usize = 1024;
@@ -51,15 +56,6 @@ const LFS_OBJECT_ID_LENGTH: usize = 64;
 
 const CONFLICT_STAGE_UNEXPECTED: &str =
     "git ls-files answered a conflict stage in an unexpected form";
-
-// The one config read of both stores, run in the tree so its own `config.worktree` counts.
-const STORE_SETTINGS_PATTERN: &str = r"^(lfs\.storage|extensions\.refstorage)$";
-const LFS_STORAGE_KEY: &[u8] = b"lfs.storage";
-const REF_STORAGE_KEY: &[u8] = b"extensions.refstorage";
-// git-lfs's store when the repository names none, in its git common folder.
-const DEFAULT_LFS_FOLDER_NAME: &str = "lfs";
-// What splits `extensions.refStorage`'s format from its payload.
-const REF_STORAGE_PAYLOAD_SEPARATOR: &str = "://";
 
 // The stubs git writes in a tree's record when its refs live in a payload, so the record still
 // reads as a git folder: a HEAD naming no branch, and `refs/heads` saying where the refs are.
@@ -305,115 +301,6 @@ pub(crate) async fn pack_objects(
     Ok(())
 }
 
-/// The LFS store and the refs payload a repository's config names, as one read in a tree finds
-/// them: the tree's own `config.worktree` wins, as git-lfs's last-value read lets it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RepositoryStoreSettings {
-    lfs_storage: Option<PathBuf>,
-    ref_storage: Option<String>,
-}
-
-/// Where a repository keeps its refs apart from its git folder: the payload as its config writes
-/// it, and the folder that names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RefStorePayload {
-    text: String,
-    folder: PathBuf,
-}
-
-impl RepositoryStoreSettings {
-    /// Reads `lfs.storage` and `extensions.refStorage` in `tree_folder` with one `git config` call,
-    /// includes followed; a repository that sets neither reads as both unset. Fails with git's
-    /// failure, `PathText` for a store this system cannot name, or `RefStorageText`.
-    pub(crate) async fn read(
-        git: &GitRunner,
-        place: Option<&Place>,
-        tree_folder: &Path,
-    ) -> Result<Self, SavedStateError> {
-        let call = GitCall::read(background_read(
-            tree_folder,
-            &[
-                "config",
-                "--includes",
-                "-z",
-                "--get-regexp",
-                STORE_SETTINGS_PATTERN,
-            ],
-        ));
-        let output = match git.run(place, call).await {
-            Ok(output) => output.stdout,
-            Err(failure) if failure.exit_code() == Some(CONFIG_UNSET_EXIT_CODE) => {
-                return Ok(Self::default());
-            }
-            Err(failure) => return Err(failure.into()),
-        };
-        let mut settings = Self::default();
-        // Each entry is `<key>\n<value>` ended by a NUL; a later value wins.
-        for entry in output.split(|byte| *byte == 0) {
-            let Some(separator) = entry.iter().position(|byte| *byte == b'\n') else {
-                continue;
-            };
-            let (key, value) = (&entry[..separator], &entry[separator + 1..]);
-            if key == LFS_STORAGE_KEY {
-                settings.lfs_storage = Some(
-                    path_from_program_output(value.to_vec()).map_err(SavedStateError::PathText)?,
-                );
-            } else if key == REF_STORAGE_KEY {
-                settings.ref_storage = Some(
-                    String::from_utf8(value.to_vec()).map_err(SavedStateError::RefStorageText)?,
-                );
-            }
-        }
-        Ok(settings)
-    }
-
-    /// The repository's LFS store for its git common folder `common_folder`: `lfs` there when the
-    /// config names none, a relative store joined to it, an absolute one as given.
-    pub(crate) fn lfs_store(&self, common_folder: &Path) -> PathBuf {
-        match &self.lfs_storage {
-            Some(storage) => common_folder.join(storage),
-            None => common_folder.join(DEFAULT_LFS_FOLDER_NAME),
-        }
-    }
-
-    /// Where the repository with git common folder `common_folder` keeps its refs apart, or `None`
-    /// when they live in its git folder.
-    pub(crate) fn ref_store_payload(&self, common_folder: &Path) -> Option<RefStorePayload> {
-        let (_format, payload) = self
-            .ref_storage
-            .as_deref()?
-            .split_once(REF_STORAGE_PAYLOAD_SEPARATOR)?;
-        (!payload.is_empty()).then(|| RefStorePayload::resolve(payload, common_folder))
-    }
-}
-
-impl RefStorePayload {
-    /// The payload `text` as a config writes it, a relative one resolved against the git common
-    /// folder `common_folder`, as git resolves it.
-    pub(crate) fn resolve(text: &str, common_folder: &Path) -> Self {
-        Self {
-            text: text.to_owned(),
-            folder: common_folder.join(text),
-        }
-    }
-
-    /// The folder holding the refs of the tree whose record is named `record_name`.
-    pub(crate) fn tree_refs_folder(&self, record_name: &str) -> PathBuf {
-        self.folder
-            .join(LINKED_RECORDS_FOLDER_NAME)
-            .join(record_name)
-    }
-
-    // The `refs/heads` stub's line in the record named `record_name`, as git writes it, with the
-    // payload as the config writes it.
-    fn heads_stub(&self, record_name: &str) -> String {
-        format!(
-            "this worktree stores references in {}/{LINKED_RECORDS_FOLDER_NAME}/{record_name}\n",
-            self.text
-        )
-    }
-}
-
 /// Copies the refs of the tree whose record is `record_folder` from `payload` into `kept_folder`,
 /// returning the path and identity in the payload, or `None` without a refs folder. Fails on
 /// non-text names, a changed source or a failed copy.
@@ -451,24 +338,27 @@ pub(in super::super) async fn write_back_ref_store(
     payload: &RefStorePayload,
     kept_folder: &Path,
     record_folder: &Path,
-    mut claim: impl FnMut(ChildFolderIdentity) -> io::Result<()> + Send + 'static,
+    parents: Arc<FolderWrites>,
+    stubs: record::Stubs,
+    mut claim: impl FnMut(record::Claim) -> io::Result<()> + Send + 'static,
 ) -> Result<PathBuf, SavedStateError> {
     let record_name = record_name_of(record_folder)?;
     let destination = payload.tree_refs_folder(record_name);
     let heads_stub = payload.heads_stub(record_name);
+    let record_folder = record_folder.to_owned();
     let kept_folder = kept_folder.to_path_buf();
     let kept = kept_folder.join(KEPT_REF_STORE_ENTRY);
-    let record_folder = record_folder.to_path_buf();
     on_blocking_thread(move || {
         let parent = destination
             .parent()
             .expect("a refs folder has a record name");
-        fs::create_dir_all(parent).map_err(at(parent))?;
+        let root = parents.selected(parent).map_err(at(parent))?;
         let mut selected = None;
         let mut reserve = |folder: &HeldFolder| {
             let identity = ChildFolderIdentity::read(&destination)?;
+            root.require_named_entry(parent)?;
             folder.require_named_entry(&destination)?;
-            claim(identity)?;
+            claim(record::Claim::Refs(identity))?;
             selected = Some(identity);
             Ok(())
         };
@@ -483,13 +373,8 @@ pub(in super::super) async fn write_back_ref_store(
             )?;
             source.require_named_entry(&kept).map_err(at(&kept))?;
         } else {
-            let held = HeldFolder::open_stored(parent, parent)
-                .and_then(|root| {
-                    root.create_held_copy_child(
-                        parent,
-                        destination.file_name().expect("a record name"),
-                    )
-                })
+            let held = root
+                .create_held_copy_child(parent, destination.file_name().expect("a record name"))
                 .map_err(at(&destination))?;
             reserve(&held).map_err(at(&destination))?;
         }
@@ -498,12 +383,10 @@ pub(in super::super) async fn write_back_ref_store(
                 "the restored refs folder changed",
             ));
         }
-        let head = record_folder.join(HEAD_FILE_NAME);
-        fs::write(&head, REF_STORE_HEAD_STUB).map_err(at(&head))?;
-        let refs = record_folder.join("refs");
-        fs::create_dir_all(&refs).map_err(at(&refs))?;
-        let heads = refs.join("heads");
-        fs::write(&heads, heads_stub).map_err(at(&heads))?;
+        root.require_named_entry(parent).map_err(at(parent))?;
+        stubs
+            .publish(heads_stub.as_bytes(), claim)
+            .map_err(at(&record_folder))?;
         Ok(destination)
     })
     .await
@@ -725,16 +608,8 @@ async fn read_optional_text(path: &Path) -> Result<Option<String>, SavedStateErr
 pub(crate) async fn read_rebase_folder(
     record_folder: &Path,
 ) -> Result<Option<&'static str>, SavedStateError> {
-    for candidate in REBASE_FOLDER_NAMES {
-        let head_name = record_folder.join(candidate).join("head-name");
-        if tokio::fs::try_exists(&head_name)
-            .await
-            .map_err(at(&head_name))?
-        {
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(None)
+    let folder = record_folder.to_owned();
+    on_blocking_thread(move || record::rebase_folder(&folder).map_err(at(&folder))).await
 }
 
 /// The branch the kept record `record_folder` was on: in a rebase the branch being rebased, from
@@ -768,11 +643,17 @@ async fn on_blocking_thread<Answer: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
 
     use sidekicks_contracts::repo::git_reads::GitObjectId;
     use sidekicks_platforms::real_path;
+    use sidekicks_std::file::clone_or_copy::CopyRoot;
+    use sidekicks_std::file::tree_copy::TreeCopyFollower as _;
 
-    use super::{RefStorePayload, keep_ref_store, read_kept_head_commit, write_back_ref_store};
+    use super::record::{Copies, Stubs};
+    use super::{
+        FolderWrites, RefStorePayload, keep_ref_store, read_kept_head_commit, write_back_ref_store,
+    };
     use crate::git::process::test_git_runner;
     use crate::git::process::test_repository::{commit_empty, git_in, make_test_repository};
     use crate::git::worktree::kept_copy::KEPT_REF_STORE_ENTRY;
@@ -847,9 +728,33 @@ mod tests {
         fs::create_dir_all(new_record.join("refs")).expect("the new record is made");
         fs::write(new_record.join("refs/heads"), b"stale stub\n").expect("the kept stub is there");
 
-        let written = write_back_ref_store(&payload, &kept_folder, &new_record, |_| Ok(()))
-            .await
-            .expect("the refs are written back");
+        let parent = old_refs.parent().expect("the payload worktrees folder");
+        let mut parents = FolderWrites::default();
+        let root = FolderWrites::existing_root(parent).expect("the payload root");
+        parents
+            .ensure(&root, parent)
+            .expect("the payload parent is held");
+        let record = Arc::new(CopyRoot::open(&new_record).expect("the new record is held"));
+        let copies = Copies::new(&new_record, &|_| Ok(()));
+        let heads = new_record.join("refs/heads");
+        let stub = fs::File::open(&heads).expect("the stub opens");
+        copies
+            .file_began(&heads, &stub)
+            .expect("the stub is selected");
+        copies.file_copied(stub.metadata().expect("the stub has a size").len());
+        drop(stub);
+        let stubs = Stubs::select(&new_record, &new_record, &record, &copies, |_| Ok(()))
+            .expect("the stubs are selected");
+        let written = write_back_ref_store(
+            &payload,
+            &kept_folder,
+            &new_record,
+            Arc::new(parents),
+            stubs,
+            |_| Ok(()),
+        )
+        .await
+        .expect("the refs are written back");
 
         assert_eq!(written, payload.tree_refs_folder("fix1"));
         assert_eq!(

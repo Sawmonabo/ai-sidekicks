@@ -12,10 +12,9 @@
 //! It copies the record and the payload refs, then compares the copied index with the commit
 //! it pins. The resulting objects go into the pack and the LFS store. Each stage settles before
 //! cleanup, and a failed cleanup leaves the row for repair. Once the row records the copy, the
-//! live index must still match under Git's lock. The folder then moves by one
-//! rename, or across volumes by a copy that keeps both when the original cannot be removed
-//! completely. The caller removes git's record, and the payload refs with it, once the move is
-//! recorded.
+//! live index must still match under Git's lock. A move renames the folder or copies it across
+//! volumes, retaining both on incomplete removal. After recording the move the caller removes
+//! the original record and its payload refs.
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -667,7 +666,13 @@ async fn keep_saved_state(
             .map_err(KeepStepError::State)
     };
     let settings_read = async {
-        RepositoryStoreSettings::read(git, place, tree_folder)
+        let registered = &aside.source.registered;
+        let common = &registered.common;
+        let record = registered
+            .registration
+            .record_path(common)
+            .map_err(KeepStepError::RecordListing)?;
+        RepositoryStoreSettings::read(git, place, tree_folder, common, &record)
             .await
             .map_err(KeepStepError::State)
     };
@@ -706,9 +711,8 @@ async fn keep_saved_state(
     *claimed = Some((identity, common_folder.clone()));
 
     let kept_record = kept_folder.join(KEPT_RECORD_ENTRY);
-    // The branch's commit is read before the copy and again after it, so a commit landing between
-    // the two refuses the keep rather than pinning a commit the kept index was not made on. A
-    // detached HEAD names its commit in its own file, so its first read stands as the one before.
+    // A branch must still name the same commit after the copy. A detached HEAD
+    // keeps its commit in its own file, so the earlier read suffices.
     let record_copied = async {
         let before = if head.branch.is_some() {
             read_tree_head_commit(git, place, tree_folder)
@@ -721,8 +725,8 @@ async fn keep_saved_state(
         Ok::<_, KeepStepError>(before)
     };
     let ref_store_kept = async {
-        match settings.ref_store_payload(&common_folder) {
-            Some(payload) => keep_ref_store(&payload, &record_folder, kept_folder)
+        match settings.refs.payload.as_ref() {
+            Some(payload) => keep_ref_store(payload, &record_folder, kept_folder)
                 .await
                 .map_err(KeepStepError::State),
             None => Ok::<_, KeepStepError>(None),
@@ -794,12 +798,11 @@ async fn keep_saved_state(
             .map_err(KeepStepError::State)
     };
     let lfs_objects_kept = async {
-        let lfs_store = settings.lfs_store(&common_folder);
         keep_lfs_objects(
             git,
             place,
             tree_folder,
-            &lfs_store,
+            &settings.lfs,
             kept_folder,
             &missing_from_head,
         )

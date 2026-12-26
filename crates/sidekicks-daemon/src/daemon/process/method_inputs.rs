@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::ipc::handlers::session::import::SessionImports;
 use sidekicks_contracts::wire::{instant::WireInstant, text::BoundedText};
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_mcp::client::dispatch::workflow_step::{McpStepToolCaller, WorkflowToolServices};
@@ -12,6 +11,7 @@ use sidekicks_queue::run_token_limit::RunTokenLimitReader;
 use sidekicks_queue::service::answer_continue::HaltedRunRecord;
 use sidekicks_session::agent_tree::lookup::StoredAgentTreeLookup;
 use sidekicks_session::changes::UnarchivedCreateListener;
+use sidekicks_session::create::fork::SessionForks;
 use sidekicks_session::groups::service::SessionGroupService;
 use sidekicks_session::run::held_tool_calls::StoredHeldToolCalls;
 use sidekicks_std::{keyed_lock::KeyedLock, port_registration::PortRegistration};
@@ -19,6 +19,9 @@ use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_workspace::clone::service::CloneAttachedListener;
 use sidekicks_workspace::folder::list::FolderListService;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
+use sidekicks_workspace::managed::watermark::{
+    ManagedWritesWatermarkFile, managed_writes_watermark_path,
+};
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
@@ -62,6 +65,7 @@ use crate::ipc::handlers::mcp::McpMethodSources;
 use crate::ipc::handlers::repo::diff::register_git_diff;
 use crate::ipc::handlers::session::controls::SessionControlMethods;
 use crate::ipc::handlers::session::fork::ParentResume;
+use crate::ipc::handlers::session::import::SessionImports;
 use crate::ipc::handlers::session::mcp_servers::McpServerMethods;
 use crate::ipc::handlers::session::restore::RestoreMethods;
 use crate::ipc::handlers::session::search::SessionSearchMethods;
@@ -71,10 +75,6 @@ use crate::observability::diagnostic_buckets::recorders::{
 };
 use crate::orchestration::goal_service::SessionGoals;
 use crate::orchestration::workflow::prepare_workflows;
-use sidekicks_session::create::fork::SessionForks;
-use sidekicks_workspace::managed::watermark::{
-    ManagedWritesWatermarkFile, managed_writes_watermark_path,
-};
 
 mod agent_switches;
 mod attention;

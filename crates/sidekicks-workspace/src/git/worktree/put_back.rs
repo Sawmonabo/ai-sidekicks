@@ -30,23 +30,22 @@ use self::flush::{PutBackFlushError, PutBackWrites, flush_put_back_writes};
 use self::objects::{RestoredObjects, remove_restored_objects, restore_objects};
 use self::placement::PlacementWriter;
 use self::record::{
-    LinkingFiles, LinkingFilesError, LinkingSettings, TakenRecord, prepare_linking_files,
-    read_linking_settings, take_record_folder, write_record,
+    LinkingFiles, LinkingFilesError, LinkingSettings, Repository, TakenRecord,
+    prepare_linking_files, read_linking_settings, take_record_folder, write_record,
 };
 use self::undo::{PutBackUndoError, undo_put_back};
 use self::unmarked_names::Reservation;
 use crate::git::GIT_ENTRY_NAME;
-use crate::git::process::{GitCall, GitError, GitRunner, background_read, in_folder};
+use crate::git::process::{GitCall, GitError, GitRunner, background_read};
 use crate::git::worktree::claims::{KeptCopyClaims, KeptCopyClaimsReadError};
 use crate::git::worktree::copy_progress::WorktreeCopyReport;
 use crate::git::worktree::kept_copy::folder_move::{
     FolderMoveError, FolderPlacement, rename_or_copy_folder,
 };
 use crate::git::worktree::kept_copy::saved_state::{
-    RefStorePayload, RepositoryStoreSettings, SavedStateError,
+    RefStore, RepositoryStoreSettings, SavedStateError,
 };
 use crate::git::worktree::kept_copy::{KEPT_TREE_ENTRY, KeptCopyTools, RowWriteError};
-use crate::git::worktree::naming::read_taken_branch_line;
 use crate::git::worktree::reads::{RECORD_LOCK_FILE_NAME, has_branch, read_record_named_by};
 use crate::git::worktree::stale_record::StaleRecordTools;
 use crate::git::worktree::tree_records::ownership::{
@@ -408,7 +407,7 @@ async fn is_branch_taken(
     if has_branch(
         tools.git(),
         tools.place(),
-        input.canonical_root,
+        input.common_folder,
         &new_branch.name,
     )
     .await
@@ -488,21 +487,31 @@ async fn put_worktree_back(
     input: PutBackInput<'_>,
     marks: &impl PutBackMarks,
 ) -> Result<PlacedPutBack, PutBackError> {
+    let repository = Repository::open(input.common_folder, None)
+        .await
+        .map_err(|failure| failed(PutBackFailure::TargetFolder(failure)))?;
     let (store_settings, linking_settings) = tokio::join!(
-        RepositoryStoreSettings::read(tools.git(), tools.place(), input.canonical_root),
-        read_linking_settings(tools.git(), tools.place(), input.canonical_root)
+        RepositoryStoreSettings::read(
+            tools.git(),
+            tools.place(),
+            input.canonical_root,
+            input.common_folder,
+            input.common_folder
+        ),
+        read_linking_settings(
+            tools.git(),
+            tools.place(),
+            input.canonical_root,
+            input.common_folder
+        )
     );
     let store_settings =
         store_settings.map_err(|failure| failed(PutBackFailure::StoreSettings(failure)))?;
     let linking_settings = linking_settings.map_err(|failure| failed(failure.into()))?;
-    let payload = store_settings.ref_store_payload(input.common_folder);
-    let lfs_store = store_settings.lfs_store(input.common_folder);
-    // A tree's folder is its stored path or that path numbered, so it always ends in a name.
-    let tree_name = input
-        .target_folder
-        .file_name()
-        .expect("a tree's folder ends in its name")
-        .to_string_lossy();
+    repository
+        .check(None)
+        .await
+        .map_err(|failure| failed(PutBackFailure::TargetFolder(failure)))?;
     // The claim on disk identifies both names if the process dies before the mark.
     let WorktreeCopy::PuttingBack {
         removed_worktree_id,
@@ -529,9 +538,9 @@ async fn put_worktree_back(
         Err(failure) => return Err(failed(PutBackFailure::TargetFolder(failure))),
     };
     let record = match take_record_folder(
-        input.common_folder,
-        &tree_name,
-        payload.as_ref(),
+        repository,
+        input.target_folder,
+        &store_settings.refs,
         &mut reservation,
     )
     .await
@@ -568,8 +577,8 @@ async fn put_worktree_back(
         PutBackStores {
             record: &record,
             linking_settings,
-            payload: payload.as_ref(),
-            lfs_store: &lfs_store,
+            refs: &store_settings.refs,
+            lfs_store: &store_settings.lfs,
         },
         &mut progress,
         &mut reservation,
@@ -607,7 +616,7 @@ async fn put_worktree_back(
 struct PutBackStores<'a> {
     record: &'a TakenRecord,
     linking_settings: LinkingSettings,
-    payload: Option<&'a RefStorePayload>,
+    refs: &'a RefStore,
     lfs_store: &'a Path,
 }
 
@@ -637,13 +646,13 @@ async fn place_tree_back(
         .await
         .map_err(PutBackFailure::Mark)?;
     let writer = reservation
-        .begin(record_folder, temporary_lock)
+        .begin(stores.record, temporary_lock)
         .await
         .map_err(PutBackFailure::TargetFolder)?;
     progress.state = MarkState::Placing;
     // Before anything moves: git refuses a name another branch has taken since it was chosen.
     if let Some(new_branch) = &input.new_branch {
-        make_branch(tools, input.canonical_root, new_branch).await?;
+        record::make_branch(tools, stores.record, new_branch).await?;
         progress.unrecorded_branch = true;
         reservation.copy = writer
             .made_branch()
@@ -651,12 +660,12 @@ async fn place_tree_back(
             .map_err(PutBackFailure::TargetFolder)?;
         progress.unrecorded_branch = false;
     }
-    let linking = prepare_linking_files(
+    let (linking, config) = prepare_linking_files(
         tools,
-        input.canonical_root,
         stores.linking_settings,
         input.target_folder,
-        record_folder,
+        stores.record,
+        &writer,
     )
     .await?;
 
@@ -665,12 +674,16 @@ async fn place_tree_back(
             tools,
             writer.clone(),
             input.kept_folder,
-            record_folder,
+            stores.record,
             &linking,
-            stores.payload,
+            stores.refs.payload.as_ref(),
             input.new_branch.as_ref()
         ),
-        restore_objects(input.kept_folder, input.common_folder, stores.lfs_store)
+        restore_objects(
+            input.kept_folder,
+            &stores.record.repository,
+            stores.lfs_store
+        )
     );
     progress.restored = restored;
     let (refs, ()) = settle_all(
@@ -707,10 +720,12 @@ async fn place_tree_back(
     flush_put_back_writes(PutBackWrites {
         kept_folder: input.kept_folder,
         target_folder: input.target_folder,
-        landed: selected.tree,
         pointer,
         record: stores.record,
-        reserved_record: selected.record,
+        reserved: &selected,
+        refs: record.refs,
+        config: config.map(|facts| facts.identity),
+        reftable: stores.refs.reftable,
         placement,
         restored: &progress.restored,
         common_folder: input.common_folder,
@@ -744,36 +759,21 @@ async fn place_tree_back(
         .require_placed(input.target_folder, selected.tree, selected.record, pointer)
         .await
         .map_err(PutBackFailure::TargetFolder)?;
+    if let Some(branch) = input.new_branch.as_ref() {
+        record::verify_branch(tools, input.common_folder, branch)
+            .await
+            .map_err(PutBackFailure::BranchRead)?;
+    }
     selected
-        .finish(record_folder)
+        .finish(record, &writer)
+        .await
+        .map_err(PutBackFailure::TargetFolder)?;
+    stores
+        .record
+        .check(config, std::mem::take(&mut progress.restored.folders))
         .await
         .map_err(PutBackFailure::TargetFolder)?;
     Ok(owner)
-}
-
-// Makes `branch` at its commit in the repository; git's taken line is `NameTaken`.
-async fn make_branch(
-    tools: PutBackTools<'_>,
-    canonical_root: &Path,
-    branch: &PutBackBranch,
-) -> Result<(), PutBackFailure> {
-    let made = tools
-        .git()
-        .run(
-            tools.place(),
-            GitCall::write(in_folder(
-                canonical_root,
-                &["branch", &branch.name, branch.commit.as_str()],
-            )),
-        )
-        .await;
-    match made {
-        Ok(_) => Ok(()),
-        Err(GitError::Exited { stderr, .. }) if read_taken_branch_line(&stderr).is_some() => {
-            Err(PutBackFailure::NameTaken(TakenName::Branch))
-        }
-        Err(failure) => Err(PutBackFailure::Branch(failure)),
-    }
 }
 
 // Moves the kept tree into the target folder, then writes its `.git` file.

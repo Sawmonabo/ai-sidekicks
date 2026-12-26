@@ -16,18 +16,19 @@ use sidekicks_platforms::{
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::checked_file_digest;
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 
-use super::record::{COMMONDIR_TEXT, LinkingFiles, WrittenRecord, write_new_link};
-use super::unmarked_names::{NameClaims, Reservation, changed};
+use super::record::{
+    BranchStore, COMMONDIR_TEXT, LinkingFiles, TakenRecord, WrittenRecord, write_new_link,
+};
+use super::unmarked_names::{Reservation, changed};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::turn_snapshot::capture_steps::{index_lock_path, joined};
 use crate::git::worktree::kept_copy::identity::{ChildFolderIdentity, CopyIdentity};
-use crate::git::worktree::kept_copy::original::{EntryStamp, RecordLinks, compare_entry};
+use crate::git::worktree::kept_copy::original::{EntryStamp, RecordLinks};
+use crate::git::worktree::kept_copy::saved_state::record::{Claim, LooseHead, Stages, Writes};
 use crate::git::worktree::kept_copy::{
-    FILE_WATCH_FOLDER, KEPT_RECORD_ENTRY, KEPT_REF_STORE_ENTRY, KEPT_TREE_ENTRY, is_watch_entry,
-    omitted_record_name,
+    FILE_WATCH_FOLDER, KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY, is_watch_entry, omitted_record_name,
 };
 use crate::git::worktree::reads::{
     RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME, RECORD_LOCK_FILE_NAME,
@@ -37,16 +38,20 @@ use crate::git::worktree::tree_records::links::read_link;
 use crate::git::worktree::tree_records::ownership::link_facts;
 use crate::git::worktree::tree_records::publication::staged_matches;
 
+mod record;
+
 /// Ownership after the database acknowledges the reservation.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Placement {
     pub(super) tree: DirectoryIdentity,
     pub(super) record: DirectoryIdentity,
     links: Option<RecordLinks>,
+    writes: Writes,
     payload: Option<[u8; 32]>,
     refs_payload: Option<[u8; 32]>,
     temporary: bool,
     pub(super) refs: Option<ChildFolderIdentity>,
+    pub(super) branch_store: BranchStore,
     pub(super) made_branch: bool,
     original: FileFacts,
     issued: Option<Pointer>,
@@ -83,11 +88,12 @@ impl Reservation {
     /// releasing the target. Fail if the retained names have changed.
     pub(super) async fn begin(
         &mut self,
-        record: &Path,
+        taken: &TakenRecord,
         temporary: bool,
     ) -> io::Result<PlacementWriter> {
         let kept = self.kept.clone();
-        let record = record.to_owned();
+        let record = taken.record_folder.clone();
+        let branch_store = taken.branch_store;
         let copy = self.copy;
         self.copy = joined(
             tokio::task::spawn_blocking(move || {
@@ -98,6 +104,7 @@ impl Reservation {
                     tree: DirectoryIdentity::read(&tree)?,
                     record: DirectoryIdentity::read(&record)?,
                     links: None,
+                    writes: Writes::default(),
                     payload: None,
                     refs_payload: None,
                     temporary,
@@ -107,6 +114,7 @@ impl Reservation {
                     ready: false,
                     retiring: None,
                     refs: None,
+                    branch_store,
                     made_branch: false,
                 };
                 let mut next = copy;
@@ -166,6 +174,22 @@ impl PlacementWriter {
         Ok(self.claim())
     }
 
+    /// Renew only the previous config selected by this attempt. Fail if
+    /// another write or a missing claim broke the sequence.
+    pub(super) fn renew_config(
+        &self,
+        previous: Option<FileFacts>,
+        current: FileFacts,
+    ) -> io::Result<()> {
+        self.update(|state| {
+            if !state.branch_store.common.is_ambiguous() || state.branch_store.anchor != previous {
+                return Err(changed());
+            }
+            state.branch_store.anchor = Some(current);
+            Ok(())
+        })
+    }
+
     /// Record the private stage before writing any of its contents.
     /// Fails when the copy claim changes.
     pub(super) fn stage(&self, stage: ChildFolderIdentity) -> io::Result<()> {
@@ -201,11 +225,15 @@ impl PlacementWriter {
         Ok(())
     }
 
-    /// Record this attempt's separate refs directory, never a configured path.
-    pub(super) fn refs(&self, identity: ChildFolderIdentity) -> io::Result<()> {
-        self.update(|state| {
-            state.refs = Some(identity);
-            Ok(())
+    /// Keep each authorized stub or rebase file and separate refs directory
+    /// in the same claim until all of Git's record is selected.
+    pub(super) fn record(&self, entry: Claim) -> io::Result<()> {
+        self.update(|state| match entry {
+            Claim::Refs(identity) if state.refs.is_none() => {
+                state.refs = Some(identity);
+                Ok(())
+            }
+            other => state.writes.remember(other),
         })
     }
 
@@ -350,9 +378,14 @@ impl PlacementWriter {
 
     /// Select the completed record while the checkout name is reserved.
     /// Reject a changed index, replacement link or unexpected owner.
-    pub(super) async fn seal(&self, written: WrittenRecord<'_>) -> io::Result<()> {
+    pub(super) async fn seal(
+        &self,
+        written: WrittenRecord<'_>,
+        originals: Stages,
+        head: Option<LooseHead>,
+    ) -> io::Result<()> {
         written
-            .run(self, |writer, written| {
+            .run(self, move |writer, written| {
                 writer.update(|state| {
                     let record = written.folder;
                     let payload = Payload::read(
@@ -364,6 +397,20 @@ impl PlacementWriter {
                         return Err(changed());
                     }
                     state.links.ok_or_else(changed)?.check(record, true)?;
+                    state.writes.verify(
+                        record,
+                        &writer.kept.join(KEPT_RECORD_ENTRY),
+                        &originals,
+                        head.as_ref(),
+                        |name| {
+                            payload
+                                .entries
+                                .iter()
+                                .find(|child| child.relative == name)
+                                .map(|child| child.stamp)
+                        },
+                    )?;
+                    state.writes = Writes::default();
                     state.payload = Some(payload.digest);
                     state.refs_payload = match (written.refs, state.refs) {
                         (Some(path), Some(expected))
@@ -769,130 +816,26 @@ impl Payload {
 }
 
 impl Placement {
-    /// The new registration must still use both links observed at unlock.
-    /// Refuse a replacement, a missing file or a displaced record.
-    pub(super) async fn finish(self, record: &Path) -> io::Result<()> {
-        sidekicks_std::file::bounded_read::read_within_ceiling(record, move |record| {
-            self.links.ok_or_else(changed)?.check(record, true)?;
-            if read_selection(record, Path::new(INDEX_FILE_NAME))? != self.index
-                || DirectoryIdentity::read(record)? != self.record
-            {
-                return Err(changed());
-            }
-            Ok(())
-        })
-        .await
+    /// Keep the record, index, links and external refs selected before
+    /// unlock through the last Git read. Reject a changed payload.
+    pub(super) async fn finish(
+        self,
+        record: WrittenRecord<'_>,
+        writer: &PlacementWriter,
+    ) -> io::Result<()> {
+        record
+            .run(writer, move |_, written| {
+                if self.written(written)?.index != self.index.map(|index| (false, index)) {
+                    return Err(changed());
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// A published checkout can precede neither its record proof nor a
     /// started removal of that record.
     pub(super) fn can_return_tree(self) -> bool {
         self.payload.is_some() && self.retiring.is_none()
-    }
-
-    fn removing(self, refs: bool, digest: [u8; 32]) -> io::Result<bool> {
-        let Some(progress) = self.retiring.filter(|state| state.refs == refs) else {
-            return Ok(false);
-        };
-        if progress.before != digest && progress.after != digest {
-            return Err(changed());
-        }
-        Ok(true)
-    }
-
-    /// Verify the original selection or the exact surviving prefix.
-    /// An interrupted initial copy may contain only verified saved entries
-    /// and this reservation's links and lock.
-    pub(super) fn check_record(
-        self,
-        kept: &Path,
-        record: &Path,
-        names: NameClaims,
-    ) -> io::Result<Payload> {
-        let mut payload =
-            Payload::read(record, self.record, Contents::BeforeRemoval(self.temporary))?;
-        let removing = self.removing(false, payload.digest)?;
-        if let Some(expected) = self.payload {
-            if !removing && payload.digest != expected {
-                return Err(changed());
-            }
-            self.links.ok_or_else(changed)?.check(record, !removing)?;
-            match (payload.index, self.index) {
-                (None, None) => (),
-                (None, Some(_)) if removing => (),
-                (Some((locked, found)), Some(index)) if self.ready => {
-                    if locked || found != index {
-                        return Err(changed());
-                    }
-                }
-                (Some((true, found)), Some(index)) if found == index => (),
-                (Some((false, found)), Some(index)) if found.published_from(index) => (),
-                _ => return Err(changed()),
-            }
-        } else {
-            if !removing {
-                names.require_lock(record)?;
-            }
-            let saved = kept.join(KEPT_RECORD_ENTRY);
-            let index_lock = index_lock_path(Path::new(INDEX_FILE_NAME));
-            for child in &payload.entries {
-                let name = &child.relative;
-                if name == &index_lock {
-                    if payload.locked_index()? != self.index {
-                        return Err(changed());
-                    }
-                } else if name == Path::new(RECORD_COMMONDIR_FILE_NAME) {
-                    if read_link(record, RECORD_COMMONDIR_FILE_NAME)?.1 != COMMONDIR_TEXT {
-                        return Err(changed());
-                    }
-                } else if name == Path::new(RECORD_GITDIR_FILE_NAME) {
-                    self.links.ok_or_else(changed)?.check(record, !removing)?;
-                } else if name == Path::new(INDEX_FILE_NAME) {
-                    return Err(changed());
-                } else {
-                    compare_entry(record, &saved, name)?;
-                }
-            }
-        }
-        if self.temporary
-            && let Some(stamp) =
-                EntryStamp::regular(&record.join(RECORD_LOCK_FILE_NAME)).none_if_missing()?
-        {
-            names.require_lock(record)?;
-            payload.entries.insert(
-                0,
-                Child {
-                    relative: RECORD_LOCK_FILE_NAME.into(),
-                    stamp,
-                    prefix: Sha256::digest([]).into(),
-                },
-            );
-        }
-        Ok(payload)
-    }
-
-    /// Refuse a changed separate Git refs store, including a new child.
-    pub(super) fn check_refs(self, kept: &Path, path: &Path) -> io::Result<Payload> {
-        let expected = self.refs.ok_or_else(changed)?;
-        if expected.folder.is_ambiguous() || ChildFolderIdentity::read(path)? != expected {
-            return Err(changed());
-        }
-        let payload = Payload::read(path, expected.folder, Contents::Refs)?;
-        if self.retiring.is_some_and(|state| !state.refs) {
-            return Err(changed());
-        }
-        if !self.removing(true, payload.digest)? {
-            if let Some(digest) = self.refs_payload {
-                if payload.digest != digest {
-                    return Err(changed());
-                }
-            } else {
-                let saved = kept.join(KEPT_REF_STORE_ENTRY);
-                for child in &payload.entries {
-                    compare_entry(path, &saved, &child.relative)?;
-                }
-            }
-        }
-        Ok(payload)
     }
 }

@@ -1,18 +1,18 @@
 //! The pack and LFS objects a put-back copies from the kept copy back into the repository, and
 //! their removal when the put-back is undone.
 
-use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sidekicks_platforms::{DirectoryIdentity, FileFacts, HeldFolder};
+use sidekicks_platforms::{DirectoryIdentity, FileFacts};
 use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 
+use super::record::Repository;
 use super::undo::PutBackUndoError;
 use super::{PutBackStepError, at};
+use crate::git::worktree::flush::FolderWrites;
 use crate::git::worktree::kept_copy::saved_state::{is_lfs_id, lfs_object_path};
 use crate::git::worktree::kept_copy::{KEPT_LFS_ENTRY, KEPT_OBJECTS_ENTRY};
 
@@ -31,24 +31,7 @@ pub(super) struct RestoredObject {
 #[derive(Debug, Default)]
 pub(super) struct RestoredObjects {
     pub(super) files: Vec<RestoredObject>,
-    pub(super) folders: HashMap<PathBuf, (Arc<CopyRoot>, DirectoryIdentity)>,
-}
-
-impl RestoredObjects {
-    // The same shard can receive several objects. Save its first selection
-    // and refuse to continue if another folder replaces it between writes.
-    fn remember(
-        &mut self,
-        root: &Arc<CopyRoot>,
-        parent: &Path,
-        held: &HeldFolder,
-    ) -> Result<(), PutBackStepError> {
-        let (_, identity) = self.folders.entry(parent.to_owned()).or_insert((
-            Arc::clone(root),
-            DirectoryIdentity::read(parent).map_err(at(parent))?,
-        ));
-        held.require_identity(parent, *identity).map_err(at(parent))
-    }
+    pub(super) folders: FolderWrites,
 }
 
 // Remove indexes before their packs. An object already gone needs no removal.
@@ -81,15 +64,15 @@ pub(super) async fn remove_restored_objects(files: Vec<RestoredObject>) -> Vec<P
 // Restore packs and LFS objects across volumes. A previous object stays where it is.
 pub(super) async fn restore_objects(
     kept_folder: &Path,
-    common_folder: &Path,
+    repository: &Repository,
     lfs_store: &Path,
 ) -> (RestoredObjects, Result<(), PutBackStepError>) {
     let kept_folder = kept_folder.to_owned();
-    let common_folder = common_folder.to_owned();
+    let repository = repository.clone();
     let lfs_store = lfs_store.to_owned();
     let restoring = tokio::task::spawn_blocking(move || {
         let mut restored = RestoredObjects::default();
-        let outcome = copy_kept_objects(&kept_folder, &common_folder, &lfs_store, &mut restored);
+        let outcome = copy_kept_objects(&kept_folder, &repository, &lfs_store, &mut restored);
         (restored, outcome)
     })
     .await;
@@ -105,12 +88,13 @@ pub(super) async fn restore_objects(
 // Publish indexes last, so Git cannot read the new pack before it is complete.
 fn copy_kept_objects(
     kept: &Path,
-    common: &Path,
+    repository: &Repository,
     lfs_store: &Path,
     restored: &mut RestoredObjects,
 ) -> Result<(), PutBackStepError> {
     let from = CopyRoot::open(kept).map_err(at(kept))?;
-    let repository = Arc::new(CopyRoot::open(common).map_err(at(common))?);
+    let common = &repository.common;
+    repository.root.folder(common).map_err(at(common))?;
     let kept_objects = kept.join(KEPT_OBJECTS_ENTRY);
     let pack_folder = common.join("objects").join("pack");
     if let Some((packs, mut pack_names)) = read_entry_names(&from, &kept_objects)? {
@@ -121,7 +105,7 @@ fn copy_kept_objects(
                 &from,
                 &packs,
                 &kept_objects.join(&name),
-                &repository,
+                &repository.root,
                 &pack_folder.join(&name),
                 restored,
             )?;
@@ -135,13 +119,7 @@ fn copy_kept_objects(
         return Ok(());
     }
     // lfs.storage can explicitly designate a location outside the repository.
-    let mut root = lfs_store;
-    while !root.try_exists().map_err(at(root))? {
-        root = root
-            .parent()
-            .ok_or_else(|| at(lfs_store)(io::ErrorKind::NotFound.into()))?;
-    }
-    let lfs = Arc::new(CopyRoot::open(root).map_err(at(root))?);
+    let lfs = FolderWrites::existing_root(lfs_store).map_err(at(lfs_store))?;
     for name in names {
         let id = name
             .to_str()
@@ -199,8 +177,8 @@ fn restore_object(
     let file = from.source(source).map_err(at(source))?;
     let parent = target.parent().expect("an object has a parent");
     let name = Path::new(target.file_name().expect("an object has a name"));
-    make_missing_folders(to, target, restored)?;
-    let held = to.folder(parent).map_err(at(parent))?;
+    restored.folders.ensure(to, parent).map_err(at(parent))?;
+    let held = restored.folders.selected(parent).map_err(at(parent))?;
     let existing = || {
         held.open_isolated_file(parent, name)
             .map(|opened| opened.is_some())
@@ -208,7 +186,6 @@ fn restore_object(
     if existing().map_err(at(target))? {
         return Ok(());
     }
-    restored.remember(to, parent, &held)?;
     match file.clone_or_copy(to, target, CopyPolicy::Create, || {
         held.require_named_entry(parent)?;
         kept.folder(source_folder).map(drop)
@@ -222,33 +199,6 @@ fn restore_object(
             if error.kind() == io::ErrorKind::AlreadyExists
                 && existing().map_err(at(target))? => {}
         Err(error) => return Err(at(target)(error)),
-    }
-    Ok(())
-}
-
-// Makes each missing folder above `target`, outermost first, naming each in `restored`.
-fn make_missing_folders(
-    root: &Arc<CopyRoot>,
-    target: &Path,
-    restored: &mut RestoredObjects,
-) -> Result<(), PutBackStepError> {
-    if let Some(folder) = target.parent() {
-        let mut missing = Vec::new();
-        for ancestor in folder.ancestors() {
-            if ancestor.try_exists().map_err(at(ancestor))? {
-                break;
-            }
-            missing.push(ancestor.to_path_buf());
-        }
-        for made in missing.into_iter().rev() {
-            let parent = made.parent().expect("an object folder has a parent");
-            let held = root.folder(parent).map_err(at(parent))?;
-            match fs::create_dir(&made) {
-                Ok(()) => restored.remember(root, parent, &held)?,
-                Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(failure) => return Err(at(&made)(failure)),
-            }
-        }
     }
     Ok(())
 }

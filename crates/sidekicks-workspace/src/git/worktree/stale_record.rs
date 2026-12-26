@@ -26,7 +26,7 @@ use crate::git::worktree::folder_names::read_folder_names;
 use crate::git::worktree::kept_copy::folder_move::take_folder_name;
 use crate::git::worktree::kept_copy::identity::{CopyIdentity, folder_identity};
 use crate::git::worktree::kept_copy::original::{RecordLinks, VerifiedEntry, compare_entry};
-use crate::git::worktree::kept_copy::saved_state::{RepositoryStoreSettings, SavedStateError};
+use crate::git::worktree::kept_copy::saved_state::{RefStore, SavedStateError};
 use crate::git::worktree::kept_copy::{
     FILE_WATCH_FOLDER, KEPT_RECORD_ENTRY, KEPT_REF_STORE_ENTRY, KEPT_TREE_ENTRY,
     omitted_record_name,
@@ -225,12 +225,10 @@ async fn retire_record(
     // Locate and check the captured payload before the record can disappear. A new
     // repository setting must never silently turn a changed payload into a missing one.
     let payload = if let Some(identity) = copy.refs {
-        let settings = RepositoryStoreSettings::read(git, place, common)
+        let settings = RefStore::read(git, place, common)
             .await
             .map_err(StaleRecordError::RefStore)?;
-        let payload = settings
-            .ref_store_payload(common)
-            .ok_or_else(|| at(record)(changed()))?;
+        let payload = settings.payload.ok_or_else(|| at(record)(changed()))?;
         let refs = CapturedFolder {
             name: payload.tree_refs_folder(name),
             saved: kept.join(KEPT_REF_STORE_ENTRY),

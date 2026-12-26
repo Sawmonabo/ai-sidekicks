@@ -47,13 +47,14 @@ use super::copies::{COPIES_LOCK, copies_folder};
 use super::restore_cuts::FilesPutBack;
 use super::schema::{CheckpointVersionContent, NotKeptReason};
 use super::shadows::{CaptureRoot, ShadowFiles};
-pub use super::store::files::HeldFilePlan;
 use super::store::files::{CopyHold, FilePlan, FileRead, read_file_plan};
 use super::store::shadows::ShadowId;
 use super::store::{Checkpoint, CheckpointBoundary, CheckpointVersion};
 use crate::run::turn_capture::{LastRunSettled, LastRunUnreadError, TurnCapture};
 
 mod fork;
+
+pub use super::store::files::HeldFilePlan;
 
 /// The prepared reads for restore metadata, copies, coverage and a saved retry.
 pub const RESTORE_STATEMENT_CAPACITY: usize = 21;

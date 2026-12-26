@@ -4,23 +4,26 @@
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_platforms::{HeldFolder, entry_identity, rename_without_replacing};
 use sidekicks_std::missing_entry::MissingEntry;
 
 use super::placement::Placement;
+use super::record::{BranchStore, Repository, verify_branch};
 use super::unmarked_names::{Reservation, changed, recover_placement};
 use super::{PutBackBranch, PutBackMark, PutBackTools};
 use crate::git::GIT_ENTRY_NAME;
-use crate::git::process::{GitCall, GitError, in_folder};
+use crate::git::process::{GitCall, GitError};
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::claims::KeptCopyClaimsReadError;
 use crate::git::worktree::kept_copy::identity::{CopyIdentity, folder_identity};
 use crate::git::worktree::kept_copy::original::{
     pending_original, remove_copied_children, verify_copied_checkout,
 };
-use crate::git::worktree::kept_copy::saved_state::{RepositoryStoreSettings, SavedStateError};
+use crate::git::worktree::kept_copy::saved_state::settings::in_repository;
+use crate::git::worktree::kept_copy::saved_state::{RefStore, RefStorePayload, SavedStateError};
 use crate::git::worktree::kept_copy::{KEPT_TREE_ENTRY, RowWriteError};
 use crate::git::worktree::reads::{
     BRANCH_REF_PREFIX, LINKED_RECORDS_FOLDER_NAME, UpstreamDistanceRead, common_folder_of_record,
@@ -72,6 +75,60 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> PutBackUndoError {
     move |source| PutBackUndoError::File { path, source }
 }
 
+// Keep the branch's actual store selected across removal of the record.
+// The absent record is never evidence that a repository owns this attempt.
+struct HeldStore {
+    repository: Repository,
+    external: Option<(RefStorePayload, HeldFolder)>,
+}
+
+impl HeldStore {
+    async fn recover(
+        tools: PutBackTools<'_>,
+        common: &Path,
+        expected: BranchStore,
+    ) -> Result<Self, PutBackUndoError> {
+        let repository = Repository::open(common, Some(expected))
+            .await
+            .map_err(at(common))?;
+        let settings = RefStore::read(tools.git(), tools.place(), common)
+            .await
+            .map_err(PutBackUndoError::StoreSettings)?;
+        if settings.reftable != expected.reftable {
+            return Err(at(common)(changed()));
+        }
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let external = match (settings.payload, expected.external) {
+                    (None, None) => None,
+                    (Some(payload), Some(identity)) if !identity.is_ambiguous() => {
+                        let folder = &payload.folder;
+                        let held = HeldFolder::open_stored(folder, folder)?;
+                        held.require_identity(folder, identity)?;
+                        Some((payload, held))
+                    }
+                    _ => return Err(changed()),
+                };
+                let held = Self {
+                    repository,
+                    external,
+                };
+                held.require()?;
+                Ok(held)
+            })
+            .await,
+        )
+        .map_err(at(common))
+    }
+
+    fn require(&self) -> io::Result<()> {
+        if let Some((payload, held)) = &self.external {
+            held.require_named_entry(&payload.folder)?;
+        }
+        self.repository.require(None)
+    }
+}
+
 /// Recover a marked attempt on its owning disk. The record and branch
 /// must stay in place until the checkout is safely back in its kept folder.
 /// A failure leaves the mark for the next attempt.
@@ -99,11 +156,26 @@ pub(crate) async fn undo_put_back(
     else {
         return Ok(());
     };
-    let copy = undo_placement(tools, mark, common, copy, placement).await?;
-    if (placement.made_branch || unrecorded_branch)
-        && let Some(branch) = &mark.new_branch
-    {
-        delete_own_branch(tools, record, branch).await?;
+    let branch = mark
+        .new_branch
+        .as_ref()
+        .filter(|_| placement.made_branch || unrecorded_branch);
+    let store = if branch.is_some() || placement.refs.is_some() {
+        Some(Arc::new(
+            HeldStore::recover(tools, common, placement.branch_store).await?,
+        ))
+    } else {
+        None
+    };
+    let copy = undo_placement(mark, copy, placement, store.clone()).await?;
+    if let Some(branch) = branch {
+        delete_own_branch(
+            tools,
+            record,
+            branch,
+            store.ok_or_else(|| at(record)(changed()))?,
+        )
+        .await?;
     }
     Reservation {
         kept: kept.clone(),
@@ -114,14 +186,13 @@ pub(crate) async fn undo_put_back(
     .map_err(at(kept))
 }
 
-// A later use of either record name blocks cleanup. Resolve separate refs
-// from Git's settings only if this attempt actually created that folder.
+// A later use of either record name blocks cleanup. Keep the selected
+// repository and external store held until every removal has settled.
 async fn undo_placement(
-    tools: PutBackTools<'_>,
     mark: &PutBackMark,
-    common: &Path,
     copy: CopyIdentity,
     placement: Placement,
+    store: Option<Arc<HeldStore>>,
 ) -> Result<CopyIdentity, PutBackUndoError> {
     let record = &mark.record_folder;
     let named = read_named_git_file(record)
@@ -136,11 +207,9 @@ async fn undo_placement(
         return Err(at(record)(changed()));
     }
     let refs = if let Some(identity) = placement.refs {
-        let settings = RepositoryStoreSettings::read(tools.git(), tools.place(), common)
-            .await
-            .map_err(PutBackUndoError::StoreSettings)?;
-        let payload = settings
-            .ref_store_payload(common)
+        let (payload, _) = store
+            .as_ref()
+            .and_then(|owner| owner.external.as_ref())
             .ok_or_else(|| at(record)(changed()))?;
         let name = record
             .file_name()
@@ -153,6 +222,8 @@ async fn undo_placement(
     let saved = mark.clone();
     joined(
         tokio::task::spawn_blocking(move || {
+            let require_store = || store.as_ref().map_or(Ok(()), |owner| owner.require());
+            require_store()?;
             let record = &saved.record_folder;
             let target = &saved.target_folder;
             let kept = &saved.kept_folder;
@@ -174,6 +245,7 @@ async fn undo_placement(
             // Missing names are acceptable after an interrupted deletion,
             // never as authority to remove an extant checkout.
             let inspect = || {
+                require_store()?;
                 let selected = if entry_identity(record).none_if_missing()?.is_some() {
                     Some(placement.check_record(kept, record, names)?)
                 } else {
@@ -234,6 +306,7 @@ async fn undo_placement(
             copy.require_captured_tree(kept)?;
             let (record_files, payload) = inspect()?;
             let check = |copy: &CopyIdentity| {
+                require_store()?;
                 copy.require_captured_tree(kept)?;
                 if entry_identity(target).none_if_missing()?.is_some() {
                     return Err(changed());
@@ -320,9 +393,9 @@ async fn delete_own_branch(
     tools: PutBackTools<'_>,
     record_folder: &Path,
     branch: &PutBackBranch,
+    store: Arc<HeldStore>,
 ) -> Result<(), PutBackUndoError> {
-    let common_folder = common_folder_of_record(record_folder)
-        .expect("the record was checked to sit in the folder of records before its removal");
+    let common_folder = &store.repository.common;
     if is_branch_claimed(tools, branch, common_folder, record_folder).await? {
         return Ok(());
     }
@@ -345,14 +418,22 @@ async fn delete_own_branch(
     {
         return Ok(());
     }
+    verify_branch(tools, common_folder, branch)
+        .await
+        .map_err(PutBackUndoError::Branch)?;
+    let selected = Arc::clone(&store);
+    joined(tokio::task::spawn_blocking(move || selected.require()).await)
+        .map_err(at(common_folder))?;
+    // Do not follow a symbolic replacement arriving after the final read.
     tools
         .git()
         .run(
             tools.place(),
-            GitCall::write(in_folder(
+            GitCall::write(in_repository(
                 common_folder,
                 &[
                     "update-ref",
+                    "--no-deref",
                     "-d",
                     branch_ref.as_str(),
                     branch.commit.as_str(),

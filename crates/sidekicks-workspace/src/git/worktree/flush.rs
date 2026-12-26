@@ -1,12 +1,12 @@
 //! Flushing what a put-back wrote to disk, files and folders together, one per processor at a time,
 //! so it survives a power loss.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sidekicks_platforms::{DirectoryIdentity, EntryIdentity, flush_folder};
+use sidekicks_platforms::{DirectoryIdentity, EntryIdentity, HeldFolder};
 use sidekicks_std::file::clone_or_copy::CopyRoot;
 use sidekicks_std::processor_bound::map_with_processor_bound;
 use sidekicks_std::settle_all::SettleFailures;
@@ -35,14 +35,95 @@ pub(crate) enum DiskFlushError {
     },
 }
 
+/// Original parents selected while publishing the entries of one operation.
+/// A shared shard keeps its first selection even when several files reach it.
+#[derive(Debug, Default)]
+pub(super) struct FolderWrites(HashMap<PathBuf, (Arc<CopyRoot>, DirectoryIdentity)>);
+
+impl FolderWrites {
+    /// Select the closest existing ancestor of a configured store.
+    /// Fail on a redirected root or an unreadable entry.
+    pub(super) fn existing_root(path: &Path) -> io::Result<Arc<CopyRoot>> {
+        for folder in path.ancestors() {
+            if let Some(root) = CopyRoot::open_if_present(folder)? {
+                return Ok(Arc::new(root));
+            }
+        }
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    /// Remember the original parent, refusing a later substitution.
+    fn remember(&mut self, root: &Arc<CopyRoot>, path: &Path, held: &HeldFolder) -> io::Result<()> {
+        let (_, identity) = self
+            .0
+            .entry(path.to_owned())
+            .or_insert((Arc::clone(root), DirectoryIdentity::read(path)?));
+        held.require_identity(path, *identity)
+    }
+
+    /// Make any missing parents outermost first, through the selected root.
+    /// Keep both ends of each new directory entry for the final flush.
+    pub(super) fn ensure(&mut self, root: &Arc<CopyRoot>, folder: &Path) -> io::Result<()> {
+        let mut missing = Vec::new();
+        let mut path = folder;
+        let mut held = loop {
+            if let Some(held) = root.folder_if_present(path)? {
+                break held;
+            }
+            missing.push(path);
+            path = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        };
+        self.remember(root, path, &held)?;
+        for next in missing.into_iter().rev() {
+            let name = next.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            held = match held.create_held_child(path, name) {
+                Ok(child) => child,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => root.folder(next)?,
+                Err(error) => return Err(error),
+            };
+            self.remember(root, next, &held)?;
+            path = next;
+        }
+        Ok(())
+    }
+
+    /// The generation selected when the directory was first opened. Fail
+    /// for an unselected folder or if the original name has since changed.
+    pub(super) fn identity(&self, path: &Path) -> io::Result<DirectoryIdentity> {
+        self.selected(path)?;
+        Ok(self.0.get(path).ok_or(io::ErrorKind::InvalidInput)?.1)
+    }
+
+    /// Recheck a selected directory from its original root before using it.
+    pub(super) fn selected(&self, path: &Path) -> io::Result<HeldFolder> {
+        let (root, identity) = self.0.get(path).ok_or(io::ErrorKind::InvalidInput)?;
+        let held = root.folder(path)?;
+        held.require_identity(path, *identity)?;
+        Ok(held)
+    }
+
+    /// Reject a displaced parent before registering the restored checkout.
+    pub(super) fn check(&self) -> io::Result<()> {
+        for path in self.0.keys() {
+            self.selected(path)?;
+        }
+        Ok(())
+    }
+
+    /// Every parent that names new files or directories.
+    pub(super) fn entries(&self) -> impl Iterator<Item = (PathBuf, DiskWrite)> {
+        self.0.iter().map(|(path, (root, identity))| {
+            (path.clone(), DiskWrite::Folder(Arc::clone(root), *identity))
+        })
+    }
+}
+
 /// The post-Git selection to flush. Keep only the root open across the walk.
 pub(super) enum DiskWrite {
     /// A regular file in the worktree record.
     File(Arc<CopyRoot>, EntryIdentity),
     /// A listed directory in the landed tree or the record.
     Folder(Arc<CopyRoot>, DirectoryIdentity),
-    /// A directory where the operation added a name outside those roots.
-    Parent,
 }
 
 impl DiskWrite {
@@ -63,24 +144,16 @@ impl DiskWrite {
                 root.folder(path)?;
                 held.require_named_entry(path)
             }
-            Self::Parent => flush_folder(path),
         }
     }
 }
 
-/// Flushes every selected entry, deduplicating additional parents, at most one per
-/// processor at a time. Every flush settles before a failure is returned: the one failure, or every
-/// one named "flushing to disk".
+/// Flush every selection at most one per processor at a time. All flushes
+/// settle before a failure is returned, including overlapping store roots.
 pub(super) async fn flush_to_disk(
     entries: impl IntoIterator<Item = (PathBuf, DiskWrite)>,
-    parents: impl IntoIterator<Item = PathBuf>,
 ) -> Result<(), SettleFailures<DiskFlushError>> {
-    let mut seen = HashSet::new();
-    let flushes = entries
-        .into_iter()
-        .chain(parents.into_iter().map(|path| (path, DiskWrite::Parent)))
-        .filter(|(path, write)| seen.insert(path.clone()) || !matches!(write, DiskWrite::Parent))
-        .collect::<Vec<_>>();
+    let flushes = entries.into_iter().collect::<Vec<_>>();
     map_with_processor_bound(flushes, "flushing to disk", |(path, write)| async move {
         let flushed_path = path.clone();
         match tokio::task::spawn_blocking(move || write.flush(&flushed_path)).await {

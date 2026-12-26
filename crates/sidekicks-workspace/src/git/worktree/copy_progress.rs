@@ -7,6 +7,7 @@
 
 use std::error::Error;
 use std::fs::File;
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -152,7 +153,7 @@ impl WorktreeCopiesUnderWay {
 }
 
 impl TreeCopyFollower for WorktreeCopyReport {
-    fn file_began(&self, _destination: &Path, stage: &File) {
+    fn file_began(&self, _destination: &Path, stage: &File) -> io::Result<()> {
         let stage = match retain_file_attributes(stage) {
             Ok(stage) => Arc::new(stage),
             Err(error) => {
@@ -160,7 +161,7 @@ impl TreeCopyFollower for WorktreeCopyReport {
                     error = &error as &(dyn Error + 'static),
                     "copy progress will count this file once it finishes"
                 );
-                return;
+                return Ok(());
             }
         };
         let mut entries = self.state.lock_entries();
@@ -168,6 +169,7 @@ impl TreeCopyFollower for WorktreeCopyReport {
             .find_mut(self.entry_id)
             .expect("a copy stays listed until its report is dropped");
         entry.stage = Some(stage);
+        Ok(())
     }
 
     fn file_copied(&self, bytes: u64) {

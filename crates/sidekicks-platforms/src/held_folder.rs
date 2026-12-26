@@ -406,8 +406,9 @@ impl HeldFolder {
         self.create_child(parent, name, false)
     }
 
-    /// Start a copied directory with owner-only mode until its source mode
-    /// is applied. Windows copies inherit the target directory's ACL.
+    /// Create a directory for copied contents. Refuse a collision, redirection
+    /// or displaced name. POSIX copies retain owner-only access unless the
+    /// caller applies the source mode. Windows copies inherit the parent's ACL.
     pub fn create_held_copy_child(&self, parent: &Path, name: &OsStr) -> io::Result<Self> {
         self.create_child(parent, name, cfg!(unix))
     }
