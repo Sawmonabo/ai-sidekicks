@@ -57,8 +57,8 @@ use sidekicks_provider::pricing::store::HeldPriceList;
 use sidekicks_queue::provider_session::controls::PermissionTarget;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::driver_resolution::read_session_driver;
-use sidekicks_session::run::agent::{SessionLead, read_session_lead};
 use sidekicks_session::run::live_bindings::{AgentBindingResolution, resolve_agent_bindings};
+use sidekicks_session::run::stored_leg::read_lead_binding_on;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -212,7 +212,11 @@ async fn list_models(
     sources: &DriverMethodSources,
     session_id: Option<SessionId>,
 ) -> Result<ProviderModelListResponse, HandlerError> {
-    let reads = read_catalogs(sources, session_id).await?;
+    let lead = match session_id {
+        Some(id) => read_catalog_lead(sources, id).await?,
+        None => None,
+    };
+    let reads = read_catalogs(sources, session_id, lead.as_ref()).await;
     if let Some(price_list) = sources.price_list.port() {
         let listed = || {
             (reads.iter())
@@ -231,6 +235,11 @@ async fn list_models(
                 price_list.report_missing(model.id.as_str());
             }
         }
+    }
+    if let Some(id) = session_id
+        && read_catalog_lead(sources, id).await? != lead
+    {
+        return Err(settings_changed());
     }
     let providers = reads
         .into_iter()
@@ -277,13 +286,17 @@ async fn verify_permission_scope(
     before: &PermissionTarget,
 ) -> Result<(), HandlerError> {
     if &permission_scope(sources, id).await? != before {
-        return Err(DomainError::new(
-            "Session settings changed".to_owned(),
-            RefusalCode::SessionChangeRefused,
-        )
-        .into());
+        return Err(settings_changed());
     }
     Ok(())
+}
+
+fn settings_changed() -> HandlerError {
+    DomainError::new(
+        "Session settings changed".to_owned(),
+        RefusalCode::SessionChangeRefused,
+    )
+    .into()
 }
 
 // Each installed provider's levels, the session's own provider first and read against its bound
@@ -295,19 +308,20 @@ async fn list_modes(
     session_id: SessionId,
 ) -> Result<ProviderModeListResponse, HandlerError> {
     let scope = permission_scope(sources, session_id).await?;
-    let drivers = drivers_own_first(sources, Some(scope.lead.clone()));
-    let reads = drivers.into_iter().map(|(provider, driver, own_lead)| {
-        let read = driver.list_modes(match own_lead {
-            Some(lead) => ListModesParams {
+    let drivers = drivers_own_first(sources, Some(&scope.lead.binding.provider_name));
+    let reads = drivers.into_iter().map(|(provider, driver, own)| {
+        let read = driver.list_modes(if own {
+            ListModesParams {
                 session_id: Some(session_id),
                 provider_account_id: Some(scope.account.clone()),
-                model: Some(lead.binding.model_id),
-            },
-            None => ListModesParams {
+                model: Some(scope.lead.binding.model_id.clone()),
+            }
+        } else {
+            ListModesParams {
                 session_id: None,
                 provider_account_id: None,
                 model: None,
-            },
+            }
         });
         async move { (provider.clone(), read.await) }
     });
@@ -457,26 +471,28 @@ impl From<DriverMethodReadError> for HandlerError {
     }
 }
 
-// The session selects the installation for every catalog. Only its own provider uses its
-// account pin. Other providers use their current accounts, as they do without a session.
+#[derive(PartialEq, Eq)]
+struct CatalogLead {
+    provider: ProviderId,
+    payer: Option<ProviderAccountId>,
+}
+
+// The session selects the installation for every catalog. Its own provider uses the payer of
+// the resumable conversation, falling back to the pin or current account before first use.
 async fn read_catalogs(
     sources: &DriverMethodSources,
     session_id: Option<SessionId>,
-) -> Result<Vec<CatalogRead>, HandlerError> {
-    let drivers = match session_id {
-        Some(session_id) => read_drivers_own_first(sources, session_id).await?,
-        None => (sources.providers.drivers())
-            .map(|(provider, driver)| (provider, driver, None))
-            .collect(),
-    };
+    lead: Option<&CatalogLead>,
+) -> Vec<CatalogRead> {
+    let drivers = drivers_own_first(sources, lead.map(|lead| &lead.provider));
     let reads = drivers
         .into_iter()
-        .map(|(provider, driver, own_lead)| async move {
+        .map(|(provider, driver, own)| async move {
             let read = async {
                 let provider_account_id = if session_id.is_none() {
                     Some(catalog_account(&sources.pool, provider.clone()).await?)
                 } else {
-                    own_lead.and_then(|lead| lead.binding.provider_account_id)
+                    lead.filter(|_| own).and_then(|lead| lead.payer.clone())
                 };
                 driver
                     .list_models(ListModelsParams {
@@ -491,7 +507,7 @@ async fn read_catalogs(
                 read: read.await,
             }
         });
-    Ok(join_all(reads).await)
+    join_all(reads).await
 }
 
 // A provider may return a catalog after sign-out. Keep that provider on the ordinary failed-read
@@ -520,56 +536,55 @@ async fn catalog_account(
     }
 }
 
-// Every registered driver, the session's own provider first and the rest in the table's order,
-// each beside the session's lead where it is the lead's provider; the session's existence and its
-// lead are read in one short read. Refused `session.notFound` for a session the daemon does not
-// hold.
-async fn read_drivers_own_first(
+// A session without a lead still lists the installed providers. Only a missing session is
+// refused. Read the lead and its resumable account together, as for permission levels.
+async fn read_catalog_lead(
     sources: &DriverMethodSources,
     session_id: SessionId,
-) -> Result<Vec<(&ProviderId, &Arc<dyn ProviderDriver>, Option<SessionLead>)>, HandlerError> {
+) -> Result<Option<CatalogLead>, HandlerError> {
     let read_bound = session_read_bound(
         sources.read_damaged_from_sequence.as_ref(),
         &session_id,
         None,
     );
-    let lead = sources
+    Ok(sources
         .pool
         .read(
             ReadLength::Short,
             move |reader| -> Result<_, DriverMethodReadError> {
-                if !session_exists(reader, &session_id)? {
-                    return Ok(None);
+                let snapshot = reader.unchecked_transaction()?;
+                if !session_exists(&snapshot, &session_id)? {
+                    return Err(session_not_found(&session_id).into());
                 }
-                Ok(Some(read_session_lead(reader, &session_id, read_bound)?))
+                let stored = read_lead_binding_on(&snapshot, &session_id, read_bound, None, true)?;
+                Ok(stored.map(|stored| CatalogLead {
+                    provider: stored.lead.binding.provider_name,
+                    payer: stored
+                        .binding
+                        .map(|leg| leg.spawn_config.provider_account_id)
+                        .or(stored.lead.binding.provider_account_id),
+                }))
             },
         )
-        .await?;
-    let Some(lead) = lead else {
-        return Err(session_not_found(&session_id).into());
-    };
-    Ok(drivers_own_first(sources, lead))
+        .await?)
 }
 
-fn drivers_own_first(
-    sources: &DriverMethodSources,
-    mut lead: Option<SessionLead>,
-) -> Vec<(&ProviderId, &Arc<dyn ProviderDriver>, Option<SessionLead>)> {
-    let own_provider = lead.as_ref().map(|lead| lead.binding.provider_name.clone());
-    let mut drivers: Vec<_> = sources.providers.drivers().collect();
+fn drivers_own_first<'sources>(
+    sources: &'sources DriverMethodSources,
+    own_provider: Option<&ProviderId>,
+) -> Vec<(
+    &'sources ProviderId,
+    &'sources Arc<dyn ProviderDriver>,
+    bool,
+)> {
+    let mut drivers: Vec<_> = sources
+        .providers
+        .drivers()
+        .map(|(provider, driver)| (provider, driver, Some(provider) == own_provider))
+        .collect();
     // Stable, so the rest keep the table's order.
-    drivers.sort_by_key(|(provider, _)| Some(*provider) != own_provider.as_ref());
+    drivers.sort_by_key(|(_, _, own)| !*own);
     drivers
-        .into_iter()
-        .map(|(provider, driver)| {
-            let own_lead = if Some(provider) == own_provider.as_ref() {
-                lead.take()
-            } else {
-                None
-            };
-            (provider, driver, own_lead)
-        })
-        .collect()
 }
 
 // One provider's outcome of a read of its models or modes: `listed` with what it read, or `failed`

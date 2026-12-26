@@ -27,7 +27,7 @@ export function useDriverCatalog(
   readonly identities: readonly CatalogAccount[] | undefined;
   readonly listing: WindowTriggeredReadHold<DriverCatalogReading>;
 } {
-  const { enabled = true, sessionId, binding, switchSequence } = scope;
+  const { enabled = true, sessionId, binding, sessionRevision } = scope;
   const accounts = useProviderAccountRead(bridge, clock, enabled);
   const registry = accounts.state.kind === "loaded" ? accounts.state.value : undefined;
   const identities = registry === undefined ? undefined : accountIdentity(registry, binding);
@@ -35,7 +35,7 @@ export function useDriverCatalog(
     sessionId,
     binding?.providerName,
     binding?.providerAccountId,
-    switchSequence,
+    sessionRevision,
     identities ?? accounts.state.kind,
   ]);
   // A failed registry read still allows the service to resolve the catalog's own accounts.
@@ -51,5 +51,6 @@ interface CatalogScope {
   readonly enabled?: boolean;
   readonly sessionId?: SessionId;
   readonly binding?: AgentProviderBinding | undefined;
-  readonly switchSequence?: number | undefined;
+  /** A session snapshot or lead settlement may have moved the payer without changing a pin. */
+  readonly sessionRevision?: readonly [placement: number, switchSequence: number | undefined];
 }

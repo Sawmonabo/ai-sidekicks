@@ -32,6 +32,7 @@ import type {
 import { AgentHueAllocator } from "#renderer/styles/agent-hue.js";
 import { projectedContentOf } from "./entities/projected-content.js";
 import type { ProjectedSessionEvent } from "./entities/vocabulary.js";
+import { markOmittedAccountMoves, showsAccountMove } from "./events/account-switch.js";
 import { admitServedRunFacts } from "./events/run/facts.js";
 import { WaitingOnPersonRegister } from "./waiting-on-person/register.js";
 import { mergeStandingEvents } from "./standing-events.js";
@@ -150,7 +151,7 @@ export function mergeEarlierWindow(
     (sequence) => headSequence !== undefined && sequence >= headSequence,
   );
   return {
-    transcript: rows.length === 0 ? transcript : [...rows, ...transcript],
+    transcript: rows.length === 0 ? transcript : withPageNotices([...rows, ...transcript], rows),
     admitted: rows.length,
     refusedNotEarlier: refusedInside,
     duplicates,
@@ -220,7 +221,10 @@ export function foldLaterWindowPage(
     (sequence) => tailSequence !== undefined && sequence <= tailSequence,
   );
   const merge: LaterWindowMerge = {
-    transcript: rows.length === 0 ? current.transcript : [...current.transcript, ...rows],
+    transcript:
+      rows.length === 0
+        ? current.transcript
+        : withPageNotices([...current.transcript, ...rows], rows),
     admitted: rows.length,
     refusedNotLater: refusedInside,
     duplicates,
@@ -261,7 +265,11 @@ export function foldLogEndPage(
     admissibleRows(events, dependencies.sessionId),
     () => false,
   );
-  const merge: LogEndPageMerge = { transcript: rows, admitted: rows.length, duplicates };
+  const merge: LogEndPageMerge = {
+    transcript: markOmittedAccountMoves(rows, rows),
+    admitted: rows.length,
+    duplicates,
+  };
   if (rows.length === 0 && events.length > 0) {
     return { merge, nextState: undefined };
   }
@@ -271,7 +279,7 @@ export function foldLogEndPage(
     nextState: {
       ...current,
       partitions: admitServedRunFacts(current.partitions, page.runs),
-      transcript: rows,
+      transcript: merge.transcript,
       releasedStretches: [],
       transcriptHead: logEnd === "start" ? CLOSED_WINDOW_EDGE : edge,
       transcriptTail:
@@ -437,7 +445,10 @@ export function foldReleasedStretchPage(
     nextState: {
       ...current,
       partitions: admitServedRunFacts(current.partitions, page.runs),
-      transcript: [...transcript.slice(0, after), ...rows, ...transcript.slice(after)],
+      transcript: withPageNotices(
+        [...transcript.slice(0, after), ...rows, ...transcript.slice(after)],
+        rows,
+      ),
       releasedStretches: releasedStretches.toSpliced(stretchAt, 1, ...remaining),
       standingEvents: mergeStandingEvents(current.standingEvents, rows),
       revision: current.revision + 1,
@@ -488,6 +499,14 @@ export function admitFullBody(
     transcript: transcript.with(index, { ...event, content: projectedContentOf(body) }),
     revision: current.revision + 1,
   };
+}
+
+// A page may carry the refusal of a held landing, or a landing whose refusal is already held.
+function withPageNotices(
+  transcript: readonly ProjectedSessionEvent[],
+  rows: readonly ProjectedSessionEvent[],
+): readonly ProjectedSessionEvent[] {
+  return markOmittedAccountMoves(transcript, rows.some(showsAccountMove) ? transcript : rows);
 }
 
 /** The rows a page may offer this session, in sequence order. */

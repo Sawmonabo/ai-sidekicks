@@ -30,6 +30,7 @@ import { worstDegradedCause } from "../degradation.js";
 import type { ProjectedSessionEvent } from "../entities/vocabulary.js";
 import type { SessionPartitions } from "../entities/partitions.js";
 import { EntityProjectionRunner } from "../entities/projection-runner.js";
+import { isSwitchFailure, markOmittedAccountMoves } from "../events/account-switch.js";
 import { foldRunFactsOfEvent } from "../events/run/facts.js";
 import { markUnseenSteps } from "../events/run/unseen.js";
 import { markSupersededByRollback, restampMovedMessage } from "../events/run/superseded.js";
@@ -95,6 +96,7 @@ export function foldAppliedBatch(
   let repairResumePoint = current.repairResumePoint;
   // Copied on the first change, so a batch that changes no row keeps the transcript's identity.
   let held: ProjectedSessionEvent[] | undefined;
+  let replayedFailures: ProjectedSessionEvent[] | undefined;
   const admittedEvents: ProjectedSessionEvent[] = [];
   const isTailLive = current.transcriptTail.following === "live";
   // A continuation can advance the tail while its row stays at its first event's cursor.
@@ -144,6 +146,7 @@ export function foldAppliedBatch(
       // A row the stream sends again after the tail rejoined it: already folded, not yet held.
       if (isTailLive && newestHeld !== undefined && event.sequence > newestHeld) {
         appendToTranscript(event);
+        if (isSwitchFailure(event)) (replayedFailures ??= []).push(event);
       }
       continue;
     }
@@ -210,7 +213,10 @@ export function foldAppliedBatch(
     return { outcome, nextState: undefined };
   }
 
-  const transcript = held ?? current.transcript;
+  const transcript = markOmittedAccountMoves(
+    held ?? current.transcript,
+    replayedFailures === undefined ? admittedEvents : [...replayedFailures, ...admittedEvents],
+  );
   return {
     outcome,
     nextState: {

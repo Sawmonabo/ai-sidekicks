@@ -1,6 +1,9 @@
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
 
-import { AGENT_PROVIDER_BINDING_CHANGED_EVENT } from "@ai-sidekicks/contracts/agent/provider-binding";
+import {
+  AGENT_PROVIDER_BINDING_CHANGED_EVENT,
+  AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
+} from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { AgentConfigUpdateRequest } from "@ai-sidekicks/contracts/agent/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
@@ -65,19 +68,27 @@ export function SessionLeadProvider(
   const lead = findSessionLead(agents);
   const binding = lead?.binding;
   const provider = binding?.providerName;
-  // A switch following the current account can leave both binding records unpinned.
+  // A first-request refusal can move the payer back without changing the binding. A snapshot
+  // can skip the refusal entirely. In both cases the service must resolve the session again.
   const standing = useSessionStore(props.sessionStore, selectStandingEvents);
+  const placement = useSessionStore(props.sessionStore, (state) => state.windowPlacementCount);
   const switched = standing.findLast((event) => {
-    const change = payloadOf(event, AGENT_PROVIDER_BINDING_CHANGED_EVENT);
+    const change =
+      payloadOf(event, AGENT_PROVIDER_BINDING_CHANGED_EVENT) ??
+      payloadOf(event, AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT);
     return change !== undefined && change.agentId === lead?.agentId;
   });
+  const sessionRevision = [placement, switched?.sequence] as const;
   const { accounts, identities, listing } = useDriverCatalog(bridge, clock, {
     enabled: binding !== undefined,
     sessionId,
     binding,
-    switchSequence: switched?.sequence,
+    sessionRevision,
   });
   const account = identities?.find((entry) => entry.provider === provider);
+  // An unpinned session may still use a working account after the default refused its login.
+  const unavailable =
+    binding?.providerAccountId === null ? account?.state === "noAccount" : account?.needsLogin;
   const settings = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
@@ -85,13 +96,13 @@ export function SessionLeadProvider(
       sessionId,
       provider,
       binding?.providerAccountId,
-      switched?.sequence,
+      sessionRevision,
       account ?? accounts.state.kind,
       binding?.modelId,
       binding?.largerWindow,
     ]),
     () =>
-      provider === undefined || accounts.state.kind === "not-loaded" || account?.needsLogin
+      provider === undefined || accounts.state.kind === "not-loaded" || unavailable
         ? undefined
         : createLeadRead(bridge, clock, { sessionId, provider }),
   );

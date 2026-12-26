@@ -1,6 +1,6 @@
-//! How a change to an agent's provider binding settles for every client, not only the asker.
-//! Every change to a running agent's model, effort, speed, session options, provider or account is
-//! a switch, acknowledged with a disposition (usually `pending`) and settled by one of two events.
+//! How a change to an agent's provider binding settles for every client. A selection returns a
+//! disposition (usually `pending`). When it settles, it records either a change or a failure.
+//! Following the provider's current account can record both a landing and a later login refusal.
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ ts_constants! {
     pub const AGENT_SWITCH_ID_MAX_LEN: usize = 256;
 }
 
-/// The daemon-minted id that pairs a switch's acknowledgment with its settlement.
+/// The daemon-minted id shared by a switch's acknowledgment and settlement events.
 pub type SwitchId = FreeFormText<AGENT_SWITCH_ID_MAX_LEN>;
 
 /// A fresh switch id, minted as a UUID, for a switch of an agent's binding.
@@ -505,9 +505,10 @@ pub struct AgentProviderBindingChangedPayload {
     pub hand_over_brief_bytes: Option<SafeInt<0>>,
 }
 
-/// The payload of [`AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT`]: an accepted switch that could
-/// not be applied. The agent stays on `from`; exactly one of the two events ends every switch not
-/// replaced.
+/// [`AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT`] ordinarily records a switch that could not
+/// be applied. If the provider refuses the login on the first request after a `currentAccount`
+/// move, this failure shares the landing's `switchId` and replaces its transcript notice.
+/// The log retains both events.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -534,7 +535,7 @@ pub struct AgentProviderBindingChangeFailedPayload {
     pub agent_id: AgentId,
     /// The device whose connection carried the switch.
     pub actor: DeviceId,
-    /// The binding the agent stays on.
+    /// The binding before the attempted switch.
     pub from: AgentProviderBinding,
     /// What the switch tried to move.
     #[garde(dive)]

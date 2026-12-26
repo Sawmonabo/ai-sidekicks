@@ -16,7 +16,8 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use sidekicks_contracts::agent::definition::{AgentId, AgentResolvedConfiguration, ToolName};
 use sidekicks_contracts::agent::provider_binding::{
-    AgentBindingSwitchPending, AgentProviderBindingChangedPayload, SwitchId,
+    AgentBindingChangeSource, AgentBindingSwitchPending, AgentProviderBindingChangedPayload,
+    SwitchId,
 };
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::event::envelope::EventEnvelope;
@@ -38,6 +39,7 @@ use sidekicks_store::events::projection::{
     ProjectionContradiction, SessionProjection, SessionProjectionFold,
 };
 use sidekicks_store::events::session::appender::UnsequencedEventEnvelope;
+use sidekicks_store::events::session::read::readable_event_sql;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
@@ -273,6 +275,100 @@ pub fn read_pending_switches(connection: &Connection) -> rusqlite::Result<Vec<Ag
         .prepare_cached(&SELECT_PENDING_SWITCHES_SQL)?
         .query_map([], agent_row)?
         .collect()
+}
+
+// Readable failures in one session. Keep the individual row keys for searching the refusals.
+static SWITCH_FAILURES_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT failed.rowid AS event_key, failed.sequence,
+                json_extract(failed.payload, '$.agentId') AS agent,
+                json_extract(failed.payload, '$.switchId') AS switch_id
+           FROM session_events AS failed
+          WHERE failed.session_id = @session_id AND failed.type = '{failed}'
+            AND {readable} AND json_valid(failed.payload)
+            AND json_extract(failed.payload, '$.sessionId') = @session_id",
+        failed = SessionEventType::AgentProviderBindingChangeFailed.as_str(),
+        readable = readable_event_sql("failed"),
+    )
+});
+
+static SWITCH_FAILED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT EXISTS (
+           SELECT 1 FROM ({})
+            WHERE sequence > @after AND agent = @agent_id AND switch_id = @switch_id)",
+        *SWITCH_FAILURES_SQL,
+    )
+});
+
+/// Each readable switch row's key and whether to omit its notice. A search sees the whole
+/// session, so join against the failures once before matching text or reading snippets.
+pub(crate) fn switch_notice_keys_sql() -> String {
+    let current = serde_json::to_value(AgentBindingChangeSource::CurrentAccount)
+        .expect("a closed word serializes");
+    format!(
+        "WITH failures AS MATERIALIZED ({failures})
+         SELECT event_key, FALSE FROM failures
+         UNION ALL
+         SELECT changed.rowid, failure.sequence IS NOT NULL
+           FROM session_events AS changed
+           LEFT JOIN failures AS failure
+             ON failure.agent = json_extract(changed.payload, '$.agentId')
+            AND failure.switch_id = json_extract(changed.payload, '$.switchId')
+            AND failure.sequence > changed.sequence
+            AND json_extract(changed.payload, '$.sessionId') = @session_id
+            AND json_extract(changed.payload, '$.source') = '{current}'
+          WHERE changed.session_id = @session_id AND changed.type = '{changed}'
+            AND {readable} AND json_valid(changed.payload)",
+        failures = *SWITCH_FAILURES_SQL,
+        changed = SessionEventType::AgentProviderBindingChanged.as_str(),
+        current = current.as_str().expect("a closed word serializes as text"),
+        readable = readable_event_sql("changed"),
+    )
+}
+
+/// Whether this switch has a readable failure after `after` and before `read_bound`.
+/// Admission checks from the start of the log (-1). Cancellation records no failure.
+/// Fails if SQLite cannot read the log.
+pub fn switch_failed_after(
+    reader: &Connection,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    switch_id: &SwitchId,
+    after: i64,
+    read_bound: i64,
+) -> rusqlite::Result<bool> {
+    reader.prepare_cached(&SWITCH_FAILED_SQL)?.query_row(
+        named_params! {
+            "@session_id": session_id.text().as_str(),
+            "@agent_id": agent_id.text().as_str(),
+            "@switch_id": switch_id.as_str(),
+            "@after": after,
+            "@read_bound": read_bound,
+        },
+        |row| row.get(0),
+    )
+}
+
+/// A refusal on the new account's first request replaces the landing's transcript notice,
+/// even when the refusal is on another page. Fails if SQLite cannot read the log.
+pub(crate) fn is_refused_account_move(
+    reader: &Connection,
+    change: &AgentProviderBindingChangedPayload,
+    sequence: i64,
+    read_bound: i64,
+) -> rusqlite::Result<bool> {
+    if change.source != AgentBindingChangeSource::CurrentAccount {
+        return Ok(false);
+    }
+    switch_failed_after(
+        reader,
+        &change.session_id,
+        &change.agent_id,
+        &change.switch_id,
+        sequence,
+        read_bound,
+    )
 }
 
 impl SessionProjection for AgentsProjection {

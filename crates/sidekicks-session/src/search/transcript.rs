@@ -38,6 +38,7 @@ use sidekicks_store::events::session::read::{readable_event_sql, session_read_bo
 
 use crate::agent_tree::read::AgentTreeReadError;
 use crate::agent_tree::read::interruptions::read_interrupted_turns;
+use crate::agents::projection::switch_notice_keys_sql;
 use crate::search::hits::{HitLine, HitLineReader, matching_keys};
 use crate::search::index::columns::index_key_of;
 use crate::search::index::rows::IndexRowReader;
@@ -207,18 +208,15 @@ fn answer(
 // Switches use the current account registry. Counts can change with the window's number locale.
 static CURRENT_TEXT_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT event.rowid FROM session_events AS event
-          WHERE event.session_id = @session_id AND {readable}
-            AND event.type IN ('{changed}', '{failed}')
+        "{switches}
           UNION ALL
-         SELECT event.rowid FROM session_events AS event
+         SELECT event.rowid, FALSE FROM session_events AS event
           WHERE @counts AND event.session_id = @session_id AND {readable}
             AND event.type IN ('{step}', '{added}', '{exchange}')
             AND (event.type != '{exchange}' OR
                  CASE WHEN json_valid(event.payload)
                       THEN json_extract(event.payload, '$.undeliveredMessageCount') > 0 END)",
-        changed = SessionEventType::AgentProviderBindingChanged.as_str(),
-        failed = SessionEventType::AgentProviderBindingChangeFailed.as_str(),
+        switches = switch_notice_keys_sql(),
         step = SessionEventType::AgentRunStepLimitReached.as_str(),
         added = SessionEventType::AgentRunRecoveryStepsAdded.as_str(),
         exchange = SessionEventType::SessionExchangeEnded.as_str(),
@@ -241,6 +239,7 @@ fn with_current_text<'read>(
         .map(|(rowid, count)| (index_key_of(rowid, IndexRowKind::Event), count.live.get()))
         .collect();
     let mut changing: HashSet<_> = live.keys().copied().collect();
+    let mut omitted = Vec::new();
     let locale = request
         .number_locale
         .as_ref()
@@ -254,14 +253,16 @@ fn with_current_text<'read>(
                 "@counts": locale.is_some() && request.query.as_str().contains(char::is_numeric),
             },
             |row| {
-                Ok(index_key_of(
-                    unsigned_integer_column(row, 0)?,
-                    IndexRowKind::Event,
-                ))
+                let key = index_key_of(unsigned_integer_column(row, 0)?, IndexRowKind::Event);
+                Ok((key, row.get::<_, bool>(1)?))
             },
         )?;
-        for key in current {
-            changing.insert(key?);
+        for row in current {
+            let (key, hidden) = row?;
+            changing.insert(key);
+            if hidden {
+                omitted.push(key);
+            }
         }
     }
     let rows = IndexRowReader::new(reader, Some(find_descriptor))
@@ -270,6 +271,9 @@ fn with_current_text<'read>(
     changing.extend(rows.cut_rows(&request.session_id)?);
     if !changing.is_empty() {
         keys.retain(|key| !changing.contains(key));
+        for key in omitted {
+            changing.remove(&key);
+        }
         keys.extend(matching_keys(&rows, changing, query)?);
         keys.sort_unstable_by(|left, right| right.cmp(left));
     }

@@ -1,6 +1,6 @@
 // The newest event of each kind a standing fact is read from, held apart from the window: a shell's
 // newest change of holder, each event that brought an agent into the session, each agent's newest
-// switch of provider binding, pending changes, the latest worktree setup,
+// change of provider binding and newest failed switch, pending changes, the latest worktree setup,
 // each distinct provider warning and the most recent provider update until the next user message.
 // The window releases distant rows and the tail detaches, but these facts stand until a
 // newer event of the same kind and subject replaces them, so the store keeps the events and every
@@ -11,7 +11,10 @@
 // arrive in, since a backward page delivers older rows after newer ones. The read's record, not
 // its standing events, seeds the pending move; a change event stands over it only once newer.
 
-import { AGENT_PROVIDER_BINDING_CHANGED_EVENT } from "@ai-sidekicks/contracts/agent/provider-binding";
+import {
+  AGENT_PROVIDER_BINDING_CHANGED_EVENT,
+  AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
+} from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import { TERMINAL_CONTROL_CHANGED_EVENT } from "@ai-sidekicks/contracts/terminal";
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
@@ -122,6 +125,8 @@ function standingSubjectOf(event: ProjectedSessionEvent): string | undefined {
       return UNNAMED_SUBJECT;
     case RUN_QUEUED_EVENT_KIND:
       return readResolvedAgentId(event.payload);
+    // A failure can change the payer while the last applied binding still stands.
+    case AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT:
     case AGENT_PROVIDER_BINDING_CHANGED_EVENT:
       return readWireString(event.payload?.["agentId"]);
     default:

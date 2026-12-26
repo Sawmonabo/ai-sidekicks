@@ -59,6 +59,7 @@ import {
 } from "./transcript-window.js";
 import { EntityProjectionRunner } from "./entities/projection-runner.js";
 import { mergeUpsert, type SessionPartitions } from "./entities/partitions.js";
+import { isSwitchFailure, markOmittedAccountMoves } from "./events/account-switch.js";
 import { admitKeptRunFacts, admitServedRunFacts } from "./events/run/facts.js";
 import {
   emptyPartitions,
@@ -145,6 +146,7 @@ export class SessionStore {
   #reconciler = new SequenceReconciler();
   /** The repair under way while a repair read's replay has not yet passed the window's rows. */
   #replay: RepairReplay | undefined;
+  #accountMoveRevision = 0;
   readonly #preInitializationBuffer = new PreInitializationBuffer();
   readonly #projectionRunner: EntityProjectionRunner;
   /**
@@ -167,6 +169,11 @@ export class SessionStore {
   /** The session this store is bound to. */
   public get sessionId(): string {
     return this.#sessionId;
+  }
+
+  /** A page holding a landing must be current through any refusal or loss of the stream. */
+  public get accountMoveRevision(): number {
+    return this.#accountMoveRevision;
   }
 
   /** Child runs share a draft and queue by stable handle, only within this parent session. */
@@ -360,6 +367,7 @@ export class SessionStore {
    * mid-replay survives the swap.
    */
   public markDegraded(cause: SessionDegradedCause): void {
+    if (cause === "stream-diverged") this.#accountMoveRevision += 1;
     if (this.#replay !== undefined) {
       this.#replay.advance(withDegradedCause(this.#replay.state, cause));
     }
@@ -471,7 +479,7 @@ export class SessionStore {
       this.#pageDependencies,
     );
     if (nextState !== undefined) {
-      this.#store.setState(nextState);
+      this.#takePage(nextState, page);
     }
     return merge;
   }
@@ -489,7 +497,7 @@ export class SessionStore {
       this.#pageDependencies,
     );
     if (nextState !== undefined) {
-      this.#store.setState(nextState);
+      this.#takePage(nextState, page);
     }
     return merge;
   }
@@ -513,7 +521,7 @@ export class SessionStore {
       this.#pageDependencies,
     );
     if (nextState !== undefined) {
-      this.#store.setState(nextState);
+      this.#takePage(nextState, page);
       recordStoreSize(this.#sessionId, nextState.transcript.length);
     }
     return merge;
@@ -561,7 +569,7 @@ export class SessionStore {
       this.#pageDependencies,
     );
     if (nextState !== undefined) {
-      this.#store.setState(nextState);
+      this.#takePage(nextState, page);
       recordStoreSize(this.#sessionId, nextState.transcript.length);
     }
     return merge;
@@ -603,6 +611,7 @@ export class SessionStore {
    */
   /** Puts an established state in place, ending any replay, and drains what arrived first. */
   #takeBaseState(established: SessionStoreState): void {
+    this.#accountMoveRevision += 1;
     this.#replay = undefined;
     this.#store.setState(established);
     const buffered = this.#preInitializationBuffer.drain();
@@ -640,7 +649,11 @@ export class SessionStore {
       partitions: admitServedRunFacts(partitions, baseState.runs ?? []),
       isProjectionFailed,
       cursor: this.#reconciler.cursor,
-      orderedTranscript: transcript,
+      orderedTranscript: markOmittedAccountMoves(
+        transcript,
+        transcript,
+        baseState.omittedAccountMoveIds,
+      ),
       standingEvents,
       revision: current.revision + 1,
       readFailureCount: current.readFailureCount,
@@ -744,6 +757,7 @@ export class SessionStore {
     reconciler: SequenceReconciler,
     startState: SessionStoreState,
   ): void {
+    this.#accountMoveRevision += 1;
     const replay = new RepairReplay({ window, reconciler, startState });
     if (replay.hasPassedHeldRows) {
       this.#store.setState(this.#takeReplay(replay));
@@ -795,6 +809,7 @@ export class SessionStore {
     events: readonly ProjectedSessionEvent[],
     reconciler: SequenceReconciler,
   ): AppliedBatch {
+    this.#noteSwitchFailures(events);
     return foldAppliedBatch(current, events, {
       sessionId: this.#sessionId,
       reconciler,
@@ -808,6 +823,18 @@ export class SessionStore {
   /** What a repair is taken up from: the replay under way, else the window. */
   get #repairSource(): SessionStoreState {
     return this.#replay?.state ?? this.#store.getState();
+  }
+
+  /** Another view can have a page in flight when this one learns of a refusal. */
+  #takePage(next: SessionStoreState, page: TranscriptWindowPage): void {
+    this.#noteSwitchFailures(page.events);
+    this.#store.setState(next);
+  }
+
+  #noteSwitchFailures(events: readonly ProjectedSessionEvent[]): void {
+    if (events.some((row) => row.sessionId === this.#sessionId && isSwitchFailure(row))) {
+      this.#accountMoveRevision += 1;
+    }
   }
 
   /** What a page fold advances beside the state. */

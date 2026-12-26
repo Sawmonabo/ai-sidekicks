@@ -127,6 +127,7 @@ export class TranscriptRowProjector {
     event: ProjectedSessionEvent,
     retain: (row: ProjectedTranscriptRow) => ProjectedTranscriptRow,
   ): ProjectedTranscriptRow | undefined {
+    if (event.isAccountMoveOmitted) return undefined;
     const heldRow = this.#rowByEvent.get(event);
     if (
       heldRow !== undefined &&

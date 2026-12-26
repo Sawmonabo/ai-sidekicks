@@ -9,6 +9,7 @@
 // folds rows into the entities and holds none of them.
 
 import type { ProjectedSessionEvent } from "./entities/vocabulary.js";
+import { markOmittedAccountMoves } from "./events/account-switch.js";
 import { SequenceReconciler, orderBatchBySequence } from "./sequence-reconciler.js";
 import {
   heldRowCursor,
@@ -91,10 +92,16 @@ export class RepairReplay {
     const isTailDetached = visible.transcriptTail.following === "detached";
     const lowest = visible.transcript[0]?.sequence;
     const highest = isTailDetached ? visible.transcript.at(-1)?.sequence : undefined;
-    const transcript = mergeBySequence(visible.transcript, this.#state.transcript).filter(
+    const merged = mergeBySequence(visible.transcript, this.#state.transcript).filter(
       (row) =>
         (lowest === undefined || row.sequence >= lowest) &&
         (highest === undefined || row.sequence <= highest),
+    );
+    // A page can have landed while the replay ran. Its refusal can also have just arrived
+    // beyond the detached tail, where only the last batch still holds it.
+    const transcript = markOmittedAccountMoves(
+      markOmittedAccountMoves(merged, merged),
+      this.#state.lastAdmittedEvents,
     );
     const newest = transcript.at(-1);
     let transcriptTail: TranscriptWindowTail;
@@ -144,7 +151,7 @@ export class RepairReplay {
   }
 }
 
-/** Two transcripts in sequence order as one, the replayed row winning where both hold one. */
+/** The replayed row wins ties, preserving a landing's omission learned since replay started. */
 function mergeBySequence(
   held: readonly ProjectedSessionEvent[],
   replayed: readonly ProjectedSessionEvent[],
@@ -156,8 +163,13 @@ function mergeBySequence(
       merged.push(held[heldIndex]!);
       heldIndex += 1;
     }
-    if (held[heldIndex]?.sequence === row.sequence) {
+    const previous = held[heldIndex];
+    if (previous?.sequence === row.sequence) {
       heldIndex += 1;
+      if (previous.isAccountMoveOmitted && previous.id === row.id) {
+        merged.push(previous);
+        continue;
+      }
     }
     merged.push(row);
   }

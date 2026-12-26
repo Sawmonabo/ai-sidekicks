@@ -11,7 +11,6 @@
 // edge. A failed read toward the tail or inside the window stands on the session's catch-up line,
 // whose `Try again` sends it again.
 
-import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { TranscriptReadRequest } from "@ai-sidekicks/contracts/transcript/operations";
 
@@ -26,17 +25,22 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import { isReadAbandoned, ReadScope } from "#renderer/lib/reads/scope.js";
 import {
   readTranscriptPage,
+  TRANSCRIPT_ROW_NOT_FOUND_CODE,
   type TranscriptPageRead,
 } from "#renderer/services/daemon/transcript/page.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
+import { showsAccountMove } from "#renderer/store/session/events/account-switch.js";
 import { type DependentRead } from "#renderer/store/session/failed-dependent-reads.js";
 import {
   heldRowCursor,
   type ReleasedEventStretch,
   type TranscriptWindowEdge,
 } from "#renderer/store/session/state.js";
-import { type ReleasedStretchReadDirection } from "#renderer/store/session/transcript-window.js";
+import {
+  type ReleasedStretchReadDirection,
+  type TranscriptWindowPage,
+} from "#renderer/store/session/transcript-window.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { TRANSCRIPT_STRETCH_SCREEN_HEIGHTS } from "../viewport/caps.js";
 import { type WindowSide } from "#renderer/lib/scroll/window-side.js";
@@ -217,7 +221,7 @@ export class TranscriptHistoryReader {
     const readNumber = this.#startRead(side);
     this.#queueTask(() => {
       this.#walk(pending, read, measure, readNumber, retry).catch((error: unknown) => {
-        this.#failWalk(pending, error, retry);
+        if (this.#readCount === readNumber) this.#failWalk(pending, error, retry);
       });
     });
     return true;
@@ -246,7 +250,7 @@ export class TranscriptHistoryReader {
     this.#queueTask(() => {
       this.#readReleasedPage(stretch, direction, request, read, readNumber, retry).catch(
         (error: unknown) => {
-          this.#failInsideRead(retry, describeFailure(error));
+          if (this.#readCount === readNumber) this.#failInsideRead(retry, describeFailure(error));
         },
       );
     });
@@ -283,8 +287,9 @@ export class TranscriptHistoryReader {
       },
       owedHeightPx,
     };
-    this.#readLogEnd(pending, read, beforePageLands).catch((error: unknown) => {
-      this.#failWalk(pending, error, undefined);
+    const readNumber = this.#startRead(side);
+    this.#readLogEnd(pending, read, beforePageLands, readNumber).catch((error: unknown) => {
+      if (this.#readCount === readNumber) this.#failWalk(pending, error, undefined);
     });
     return true;
   }
@@ -311,9 +316,43 @@ export class TranscriptHistoryReader {
     const retry = (): boolean => this.readAroundRow(rowCursor, read);
     const readNumber = this.#startRead("row");
     this.#readRowPage(rowCursor, request, read, readNumber, retry).catch((error: unknown) => {
-      this.#failRowRead(retry, describeFailure(error));
+      if (this.#readCount === readNumber) this.#failRowRead(retry, describeFailure(error));
     });
     return true;
+  }
+
+  /**
+   * A refusal can reach a detached window while an older page is still on its way. Read that
+   * page once more if it could reintroduce a removed landing. Unrelated pages stand as read.
+   */
+  async #readPage(
+    read: TranscriptPageRead,
+    request: TranscriptReadRequest,
+    signal: AbortSignal,
+  ): Promise<HistoryReply | undefined> {
+    for (let attempt = 0; ; attempt += 1) {
+      const revision = this.#sessionStore.accountMoveRevision;
+      const reply = await read(request, { signal });
+      if (isReadAbandoned(signal)) return undefined;
+      if (reply.status === "refused") return reply;
+      const page = readTranscriptPage(reply);
+      if (attempt === 0 && this.#hasStaleLanding(page, revision)) continue;
+      return { status: "served", page, revision };
+    }
+  }
+
+  #hasStaleLanding(page: TranscriptWindowPage, revision: number): boolean {
+    return (
+      revision !== this.#sessionStore.accountMoveRevision && page.events.some(showsAccountMove)
+    );
+  }
+
+  /** Check at installation too. A second collision follows the existing failed-read path. */
+  #currentPage(reply: Extract<HistoryReply, { status: "served" }>): TranscriptWindowPage {
+    if (this.#hasStaleLanding(reply.page, reply.revision)) {
+      throw new Error("Account switch changed while loading the transcript");
+    }
+    return reply.page;
   }
 
   /** Reads `pending`'s page at an end of the log and puts it in place of the store's window. */
@@ -321,12 +360,13 @@ export class TranscriptHistoryReader {
     pending: PendingRead,
     read: TranscriptPageRead,
     beforePageLands: () => void,
+    readNumber: number,
   ): Promise<void> {
-    const readNumber = this.#startRead(pending.side);
     try {
+      if (this.#readCount !== readNumber) return;
       const round = this.#readLine.openRound();
-      const reply = await read(pending.request, { signal: round.signal });
-      if (isReadAbandoned(round.signal) || this.#readCount !== readNumber) {
+      const reply = await this.#readPage(read, pending.request, round.signal);
+      if (reply === undefined || isReadAbandoned(round.signal) || this.#readCount !== readNumber) {
         return;
       }
       if (reply.status === "refused") {
@@ -334,7 +374,7 @@ export class TranscriptHistoryReader {
         this.#recordCause("history-read-refused", refusalDetail(reply.refusal));
         return;
       }
-      const page = readTranscriptPage(reply);
+      const page = this.#currentPage(reply);
       beforePageLands();
       this.#sessionStore.replaceWithLogEndPage(pending.side === "head" ? "start" : "end", page);
     } finally {
@@ -355,9 +395,10 @@ export class TranscriptHistoryReader {
     retry: () => boolean,
   ): Promise<void> {
     try {
+      if (this.#readCount !== readNumber) return;
       const round = this.#readLine.openRound();
-      const reply = await read(request, { signal: round.signal });
-      if (isReadAbandoned(round.signal) || this.#readCount !== readNumber) {
+      const reply = await this.#readPage(read, request, round.signal);
+      if (reply === undefined || isReadAbandoned(round.signal) || this.#readCount !== readNumber) {
         return;
       }
       if (reply.status === "refused") {
@@ -369,7 +410,7 @@ export class TranscriptHistoryReader {
         this.#failRowRead(retry, refusalDetail(reply.refusal));
         return;
       }
-      this.#sessionStore.replaceWithLogEndPage("end", readTranscriptPage(reply));
+      this.#sessionStore.replaceWithLogEndPage("end", this.#currentPage(reply));
       this.#settleCatchUp("row");
     } finally {
       this.#endRead(readNumber);
@@ -402,8 +443,12 @@ export class TranscriptHistoryReader {
       for (;;) {
         const { request } = next;
         const round = this.#readLine.openRound();
-        const reply = await read(request, { signal: round.signal });
-        if (isReadAbandoned(round.signal)) {
+        const reply = await this.#readPage(read, request, round.signal);
+        if (
+          reply === undefined ||
+          isReadAbandoned(round.signal) ||
+          this.#readCount !== readNumber
+        ) {
           return;
         }
         if (reply.status === "refused") {
@@ -414,7 +459,7 @@ export class TranscriptHistoryReader {
         if (this.#edgeOf(side).cursor !== cursorOf(side, request)) {
           return;
         }
-        const page = readTranscriptPage(reply);
+        const page = this.#currentPage(reply);
         if (side === "head") {
           this.#sessionStore.prependEarlierEvents(page);
         } else {
@@ -430,6 +475,7 @@ export class TranscriptHistoryReader {
         await this.#nextFrame();
         if (
           this.#readLine.isAbandoned ||
+          this.#readCount !== readNumber ||
           this.#edgeOf(side).cursor !== cursorOf(side, next.request)
         ) {
           return;
@@ -457,15 +503,15 @@ export class TranscriptHistoryReader {
         return;
       }
       const round = this.#readLine.openRound();
-      const reply = await read(request, { signal: round.signal });
-      if (isReadAbandoned(round.signal)) {
+      const reply = await this.#readPage(read, request, round.signal);
+      if (reply === undefined || isReadAbandoned(round.signal) || this.#readCount !== readNumber) {
         return;
       }
       if (reply.status === "refused") {
         this.#failInsideRead(retry, refusalDetail(reply.refusal));
         return;
       }
-      this.#sessionStore.readReleasedStretch(stretch, direction, readTranscriptPage(reply));
+      this.#sessionStore.readReleasedStretch(stretch, direction, this.#currentPage(reply));
       this.#settleCatchUp("inside");
     } finally {
       this.#endRead(readNumber);
@@ -505,6 +551,7 @@ export class TranscriptHistoryReader {
   /** Marks a read under way, clearing the last failure where it reads; answers its number. */
   #startRead(place: HistoryReadPlace): number {
     this.#readCount += 1;
+    const readNumber = this.#readCount;
     this.#readingSide = place;
     if (place === "inside") {
       this.#hasInsideReadFailed = false;
@@ -512,7 +559,7 @@ export class TranscriptHistoryReader {
       this.#failedReadBySide.delete(place);
     }
     this.#announceChange();
-    return this.#readCount;
+    return readNumber;
   }
 
   /** Ends the read numbered `readNumber`; the side it read past stays marked for a newer one. */
@@ -674,8 +721,10 @@ export class TranscriptHistoryReader {
  */
 type HistoryReadPlace = WindowSide | "inside" | "row";
 
-/** The refusal of a read around a row the session's log holds no row at. */
-const TRANSCRIPT_ROW_NOT_FOUND_CODE = "transcript.row.notFound" satisfies RefusalCode;
+/** The page beside the switch visibility it read, or the daemon's refusal. */
+type HistoryReply =
+  | Extract<Awaited<ReturnType<TranscriptPageRead>>, { status: "refused" }>
+  | { readonly status: "served"; readonly page: TranscriptWindowPage; readonly revision: number };
 
 /** The reads the catch-up line offers again: toward the tail, inside the window, around a row. */
 type CatchUpReadPlace = Exclude<HistoryReadPlace, "head">;

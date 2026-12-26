@@ -11,6 +11,7 @@
 // is dropped. Whether more rows lie beyond the window is the reply's `hasMore`, never
 // inferred from a short page. The facts of the runs the rows name ride with the page verbatim.
 
+import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import type {
   TranscriptReadRequest,
   TranscriptReadResponse,
@@ -23,6 +24,9 @@ import type { ProjectedSessionEvent } from "#renderer/store/session/entities/voc
 import type { TranscriptWindowPage } from "#renderer/store/session/transcript-window.js";
 import { type PlatformBridge } from "../../platform/bridge.js";
 import { callDaemon, type DaemonCallOptions, type DaemonReply } from "../reply.js";
+
+/** No transcript row stands at the requested anchor. */
+export const TRANSCRIPT_ROW_NOT_FOUND_CODE = "transcript.row.notFound" satisfies RefusalCode;
 
 /**
  * One `transcript.read`, parsed, or the refusal standing in its place. Resolves `served` or

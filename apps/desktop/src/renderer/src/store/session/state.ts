@@ -189,6 +189,8 @@ export interface SessionBaseState {
   readonly runs?: readonly TranscriptRunFacts[];
   /** Events the read response carried, ordered by sequence. */
   readonly transcript?: readonly ProjectedSessionEvent[];
+  /** Retained landings the daemon no longer projects after a gap before this snapshot. */
+  readonly omittedAccountMoveIds?: ReadonlySet<string>;
   /** The standing events the read response carried, which may lie outside its window. */
   readonly standingEvents?: readonly ProjectedSessionEvent[];
   /**

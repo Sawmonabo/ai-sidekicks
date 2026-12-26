@@ -6,13 +6,11 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use rusqlite::named_params;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingChangeSource, AgentBindingContinuity, AgentBindingSwitchDisposition,
     AgentBindingSwitchFailureReason, AgentProviderBindingChangedPayload, BriefContinuity, SwitchId,
 };
-use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::control::AgentRunRecoveryRequestedPayload;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -23,11 +21,11 @@ use sidekicks_queue::agent_switch::{
     AgentSwitchBoundary, RunHandOver, RunTarget, SettledRunBinding,
 };
 use sidekicks_session::agents::hand_over::store_hand_over_brief;
-use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch};
+use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch, switch_failed_after};
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
+use sidekicks_store::events::session::read::session_read_bound;
 
 use super::apply::SwitchSettlement;
 use super::{ProviderSwitchError, ProviderSwitches};
@@ -244,25 +242,13 @@ impl ProviderSwitches {
         let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
         self.pool
             .read(ReadLength::Short, move |reader| {
-                let query = format!(
-                    "SELECT EXISTS (
-                       SELECT 1 FROM session_events AS failed
-                        WHERE failed.session_id = @session_id AND failed.type = @failed
-                          AND json_extract(failed.payload, '$.agentId') = @agent_id
-                          AND json_extract(failed.payload, '$.switchId') = @switch_id
-                          AND {})",
-                    readable_event_sql("failed"),
-                );
-                Ok(reader.query_row(
-                    &query,
-                    named_params! {
-                        "@session_id": session_id.text().as_str(),
-                        "@agent_id": agent_id.text().as_str(),
-                        "@switch_id": switch_id.as_str(),
-                        "@failed": SessionEventType::AgentProviderBindingChangeFailed.as_str(),
-                        "@read_bound": bound,
-                    },
-                    |row| row.get(0),
+                Ok(switch_failed_after(
+                    reader,
+                    &session_id,
+                    &agent_id,
+                    &switch_id,
+                    -1,
+                    bound,
                 )?)
             })
             .await

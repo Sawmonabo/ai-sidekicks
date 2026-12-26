@@ -50,7 +50,8 @@ import {
   windowDiagnosticCapture,
 } from "#renderer/lib/diagnostic-capture/capture.js";
 import type { SessionDegradedCause } from "../degradation.js";
-import type { EntityProjectorTable } from "../entities/vocabulary.js";
+import type { EntityProjectorTable, ProjectedSessionEvent } from "../entities/vocabulary.js";
+import { accountMovesBeforeGap } from "../events/account-switch.js";
 import { ApplyQueue } from "../apply/queue.js";
 import { RefreshScheduler, type RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
 import { type ApplyOutcome } from "../apply/outcome.js";
@@ -100,6 +101,8 @@ export type SessionBaseStateReader = (
   sessionId: string,
   reasons: readonly RefreshReason[],
   opening: SessionWindowOpening,
+  /** Retained landing notices to recheck when a snapshot leaves a hole in the stream. */
+  retainedMoves?: (snapshot: readonly ProjectedSessionEvent[]) => readonly ProjectedSessionEvent[],
 ) => Promise<SessionBaseState | undefined>;
 
 /**
@@ -348,7 +351,14 @@ export class OpenSessionEntry {
       return;
     }
     const opening = this.#nextOpening(options);
-    const baseState = await options.read(sessionId, reasons, opening);
+    const baseState = await options.read(
+      sessionId,
+      reasons,
+      opening,
+      this.#isSnapshotOwed
+        ? (rows) => accountMovesBeforeGap(this.store.snapshot(), rows)
+        : undefined,
+    );
     if (baseState === undefined) {
       return;
     }

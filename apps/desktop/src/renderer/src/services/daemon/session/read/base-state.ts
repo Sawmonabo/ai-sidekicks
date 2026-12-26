@@ -15,7 +15,11 @@ import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { SessionReadResponse } from "@ai-sidekicks/contracts/session/methods";
 
 import { callDaemon, unwrapDaemonReply } from "../../reply.js";
-import { readTranscriptPage, transcriptPageReadThroughDaemon } from "../../transcript/page.js";
+import {
+  readTranscriptPage,
+  transcriptPageReadThroughDaemon,
+  TRANSCRIPT_ROW_NOT_FOUND_CODE,
+} from "../../transcript/page.js";
 import { readSessionId } from "../../wire/identifiers.js";
 import { projectSessionEvent } from "../event/payload.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -44,7 +48,7 @@ const SESSION_READ_ORIGIN = "session-read";
  * degraded instead of reading nothing.
  */
 export function sessionReadThroughDaemon(bridge: PlatformBridge): SessionBaseStateReader {
-  return async (sessionId, _reasons, opening): Promise<SessionBaseState> => {
+  return async (sessionId, _reasons, opening, retainedMoves): Promise<SessionBaseState> => {
     const wireSessionId = readSessionId(sessionId);
     if (wireSessionId === undefined) {
       throw new RefusalError(
@@ -57,7 +61,8 @@ export function sessionReadThroughDaemon(bridge: PlatformBridge): SessionBaseSta
     if (opening.opensAt === "repair") {
       return repairBaseStateOf(record, opening.reopening, opening.refusedCursors);
     }
-    const reply = await transcriptPageReadThroughDaemon(bridge)({
+    const read = transcriptPageReadThroughDaemon(bridge);
+    const reply = await read({
       sessionId: wireSessionId,
       beforeCursor: record.transcriptCursors.latest,
       limit: opening.pageLimit,
@@ -66,7 +71,26 @@ export function sessionReadThroughDaemon(bridge: PlatformBridge): SessionBaseSta
       throw new RefusalError(reply.refusal);
     }
     const page = readTranscriptPage(reply);
-    return windowBaseStateOf(record, page, opening.refusedCursors);
+    const base = windowBaseStateOf(record, page, opening.refusedCursors);
+    const moves = retainedMoves?.(page.events);
+    if (!moves?.length) return base;
+    // A refusal may have fallen entirely in the gap. Ask whether the original notice still
+    // stands. An unreadable anchor is also absent. Other failures leave the repair outstanding.
+    const omittedAccountMoveIds = new Set<string>();
+    for (const move of moves) {
+      const anchor = await read({
+        sessionId: wireSessionId,
+        aroundCursor: heldRowCursor(move),
+        limit: 1,
+      });
+      if (anchor.status === "refused") {
+        if (anchor.refusal.code !== TRANSCRIPT_ROW_NOT_FOUND_CODE) {
+          throw new RefusalError(anchor.refusal);
+        }
+        omittedAccountMoveIds.add(move.id);
+      }
+    }
+    return { ...base, omittedAccountMoveIds };
   };
 }
 

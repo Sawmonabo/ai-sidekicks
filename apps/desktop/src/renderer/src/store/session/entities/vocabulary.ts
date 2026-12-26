@@ -127,6 +127,8 @@ export interface ProjectedSessionEvent extends Readonly<
   readonly content?: ProjectedRowContent;
   /** The newest fragment this row holds. Its own sequence and cursor always name its first. */
   readonly joinedThrough?: number;
+  /** The landing still records the payer, but its notice no longer stands in the transcript. */
+  readonly isAccountMoveOmitted?: true;
 }
 
 /**

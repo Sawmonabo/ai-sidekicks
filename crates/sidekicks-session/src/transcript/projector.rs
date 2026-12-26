@@ -7,13 +7,14 @@
 //! window in one statement; a large body is read as its size alone, so a page of large outputs
 //! costs no more than their lengths. A reply drawn as markdown carries its block starts, only
 //! those no later text can move while it is still arriving, or why its cut failed. Native task
-//! operations are omitted.
+//! operations are omitted, as is the landing notice for a refused current-account move.
 
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
 use sidekicks_contracts::session::event_cursor::encode_event_cursor;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::TranscriptRowContent;
@@ -33,6 +34,7 @@ use sidekicks_store::transcript::whole_patch::{
     OmittedPatches, PATCH_OUTPUT_PAYLOAD_KEY, named_patches,
 };
 
+use crate::agents::projection::is_refused_account_move;
 use crate::messaging::exchanges::ended_exchange_sql;
 use crate::transcript::block_cut::{BlockParse, prose_body_of, with_block_starts};
 use crate::transcript::task_list_call::is_task_list_call;
@@ -71,6 +73,9 @@ pub enum TranscriptProjectionError {
     /// left out does not read.
     #[error(transparent)]
     Malformed(#[from] MalformedStoredEventError),
+    /// A provider binding change could not be read to check its settlement.
+    #[error(transparent)]
+    Event(#[from] SessionEventReadError),
     /// An event's stored time is not an instant with its seconds and offset, which only a write
     /// outside the append path can leave.
     #[error("the event at sequence {sequence} holds a time that is not a full instant")]
@@ -89,7 +94,8 @@ pub enum TranscriptProjectionError {
 /// session's reads stop. Native task-list calls are omitted. Fails with
 /// [`TranscriptProjectionError::Attribution`] on a malformed `agent.run.rolledBack` or a failed
 /// seed read, [`TranscriptProjectionError::Database`] on a failed database read, and
-/// [`TranscriptProjectionError::Malformed`] on an unreadable list of omitted files.
+/// [`TranscriptProjectionError::Malformed`] on an unreadable list of omitted files or
+/// [`TranscriptProjectionError::Event`] on an unreadable binding change.
 pub(crate) fn project_window<DamagedFrom>(
     reader: &Connection,
     read_damaged_from_sequence: DamagedFrom,
@@ -143,14 +149,37 @@ where
                 Ok(attributed) => attributed,
                 Err(error) => return Some(Err(TranscriptProjectionError::from(error))),
             };
-            match is_exchange_interruption(reader, session_id, event, read_bound) {
-                Ok(true) => return None,
-                Ok(false) => {}
-                Err(error) => return Some(Err(error.into())),
+            match is_omitted(reader, session_id, event, read_bound) {
+                Ok(true) => None,
+                Ok(false) => Some(row_of(event, attributed, content)),
+                Err(error) => Some(Err(error)),
             }
-            (!is_task_list_call(event)).then(|| row_of(event, attributed, content))
         })
         .collect()
+}
+
+fn is_omitted(
+    reader: &Connection,
+    session_id: &SessionId,
+    event: &EventEnvelope,
+    read_bound: i64,
+) -> Result<bool, TranscriptProjectionError> {
+    if event.event_type.as_str() == SessionEventType::AgentProviderBindingChanged.as_str()
+        && let SessionEvent::AgentProviderBindingChanged(change) =
+            SessionEvent::from_envelope(event)?
+        && change.session_id == *session_id
+    {
+        return Ok(is_refused_account_move(
+            reader,
+            &change,
+            i64::from(event.sequence),
+            read_bound,
+        )?);
+    }
+    Ok(
+        is_task_list_call(event)
+            || is_exchange_interruption(reader, session_id, event, read_bound)?,
+    )
 }
 
 fn is_exchange_interruption(
