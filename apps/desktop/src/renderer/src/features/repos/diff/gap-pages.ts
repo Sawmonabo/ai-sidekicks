@@ -3,6 +3,7 @@ import {
   PROJECT_FILE_GAP_LINES,
   PROJECT_FILE_GAP_PIECE_BYTES,
 } from "@ai-sidekicks/contracts/repo/git-reads";
+import { jsonUtf8ByteLength } from "@ai-sidekicks/contracts/jsonrpc/byte-length";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { CodeSpanReader } from "#renderer/components/Markdown/highlight/code-span-reader.js";
 import { isReadAbandoned, ReadScope } from "#renderer/lib/reads/scope.js";
@@ -60,6 +61,7 @@ interface CheckedLines {
   readonly total: number;
   readonly lines: readonly string[];
   readonly parts: number;
+  readonly lineBytes: number | undefined;
 }
 
 const FAILED = { status: "failed", words: "Couldn't load lines" } as const;
@@ -141,46 +143,82 @@ export class GapPages {
     );
   }
 
-  // Syntax is optional. A failed read leaves hunk colors intact without changing gap state.
+  // Check the line count before requesting text. Sparse ranges can then skip
+  // an oversized insertion without fetching lines beyond each unchanged run.
   async #syntaxHead(
     file: DiffFile,
     checkout: DiffModel["checkout"],
     signal: AbortSignal,
   ): Promise<SyntaxHead | undefined> {
-    const lines: string[] = [];
+    const initial = await this.#page(file, checkout, 1, 0, 0, signal);
+    if (initial.status !== "lines" || isReadAbandoned(signal)) return;
+    const { total } = initial;
     const pieces = new Map<number, number[]>();
-    let total: number | undefined;
-    let length = 0;
-    let piece = 0;
-    let partial = "";
-    do {
-      const from = lines.length + 1;
-      const page = await this.#page(file, checkout, from, PROJECT_FILE_GAP_LINES, piece, signal);
-      if (isReadAbandoned(signal)) return;
-      if (page.status !== "lines" || (total !== undefined && page.total !== total)) return;
-      total = page.total;
-      // Each separator alone costs two bytes in the JSON source, even on blank lines.
-      if (2 * total > HIGHLIGHT_SOURCE_MAX_BYTES) return;
-      for (const text of page.lines) {
-        length += text.length;
-        if (length + 2 * total > HIGHLIGHT_SOURCE_MAX_BYTES) return;
-        if (page.parts === 1) {
+    let current: CheckedLines = initial;
+    let start = 1;
+    const prefix: string[] = [];
+    const read = async (
+      first: number,
+      count: number,
+      lines: string[] = [],
+    ): Promise<readonly string[] | undefined> => {
+      if (first < 1 || count < 0 || first + count > total + 1)
+        throw new Error("The checked range is outside the file.");
+      let length = count * 2;
+      // Two JSON bytes for each separator and for the outer quotes.
+      if (length > HIGHLIGHT_SOURCE_MAX_BYTES) return;
+      while (lines.length < count) {
+        signal.throwIfAborted();
+        const from = first + lines.length;
+        // The whole head can overflow after an eligible unchanged prefix.
+        const held = prefix[from - 1];
+        if (held !== undefined) {
+          length += jsonUtf8ByteLength(held) - 2;
+          if (length > HIGHLIGHT_SOURCE_MAX_BYTES) return;
+          lines.push(held);
+          continue;
+        }
+        if (from < start || from >= start + current.lines.length) {
+          const page = await this.#page(file, checkout, from, count - lines.length, 0, signal);
+          if (page.status !== "lines" || page.total !== total)
+            throw new Error("The checked file changed.");
+          current = page;
+          start = from;
+        }
+        const text = current.lines[from - start];
+        if (text === undefined) throw new Error("The checked line is missing.");
+        if (length + (current.lineBytes ?? 0) > HIGHLIGHT_SOURCE_MAX_BYTES) return;
+        length += jsonUtf8ByteLength(text) - 2;
+        if (length > HIGHLIGHT_SOURCE_MAX_BYTES) return;
+        if (current.parts === 1) {
           lines.push(text);
           continue;
         }
-        const offsets = pieces.get(from) ?? [];
-        offsets.push(partial.length);
-        pieces.set(from, offsets);
-        partial += text;
-        piece++;
-        if (piece === page.parts) {
-          lines.push(partial);
-          partial = "";
-          piece = 0;
+        const offsets = [0];
+        let whole = text;
+        for (let piece = 1; piece < current.parts; piece++) {
+          signal.throwIfAborted();
+          const page = await this.#page(file, checkout, from, 1, piece, signal);
+          if (
+            page.status !== "lines" ||
+            page.total !== total ||
+            page.lineBytes !== current.lineBytes ||
+            page.lines[0] === undefined
+          )
+            throw new Error("The checked continuation changed.");
+          length += jsonUtf8ByteLength(page.lines[0]) - 2;
+          if (length > HIGHLIGHT_SOURCE_MAX_BYTES) return;
+          offsets.push(whole.length);
+          whole += page.lines[0];
         }
+        if (new TextEncoder().encode(whole).byteLength !== current.lineBytes)
+          throw new Error("The checked line is incomplete.");
+        pieces.set(from, offsets);
+        lines.push(whole);
       }
-    } while (lines.length < total);
-    return { lines, pieces };
+      return lines;
+    };
+    return { total, lines: await read(1, total, prefix), pieces, read };
   }
 
   // Both the visible context and the syntax pass must use the original signed grant.
@@ -240,7 +278,13 @@ export class GapPages {
       )
         return FAILED;
     } else if (value.nextOffset !== undefined || piece) return FAILED;
-    return { status: "lines", total: value.totalLines, lines: value.lines, parts };
+    return {
+      status: "lines",
+      total: value.totalLines,
+      lines: value.lines,
+      parts,
+      lineBytes: value.lineBytes,
+    };
   }
 
   async #read(range: GapRange, signal: AbortSignal): Promise<GapPage> {

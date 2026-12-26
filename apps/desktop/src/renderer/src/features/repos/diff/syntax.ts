@@ -16,6 +16,8 @@ import {
   type DiffModel,
   type DiffSide,
 } from "./model.js";
+import { jsonUtf8ByteLength } from "@ai-sidekicks/contracts/jsonrpc/byte-length";
+import { patchSource, type PatchRegion } from "./hunk/bands.js";
 import type { DiffLineRow } from "./rows/model.js";
 
 /** A painted line starts this many UTF-16 units into the source that owns its spans. */
@@ -24,9 +26,11 @@ export interface LineSyntax {
   readonly spans: Uint32Array;
 }
 
-/** The verified post-image, including UTF-16 starts of pieces on long context lines. */
+/** When only the base fits, keep the signed reader for unchanged ranges. */
 export interface SyntaxHead {
-  readonly lines: readonly string[];
+  readonly total: number;
+  readonly lines: readonly string[] | undefined;
+  readonly read: (first: number, count: number) => Promise<readonly string[] | undefined>;
   readonly pieces: ReadonlyMap<number, readonly number[]>;
 }
 
@@ -79,7 +83,9 @@ export class SyntaxFiles {
     if (!active || active.key !== key) {
       const scope = new ReadScope();
       const { signal } = scope.openRound();
-      const source = this.#sources(file, checkout, signal);
+      patchSource(file)?.onLoss(signal, () => scope.abandon());
+      // A stale, unavailable or inconsistent source leaves the hunk coloring in place.
+      const source = this.#sources(file, checkout, signal).catch(() => undefined);
       active = { key, scope, signal, source, sides: new Map() };
       this.#active.set(file.hunks, active);
     }
@@ -90,7 +96,7 @@ export class SyntaxFiles {
       void this.#color(active, side, language, reading);
     }
     reading.listeners.add(paint);
-    if (reading.color) paint(reading.color);
+    if (reading.color && !isReadAbandoned(active.signal)) paint(reading.color);
     return () => {
       reading.listeners.delete(paint);
       for (const held of active.sides.values()) {
@@ -106,42 +112,16 @@ export class SyntaxFiles {
     checkout: DiffModel["checkout"],
     signal: AbortSignal,
   ): Promise<FileSources | undefined> {
-    const paged = file.hunks.some((hunk) => hunk.pages || hunk.batch);
-    const whole = !paged || file.syntaxHunks !== undefined;
-    if (paged && file.syntaxHunks) {
-      const hunks = await file.syntaxHunks(signal);
-      if (!hunks || isReadAbandoned(signal)) return;
-      file = { ...file, hunks };
-    }
     if (file.gap && this.#readHead && file.gap.blobId === file.newBlobId) {
       const head = await this.#readHead(file, checkout, signal);
       if (!head || isReadAbandoned(signal)) return;
-      // A large deletion can leave a small, checked head. Only the reverse
-      // reconstruction needs the full patch.
-      if (!whole) return { head: head.lines, pieces: head.pieces };
-      return checkedSources(file, head);
+      return checkedSources(file, signal, head);
     }
-    if (!whole) return;
-    // A whole creation or deletion already contains its only side. In particular,
-    // a tool patch can contribute text, never permission to read a path.
-    const added = file.change.kind === "added";
-    if (!added && file.change.kind !== "deleted") return;
-    const lines: string[] = [];
-    let length = 0;
-    for (const hunk of file.hunks) {
-      for (const line of hunk.lines) {
-        const text = diffLineText(line);
-        length += text.length + 2;
-        if (
-          line.kind !== (added ? "insert" : "delete") ||
-          (added ? line.headLineNumber : line.baseLineNumber) !== lines.length + 1 ||
-          length > HIGHLIGHT_SOURCE_MAX_BYTES
-        )
-          return;
-        lines.push(text);
-      }
-    }
-    return { [added ? "head" : "base"]: lines, pieces: new Map() };
+    // Whole creations and deletions supply their only side. In particular,
+    // provider patches may contribute text but can never grant file access.
+    if (file.change.kind === "added" || file.change.kind === "deleted")
+      return checkedSources(file, signal);
+    return;
   }
 
   async #color(
@@ -282,44 +262,126 @@ interface BlockFile extends FileSource {
   readonly first: number;
 }
 
-// Unchanged runs are shared by both sides. Reverse the changes in order, rejecting
-// the full pass if the post-image disagrees with even one hunk or line number.
-function checkedSources(file: DiffFile, head: SyntaxHead): FileSources | undefined {
-  const base: string[] = [];
-  let next = 0;
-  let baseNumber = 1;
-  let baseLength = 0;
+// An inline patch and the selected Git checkpoints share one pair of cursors.
+// The signed reader supplies only the post-image. Its unchanged runs plus the
+// original lines in the patch are the complete base, even for a huge insertion.
+async function checkedSources(
+  file: DiffFile,
+  signal: AbortSignal,
+  head?: SyntaxHead,
+): Promise<FileSources | undefined> {
+  const source = patchSource(file);
+  const added = file.change.kind === "added";
+  const pieces: SyntaxHead["pieces"] = head?.pieces ?? new Map();
+  const checked = head?.lines && { head: head.lines, pieces };
+  let expected: number | undefined;
+  if (head && file.counts) expected = head.total - file.counts.insertions + file.counts.deletions;
+  else if (source && file.counts) expected = added ? file.counts.insertions : file.counts.deletions;
+  if (expected !== undefined && expected < 0) return;
+  if (expected !== undefined && expected * 2 > HIGHLIGHT_SOURCE_MAX_BYTES) return checked;
+
+  const result: string[] = [];
+  let length = 0;
+  let base = 1;
+  let next = 1;
   let ended = false;
-  const append = (text: string): void => {
-    baseNumber++;
-    baseLength += text.length + 2;
-    if (baseLength <= HIGHLIGHT_SOURCE_MAX_BYTES) base.push(text);
+  const append = (text: string): boolean => {
+    if (text.length > HIGHLIGHT_SOURCE_MAX_BYTES) return false;
+    // Per-line quotes cost the same as each escaped newline and the outer quotes.
+    length += jsonUtf8ByteLength(text);
+    if (length > HIGHLIGHT_SOURCE_MAX_BYTES) return false;
+    result.push(text);
+    return true;
   };
-  for (const hunk of file.hunks) {
-    const until = next + (hunk.gap?.count ?? 0);
-    if (until > head.lines.length || (ended && next < until)) return;
-    while (next < until) append(head.lines[next++] ?? "");
-    for (const line of hunk.lines) {
+  const unchanged = async (count: number): Promise<boolean> => {
+    if (!head || ended || count < 0 || next + count > head.total + 1)
+      throw new Error("The patch gap disagrees with the checked file.");
+    const shared = head.lines?.slice(next - 1, next - 1 + count) ?? (await head.read(next, count));
+    if (!shared) return false;
+    for (const text of shared) if (!append(text)) return false;
+    base += count;
+    next += count;
+    return true;
+  };
+
+  const sparse = !!head && !head.lines;
+  const regions = source ? source.regions(sparse, signal) : inlineRegions(file);
+  // Old lines are slices of decoded blocks. When those blocks also contain large
+  // insertions, keep only the original text alive between iterations.
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  for await (const region of regions) {
+    signal.throwIfAborted();
+    const gap = region.newStart - next;
+    if (region.oldStart - base !== gap || gap < 0 || (gap && (!head || ended))) return;
+    if (gap && !(await unchanged(gap))) return checked;
+    const oldEnd = region.oldStart + region.oldLines;
+    const newEnd = region.newStart + region.newLines;
+    if (head && newEnd > head.total + 1) return;
+    if (!region.lines) {
+      if (region.oldLines || !head || head.lines) return checked;
+      if (region.unterminated && newEnd !== head.total + 1) return;
+      next = newEnd;
+      continue;
+    }
+    let context: readonly string[] | undefined;
+    let from = 0;
+    for (const [index, line] of region.lines.entries()) {
       const text = diffLineText(line);
+      if (!head && line.kind !== (added ? "insert" : "delete")) return;
       if (line.kind !== "delete") {
-        if (line.headLineNumber !== next + 1 || head.lines[next] !== text) return;
+        if (line.headLineNumber !== next) return;
+        if (head) {
+          if (line.noNewlineAtEnd && next !== head.total) return;
+          if (head.lines && head.lines[next - 1] !== text) return;
+          if (!head.lines && line.kind === "context") {
+            if (!context || next >= from + context.length) {
+              let end = index + 1;
+              while (region.lines[end]?.kind === "context") end++;
+              from = next;
+              context = await head.read(from, end - index);
+            }
+            if (context?.[next - from] !== text) return;
+          }
+        }
         next++;
-        if (line.noNewlineAtEnd && next !== head.lines.length) return;
       }
       if (line.kind !== "insert") {
-        if (ended || line.baseLineNumber !== baseNumber) return;
-        append(text);
+        if (line.baseLineNumber !== base) return;
+        base++;
+      }
+      if (added || line.kind !== "insert") {
+        if (ended) return;
+        const original =
+          source && sparse && region.newLines && text ? decoder.decode(encoder.encode(text)) : text;
+        if (!append(original)) return checked;
         ended = line.noNewlineAtEnd === true;
       }
     }
+    if (oldEnd !== base || newEnd !== next) return;
   }
-  if (ended && next < head.lines.length) return;
-  while (next < head.lines.length) append(head.lines[next++] ?? "");
-  return {
-    ...(baseLength <= HIGHLIGHT_SOURCE_MAX_BYTES && { base }),
-    head: head.lines,
-    pieces: head.pieces,
-  };
+  if (head && next <= head.total && !(await unchanged(head.total + 1 - next))) return checked;
+  if (expected !== undefined && result.length !== expected) return;
+  return { ...checked, [added ? "head" : "base"]: result, pieces };
+}
+
+function* inlineRegions(file: DiffFile): Generator<PatchRegion> {
+  let oldStart = 1,
+    newStart = 1;
+  for (const hunk of file.hunks) {
+    const gap = hunk.gap?.count ?? 0;
+    oldStart += gap;
+    newStart += gap;
+    let oldLines = 0,
+      newLines = 0;
+    for (const line of hunk.lines) {
+      if (line.kind !== "insert") oldLines++;
+      if (line.kind !== "delete") newLines++;
+    }
+    yield { oldStart, newStart, oldLines, newLines, lines: hunk.lines };
+    oldStart += oldLines;
+    newStart += newLines;
+  }
 }
 
 async function readSyntax(

@@ -1,11 +1,9 @@
 // Review indexes a pinned Git comparison. Tool patches still arrive as whole text
 // or raw fallback and never grant access to a file.
-import { HIGHLIGHT_SOURCE_MAX_BYTES } from "@ai-sidekicks/contracts/highlight";
-import { PAGE_MAX_BYTES } from "@ai-sidekicks/contracts/jsonrpc/page";
 import type { ReviewComparison } from "#renderer/store/session/composer-requests.js";
 import { readComparison } from "#renderer/services/daemon/session/comparison.js";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
-import { indexPatch, PatchSource } from "./hunk/bands.js";
+import { indexPatch, PatchSource, patchSource } from "./hunk/bands.js";
 import type {
   DiffFile as WireDiffFile,
   GitDiffFrame,
@@ -87,44 +85,19 @@ export class ComparisonPages {
           JSON.stringify(prior.change) === JSON.stringify(changeOf(file)) &&
           JSON.stringify(prior.gap) === JSON.stringify(file.gap)
         ) {
-          const first = prior.hunks[0];
-          const replace = (first?.pages ?? first?.batch)?.source.replacement(
-            comparison,
-            index,
-            bands,
-          );
+          const replace = patchSource(prior)?.replacement(comparison, index, bands);
           if (replace) {
             replacements.push(replace);
             files.push({
               ...file,
               ...(prior.gap && { gap: prior.gap }),
               indexed: prior.hunks,
-              ...(prior.syntaxHunks && { syntaxHunks: prior.syntaxHunks }),
             });
             continue;
           }
         }
         const source = new PatchSource(comparison, index, bands);
-        // Even an empty line needs a two-byte JSON separator (or the outer quotes).
-        // Skip reverse reconstruction if either side already exceeds that lower bound.
-        const fits =
-          length <= PAGE_MAX_BYTES &&
-          bands.every(
-            ({ oldEnd, newEnd }) =>
-              2 * (Math.max(oldEnd, newEnd) - 1) <= HIGHLIGHT_SOURCE_MAX_BYTES,
-          );
-        files.push({
-          ...file,
-          indexed: indexPatch(bands, source),
-          // A patch includes both sides, prefixes and headers. Bound the optional
-          // read by the transport page. The highlighter checks each side separately.
-          ...(fits && {
-            syntaxHunks: syntaxReader(source, file, length, {
-              headRef: comparison.head,
-              baseRef: comparison.base,
-            }),
-          }),
-        });
+        files.push({ ...file, indexed: indexPatch(bands, source) });
       }
       if (next !== comparison.layout.length || comparison.lost.aborted)
         throw new Error("The comparison layout is unavailable.");
@@ -252,35 +225,10 @@ export function diffModelFromPatchList(
   };
 }
 
-type IndexedFile = WireDiffFile &
-  Pick<DiffFile, "syntaxHunks"> & {
-    readonly patch?: string;
-    readonly indexed?: DiffFile["hunks"] | null;
-  };
-
-function syntaxReader(
-  source: PatchSource,
-  file: WireDiffFile,
-  length: number,
-  compared: ComparedStates,
-): NonNullable<DiffFile["syntaxHunks"]> {
-  return async (signal) => {
-    try {
-      const bytes = await source.read(0, length, signal);
-      const parts = parseFilePatch(
-        new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes),
-        compared,
-      );
-      if (parts)
-        return contextRanges(
-          file,
-          parts.flatMap((part) => part.hunks),
-        ).hunks;
-    } catch {
-      return;
-    }
-  };
-}
+type IndexedFile = WireDiffFile & {
+  readonly patch?: string;
+  readonly indexed?: DiffFile["hunks"] | null;
+};
 
 function diffFileFromWire(
   file: IndexedFile,
@@ -301,7 +249,6 @@ function diffFileFromWire(
     ...(file.unreadable === undefined ? {} : { unreadable: file.unreadable }),
     ...(file.step === undefined ? {} : { stepName: file.step.nodeName }),
     ...(file.patch === undefined ? {} : { patch: file.patch }),
-    ...(file.syntaxHunks && { syntaxHunks: file.syntaxHunks }),
     ...(file.indexed === null
       ? { hunks: [], patchUnavailable: { reason: "damaged" as const } }
       : file.indexed !== undefined

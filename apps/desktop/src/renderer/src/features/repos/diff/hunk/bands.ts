@@ -1,9 +1,25 @@
 // A file's summaries stay small even when every edited line is a separate hunk.
 // Hold the individual checkpoints only while a window or direct link uses them.
 import { DIFF_BAND_BLOCKS, type DiffBand, type DiffBlock } from "@ai-sidekicks/contracts/git/local";
+import { HIGHLIGHT_SOURCE_MAX_BYTES } from "@ai-sidekicks/contracts/highlight";
+import { ReadScope } from "#renderer/lib/reads/scope.js";
 import type { ReviewComparison } from "#renderer/store/session/composer-requests.js";
-import type { DiffHunk } from "../model.js";
-import { HunkPages, MountedWindows } from "./pages.js";
+import {
+  diffLineText,
+  wholeLineSegments,
+  type DiffLine,
+  type DiffHunk,
+  type DiffFile,
+} from "../model.js";
+import type { HunkRange } from "../patch-parse.js";
+import { decodeBlock, HunkPages, MountedWindows } from "./pages.js";
+
+/** A consecutive region of one selected patch. Pure insertions can advance the
+ * signed head cursor without loading text when only the original file fits. */
+export interface PatchRegion extends HunkRange {
+  readonly lines?: readonly DiffLine[];
+  readonly unterminated?: boolean;
+}
 
 /** All bands in this file address one immutable selection. */
 export class PatchSource {
@@ -12,6 +28,7 @@ export class PatchSource {
   readonly #digest: string | undefined;
   readonly #length: number | undefined;
   #selection: Selection;
+  #lossHandlers: Set<() => void> | undefined;
 
   public constructor(comparison: ReviewComparison, file: number, bands: readonly DiffBand[]) {
     this.#bands = bands;
@@ -22,6 +39,24 @@ export class PatchSource {
 
   public get lost(): AbortSignal {
     return this.#selection.lost;
+  }
+
+  /** A mounted read can outlive an individual comparison of the same bytes. */
+  public onLoss(until: AbortSignal, cancel: () => void): void {
+    if (until.aborted) return;
+    if (this.lost.aborted) return cancel();
+    this.#lossHandlers ??= new Set();
+    this.#lossHandlers.add(cancel);
+    this.lost.addEventListener("abort", cancel, { once: true });
+    until.addEventListener(
+      "abort",
+      () => {
+        this.lost.removeEventListener("abort", cancel);
+        this.#lossHandlers?.delete(cancel);
+        if (!this.#lossHandlers?.size) this.#lossHandlers = undefined;
+      },
+      { once: true },
+    );
   }
 
   /** Keep mounted windows while binding future reads to the replacement selection.
@@ -67,7 +102,14 @@ export class PatchSource {
     )
       return;
     return () => {
+      const previous = this.lost;
       this.#selection = selection(comparison, file, shift);
+      if (this.#lossHandlers) {
+        for (const cancel of this.#lossHandlers) {
+          previous.removeEventListener("abort", cancel);
+          this.lost.addEventListener("abort", cancel, { once: true });
+        }
+      }
     };
   }
 
@@ -91,6 +133,81 @@ export class PatchSource {
         return blocks;
       });
     });
+  }
+
+  /** Reuse mounted checkpoints one band at a time. The optional color pass never
+   * holds a reader for the entire file or seeks through an oversized insertion. */
+  public async *regions(skipInsertions: boolean, signal: AbortSignal): AsyncGenerator<PatchRegion> {
+    for (const band of this.#bands) {
+      signal.throwIfAborted();
+      if ((skipInsertions && band.oldEnd === band.oldStart) || band.count > DIFF_BAND_BLOCKS) {
+        // Only one oversized logical line can span more than a page of checkpoints.
+        yield {
+          oldStart: band.oldStart,
+          newStart: band.newStart,
+          oldLines: band.oldEnd - band.oldStart,
+          newLines: band.newEnd - band.newStart,
+          unterminated: band.unterminated,
+        };
+        continue;
+      }
+      const scope = new ReadScope();
+      try {
+        const blocks = await this.blocks(band, AbortSignal.any([signal, scope.openRound().signal]));
+        let first = 0;
+        let bytes: Uint8Array | undefined;
+        let offset = 0;
+        let old = band.oldStart;
+        let head = band.newStart;
+        for (let line = 0; first < blocks.length; line++) {
+          signal.throwIfAborted();
+          const block = blocks[first];
+          const count = band.pieces[line] ?? 1;
+          const last = blocks[first + count - 1];
+          if (
+            !block ||
+            !last ||
+            (first === 0 && (block.oldStart !== old || block.newStart !== head))
+          )
+            throw new Error("The patch band is incomplete.");
+          const { oldStart, newStart, oldLines, newLines } = block;
+          old = oldStart + oldLines;
+          head = newStart + newLines;
+          first += count;
+          const end = last.offset + last.length;
+          if ((skipInsertions && !oldLines) || end - block.offset > HIGHLIGHT_SOURCE_MAX_BYTES) {
+            yield { oldStart, newStart, oldLines, newLines, unterminated: last.unterminated };
+            continue;
+          }
+          // Coalesce small adjacent hunks into one bounded byte request. Never
+          // read across a skipped insertion just to reach another old line.
+          if (!bytes || end > offset + bytes.length) {
+            offset = block.offset;
+            let until = end;
+            for (let i = first; i < blocks.length; i++) {
+              const next = blocks[i];
+              if (
+                !next ||
+                (skipInsertions && !next.oldLines) ||
+                next.offset + next.length - offset > HIGHLIGHT_SOURCE_MAX_BYTES
+              )
+                break;
+              until = next.offset + next.length;
+            }
+            bytes = await this.read(offset, until - offset, signal);
+            signal.throwIfAborted();
+          }
+          const lines = regionLines(blocks.slice(first - count, first), bytes, offset);
+          if ((lines.at(-1)?.noNewlineAtEnd === true) !== last.unterminated)
+            throw new Error("The patch ending changed.");
+          yield { oldStart, newStart, oldLines, newLines, lines };
+        }
+        if (old !== band.oldEnd || head !== band.newEnd)
+          throw new Error("The patch band ends on the wrong line.");
+      } finally {
+        scope.abandon();
+      }
+    }
   }
 
   // Retiring the previous selection also cancels requests that were in flight.
@@ -166,6 +283,12 @@ export class HunkBatch {
   }
 }
 
+/** Every checkpoint, including the first unexpanded group, shares this file reader. */
+export function patchSource(file: DiffFile): PatchSource | undefined {
+  const first = file.hunks[0];
+  return (first?.pages ?? first?.batch)?.source;
+}
+
 /** Each mounted group substitutes its real hunk coordinates in the same file. */
 export function expandBatch(
   original: DiffHunk,
@@ -209,4 +332,44 @@ function selection(
   shift: number,
 ): Selection {
   return { bytes, blocks, lost, file, shift };
+}
+
+function regionLines(
+  blocks: readonly DiffBlock[],
+  bytes: Uint8Array,
+  offset: number,
+): readonly DiffLine[] {
+  const first = blocks[0];
+  if (!first) throw new Error("The patch region has no lines.");
+  const decode = (block: DiffBlock) =>
+    decodeBlock(block, bytes.subarray(block.offset - offset, block.offset + block.length - offset));
+  if (first.column === undefined && blocks.length === 1) return decode(first);
+  let text = "";
+  let start = first.offset;
+  let initial: DiffLine | undefined;
+  for (const block of blocks) {
+    if (
+      block.offset !== start ||
+      block.column !== text.length ||
+      block.oldStart !== first.oldStart ||
+      block.newStart !== first.newStart ||
+      block.oldLines !== first.oldLines ||
+      block.newLines !== first.newLines ||
+      (block.unterminated && block !== blocks.at(-1))
+    )
+      throw new Error("A patch continuation has changed.");
+    const line = decode(block)[0];
+    if (!line) throw new Error("A patch continuation is missing.");
+    initial ??= line;
+    text += diffLineText(line);
+    start += block.length;
+  }
+  if (!initial) throw new Error("The patch region is empty.");
+  return [
+    {
+      ...initial,
+      segments: wholeLineSegments(text),
+      ...(blocks.at(-1)?.unterminated && { noNewlineAtEnd: true }),
+    },
+  ];
 }

@@ -138,8 +138,6 @@ export interface DiffFile {
    * where only part of it is drawn. Absent where the wire carried none.
    */
   readonly patch?: string;
-  /** Re-read a bounded whole patch only for the visible syntax pass. */
-  readonly syntaxHunks?: (signal: AbortSignal) => Promise<readonly DiffHunk[] | undefined>;
   readonly hunks: readonly DiffHunk[];
 }
 

@@ -317,31 +317,37 @@ export class HunkPages {
   #load(block: DiffBlock, signal: AbortSignal): Promise<readonly DiffLine[]> {
     return this.#text.read(block.offset, signal, async (reader) => {
       const bytes = await this.source.read(block.offset, block.length, reader);
-      const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
-      if (block.column !== undefined) {
-        const base = block.oldStart,
-          head = block.newStart;
-        return [
-          {
-            kind: kindOf(block.oldLines, block.newLines),
-            ...(block.column
-              ? { continuation: { base, head, column: block.column } }
-              : {
-                  ...(block.oldLines && { baseLineNumber: base }),
-                  ...(block.newLines && { headLineNumber: head }),
-                }),
-            segments: wholeLineSegments(text),
-            ...(block.unterminated && { noNewlineAtEnd: true }),
-          },
-        ];
-      }
-      const raw = text.split("\n");
-      if (raw.pop() !== "") throw new Error("The patch block is incomplete.");
-      const lines = hunkLines(raw, block.oldStart, block.newStart);
-      if (lines.length !== block.lines) throw new Error("The patch line count changed.");
-      return lines;
+      return decodeBlock(block, bytes);
     });
   }
+}
+
+/** The viewport and the whole-file color pass interpret exactly the same signed lines. */
+export function decodeBlock(block: DiffBlock, bytes: Uint8Array): readonly DiffLine[] {
+  if (block.length !== bytes.byteLength) throw new Error("The patch block is incomplete.");
+  const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+  if (block.column !== undefined) {
+    const base = block.oldStart,
+      head = block.newStart;
+    return [
+      {
+        kind: kindOf(block.oldLines, block.newLines),
+        ...(block.column
+          ? { continuation: { base, head, column: block.column } }
+          : {
+              ...(block.oldLines && { baseLineNumber: base }),
+              ...(block.newLines && { headLineNumber: head }),
+            }),
+        segments: wholeLineSegments(text),
+        ...(block.unterminated && { noNewlineAtEnd: true }),
+      },
+    ];
+  }
+  const raw = text.split("\n");
+  if (raw.pop() !== "") throw new Error("The patch block is incomplete.");
+  const lines = hunkLines(raw, block.oldStart, block.newStart);
+  if (lines.length !== block.lines) throw new Error("The patch line count changed.");
+  return lines;
 }
 
 interface WindowLines {
