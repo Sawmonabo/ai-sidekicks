@@ -62,6 +62,11 @@ pub(crate) struct ClaudeHelperToolCalls {
 }
 
 impl ClaudeHelperToolCalls {
+    /// A task start without a parent cannot claim a call also open or held by a helper.
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.open.values().any(|calls| calls.contains_key(id)) || self.holds(id)
+    }
+
     /// A stand-in result can close the live opening while the helper's task still holds it.
     pub(crate) fn holds(&self, id: &str) -> bool {
         self.held.values().any(|call| call.call_id == id)
