@@ -6,11 +6,14 @@ use std::borrow::Cow;
 
 use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, named_bindings, text_binding,
+};
 use sidekicks_store::database::stored_column::text_column;
 
 use crate::attention::read::SessionName;
@@ -38,15 +41,17 @@ pub const DELETE_SESSION_EXCHANGES_SQL: &str =
     "DELETE FROM session_exchanges WHERE session_id = @sessionId OR peer_session_id = @sessionId";
 
 const RECORD_MESSAGE_SQL: &str = "INSERT INTO session_exchanges
-    (session_id, peer_session_id, messages_since_user_wrote, started_at, updated_at)
-  VALUES (@sessionId, @peerSessionId, 1, @now, @now)
+    (session_id, peer_session_id, messages_since_user_wrote,
+     latest_event_id, started_at, updated_at)
+  VALUES (@sessionId, @peerSessionId, 1, @eventId, @now, @now)
   ON CONFLICT (session_id, peer_session_id) DO UPDATE
     SET messages_since_user_wrote = messages_since_user_wrote + 1, updated_at = excluded.updated_at,
+        latest_event_id = excluded.latest_event_id,
         rowid = (SELECT MAX(rowid) + 1 FROM session_exchanges)";
 
 // Use the same order as the session list, including arrivals within the same millisecond.
 const SELECT_EXCHANGES_SQL: &str = "SELECT peer.id, peer.name, peer.shape,
-        origin.name, origin.shape
+        origin.name, origin.shape, pair.latest_event_id
     FROM session_exchanges pair JOIN sessions origin ON origin.id = @sessionId
     JOIN sessions peer ON peer.id = CASE WHEN pair.session_id = @sessionId
         THEN pair.peer_session_id ELSE pair.session_id END
@@ -68,7 +73,8 @@ pub(crate) fn exchange_name(
     })
 }
 
-/// The names shown at the time the exchange was interrupted.
+/// The names and message boundary seen when the exchange was selected for interruption.
+#[derive(Clone)]
 pub struct ExchangePeer {
     /// The other session.
     pub peer_session_id: SessionId,
@@ -76,6 +82,42 @@ pub struct ExchangePeer {
     pub peer_name: String,
     /// The name on this side.
     pub session_name: String,
+    /// The sender event for the most recently counted message, also shown in the list.
+    pub latest_event_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+}
+
+impl ExchangePeer {
+    fn bindings(&self, session: SessionId) -> Vec<(Cow<'static, str>, rusqlite::types::Value)> {
+        let mut bindings = pair_bindings(session, self.peer_session_id);
+        bindings.push(text_binding("@eventId", self.latest_event_id.as_str()));
+        bindings
+    }
+
+    /// A person writing on either side clears the pair. Even a new exchange with the same
+    /// peer must not inherit the interruption of the previous one.
+    pub fn is_current(&self, reader: &Connection, session: SessionId) -> rusqlite::Result<bool> {
+        let bindings = self.bindings(session);
+        reader.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_exchanges
+                WHERE session_id = @sessionId AND peer_session_id = @peerSessionId
+                    AND latest_event_id = @eventId)",
+            named_bindings(&bindings).as_slice(),
+            |row| row.get(0),
+        )
+    }
+
+    /// End this pair only if it is still current when the events commit.
+    pub fn end_statement(&self, session: SessionId) -> WriteStatement {
+        WriteStatement {
+            sql: Cow::Borrowed(
+                "DELETE FROM session_exchanges
+                 WHERE session_id = @sessionId AND peer_session_id = @peerSessionId
+                    AND latest_event_id = @eventId",
+            ),
+            bindings: StatementBindings::Named(self.bindings(session)),
+            expected_row_count: Some(1),
+        }
+    }
 }
 
 /// Deletes every exchange `session_id` is on, for the write that records the person writing in it,
@@ -109,6 +151,7 @@ pub fn exchanges_of(
                     peer_session_id: text_column(row, 0, |text| SessionId::new(&text))?,
                     peer_name: exchange_name(row, 1)?.into_string(),
                     session_name: exchange_name(row, 3)?.into_string(),
+                    latest_event_id: text_column(row, 5, FreeFormText::new)?,
                 })
             },
         )?
@@ -116,25 +159,18 @@ pub fn exchanges_of(
 }
 
 /// Counts a send or a delivered answer in the same write as the event on the two sessions.
-pub fn count_message_statement(sender: SessionId, target: SessionId) -> WriteStatement {
+pub fn count_message_statement(
+    sender: SessionId,
+    target: SessionId,
+    event_id: &str,
+) -> WriteStatement {
     let mut bindings = pair_bindings(sender, target);
+    bindings.push(text_binding("@eventId", event_id));
     bindings.push(text_binding("@now", WireInstant::now().as_str()));
     WriteStatement {
         sql: Cow::Borrowed(RECORD_MESSAGE_SQL),
         bindings: StatementBindings::Named(bindings),
         expected_row_count: Some(1),
-    }
-}
-
-/// Removes just the interrupted pair, leaving the sessions' other exchanges alone.
-pub fn end_exchange_statement(sender: SessionId, target: SessionId) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(
-            "DELETE FROM session_exchanges
-          WHERE session_id = @sessionId AND peer_session_id = @peerSessionId",
-        ),
-        bindings: StatementBindings::Named(pair_bindings(sender, target)),
-        expected_row_count: None,
     }
 }
 

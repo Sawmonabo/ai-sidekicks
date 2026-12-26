@@ -6,6 +6,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
     AgentRunInterveneRequest, AgentRunInterveneResponse, InterventionId, InterventionState,
+    InterventionType, PersonInterruptRecord,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
@@ -14,7 +15,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::errors::InterventionError;
 use super::reached_state::{ReachedState, response};
-use super::request::intervention_type_of;
+use super::request::{intervention_type_of, stored_payload_of};
 use super::{InterventionService, InterventionTarget, RowMove};
 use crate::interventions::store::{
     SavedIntervention, read_intervention, read_intervention_by_idempotency_key,
@@ -46,9 +47,20 @@ impl InterventionService {
         request: &AgentRunInterveneRequest,
         run_id: RunId,
         saved: SavedIntervention,
-        payload: &str,
     ) -> Result<AgentRunInterveneResponse, InterventionError> {
-        if saved.intervention_type != intervention_type_of(request) || saved.payload != payload {
+        // The caller's reason and displayed event must match. The turn observed by the
+        // daemon belongs to the first submission, even when a retry sees another turn.
+        let original = match saved.intervention_type {
+            InterventionType::Interrupt => Some(
+                serde_json::from_str::<PersonInterruptRecord>(&saved.payload)
+                    .map_err(|_| idempotency_conflict(run_id, saved.intervention_id))?,
+            ),
+            InterventionType::FasterModelRetry => None,
+        };
+        let scope = original.as_ref().and_then(PersonInterruptRecord::scope);
+        if saved.intervention_type != intervention_type_of(request)
+            || saved.payload != stored_payload_of(request, scope)
+        {
             return Err(idempotency_conflict(run_id, saved.intervention_id));
         }
         let run = self.require_run(run_id).await?;

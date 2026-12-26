@@ -15,6 +15,7 @@ use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use tokio::sync::SetOnceError;
 
 use crate::interventions::interrupt_queue::{InterruptChoice, InterruptQueue};
+use crate::interventions::store::{InterruptedRequest, settle_request_after_restart};
 use crate::interventions::unresolved::{
     UnresolvedSettle, UnresolvedSettleMoment, read_ended_runs_with_unresolved,
     read_unresolved_interventions, settle_unresolved,
@@ -23,7 +24,8 @@ use crate::questions::run_end::settle_held_requests;
 use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::turns::TurnEnd;
 use crate::run::engine::{RunEngine, settled};
-use crate::run::read::RunRead;
+use crate::run::read::{LiveRun, RunRead};
+use crate::run::restart::PendingInterrupt;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
 
 impl RunEngine {
@@ -52,6 +54,42 @@ impl RunEngine {
             })
             .await?;
         Ok(settle_unresolved(&unresolved, moment, settled_by_writer)?)
+    }
+
+    /// When a pause holds there is no run transition to settle a stop that lost its
+    /// exchange during recovery. Expire only those acceptances this attempt observed.
+    pub(super) async fn expire_lost_stops(
+        &self,
+        run: &LiveRun,
+        pending: &[PendingInterrupt],
+        hold: Option<&SessionAppendHold>,
+    ) -> Result<(), RunEngineError> {
+        for row in pending {
+            let Some(request) = InterruptedRequest::lost_stop(run, row) else {
+                continue;
+            };
+            let settlement = settle_request_after_restart(&request)?;
+            match self
+                .append(
+                    settlement.event,
+                    vec![settlement.statement],
+                    Vec::new(),
+                    hold,
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.release_interrupt_holds(
+                        run.run_id,
+                        vec![(row.intervention_id, InterruptChoice::KEEP_WAITING)],
+                    )
+                    .await?;
+                }
+                Err(error) if error.refused_statement_index().is_some() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     /// Writes `change`, a run's end, with `companions` and the settle of every intervention left

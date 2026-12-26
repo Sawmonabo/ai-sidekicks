@@ -311,6 +311,10 @@ type AgentRunInterveneRequest =
       // `Interrupt everything` sends), where a message with files, a review or a plan message
       // ends not delivered instead and a compaction is canceled.
       pending: "nextTurn" | "returnToDraft";
+      // For an ordinary nextTurn interrupt, name the displayed exchange by its latestEventId.
+      // Only that current exchange can extend the stop to its peer. Omission, a stale event
+      // or deliverFirst leaves the stop local.
+      exchangeEventId?: string;
       // `Send now` interrupts the turn for a compaction or a message with an explicit speed
       // on every provider, and for ordinary messages on a provider without priority delivery
       // (Codex). The chosen item goes first. The rest follow in order. Only with
@@ -340,6 +344,9 @@ type AgentRunInterveneRequest =
 // this response, reconstructed from the persisted intervention row — same interventionId, current
 // state, current runVersion — never a second application. Priority delivery uses its own key
 // record and can retry a dropped hand only while the original mark is in force.
+// Only the original caller may follow a confirmed stop to the observed peer turn, using the
+// lead's interventionId as the peer request key. A retry never starts a peer stop. An unissued
+// follow-up expires at restart. The daemon rechecks recorded turns and exchanges on recovery.
 //
 // Undo is not an intervention. Putting a session back to before one of its messages, or to one of
 // its snapshots, is the session's own call, `session.restore`, read first through its dry run

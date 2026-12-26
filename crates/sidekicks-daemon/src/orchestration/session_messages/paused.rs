@@ -138,11 +138,8 @@ impl SessionMessageService {
         Ok(())
     }
 
-    /// The current lead alone is eligible for a message or a session stop.
-    pub(super) async fn lead_run(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Option<LiveRun>, SessionSendError> {
+    /// Read the lead's pause state before handing it a message.
+    async fn lead_run(&self, session_id: SessionId) -> Result<Option<LiveRun>, SessionSendError> {
         self.directory
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -651,7 +648,11 @@ impl SessionMessageService {
             _ => false,
         };
         if count && sender && receiver && !send.by_person {
-            writes.push(count_message_statement(source, target));
+            writes.push(count_message_statement(
+                source,
+                target,
+                envelope.id.as_str(),
+            ));
         }
         if sender && !initial {
             writes.extend(Self::sender_notice(

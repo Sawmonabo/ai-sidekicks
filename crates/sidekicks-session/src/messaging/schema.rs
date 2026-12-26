@@ -32,6 +32,7 @@ CREATE TABLE session_exchanges (
   -- The messages the two traded since the person last wrote in either: a fact each session's row
   -- shows, never a limit.
   messages_since_user_wrote  INTEGER NOT NULL CHECK (messages_since_user_wrote >= 1),
+  latest_event_id            TEXT NOT NULL UNIQUE,  -- sending event of the last counted message
   started_at                 TEXT NOT NULL,
   updated_at                 TEXT NOT NULL,   -- the latest message, which picks a session's line
   PRIMARY KEY (session_id, peer_session_id),

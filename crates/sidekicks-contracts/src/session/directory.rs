@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 
+use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::git::shared::GitRefName;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
@@ -112,6 +113,8 @@ pub struct SessionExchange {
     pub peer_name: FreeFormText<SESSION_NAME_MAX_LEN>,
     /// The messages traded.
     pub message_count: SafeInt<1>,
+    /// The sender event identifying this exchange at the last counted message.
+    pub latest_event_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
 }
 
 /// The group of its project a session sits in, named as the list draws it.

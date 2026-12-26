@@ -118,7 +118,12 @@ fn interruption(
             format!("{} · ${dollars}", words::SPEND_LIMIT_LABEL)
         }
         SessionEventType::SessionExchangeEnded => {
-            let mut line = format!("{} · exchange with {} ended", label(), text("peerName")?);
+            let lead = if text("runId").is_some() && event["turnNumber"].is_u64() {
+                format!("{} · exchange", label())
+            } else {
+                "Exchange".to_owned()
+            };
+            let mut line = format!("{lead} with {} ended", text("peerName")?);
             if let Some(count) = event["undeliveredMessageCount"]
                 .as_u64()
                 .filter(|count| *count > 0)

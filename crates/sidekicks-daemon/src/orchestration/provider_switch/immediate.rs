@@ -151,6 +151,7 @@ impl ProviderSwitches {
                 .ok_or(ProviderSwitchError::MissingDevice)?;
             let request =
                 AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {
+                    exchange_event_id: None,
                     target_run_id,
                     expected_run_version,
                     client_idempotency_key: mint_client_key(),
@@ -158,8 +159,9 @@ impl ProviderSwitches {
                     deliver_first: None,
                 });
             let (dispatched, stopped) = match interventions
-                .apply_intervention(request, InterventionActor::Device(actor))
+                .apply_intervention(request, InterventionActor::Device(actor), None)
                 .await
+                .map(|receipt| receipt.answer)
             {
                 Ok(
                     AgentRunInterveneResponse::Applied { .. }

@@ -37,7 +37,7 @@ use sidekicks_store::database::stored_column::{
 };
 
 use crate::interventions::store::{
-    UNACCEPTED_QUEUE_CHANGE_SQL, UnresolvedInterventionState, stored_actor, unresolved_state_of,
+    STOP_AUTHORIZED_SQL, UnresolvedInterventionState, stored_actor, unresolved_state_of,
 };
 use crate::interventions::unresolved::is_person_stop;
 use crate::queue_store::{QueueItemReader, SELECT_WAITING_FOR_RUN_SQL};
@@ -98,6 +98,8 @@ pub(crate) struct PendingInterrupt {
     /// Its stored record: a person's, or the daemon's own stop at a limit; an undo's is never read
     /// as pending.
     pub(crate) record: InterruptInterventionRecord,
+    /// Whether this stop can settle the run as of this read.
+    pub(crate) authorized: bool,
     /// The run version it was asked against.
     pub(crate) expected_run_version: SafeInt<0>,
     /// The key it was asked under.
@@ -219,9 +221,8 @@ pub struct ResumedRunFinalized {
 /// outer query) settles it, as [`read_has_own_stop`] reads its stops.
 pub(crate) fn run_has_own_stop_sql(run_id: &str) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM ({}) AS interventions WHERE NOT {}) OR EXISTS ({}))",
+        "(EXISTS (SELECT 1 FROM ({}) WHERE authorized) OR EXISTS ({}))",
         pending_interrupts_sql(run_id),
-        *UNACCEPTED_QUEUE_CHANGE_SQL,
         owed_limit_sql(run_id)
     )
 }
@@ -417,7 +418,7 @@ pub(crate) fn decide_restart_settlement(
     let settlement = match settlement_by_stops(&facts.pending_interrupts, facts.owed_limit) {
         Some(settlement) => settlement,
         // Stopping with no stop of its own: a helper whose lead's stop wins.
-        None if facts.is_stopping => RestartSettlement::Interrupted {
+        None if !run.is_lead() && facts.is_stopping => RestartSettlement::Interrupted {
             trigger: Some(InterruptReason::DaemonRestart),
         },
         None => match (run.run.state, run.parent_run_id.is_some()) {
@@ -551,19 +552,25 @@ pub(crate) fn decide_resumed_move(
     }
 }
 
-/// Decides how a run whose turn a resume found gone settles, or `None` for a queued run, which is
-/// left: by its stops as a restart settles it, else interrupted with `daemonRestart`, its
-/// conversation kept for the next send; every open turn ends interrupted.
+/// A stop may have been the only reason to end a resumed run. If it lost authority,
+/// leave the provider's answer in charge. A turn the provider really lost still ends.
 pub(crate) fn decide_turn_gone_settlement(
     run: &LiveRun,
     facts: &RestartFacts,
+    stop_required: bool,
 ) -> Option<RestartDecision> {
-    (run.run.state != RunState::Queued).then(|| RestartDecision {
-        settlement: settlement_by_stops(&facts.pending_interrupts, facts.owed_limit).unwrap_or(
-            RestartSettlement::Interrupted {
-                trigger: Some(InterruptReason::DaemonRestart),
-            },
-        ),
+    if run.run.state == RunState::Queued {
+        return None;
+    }
+    let settlement = match settlement_by_stops(&facts.pending_interrupts, facts.owed_limit) {
+        Some(settlement) => settlement,
+        None if stop_required => return None,
+        None => RestartSettlement::Interrupted {
+            trigger: Some(InterruptReason::DaemonRestart),
+        },
+    };
+    Some(RestartDecision {
+        settlement,
         open_turn_end: Some(RestartTurnEnd::Interrupted),
         turn_cause: TurnEndCause::DaemonRestart,
     })
@@ -617,6 +624,7 @@ pub(crate) fn read_pending_interrupts(
                 })?,
                 expected_run_version: safe_int_column(row, 4)?,
                 client_idempotency_key: text_column(row, 5, ClientUuid::new)?,
+                authorized: row.get(6)?,
             })
         })?
         .collect()
@@ -652,13 +660,15 @@ pub(crate) fn no_waiting_item_statement(run_id: &RunId) -> WriteStatement {
 // run's end or the turn's end settles it.
 fn pending_interrupts_sql(run_id: &str) -> String {
     format!(
-        "SELECT id, state, device_id, payload, expected_run_version, client_idempotency_key
+        "SELECT id, state, device_id, payload, expected_run_version, client_idempotency_key,
+        {} AS authorized
   FROM interventions
   WHERE target_run_id = {run_id}
     AND type = '{}'
     AND state IN ('{}', '{}')
     AND json_extract(payload, '$.undoKey') IS NULL
   ORDER BY created_at, id",
+        *STOP_AUTHORIZED_SQL,
         <&'static str>::from(InterventionType::Interrupt),
         <&'static str>::from(InterventionState::Requested),
         <&'static str>::from(InterventionState::Accepted)

@@ -114,9 +114,10 @@ async fn a_request_its_guards_refuse_ends_without_a_dispatch(
 
     let answer = harness
         .service
-        .apply_intervention(request, device())
+        .apply_intervention(request, device(), None)
         .await
-        .expect("the service answers");
+        .expect("the service answers")
+        .answer;
 
     match (outcome, &answer) {
         ("expired", AgentRunInterveneResponse::Expired { .. }) => {}
@@ -176,14 +177,16 @@ async fn a_second_interrupts_verdict_settles_the_unanswered_first_in_the_runs_en
 
     let first = harness
         .service
-        .apply_intervention(return_to_draft(harness.run_id, OTHER_KEY), device())
+        .apply_intervention(return_to_draft(harness.run_id, OTHER_KEY), device(), None)
         .await
-        .expect("the first interrupt answers");
+        .expect("the first interrupt answers")
+        .answer;
     let second = harness
         .service
-        .apply_intervention(interrupt(harness.run_id, 1, "stop"), device())
+        .apply_intervention(interrupt(harness.run_id, 1, "stop"), device(), None)
         .await
-        .expect("the second interrupt answers");
+        .expect("the second interrupt answers")
+        .answer;
 
     assert!(
         matches!(first, AgentRunInterveneResponse::Accepted { .. }),
@@ -219,6 +222,7 @@ async fn a_second_interrupts_verdict_settles_the_unanswered_first_in_the_runs_en
 
 fn interrupt(run_id: RunId, version: u64, reason: &str) -> AgentRunInterveneRequest {
     AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
+        exchange_event_id: None,
         target_run_id: run_id,
         expected_run_version: SafeInt::new(version).expect("a test version"),
         client_idempotency_key: key(KEY),
@@ -229,6 +233,7 @@ fn interrupt(run_id: RunId, version: u64, reason: &str) -> AgentRunInterveneRequ
 
 fn return_to_draft(run_id: RunId, key_text: &str) -> AgentRunInterveneRequest {
     AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {
+        exchange_event_id: None,
         target_run_id: run_id,
         expected_run_version: SafeInt::new(1).expect("a test version"),
         client_idempotency_key: key(key_text),

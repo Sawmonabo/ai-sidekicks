@@ -50,9 +50,12 @@ use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
 pub mod grants;
 
-// The run's newest started turn that holds no end.
-static SELECT_OPEN_TURN_SQL: LazyLock<String> =
-    LazyLock::new(|| open_turns_sql("@run_id", "ORDER BY started.turn_number DESC\n  LIMIT 1"));
+/// The run's newest started turn that holds no end. Also guards targeted interrupts.
+pub(crate) fn newest_open_turn_sql(run_id: &str) -> String {
+    open_turns_sql(run_id, "ORDER BY started.turn_number DESC\n  LIMIT 1")
+}
+
+static SELECT_OPEN_TURN_SQL: LazyLock<String> = LazyLock::new(|| newest_open_turn_sql("@run_id"));
 
 // A late turn end must leave the question in control of the run until its answer commits.
 static HAS_RECOVERY_QUESTION: LazyLock<String> = LazyLock::new(|| {

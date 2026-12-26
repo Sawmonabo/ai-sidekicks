@@ -748,7 +748,12 @@ type SessionListEntry = (
   activityRenewedAt: string; // republished every 15 s while running or waiting; older than 45 s reads idle
   pinnedAt?: string;
   muted: boolean;
-  exchange?: { peerSessionId: SessionId; peerName: string; messageCount: number };
+  exchange?: {
+    peerSessionId: SessionId;
+    peerName: string;
+    messageCount: number;
+    latestEventId: string;
+  };
   // The newest event's time. A reasoning update (`agent.thinking.updated`), which arrives many
   // times within one turn, and the log's own maintenance events never move it.
   lastActivityAt: string;

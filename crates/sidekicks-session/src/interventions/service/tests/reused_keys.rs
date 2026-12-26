@@ -28,17 +28,23 @@ async fn a_reused_key_answers_the_saved_result_or_refuses_another_request() {
 
     let first = harness
         .service
-        .apply_intervention(interrupt(harness.run_id, 1, "stop"), device())
+        .apply_intervention(interrupt(harness.run_id, 1, "stop"), device(), None)
         .await
-        .expect("the first request applies");
+        .expect("the first request applies")
+        .answer;
     let again = harness
         .service
-        .apply_intervention(interrupt(harness.run_id, 1, "stop"), device())
+        .apply_intervention(interrupt(harness.run_id, 1, "stop"), device(), None)
         .await
-        .expect("the same request answers again");
+        .expect("the same request answers again")
+        .answer;
     let conflict = harness
         .service
-        .apply_intervention(interrupt(harness.run_id, 1, "another reason"), device())
+        .apply_intervention(
+            interrupt(harness.run_id, 1, "another reason"),
+            device(),
+            None,
+        )
         .await
         .expect_err("another request under the key is refused");
 

@@ -63,7 +63,8 @@ impl ListRowSql {
                   WHERE hold.session_id = s.id) AS document_count,
                 s.work_started_at, s.workflow_definition_id, s.place,
                 peer.id AS exchange_peer_id, peer.name, peer.shape,
-                pair.messages_since_user_wrote, {} AS unfinished, {} AS linked_checkout
+                pair.messages_since_user_wrote, pair.latest_event_id,
+                {} AS unfinished, {} AS linked_checkout
            FROM sessions AS s LEFT JOIN session_groups AS g ON g.id = s.group_id
            LEFT JOIN session_exchanges AS pair ON pair.rowid = (
              SELECT e.rowid FROM session_exchanges e
@@ -163,6 +164,7 @@ fn row_of(row: &Row<'_>, damage: &HistoryDamage) -> rusqlite::Result<SessionList
             peer_session_id,
             peer_name: exchange_name(row, peer + 1)?,
             message_count: safe_int_column(row, peer + 3)?,
+            latest_event_id: text_column(row, peer + 4, FreeFormText::new)?,
         }),
     };
     let entry = match shape {

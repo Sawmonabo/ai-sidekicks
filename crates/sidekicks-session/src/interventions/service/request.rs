@@ -6,8 +6,8 @@ use sidekicks_contracts::provider::driver::methods::{
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
-    AgentRunInterveneRequest, InterruptInterventionRecord, InterventionInterruptRequest,
-    InterventionType, PersonInterruptRecord,
+    AgentRunInterveneRequest, InterruptInterventionRecord, InterruptScope,
+    InterventionInterruptRequest, InterventionType, PersonInterruptRecord,
 };
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::id::ClientUuid;
@@ -99,16 +99,22 @@ struct RetryRecord<'request> {
 /// The type's own fields as the row stores them, from typed records whose field order is fixed,
 /// so a retry under the same key compares equal as text exactly when it asks for the same
 /// thing.
-pub(super) fn stored_payload_of(request: &AgentRunInterveneRequest) -> String {
+pub(super) fn stored_payload_of(
+    request: &AgentRunInterveneRequest,
+    scope: Option<&InterruptScope>,
+) -> String {
     let serialized = match request {
         AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
+            exchange_event_id,
             deliver_first,
             reason,
             ..
         }) => serde_json::to_string(&InterruptInterventionRecord::Person(
             PersonInterruptRecord::NextTurn {
+                exchange_event_id: exchange_event_id.clone(),
                 deliver_first: *deliver_first,
                 reason: reason.clone(),
+                scope: scope.cloned(),
                 limit: None,
             },
         )),
@@ -117,8 +123,10 @@ pub(super) fn stored_payload_of(request: &AgentRunInterveneRequest) -> String {
             ..
         }) => serde_json::to_string(&InterruptInterventionRecord::Person(
             PersonInterruptRecord::ReturnToDraft {
+                exchange_event_id: None,
                 deliver_first: None,
                 reason: reason.clone(),
+                scope: scope.cloned(),
                 limit: None,
             },
         )),
@@ -141,29 +149,41 @@ pub(super) fn person_request_of(
     expected_run_version: SafeInt<0>,
     client_idempotency_key: ClientUuid,
     record: PersonInterruptRecord,
-) -> InterventionInterruptRequest {
+) -> (InterventionInterruptRequest, Option<InterruptScope>) {
     match record {
         PersonInterruptRecord::NextTurn {
+            exchange_event_id,
             deliver_first,
             reason,
+            scope,
             limit: _,
-        } => InterventionInterruptRequest::NextTurn {
-            target_run_id,
-            expected_run_version,
-            client_idempotency_key,
-            reason,
-            deliver_first,
-        },
+        } => (
+            InterventionInterruptRequest::NextTurn {
+                exchange_event_id,
+                target_run_id,
+                expected_run_version,
+                client_idempotency_key,
+                reason,
+                deliver_first,
+            },
+            scope,
+        ),
         PersonInterruptRecord::ReturnToDraft {
+            exchange_event_id,
             deliver_first,
             reason,
+            scope,
             limit: _,
-        } => InterventionInterruptRequest::ReturnToDraft {
-            target_run_id,
-            expected_run_version,
-            client_idempotency_key,
-            reason,
-            deliver_first,
-        },
+        } => (
+            InterventionInterruptRequest::ReturnToDraft {
+                exchange_event_id,
+                target_run_id,
+                expected_run_version,
+                client_idempotency_key,
+                reason,
+                deliver_first,
+            },
+            scope,
+        ),
     }
 }

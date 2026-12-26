@@ -3,7 +3,7 @@
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
-    AgentRunInterveneRequest, InterventionId, InterventionState,
+    AgentRunInterveneRequest, InterruptScope, InterventionId, InterventionState,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -15,6 +15,7 @@ use sidekicks_provider::driver::run_control::{
 };
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::run_statement;
 
 use super::errors::DispatchError;
 use super::request::{interrupt_choice_of, interrupt_keys, interrupt_reason};
@@ -23,7 +24,7 @@ use super::{
 };
 use crate::driver_resolution::read_run_driver;
 use crate::interventions::limit_stop::mint_client_key;
-use crate::interventions::store::read_intervention;
+use crate::interventions::store::{read_intervention, run_at_scope_statement};
 use crate::run::engine::InterruptRoute;
 use crate::run::read::safe_run_version;
 
@@ -35,8 +36,16 @@ impl InterventionService {
         target: &InterventionTarget,
         request: &AgentRunInterveneRequest,
         reorders_waiting: bool,
+        scope: Option<InterruptScope>,
     ) -> Dispatched {
-        match self.dispatch(target, request, reorders_waiting).await {
+        let scoped = scope.is_some();
+        match self
+            .dispatch(target, request, reorders_waiting, scope)
+            .await
+        {
+            Err(DispatchError::RunContinued) if scoped => {
+                Dispatched::Answered(DispatchOutcome::Unapplied(Resolution::Expired))
+            }
             Ok(outcome) => Dispatched::Answered(outcome),
             Err(DispatchError::Driver(DriverError::Unanswered(unanswered))) => {
                 tracing::info!(
@@ -56,6 +65,7 @@ impl InterventionService {
         target: &InterventionTarget,
         request: &AgentRunInterveneRequest,
         reorders_waiting: bool,
+        scope: Option<InterruptScope>,
     ) -> Result<DispatchOutcome, DispatchError> {
         match request {
             AgentRunInterveneRequest::FasterModelRetry {
@@ -103,7 +113,7 @@ impl InterventionService {
                     InterruptRoute::Driver => self
                         .interrupt_through_driver(
                             run_id,
-                            Some(target.intervention_id),
+                            Some((target.intervention_id, scope)),
                             expected_run_version,
                             key.clone(),
                             InterruptPayload {
@@ -124,7 +134,7 @@ impl InterventionService {
     async fn interrupt_through_driver(
         &self,
         run_id: RunId,
-        intervention_id: Option<InterventionId>,
+        accepted: Option<(InterventionId, Option<InterruptScope>)>,
         expected_run_version: SafeInt<0>,
         client_idempotency_key: ClientUuid,
         payload: InterruptPayload,
@@ -132,14 +142,25 @@ impl InterventionService {
         let driver = read_run_driver::<DispatchError>(&self.pool, &self.providers, run_id).await?;
         // Routing can wait through a start or continue. An end that settled this request
         // while we waited must win, even when another turn reuses the same run.
-        if let Some(id) = intervention_id
+        if let Some((id, scope)) = accepted
             && !self
                 .pool
                 .read(ReadLength::Short, move |reader| {
-                    Ok::<_, DispatchError>(
-                        read_intervention(reader, &id)?
-                            .is_some_and(|row| row.state == InterventionState::Accepted),
-                    )
+                    let snapshot = reader.unchecked_transaction()?;
+                    if let Some(scope) = scope {
+                        let guard = run_at_scope_statement(
+                            &run_id,
+                            i64::from(expected_run_version),
+                            Some(&scope),
+                        );
+                        if run_statement(&snapshot, &guard)?.row_count != 1 {
+                            return Ok::<_, DispatchError>(false);
+                        }
+                    }
+                    let accepted = read_intervention(&snapshot, &id)?
+                        .is_some_and(|row| row.state == InterventionState::Accepted);
+                    snapshot.commit()?;
+                    Ok(accepted)
                 })
                 .await?
         {

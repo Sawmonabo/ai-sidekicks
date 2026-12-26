@@ -1,7 +1,7 @@
 //! The `interventions` row: the statements that write it, each guarded so a write decided from a
 //! stale read is refused whole, the read of a row by its id or saved under a reused idempotency
 //! key, the read of whether a limit's interrupt of a run is pending, the settle at start of a
-//! pending retry or an unaccepted queue change, and the record of an interrupt whose queue
+//! pending retry or an unaccepted guarded stop, and the record of an interrupt whose queue
 //! hold's release failed to settle the run's waiting messages.
 
 use std::borrow::Cow;
@@ -22,7 +22,7 @@ use sidekicks_contracts::run::events::{
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
-    InterventionId, InterventionState, InterventionType, RunLimit,
+    InterruptScope, InterventionId, InterventionState, InterventionType, RunLimit,
 };
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
@@ -41,6 +41,9 @@ use sidekicks_store::database::stored_column::{closed_word, optional_text_column
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
 use crate::interventions::interrupt_queue::InterruptChoice;
+use crate::queue_store::NO_NEWER_CURRENT_LEAD_RUN_SQL;
+use crate::run::read::{LiveRun, newest_open_turn_sql};
+use crate::run::restart::PendingInterrupt;
 
 /// A new intervention as its `requested` row records it; `payload` is its type's own fields, as
 /// JSON text.
@@ -244,21 +247,57 @@ static PENDING_LIMIT_INTERRUPT_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_LIMIT_INTERRUPT_PENDING_SQL: LazyLock<String> =
     LazyLock::new(|| format!("SELECT EXISTS ({})", *PENDING_LIMIT_INTERRUPT_SQL));
 
-/// An ordered send or draft return is a stop only once it has passed the
-/// version guard. Both the restart decision and the cleanup of unfinished
-/// requests read this complement of the accepted stop predicate.
-pub(crate) static UNACCEPTED_QUEUE_CHANGE_SQL: LazyLock<String> = LazyLock::new(|| {
+// An accepted scope can lose its exchange even after the startup scan. This predicate
+// runs in the reader and again inside the transition that would apply the interrupt.
+fn stored_scope_matches_sql(expected_version: &str) -> String {
     format!(
-        "(interventions.state = '{}' AND (
-          json_extract(interventions.payload, '$.deliverFirst') IS NOT NULL
-          OR json_extract(interventions.payload, '$.pending') IS '{}'))",
+        "EXISTS (SELECT 1 FROM runs WHERE runs.run_id = interventions.target_run_id
+             AND runs.run_version = {expected_version} AND {})",
+        scope_matches_sql(
+            "json_extract(interventions.payload, '$.scope.turnNumber')",
+            "json_extract(interventions.payload, '$.scope.exchangeEventId')",
+        )
+    )
+}
+
+/// Only a plain, unscoped stop is authoritative before acceptance. A scoped one also
+/// needs its original version, turn and any exchange at the time of the decision.
+pub(crate) static STOP_AUTHORIZED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "CASE WHEN json_extract(interventions.payload, '$.scope') IS NOT NULL
+            THEN interventions.state = '{}' AND {}
+            ELSE interventions.state <> '{}' OR (
+              json_extract(interventions.payload, '$.deliverFirst') IS NULL
+              AND json_extract(interventions.payload, '$.pending') IS NOT '{}')
+         END",
+        <&'static str>::from(InterventionState::Accepted),
+        stored_scope_matches_sql("interventions.expected_run_version"),
         <&'static str>::from(InterventionState::Requested),
         <&'static str>::from(InterruptPendingChoice::ReturnToDraft),
     )
 });
 
+// RunWriter swaps the run row before its companions and appends the turn end after
+// them. The original turn must still be open and the swap must be the only advance.
+static SCOPE_AFTER_SWAP_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM interventions WHERE id = @id AND {}",
+        stored_scope_matches_sql("interventions.expected_run_version + 1")
+    )
+});
+
+/// A settlement based on a pending scoped stop must still own the turn at the swap.
+pub(crate) fn scope_after_swap_statement(id: &InterventionId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(SCOPE_AFTER_SWAP_SQL.as_str()),
+        bindings: StatementBindings::Named(vec![text_binding("@id", id.text().as_str())]),
+        expected_row_count: Some(1),
+    }
+}
+
 // An interrupt that never reached acceptance must not change the queue after restart.
-// Accepted interrupts are recovered with their own run and its queue reservation.
+// An accepted scope is also lost if the turn or exchange has changed. Expire it
+// before the restart decides whether a pause should hold or a stop should win.
 static SELECT_INTERRUPTED_REQUESTS_SQL: LazyLock<SessionScopedSql> = LazyLock::new(|| {
     SessionScopedSql::new("runs.session_id", |session_condition| {
         format!(
@@ -267,11 +306,11 @@ static SELECT_INTERRUPTED_REQUESTS_SQL: LazyLock<SessionScopedSql> = LazyLock::n
   FROM interventions JOIN runs ON runs.run_id = interventions.target_run_id
   WHERE interventions.state IN ('{requested}', '{accepted}')
     AND (interventions.type = '{retry}' OR
-        (interventions.type = '{interrupt}' AND {unaccepted}))
+        (interventions.type = '{interrupt}' AND NOT ({authorized})))
     {session_condition}
   ORDER BY interventions.created_at, interventions.id",
             retry = <&'static str>::from(InterventionType::FasterModelRetry),
-            unaccepted = *UNACCEPTED_QUEUE_CHANGE_SQL,
+            authorized = *STOP_AUTHORIZED_SQL,
             interrupt = <&'static str>::from(InterventionType::Interrupt),
             requested = <&'static str>::from(InterventionState::Requested),
             accepted = <&'static str>::from(InterventionState::Accepted)
@@ -374,12 +413,58 @@ pub(crate) fn move_intervention_statement(
 
 /// A guard that refuses its write unless the run is still at `run_version`.
 pub fn run_at_version_statement(run_id: &RunId, run_version: i64) -> WriteStatement {
+    run_at_scope_statement(run_id, run_version, None)
+}
+
+// The same run may have entered a new turn without changing version. A person's message
+// also closes the exchange independently of either endpoint's run.
+fn scope_matches_sql(turn_number: &str, event_id: &str) -> String {
+    format!(
+        "runs.parent_run_id IS NULL AND {}
+         AND ({}) IS {turn_number}
+         AND ({event_id} IS NULL OR EXISTS (
+             SELECT 1 FROM session_exchanges AS pair
+              WHERE pair.latest_event_id = {event_id}
+                AND runs.session_id IN (pair.session_id, pair.peer_session_id)))",
+        NO_NEWER_CURRENT_LEAD_RUN_SQL.as_str(),
+        newest_open_turn_sql("runs.run_id")
+    )
+}
+
+static RUN_AT_SCOPE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{RUN_AT_VERSION_SQL} AND {}",
+        scope_matches_sql("@turn_number", "@event_id")
+    )
+});
+
+/// At acceptance and after driver resolution, require the same version, observed turn
+/// (including its absence) and, for the peer, the same exchange.
+pub(crate) fn run_at_scope_statement(
+    run_id: &RunId,
+    run_version: i64,
+    scope: Option<&InterruptScope>,
+) -> WriteStatement {
+    let mut bindings = vec![
+        text_binding("@run_id", run_id.text().as_str()),
+        (Cow::Borrowed("@run_version"), Value::Integer(run_version)),
+    ];
+    let sql = if let Some(scope) = scope {
+        bindings.push((
+            Cow::Borrowed("@turn_number"),
+            scope.turn_number.map(i64::from).into(),
+        ));
+        bindings.push(nullable_text_binding(
+            "@event_id",
+            scope.exchange_event_id.as_ref().map(FreeFormText::as_str),
+        ));
+        RUN_AT_SCOPE_SQL.as_str()
+    } else {
+        RUN_AT_VERSION_SQL
+    };
     WriteStatement {
-        sql: Cow::Borrowed(RUN_AT_VERSION_SQL),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@run_id", run_id.text().as_str()),
-            (Cow::Borrowed("@run_version"), Value::Integer(run_version)),
-        ]),
+        sql: Cow::Borrowed(sql),
+        bindings: StatementBindings::Named(bindings),
         expected_row_count: Some(1),
     }
 }
@@ -476,7 +561,7 @@ pub(crate) fn is_limit_interrupt_pending(
         )
 }
 
-/// A pending faster-model retry or an unaccepted queue change from the startup listing.
+/// A pending retry, an unaccepted guarded stop or a stop whose scope was lost at restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterruptedRequest {
     intervention_id: InterventionId,
@@ -486,6 +571,23 @@ pub struct InterruptedRequest {
     pub session_id: SessionId,
     state: UnresolvedInterventionState,
     actor: InterventionActor,
+}
+
+impl InterruptedRequest {
+    /// The exact acceptance a fresh restart decision found had lost its turn or exchange.
+    pub(crate) fn lost_stop(run: &LiveRun, row: &PendingInterrupt) -> Option<Self> {
+        if row.authorized || row.state != UnresolvedInterventionState::Accepted {
+            return None;
+        }
+        Some(Self {
+            intervention_id: row.intervention_id,
+            intervention_type: InterventionType::Interrupt,
+            target_run_id: run.run_id,
+            session_id: run.run.session_id,
+            state: row.state,
+            actor: row.actor.clone(),
+        })
+    }
 }
 
 /// The guarded move and event that settle one request left over at startup.
@@ -518,7 +620,7 @@ pub fn read_interrupted_requests(
     })
 }
 
-/// An unaccepted request expires. An accepted faster-model retry fails because its
+/// An unaccepted request or a lost interrupt scope expires. An accepted retry fails because its
 /// outcome went with the old process. Fails if the event cannot be drafted.
 pub fn settle_request_after_restart(
     request: &InterruptedRequest,
@@ -531,8 +633,8 @@ pub fn settle_request_after_restart(
         state,
         actor,
     } = request.clone();
-    let (transition, event) = match state {
-        UnresolvedInterventionState::Requested => (
+    let (transition, event) = match (state, intervention_type) {
+        (UnresolvedInterventionState::Requested, _) | (_, InterventionType::Interrupt) => (
             InterventionTransition::Expire { from: state },
             SessionEvent::AgentInterventionExpired(AgentInterventionExpiredPayload {
                 session_id,
@@ -543,7 +645,7 @@ pub fn settle_request_after_restart(
                 actor,
             }),
         ),
-        UnresolvedInterventionState::Accepted => (
+        (UnresolvedInterventionState::Accepted, InterventionType::FasterModelRetry) => (
             InterventionTransition::Fail {
                 reason: RETRY_LOST_TO_RESTART.clone(),
             },
@@ -558,8 +660,17 @@ pub fn settle_request_after_restart(
             }),
         ),
     };
+    let mut statement = move_intervention_statement(&intervention_id, &transition);
+    if state == UnresolvedInterventionState::Accepted
+        && intervention_type == InterventionType::Interrupt
+    {
+        statement.sql = Cow::Owned(format!(
+            "{} AND NOT ({})",
+            statement.sql, *STOP_AUTHORIZED_SQL
+        ));
+    }
     Ok(RequestSettlement {
-        statement: move_intervention_statement(&intervention_id, &transition),
+        statement,
         event: SessionEventDraft::of_session(session_id, &event)?,
     })
 }

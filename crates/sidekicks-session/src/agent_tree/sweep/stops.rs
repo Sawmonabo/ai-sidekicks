@@ -284,6 +284,7 @@ pub async fn stop_child_run(
     }
     let interrupt =
         AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {
+            exchange_event_id: None,
             target_run_id: run_id,
             expected_run_version: safe_run_version(run.version),
             client_idempotency_key: mint_client_key(),
@@ -291,8 +292,9 @@ pub async fn stop_child_run(
             deliver_first: None,
         });
     let answer = interventions
-        .apply_intervention(interrupt, actor.clone())
-        .await;
+        .apply_intervention(interrupt, actor.clone(), None)
+        .await
+        .map(|receipt| receipt.answer);
     match answer {
         Ok(
             AgentRunInterveneResponse::Applied { .. } | AgentRunInterveneResponse::Degraded { .. },

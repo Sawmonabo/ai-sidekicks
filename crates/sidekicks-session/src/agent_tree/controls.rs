@@ -207,6 +207,7 @@ impl ChildRunControls {
             .interventions
             .apply_intervention(
                 AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
+                    exchange_event_id: None,
                     target_run_id: own_run_id,
                     expected_run_version: safe_run_version(own_version),
                     client_idempotency_key,
@@ -214,8 +215,10 @@ impl ChildRunControls {
                     deliver_first,
                 }),
                 actor,
+                None,
             )
-            .await?;
+            .await?
+            .answer;
         let provider_refused = ChildRunControlError::Refused {
             reason: AgentChildRunControlRefusedReason::ProviderRefused,
         };

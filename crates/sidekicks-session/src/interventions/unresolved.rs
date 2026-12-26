@@ -28,8 +28,9 @@ use crate::interventions::interrupt_queue::InterruptChoice;
 use crate::interventions::service::InterventionTarget;
 use crate::interventions::service::reached_state::{ReachedState, draft};
 use crate::interventions::store::{
-    InterventionTransition, UnresolvedInterventionState, move_intervention_statement,
-    record_unreleased_statement, stored_actor, unresolved_state_of,
+    InterventionTransition, STOP_AUTHORIZED_SQL, UnresolvedInterventionState,
+    move_intervention_statement, record_unreleased_statement, scope_after_swap_statement,
+    stored_actor, unresolved_state_of,
 };
 use crate::run::read::{SessionRun, session_run_of_row};
 use crate::run::restart::PendingInterrupt;
@@ -40,11 +41,12 @@ use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 static SELECT_UNRESOLVED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT interventions.id, interventions.type, interventions.state,
-       interventions.device_id, interventions.payload, runs.session_id
+       interventions.device_id, interventions.payload, runs.session_id, {}
   FROM interventions JOIN runs ON runs.run_id = interventions.target_run_id
   WHERE interventions.target_run_id = @run_id
     AND interventions.state IN ('{}', '{}')
   ORDER BY interventions.created_at, interventions.id",
+        *STOP_AUTHORIZED_SQL,
         <&'static str>::from(InterventionState::Requested),
         <&'static str>::from(InterventionState::Accepted)
     )
@@ -75,6 +77,10 @@ pub(crate) struct UnresolvedIntervention {
     state: UnresolvedInterventionState,
     /// A person's choice for the waiting messages, on a person's interrupt alone.
     choice: Option<InterruptChoice>,
+    /// Whether the daemon captured a particular turn for this stop.
+    scoped: bool,
+    /// Whether this pending stop may be satisfied by the run ending.
+    authorized: bool,
 }
 
 /// When the settle runs: at the run's end, in the state it ended in, or at the end of one of its
@@ -110,11 +116,10 @@ pub(crate) fn read_unresolved_interventions(
         .prepare_cached(&SELECT_UNRESOLVED_SQL)?
         .query_map(named_params! { "@run_id": run_id.text().as_str() }, |row| {
             let intervention_type: InterventionType = text_column(row, 1, closed_word)?;
-            let choice = match intervention_type {
-                InterventionType::Interrupt => text_column(row, 4, |text| {
+            let record = match intervention_type {
+                InterventionType::Interrupt => Some(text_column(row, 4, |text| {
                     serde_json::from_str::<InterruptInterventionRecord>(&text)
-                })
-                .map(|record| choice_of(&record))?,
+                })?),
                 InterventionType::FasterModelRetry => None,
             };
             Ok(UnresolvedIntervention {
@@ -130,7 +135,9 @@ pub(crate) fn read_unresolved_interventions(
                     )?),
                 },
                 state: text_column(row, 2, unresolved_state_of)?,
-                choice,
+                choice: record.as_ref().and_then(choice_of),
+                scoped: record.as_ref().is_some_and(has_scope),
+                authorized: row.get(6)?,
             })
         })?
         .collect()
@@ -146,14 +153,14 @@ pub fn read_ended_runs_with_unresolved(
     SELECT_ENDED_RUNS_WITH_UNRESOLVED_SQL.query(reader, session_id, session_run_of_row)
 }
 
-/// A plain stop is a stop from its first write. A queue change needs the
-/// acceptance that validated the person's target and version.
+/// A stop bound to a turn or changing the queue needs its original acceptance.
+/// Only a plain unscoped stop is effective from its first write.
 pub(crate) fn is_person_stop(row: &PendingInterrupt) -> bool {
-    choice_of(&row.record).is_some_and(|choice| authorizes_stop(row.state, choice))
+    row.authorized && choice_of(&row.record).is_some()
 }
 
-fn authorizes_stop(state: UnresolvedInterventionState, choice: InterruptChoice) -> bool {
-    !choice.changes_queue() || state == UnresolvedInterventionState::Accepted
+fn has_scope(record: &InterruptInterventionRecord) -> bool {
+    matches!(record, InterruptInterventionRecord::Person(person) if person.scope().is_some())
 }
 
 /// A process exit or restart has already read the stops that decide the run's
@@ -176,6 +183,8 @@ pub(crate) fn settle_pending_interrupts(
             },
             state: row.state,
             choice: choice_of(&row.record),
+            scoped: has_scope(&row.record),
+            authorized: row.authorized,
         })
         .collect();
     let settled = settle_unresolved(&unresolved, UnresolvedSettleMoment::RunEnded(state), &[])?;
@@ -212,14 +221,12 @@ pub(crate) fn settle_unresolved(
                 // A concurrent interrupt can end a run before Send now even reached
                 // acceptance. The interrupted state alone cannot confirm that choice.
                 match end {
-                    RunState::Interrupted => row
-                        .choice
-                        .is_none_or(|choice| authorizes_stop(from, choice)),
+                    RunState::Interrupted => row.authorized,
                     // A final stop also fulfils a pending ordinary stop or limit,
                     // but cannot deliver the selected message ahead of the rest.
-                    RunState::Stopped => row.choice.is_none_or(|choice| {
-                        choice.deliver_first.is_none() && authorizes_stop(from, choice)
-                    }),
+                    RunState::Stopped => row
+                        .choice
+                        .is_none_or(|choice| choice.deliver_first.is_none() && row.authorized),
                     _ => false,
                 }
             }
@@ -244,6 +251,11 @@ pub(crate) fn settle_unresolved(
                 ReachedState::Expired,
             )
         };
+        if row.scoped && is_applied {
+            settle
+                .statements
+                .push(scope_after_swap_statement(&row.target.intervention_id));
+        }
         settle.statements.push(move_intervention_statement(
             &row.target.intervention_id,
             &transition,

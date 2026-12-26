@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
+use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::internal::branded::branded_uuid_id;
 use crate::method::KeyedRequest;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -141,6 +142,14 @@ intervention_interrupt_request! {
     pub enum InterventionInterruptRequest {
         /// The waiting messages go as the next turn.
         NextTurn {
+            /// Sender event of the displayed exchange. Omit for a lead-only interrupt.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+            exchange_event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
             /// The message `Send now` puts ahead of the rest.
             #[serde(
                 default,
@@ -153,6 +162,14 @@ intervention_interrupt_request! {
         /// The waiting messages return to the draft; a message with files, a review or a plan
         /// message ends not delivered instead.
         ReturnToDraft {
+            /// Never present. Only an ordinary next-turn interrupt can follow a displayed peer.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            exchange_event_id: Option<Never>,
             /// Never present: a message delivered first goes as the next turn.
             #[serde(
                 default,
@@ -181,6 +198,29 @@ pub enum RunLimit {
     TokenLimit,
 }
 
+/// A daemon-selected turn. It may have no open turn yet when the run starts or pauses.
+/// A stop that follows an exchange also needs the same sender event at dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InterruptScope {
+    /// The newest open turn, absent only when none was open.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub turn_number: Option<SafeInt<1>>,
+    /// Only the peer's interrupt depends on this exchange still being current.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+    pub exchange_event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+}
+
 /// A person's interrupt as its `interventions` row stores it: what becomes of the waiting
 /// messages, the message delivered first and the person's reason, never a limit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -193,6 +233,14 @@ pub enum RunLimit {
 pub enum PersonInterruptRecord {
     /// The waiting messages go as the next turn.
     NextTurn {
+        /// Sender event of the displayed exchange. Omit for a lead-only interrupt.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+        exchange_event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
         /// The message `Send now` puts ahead of the rest.
         #[serde(
             default,
@@ -209,6 +257,14 @@ pub enum PersonInterruptRecord {
         )]
         #[schemars(with = "FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN>")]
         reason: Option<FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN>>,
+        /// The lead turn captured at submission and any required exchange.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "InterruptScope")]
+        scope: Option<InterruptScope>,
         /// Never present: only the daemon's own stop carries a limit.
         #[serde(
             default,
@@ -221,6 +277,14 @@ pub enum PersonInterruptRecord {
     /// The waiting messages return to the draft; a message with files, a review or a plan
     /// message ends not delivered instead.
     ReturnToDraft {
+        /// Never present. Only an ordinary next-turn interrupt can follow a displayed peer.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        exchange_event_id: Option<Never>,
         /// Never present: a message delivered first goes as the next turn.
         #[serde(
             default,
@@ -237,6 +301,14 @@ pub enum PersonInterruptRecord {
         )]
         #[schemars(with = "FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN>")]
         reason: Option<FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN>>,
+        /// The lead turn captured at submission and any required exchange.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "InterruptScope")]
+        scope: Option<InterruptScope>,
         /// Never present: only the daemon's own stop carries a limit.
         #[serde(
             default,
@@ -246,6 +318,15 @@ pub enum PersonInterruptRecord {
         #[schemars(with = "Never")]
         limit: Option<Never>,
     },
+}
+
+impl PersonInterruptRecord {
+    /// The daemon's observed turn and exchange boundary, separate from the caller's request.
+    pub fn scope(&self) -> Option<&InterruptScope> {
+        match self {
+            Self::NextTurn { scope, .. } | Self::ReturnToDraft { scope, .. } => scope.as_ref(),
+        }
+    }
 }
 
 /// The daemon's own stop at a limit as its `interventions` row stores it, with no device: the
@@ -467,6 +548,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<InterventionType>(),
         Definition::read::<InterventionState>(),
         Definition::read::<RunLimit>(),
+        Definition::read::<InterruptScope>(),
         Definition::read::<PersonInterruptRecord>(),
         Definition::read::<LimitInterruptRecord>(),
         Definition::read::<UndoInterruptRecord>(),

@@ -534,7 +534,7 @@ impl RunEngine {
     pub(super) async fn settle_after_restart(
         &self,
         run: &LiveRun,
-        decide: fn(&LiveRun, &RestartFacts) -> Option<RestartDecision>,
+        decide: impl Fn(&LiveRun, &RestartFacts) -> Option<RestartDecision> + Sync,
         is_stopping: bool,
         caller: &SettleCaller<'_>,
         hold: Option<&SessionAppendHold>,
@@ -611,6 +611,8 @@ impl RunEngine {
             is_written: false,
         };
         let Some(decision) = decision else {
+            self.expire_lost_stops(run, &facts.pending_interrupts, hold)
+                .await?;
             return Ok(left());
         };
         let run_id = run.run_id;

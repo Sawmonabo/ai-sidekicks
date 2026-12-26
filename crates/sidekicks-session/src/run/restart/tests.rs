@@ -257,6 +257,7 @@ fn pending_interrupts(pending_records: &[&str]) -> Vec<PendingInterrupt> {
             intervention_id: InterventionId::try_from(mint_uuid_v7())
                 .expect("a minted UUID is an intervention id"),
             state: UnresolvedInterventionState::Accepted,
+            authorized: true,
             actor: InterventionActor::Daemon(DaemonInterventionActor::Value),
             record: serde_json::from_str::<InterruptInterventionRecord>(record)
                 .expect("the test's record reads as stored"),

@@ -62,12 +62,12 @@ pub mod test_items;
 
 pub use self::bridge_task::BridgeTask;
 pub use self::insert::insert_queue_item_statement;
+pub(crate) use self::lead_run::{
+    NO_NEWER_CURRENT_LEAD_RUN_SQL, no_continue_waiting_statement,
+    no_turn_holding_lead_run_statement, take_over_interrupted_statement,
+};
 pub use self::lead_run::{
     continue_waiting_statement, current_interrupted_lead_run_statement, no_live_lead_run_statement,
-};
-pub(crate) use self::lead_run::{
-    no_continue_waiting_statement, no_turn_holding_lead_run_statement,
-    take_over_interrupted_statement,
 };
 
 /// The columns every read of an item selects, in the order `record_of` reads them.

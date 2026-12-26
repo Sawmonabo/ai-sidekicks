@@ -148,7 +148,7 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
     for (sql, row) in [
         (
             "INSERT INTO session_exchanges (session_id, peer_session_id, messages_since_user_wrote,
-               started_at, updated_at) VALUES (?1, ?2, 1, ?3, ?3)",
+               latest_event_id, started_at, updated_at) VALUES (?1, ?2, 1, 'e-1', ?3, ?3)",
             [lower, higher, at],
         ),
         (

@@ -7,7 +7,10 @@
 import { useCallback, useMemo } from "react";
 
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { selectPartition } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { readComposerTarget } from "#renderer/features/composer/target.js";
@@ -32,7 +35,13 @@ export function useLeadRunControls(
   bridge: PlatformBridge,
   sessionStore: SessionStore,
 ): LeadRunControls {
-  const calls = useMemo(() => runControlCallsOver(bridge), [bridge]);
+  const directory = useSessionDirectory(sessionDirectoryFeedFor(bridge));
+  const exchangeEventId = listedSessionOf(directory, sessionStore.sessionId)?.exchange
+    ?.latestEventId;
+  const calls = useMemo(
+    () => runControlCallsOver(bridge, exchangeEventId),
+    [bridge, exchangeEventId],
+  );
   const dispatchState = useRunControlDispatch(bridge, calls);
   const sendNow = useCallback(
     async (queueItemId: string) => {
@@ -58,14 +67,25 @@ export function useLeadRunControls(
 }
 
 /** The four control calls over the daemon; a refused call rejects with the daemon's refusal. */
-export function runControlCallsOver(bridge: PlatformBridge): RunControlCalls {
+export function runControlCallsOver(
+  bridge: PlatformBridge,
+  exchangeEventId?: string,
+): RunControlCalls {
   return {
     pause: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "agent.run.pause", request)),
     resume: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "agent.run.resume", request)),
-    intervene: async (request) =>
-      unwrapDaemonReply(await callDaemon(bridge, "agent.run.intervene", request)),
+    intervene: async (request) => {
+      const target =
+        exchangeEventId !== undefined &&
+        request.type === "interrupt" &&
+        request.pending === "nextTurn" &&
+        request.deliverFirst === undefined
+          ? { ...request, exchangeEventId }
+          : request;
+      return unwrapDaemonReply(await callDaemon(bridge, "agent.run.intervene", target));
+    },
     childSteer: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "agent.childRun.steer", request)),
   };

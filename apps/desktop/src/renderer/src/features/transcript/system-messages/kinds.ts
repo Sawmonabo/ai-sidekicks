@@ -244,15 +244,21 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     wireType: "session.exchange.ended",
     tone: "quiet",
     read: (row, context) => {
-      const { peerName, undeliveredMessageCount: count } =
-        row.payload as unknown as SessionExchangeEndedPayload;
+      const {
+        peerName,
+        runId,
+        turnNumber,
+        undeliveredMessageCount: count,
+      } = row.payload as unknown as SessionExchangeEndedPayload;
       const lost =
         count === 0
           ? ""
           : ` · ${formatCount(count)} ${count === 1 ? "message" : "messages"} not delivered`;
-      return {
-        label: `${interruptionLabel(row.id, context)} · exchange with ${peerName} ended${lost}`,
-      };
+      const lead =
+        runId !== undefined && turnNumber !== undefined
+          ? `${interruptionLabel(row.id, context)} · exchange`
+          : "Exchange";
+      return { label: `${lead} with ${peerName} ended${lost}` };
     },
   },
   "children-stopped": {

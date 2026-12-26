@@ -28,7 +28,8 @@ use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN
 use sidekicks_contracts::run::events::{InterventionActor, RunStateChangeState};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
-    AgentRunInterveneRequest, AgentRunInterveneResponse, InterventionId, InterventionType,
+    AgentRunInterveneRequest, AgentRunInterveneResponse, InterruptScope, InterventionId,
+    InterventionType,
 };
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
@@ -55,7 +56,7 @@ use crate::interventions::interrupt_queue::{
 use crate::interventions::store::{
     InterventionTransition, RequestedIntervention, UnresolvedInterventionState,
     insert_requested_intervention_statement, move_intervention_statement,
-    record_unreleased_statement, run_at_version_statement, run_in_states_statement,
+    record_unreleased_statement, run_at_scope_statement, run_in_states_statement,
 };
 use crate::run::engine::RunEngine;
 use crate::run::engine::errors::RunEngineError;
@@ -76,12 +77,11 @@ mod send_now;
 pub mod test_fixture;
 pub use self::errors::InterventionError;
 
-/// The statements the service's reads prepare on its pooled connection that no other reading
-/// service's set holds: an intervention's row by its id and under a reused key, and a send-now
-/// request by its run and key. Its other reads (the run's row and its provider, in the run pause's
-/// set; a queue item by its id, in the run queue's; a run's pending interrupts, in the run
-/// engine's) are counted there.
-pub const INTERVENTION_SERVICE_STATEMENT_CAPACITY: usize = 3;
+/// Distinct cached reads for an intervention by id or reused key, a send-now request by
+/// run and key, and the scoped interrupt guard. The run and provider reads count toward
+/// the run pause's capacity, the queue item toward the run queue's, and pending interrupts
+/// toward the run engine's.
+pub const INTERVENTION_SERVICE_STATEMENT_CAPACITY: usize = 4;
 
 // The insert of a request is the first statement of its write.
 const INSERT_STATEMENT_INDEX: usize = 0;
@@ -217,6 +217,24 @@ enum HoldRelease {
     BySettle,
 }
 
+/// A saved answer can never authorize a new stop on the other end of an exchange.
+#[derive(Debug)]
+pub struct InterventionReceipt {
+    /// The wire answer, including on retries and priority deliveries.
+    pub answer: AgentRunInterveneResponse,
+    /// The first caller's authority to finish an interrupt, issued only after confirmation.
+    pub applied_interrupt: Option<InterventionId>,
+}
+
+impl InterventionReceipt {
+    fn answer_only(answer: AgentRunInterveneResponse) -> Self {
+        Self {
+            answer,
+            applied_interrupt: None,
+        }
+    }
+}
+
 // A recorded request's answer, with who lets go its interrupt's queue hold.
 struct Applied {
     answer: Result<AgentRunInterveneResponse, InterventionError>,
@@ -268,11 +286,13 @@ impl InterventionService {
     /// request differs; a dispatch that throws answers `failed` with its reason, and one the
     /// provider got with no answer back answers `accepted`, its row and an interrupt's queue hold
     /// left for the run's end or a turn's end to settle, or the outcome such a settle gave it.
+    /// A daemon-selected interrupt keeps its observed turn and any exchange scope on restart.
     pub async fn apply_intervention(
         &self,
         request: AgentRunInterveneRequest,
         actor: InterventionActor,
-    ) -> Result<AgentRunInterveneResponse, InterventionError> {
+        scope: Option<InterruptScope>,
+    ) -> Result<InterventionReceipt, InterventionError> {
         let (run_id, lock) = match &request {
             AgentRunInterveneRequest::Interrupt(interrupt) => {
                 (interrupt_keys(interrupt).0, &self.interrupt_lock)
@@ -295,14 +315,17 @@ impl InterventionService {
         // A reused key answers what it saved before any queue hold is taken: a saved row's replay
         // redoes none of the queue's work, and a `Send now`'s replay goes to the queue only while
         // its message waits. Read under the locks, it never sees a request in flight.
-        let payload = stored_payload_of(&request);
         let (_, key) = request_guards(&request);
         if let Some(answer) = self.answer_sent_now(&request, run_id, &run, key).await? {
-            return Ok(answer);
+            return Ok(InterventionReceipt::answer_only(answer));
         }
         if let Some(saved) = self.read_saved_intervention(run_id, key).await? {
-            return self.answer_saved(&request, run_id, saved, &payload).await;
+            return self
+                .answer_saved(&request, run_id, saved)
+                .await
+                .map(InterventionReceipt::answer_only);
         }
+        let payload = stored_payload_of(&request, scope.as_ref());
         let target = InterventionTarget {
             session_id: run.session_id,
             intervention_id: mint_intervention_id(),
@@ -313,10 +336,14 @@ impl InterventionService {
         let AgentRunInterveneRequest::Interrupt(interrupt) = &request else {
             self.record(&target, &request, payload).await?;
             drop(sent_now_hold);
-            return self.accept_and_apply(&target, &request).await.answer;
+            return self
+                .accept_and_apply(&target, &request, None)
+                .await
+                .answer
+                .map(InterventionReceipt::answer_only);
         };
         if let Some(answer) = self.send_now(interrupt, &target).await? {
-            return Ok(answer);
+            return Ok(InterventionReceipt::answer_only(answer));
         }
         // The queue's hold comes before the row, so a hold that fails leaves no row to apply.
         let choice = interrupt_choice_of(interrupt);
@@ -324,8 +351,21 @@ impl InterventionService {
             .hold_for_interrupt(run_id, target.intervention_id, choice)
             .await
             .map_err(InterventionError::Queue)?;
-        let applied = self.record_and_apply(&target, &request, payload).await;
-        self.release_unless_settled(&target, choice, applied).await
+        let applied = self
+            .record_and_apply(&target, &request, payload, scope)
+            .await;
+        let answer = self
+            .release_unless_settled(&target, choice, applied)
+            .await?;
+        let applied_interrupt = matches!(
+            answer,
+            AgentRunInterveneResponse::Applied { .. } | AgentRunInterveneResponse::Degraded { .. }
+        )
+        .then_some(target.intervention_id);
+        Ok(InterventionReceipt {
+            answer,
+            applied_interrupt,
+        })
     }
 
     // Answers `applied`, first letting go the run queue's hold the interrupt took with `choice`
@@ -367,9 +407,10 @@ impl InterventionService {
         target: &InterventionTarget,
         request: &AgentRunInterveneRequest,
         payload: String,
+        scope: Option<InterruptScope>,
     ) -> Applied {
         match self.record(target, request, payload).await {
-            Ok(()) => self.accept_and_apply(target, request).await,
+            Ok(()) => self.accept_and_apply(target, request, scope).await,
             Err(error) => Applied::failed(error),
         }
     }
@@ -427,8 +468,9 @@ impl InterventionService {
         &self,
         target: &InterventionTarget,
         request: &AgentRunInterveneRequest,
+        scope: Option<InterruptScope>,
     ) -> Applied {
-        match self.accept_and_dispatch(target, request).await {
+        match self.accept_and_dispatch(target, request, scope).await {
             Ok(dispatched) => self.settle_dispatched(target, request, dispatched).await,
             Err(error) => Applied::failed(error),
         }
@@ -534,6 +576,7 @@ impl InterventionService {
         &self,
         target: &InterventionTarget,
         request: &AgentRunInterveneRequest,
+        scope: Option<InterruptScope>,
     ) -> Result<Dispatched, InterventionError> {
         let (expected_run_version, _key) = request_guards(request);
         let rejected = |code: RefusalCode| {
@@ -565,9 +608,10 @@ impl InterventionService {
             .append(
                 draft(target, &ReachedState::Accepted)?,
                 vec![
-                    run_at_version_statement(
+                    run_at_scope_statement(
                         &target.target_run_id,
                         i64::from(expected_run_version),
+                        scope.as_ref(),
                     ),
                     run_in_states_statement(&target.target_run_id, &accepting_states),
                     move_intervention_statement(
@@ -587,7 +631,9 @@ impl InterventionService {
                 _ => Err(error.into()),
             };
         }
-        Ok(self.dispatch_once(target, request, reorders_waiting).await)
+        Ok(self
+            .dispatch_once(target, request, reorders_waiting, scope)
+            .await)
     }
 
     /// Records an applied or degraded verdict from `accepted`: an interrupt's in the write that

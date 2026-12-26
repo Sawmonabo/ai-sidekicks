@@ -11,8 +11,8 @@ use std::error::Error;
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
-    AgentRunInterveneRequest, InterruptInterventionRecord, InterventionInterruptRequest,
-    InterventionType,
+    AgentRunInterveneRequest, InterruptInterventionRecord, InterruptScope,
+    InterventionInterruptRequest, InterventionType,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::retry::read::read_with_one_retry;
@@ -50,7 +50,7 @@ impl InterventionService {
                     run_id,
                     row.intervention_id,
                     choice,
-                    row.state == UnresolvedInterventionState::Accepted,
+                    row.authorized && row.state == UnresolvedInterventionState::Accepted,
                 );
             }
         }
@@ -101,6 +101,7 @@ impl InterventionService {
                 record,
                 expected_run_version,
                 client_idempotency_key,
+                authorized,
             }) = still_pending
                 .into_iter()
                 .find(|row| row.intervention_id == intervention_id)
@@ -126,15 +127,29 @@ impl InterventionService {
                 intervention_type: InterventionType::Interrupt,
                 actor,
             };
+            if state == UnresolvedInterventionState::Accepted && !authorized {
+                let expired = self
+                    .resolve(&target, state, super::Resolution::Expired)
+                    .await;
+                handed.push(match expired {
+                    Ok(_) => self
+                        .queue
+                        .release_interrupt(run_id, intervention_id, InterruptChoice::KEEP_WAITING)
+                        .await
+                        .map_err(InterventionError::Queue),
+                    Err(error) => Err(error),
+                });
+                continue;
+            }
             match record {
                 InterruptInterventionRecord::Person(record) => {
-                    let interrupt = person_request_of(
+                    let (interrupt, scope) = person_request_of(
                         run_id,
                         expected_run_version,
                         client_idempotency_key,
                         record,
                     );
-                    handed.push(self.hand_again(&target, state, interrupt).await);
+                    handed.push(self.hand_again(&target, state, interrupt, scope).await);
                 }
                 // A limit's row is only ever written `accepted`, so its state is not read.
                 InterruptInterventionRecord::Limit(record) => {
@@ -179,6 +194,7 @@ impl InterventionService {
         target: &InterventionTarget,
         state: UnresolvedInterventionState,
         interrupt: InterventionInterruptRequest,
+        scope: Option<InterruptScope>,
     ) -> Result<(), InterventionError> {
         let choice = interrupt_choice_of(&interrupt);
         let request = AgentRunInterveneRequest::Interrupt(interrupt);
@@ -208,14 +224,20 @@ impl InterventionService {
                 .map_err(InterventionError::Queue);
         }
         let applied = match state {
-            UnresolvedInterventionState::Requested => self.accept_and_apply(target, &request).await,
+            UnresolvedInterventionState::Requested => {
+                self.accept_and_apply(target, &request, scope).await
+            }
             UnresolvedInterventionState::Accepted => {
                 let dispatched = match self.reserve_send_now(target, &request).await {
                     Ok(SendNowOrder::Expired) => Dispatched::Answered(
                         super::DispatchOutcome::Unapplied(super::Resolution::Expired),
                     ),
-                    Ok(SendNowOrder::First) => self.dispatch_once(target, &request, false).await,
-                    Ok(SendNowOrder::Reorder) => self.dispatch_once(target, &request, true).await,
+                    Ok(SendNowOrder::First) => {
+                        self.dispatch_once(target, &request, false, scope).await
+                    }
+                    Ok(SendNowOrder::Reorder) => {
+                        self.dispatch_once(target, &request, true, scope).await
+                    }
                     Ok(SendNowOrder::Refused(error)) => {
                         Dispatched::Threw(DispatchError::Refused(error))
                     }

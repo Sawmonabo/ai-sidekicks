@@ -34,7 +34,8 @@ use crate::run::read::{LiveRun, RunStateReader};
 use crate::run::refusals::RunRefusal;
 use crate::run::restart::{
     RestartTurnEnd, ResumedRunFinalized, ResumedRunMove, decide_resumed_move,
-    decide_turn_gone_settlement, read_has_own_stop, read_owed_limit, read_turn_cuts,
+    decide_turn_gone_settlement, read_owed_limit, read_run_stops, read_turn_cuts,
+    settlement_by_stops,
 };
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
@@ -209,14 +210,14 @@ impl RunEngine {
     /// [`RunEngine::transition`] does.
     pub(crate) async fn end_run_on_turn_gone(&self, run_id: RunId) -> Result<(), RunEngineError> {
         let session_id = self.require_run(run_id).await?.session_id;
-        let (live, is_stopping) = self
+        let live = self
             .pool
             .read(ReadLength::Short, move |reader| {
                 let live = RunStateReader::new(reader)
                     .list_live_runs(Some(&session_id))?
                     .into_iter()
                     .find(|live| live.run_id == run_id);
-                Ok::<_, RunEngineError>((live, read_has_own_stop(reader, &run_id)?))
+                Ok::<_, RunEngineError>(live)
             })
             .await?;
         let Some(live) = live else {
@@ -224,8 +225,8 @@ impl RunEngine {
         };
         self.settle_after_restart(
             &live,
-            decide_turn_gone_settlement,
-            is_stopping,
+            |run, facts| decide_turn_gone_settlement(run, facts, false),
+            false,
             &SettleCaller::TurnGone {
                 companions: RunWriteCompanions::default(),
             },
@@ -261,40 +262,48 @@ impl RunEngine {
         hold: Option<&SessionAppendHold>,
     ) -> Result<ResumedRunFinalized, RunEngineError> {
         let run_id = run.run_id;
-        let is_stopping = self
+        let (pending, limit) = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, RunEngineError>(read_has_own_stop(reader, &run_id)?)
+                Ok::<_, RunEngineError>(read_run_stops(reader, &run_id)?)
             })
             .await?;
-        let resumed_move = decide_resumed_move(
-            state_before,
-            run.parent_run_id.is_some(),
-            is_stopping,
-            answer,
-        );
-        let is_written = match resumed_move {
-            ResumedRunMove::Left => false,
-            ResumedRunMove::Running => {
-                self.hand_owed_limit_interrupts(run.run_id);
-                false
-            }
-            ResumedRunMove::Paused { is_turn_gone } => {
-                self.pause_resumed_run(run, is_turn_gone, companions, hold)
-                    .await?
-            }
-            ResumedRunMove::TurnGone => {
-                self.settle_after_restart(
+        let stopping = settlement_by_stops(&pending, limit).is_some();
+        let decide = |stopping| {
+            decide_resumed_move(state_before, run.parent_run_id.is_some(), stopping, answer)
+        };
+        let mut resumed_move = decide(stopping);
+        let mut is_written = false;
+        if resumed_move == ResumedRunMove::TurnGone {
+            let without_stop = decide(false);
+            let stop_required = without_stop != ResumedRunMove::TurnGone;
+            let settled = self
+                .settle_after_restart(
                     run,
-                    decide_turn_gone_settlement,
-                    is_stopping,
-                    &SettleCaller::TurnGone { companions },
+                    |run, facts| decide_turn_gone_settlement(run, facts, stop_required),
+                    stopping,
+                    &SettleCaller::TurnGone {
+                        companions: companions.clone(),
+                    },
                     hold,
                 )
-                .await?
-                .is_written
+                .await?;
+            is_written = settled.is_written;
+            if !is_written && settled.run == run.run {
+                resumed_move = without_stop;
             }
-        };
+        } else if resumed_move != ResumedRunMove::Running {
+            self.expire_lost_stops(run, &pending, hold).await?;
+        }
+        match resumed_move {
+            ResumedRunMove::Left | ResumedRunMove::TurnGone => {}
+            ResumedRunMove::Running => self.hand_owed_limit_interrupts(run.run_id),
+            ResumedRunMove::Paused { is_turn_gone } => {
+                is_written = self
+                    .pause_resumed_run(run, is_turn_gone, companions, hold)
+                    .await?;
+            }
+        }
         Ok(ResumedRunFinalized {
             resumed_move,
             is_written,

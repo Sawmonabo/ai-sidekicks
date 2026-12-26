@@ -3,21 +3,26 @@
 
 use sidekicks_agent::tools::session::stop::SessionStopResult;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::children::{SessionInterruptOutcome, stop_failure_reason};
 use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
-    AgentRunInterveneRequest, AgentRunInterveneResponse, InterventionInterruptRequest,
+    AgentRunInterveneRequest, AgentRunInterveneResponse, InterruptScope, InterventionId,
+    InterventionInterruptRequest,
 };
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionExchangeEndedPayload, SessionMessageState};
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_session::interventions::mint_client_key;
-use sidekicks_session::interventions::service::InterventionService;
-use sidekicks_session::messaging::exchanges::{ExchangePeer, end_exchange_statement, exchanges_of};
+use sidekicks_session::interventions::service::{InterventionError, InterventionService};
+use sidekicks_session::messaging::exchanges::{ExchangePeer, exchanges_of};
 use sidekicks_session::messaging::paused_queue::{HeldMessage, delivered_statement, held_for};
-use sidekicks_session::run::read::{LiveRun, RunStateReader, safe_run_version};
+use sidekicks_session::queue_store::QueueItemReader;
+use sidekicks_session::run::read::{RunStateReader, safe_run_version};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventLinkage,
@@ -28,10 +33,93 @@ use super::paused::{MessageAppend, restored_context};
 use super::send::SessionSendError;
 
 // Capture before the interrupt. By the time a peer answers, this run can have another turn.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct InterruptedRun {
     run_id: RunId,
+    version: SafeInt<0>,
     turn_number: Option<SafeInt<1>>,
+}
+
+enum InterruptSource {
+    Tool,
+    // The original lead's intervention id is unique, including across devices and restarts.
+    Exchange(InterventionId),
+    Everything,
+}
+
+struct LeadTarget {
+    session: SessionId,
+    run: InterruptedRun,
+    peer: Option<PeerTarget>,
+}
+
+impl InterruptedRun {
+    fn lead(reader: &rusqlite::Connection, session: SessionId) -> rusqlite::Result<Option<Self>> {
+        let Some(lead) = QueueItemReader::new(reader).read_current_lead_run(&session)? else {
+            return Ok(None);
+        };
+        if lead.state == RunState::Queued || lead.state.is_terminal() {
+            return Ok(None);
+        }
+        let runs = RunStateReader::new(reader);
+        let Some(run) = runs.read_run(&lead.run_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            run_id: lead.run_id,
+            version: safe_run_version(run.version),
+            turn_number: runs.read_open_turn(&lead.run_id)?,
+        }))
+    }
+
+    fn scope(self, peer: Option<&ExchangePeer>) -> InterruptScope {
+        InterruptScope {
+            turn_number: self.turn_number,
+            exchange_event_id: peer.map(|peer| peer.latest_event_id.clone()),
+        }
+    }
+
+    fn request(self, source: InterruptSource) -> AgentRunInterveneRequest {
+        let target_run_id = self.run_id;
+        let expected_run_version = self.version;
+        let client_idempotency_key = match &source {
+            InterruptSource::Exchange(id) => {
+                ClientUuid::new(id.to_string()).expect("the original intervention has a UUID")
+            }
+            InterruptSource::Everything | InterruptSource::Tool => mint_client_key(),
+        };
+        AgentRunInterveneRequest::Interrupt(if matches!(source, InterruptSource::Everything) {
+            InterventionInterruptRequest::ReturnToDraft {
+                exchange_event_id: None,
+                target_run_id,
+                expected_run_version,
+                client_idempotency_key,
+                reason: None,
+                deliver_first: None,
+            }
+        } else {
+            InterventionInterruptRequest::NextTurn {
+                exchange_event_id: None,
+                target_run_id,
+                expected_run_version,
+                client_idempotency_key,
+                reason: None,
+                deliver_first: None,
+            }
+        })
+    }
+}
+
+struct PeerTarget {
+    exchange: ExchangePeer,
+    run: Option<InterruptedRun>,
+}
+
+impl PeerTarget {
+    fn read(reader: &rusqlite::Connection, exchange: ExchangePeer) -> rusqlite::Result<Self> {
+        let run = InterruptedRun::lead(reader, exchange.peer_session_id)?;
+        Ok(Self { exchange, run })
+    }
 }
 
 impl SessionMessageService {
@@ -42,7 +130,7 @@ impl SessionMessageService {
         caller: SessionId,
         name: String,
     ) -> Result<SessionStopResult, SessionSendError> {
-        let Some(live) = self.lead_run(target).await? else {
+        let Some(live) = self.interrupt_target(target).await? else {
             return Ok(SessionStopResult::Idle { name });
         };
         if self.states.started_by(target, caller) != Some(live.run_id) {
@@ -52,12 +140,18 @@ impl SessionMessageService {
                 SessionStopResult::StartedByPerson { name }
             });
         }
-        self.interrupt_run(
-            &live,
-            InterventionActor::Daemon(DaemonInterventionActor::Value),
-        )
-        .await?;
-        Ok(SessionStopResult::Stopped { name })
+        let stopped = self
+            .interrupt_run(
+                live.request(InterruptSource::Tool),
+                live.scope(None),
+                InterventionActor::Daemon(DaemonInterventionActor::Value),
+            )
+            .await?;
+        Ok(if stopped {
+            SessionStopResult::Stopped { name }
+        } else {
+            SessionStopResult::Idle { name }
+        })
     }
 
     /// Apply an IPC intervention, following only a current lead's ordinary interrupt.
@@ -67,84 +161,99 @@ impl SessionMessageService {
         request: AgentRunInterveneRequest,
         actor: InterventionActor,
     ) -> Result<AgentRunInterveneResponse, HandlerError> {
-        let mut exchange = self
-            .current_exchange(&request)
-            .await
-            .map_err(handler_error)?;
-        let _gates = if let Some((session, _, peer)) = &exchange {
-            let gates = self
-                .deliveries
-                .acquire_all([*session, peer.peer_session_id])
-                .await;
-            // A retry arriving during the first interrupt must not stop a later turn.
-            let current = self
-                .current_exchange(&request)
-                .await
-                .map_err(handler_error)?;
-            exchange =
-                current.filter(|(_, _, current)| current.peer_session_id == peer.peer_session_id);
-            Some(gates)
+        let target = self.lead_target(&request).await.map_err(handler_error)?;
+        let _gates = if let Some(LeadTarget {
+            session,
+            peer: Some(peer),
+            ..
+        }) = &target
+        {
+            Some(
+                self.deliveries
+                    .acquire_all([*session, peer.exchange.peer_session_id])
+                    .await,
+            )
         } else {
             None
         };
-        let response = interventions
-            .apply_intervention(request, actor.clone())
+        // A retry answers from the original row, even if a new peer has appeared meanwhile.
+        // Only the first live caller can complete the peer action from its own snapshot.
+        let scope = target.as_ref().map(|selected| selected.run.scope(None));
+        let receipt = interventions
+            .apply_intervention(request, actor.clone(), scope)
             .await?;
-        if let Some((session, run, peer)) = exchange
-            && interrupt_result(&response).is_ok()
+        if let Some(id) = receipt.applied_interrupt
+            && let Some(LeadTarget {
+                session,
+                run,
+                peer: Some(peer),
+            }) = target
         {
-            self.interrupt_peer(session, Some(run), peer, actor)
-                .await
-                .map_err(handler_error)?;
+            self.interrupt_peer(
+                session,
+                Some(run),
+                peer,
+                actor,
+                InterruptSource::Exchange(id),
+            )
+            .await
+            .map_err(handler_error)?;
         }
-        Ok(response)
+        Ok(receipt.answer)
     }
 
-    async fn current_exchange(
+    async fn lead_target(
         &self,
         request: &AgentRunInterveneRequest,
-    ) -> Result<Option<(SessionId, InterruptedRun, ExchangePeer)>, SessionSendError> {
-        let AgentRunInterveneRequest::Interrupt(
-            InterventionInterruptRequest::NextTurn {
+    ) -> Result<Option<LeadTarget>, SessionSendError> {
+        let (run_id, version, event_id) = match request {
+            AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
                 target_run_id,
                 expected_run_version,
+                exchange_event_id,
                 deliver_first: None,
                 ..
-            }
-            | InterventionInterruptRequest::ReturnToDraft {
+            }) => (
+                *target_run_id,
+                *expected_run_version,
+                exchange_event_id.clone(),
+            ),
+            AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {
                 target_run_id,
                 expected_run_version,
                 ..
-            },
-        ) = request
-        else {
-            return Ok(None);
+            }) => (*target_run_id, *expected_run_version, None),
+            // Send now and retry have their own guards and never reach an exchange.
+            _ => return Ok(None),
         };
-        let run_id = *target_run_id;
-        let expected = *expected_run_version;
         self.directory
             .pool
             .read(ReadLength::Short, move |reader| {
-                let runs = RunStateReader::new(reader);
-                let Some(run) = runs.read_run(&run_id)? else {
+                let snapshot = reader.unchecked_transaction()?;
+                let runs = RunStateReader::new(&snapshot);
+                let Some(parentage) = runs.read_run_parentage(&run_id)? else {
                     return Ok(None);
                 };
-                if run.state.is_terminal()
-                    || safe_run_version(run.version) != expected
-                    || runs
-                        .read_run_parentage(&run_id)?
-                        .is_none_or(|run| run.parent_run_id.is_some())
-                {
+                if parentage.parent_run_id.is_some() {
                     return Ok(None);
                 }
-                let Some(peer) = exchanges_of(reader, run.session_id, false)?.pop() else {
-                    return Ok(None);
-                };
-                let target = InterruptedRun {
+                let session = parentage.session_id;
+                let run = InterruptedRun {
                     run_id,
+                    version,
                     turn_number: runs.read_open_turn(&run_id)?,
                 };
-                Ok(Some((run.session_id, target, peer)))
+                let peer = if let Some(event_id) = event_id {
+                    exchanges_of(&snapshot, session, false)?
+                        .pop()
+                        .filter(|peer| peer.latest_event_id == event_id)
+                        .map(|peer| PeerTarget::read(&snapshot, peer))
+                        .transpose()?
+                } else {
+                    None
+                };
+                snapshot.commit()?;
+                Ok(Some(LeadTarget { session, run, peer }))
             })
             .await
     }
@@ -155,89 +264,182 @@ impl SessionMessageService {
         session: SessionId,
         actor: InterventionActor,
     ) -> Result<Vec<SessionInterruptOutcome>, SessionSendError> {
-        let peers = self
+        let (target, peers) = self
             .directory
             .pool
             .read(ReadLength::Short, move |reader| {
-                exchanges_of(reader, session, true).map_err(SessionSendError::from)
+                let snapshot = reader.unchecked_transaction()?;
+                let target = InterruptedRun::lead(&snapshot, session)?;
+                let peers = exchanges_of(&snapshot, session, true)?
+                    .into_iter()
+                    .map(|peer| PeerTarget::read(&snapshot, peer))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                snapshot.commit()?;
+                Ok::<_, SessionSendError>((target, peers))
             })
             .await?;
         let gates = self
             .deliveries
             .acquire_all(
-                std::iter::once(session).chain(peers.iter().map(|peer| peer.peer_session_id)),
+                std::iter::once(session)
+                    .chain(peers.iter().map(|peer| peer.exchange.peer_session_id)),
             )
             .await;
-        let lead = self.interrupt_current(session, actor.clone()).await;
+        let lead = self
+            .interrupt_current(
+                session,
+                target,
+                actor.clone(),
+                InterruptSource::Everything,
+                None,
+            )
+            .await;
         let run = lead.as_ref().ok().copied().flatten();
         let mut outcomes = vec![interrupt_outcome(session, lead.err())];
         for peer in peers {
-            let session_id = peer.peer_session_id;
-            let result = self.interrupt_peer(session, run, peer, actor.clone()).await;
+            let session_id = peer.exchange.peer_session_id;
+            let result = self
+                .interrupt_peer(
+                    session,
+                    run,
+                    peer,
+                    actor.clone(),
+                    InterruptSource::Everything,
+                )
+                .await;
             outcomes.push(interrupt_outcome(session_id, result.err()));
         }
         drop(gates);
         Ok(outcomes)
     }
 
+    async fn interrupt_target(
+        &self,
+        session: SessionId,
+    ) -> Result<Option<InterruptedRun>, SessionSendError> {
+        self.directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let run = InterruptedRun::lead(&snapshot, session)?;
+                snapshot.commit()?;
+                Ok::<_, SessionSendError>(run)
+            })
+            .await
+    }
+
     async fn interrupt_current(
         &self,
         session: SessionId,
+        target: Option<InterruptedRun>,
         actor: InterventionActor,
+        source: InterruptSource,
+        peer: Option<&ExchangePeer>,
     ) -> Result<Option<InterruptedRun>, SessionSendError> {
-        let Some(live) = self.lead_run(session).await? else {
+        let Some(run) = target else {
             return Ok(None);
         };
-        let run_id = live.run_id;
-        let turn_number = self
-            .directory
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                RunStateReader::new(reader)
-                    .read_open_turn(&run_id)
-                    .map_err(SessionSendError::from)
-            })
-            .await?;
-        self.interrupt_run(&live, actor).await?;
-        Ok(Some(InterruptedRun {
-            run_id,
-            turn_number,
-        }))
+        if self.interrupt_target(session).await? != target
+            || !self
+                .interrupt_run(run.request(source), run.scope(peer), actor)
+                .await?
+        {
+            return Ok(None);
+        }
+        Ok(target)
     }
 
+    // False means the target had already ended. No later turn was interrupted.
     async fn interrupt_run(
         &self,
-        live: &LiveRun,
+        request: AgentRunInterveneRequest,
+        scope: InterruptScope,
         actor: InterventionActor,
-    ) -> Result<(), SessionSendError> {
+    ) -> Result<bool, SessionSendError> {
         let interventions = self
             .interventions
             .upgrade()
             .ok_or_else(|| SessionSendError::Internal("the daemon has stopped".into()))?;
-        let request = AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
-            target_run_id: live.run_id,
-            expected_run_version: safe_run_version(live.run.version),
-            client_idempotency_key: mint_client_key(),
-            reason: None,
-            deliver_first: None,
-        });
-        let response = interventions
-            .apply_intervention(request, actor)
+        let response = match interventions
+            .apply_intervention(request, actor, Some(scope))
             .await
-            .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-        interrupt_result(&response).map_err(|reason| SessionSendError::Refused(reason.to_owned()))
+            .map(|receipt| receipt.answer)
+        {
+            Err(InterventionError::Refused(error))
+                if error.code == RefusalCode::AgentRunNotFound =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(SessionSendError::Internal(Box::new(error))),
+            Ok(
+                AgentRunInterveneResponse::Expired {
+                    run_ended: true, ..
+                }
+                | AgentRunInterveneResponse::Rejected {
+                    run_ended: true, ..
+                },
+            ) => return Ok(false),
+            Ok(response) => response,
+        };
+        interrupt_result(&response)
+            .map(|()| true)
+            .map_err(|reason| SessionSendError::Refused(reason.to_owned()))
     }
 
     async fn interrupt_peer(
         &self,
         session: SessionId,
         run: Option<InterruptedRun>,
-        peer: ExchangePeer,
+        target: PeerTarget,
         actor: InterventionActor,
+        source: InterruptSource,
     ) -> Result<(), SessionSendError> {
+        let PeerTarget {
+            exchange: peer,
+            run: selected,
+        } = target;
         let other = peer.peer_session_id;
-        let peer_run = self.interrupt_current(other, actor).await;
-        let held = self.held_messages(session, Some(other)).await?;
+        let check = peer.clone();
+        let ordinary = matches!(source, InterruptSource::Exchange(_));
+        let current = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                if ordinary {
+                    // While acquiring the gates the list may have switched to a different pair.
+                    Ok::<_, SessionSendError>(
+                        exchanges_of(reader, session, false)?
+                            .pop()
+                            .is_some_and(|displayed| {
+                                displayed.latest_event_id == check.latest_event_id
+                            }),
+                    )
+                } else {
+                    Ok(check.is_current(reader, session)?)
+                }
+            })
+            .await?;
+        if !current {
+            return Ok(());
+        }
+        let peer_run = self
+            .interrupt_current(other, selected, actor, source, Some(&peer))
+            .await;
+        let end = peer.end_statement(session);
+        let check = peer.clone();
+        let held = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                if !check.is_current(reader, session)? {
+                    return Ok::<_, SessionSendError>(None);
+                }
+                Ok(Some(held_for(reader, session, Some(other))?))
+            })
+            .await?;
+        let Some(held) = held else {
+            return peer_run.map(|_| ());
+        };
         let count = SafeInt::new(
             held.iter()
                 .filter(|message| message.send.state != SessionMessageState::Delivered)
@@ -267,10 +469,7 @@ impl SessionMessageService {
                     .envelope_of(draft, SessionEventLinkage::default())?,
             );
         }
-        events[0]
-            .1
-            .transactional_prelude
-            .push(end_exchange_statement(session, other));
+        events[0].1.transactional_prelude.push(end);
         self.discard(held, events, None, "The exchange was interrupted.")
             .await?;
         self.list_feed.refresh([session, other]);

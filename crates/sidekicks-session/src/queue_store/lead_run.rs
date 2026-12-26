@@ -63,8 +63,8 @@ static CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// No lead run of the session of the `runs` row is newer and counts as current.
-static NO_NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+/// No lead run of the session of the `runs` row is newer and counts as current.
+pub(crate) static NO_NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "NOT EXISTS (SELECT 1 FROM runs AS newer
       WHERE newer.session_id = runs.session_id AND {}
