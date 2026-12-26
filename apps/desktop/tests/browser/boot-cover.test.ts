@@ -117,14 +117,15 @@ function panesOf(appWindow: Window): readonly HTMLElement[] {
   return [...appWindow.document.querySelectorAll<HTMLElement>(".meridian-pane")];
 }
 
-/** The title and control names of each pane in display order. */
+/** The transcript names its region with a hidden heading. Other panes draw theirs. */
 function paneHeadsOf(appWindow: Window): readonly (readonly string[])[] {
   return panesOf(appWindow).map((pane) => {
-    const head = pane.querySelector(".meridian-pane__head");
+    const heading = appWindow.document.getElementById(pane.getAttribute("aria-labelledby") ?? "");
+    const head = pane.querySelector(":scope > header");
     const controls = [...(head?.querySelectorAll("button") ?? [])].map(
       (button) => button.getAttribute("aria-label") ?? "",
     );
-    return [head?.textContent ?? "", ...controls];
+    return [heading?.textContent ?? "", ...controls];
   });
 }
 
@@ -265,11 +266,11 @@ describe("browser — opening the app", () => {
     // having arrived in the room held for it.
     expect(appWindow.document.querySelector(".meridian-pane-layout")).toBe(paneLayout);
     expect(paneBoxesOf(appWindow)).toStrictEqual(boxesUnderCover);
-    // The titles stay in place while the open session adds its navigation controls.
+    // The open session names the inspected worktree and adds its navigation controls.
     await waitFor(() => {
       expect(paneHeadsOf(appWindow)).toStrictEqual([
         ["Transcript"],
-        ["Inspector", "Back", "Open in new window", "Close this pane"],
+        ["Worktree · Split the session store", "Back", "Open in new window", "Close this pane"],
         ["Terminal", "Open in new window", "Full width", "Close this pane"],
       ]);
     });

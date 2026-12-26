@@ -474,6 +474,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       <SessionPaneSlot
         key={pane.paneId}
         pane={pane}
+        isFocused={focusedPaneId === pane.paneId}
         placement={placement}
         side={state.side}
         terminalPlace={state.terminalPlace}

@@ -8,6 +8,7 @@ export type TryAgainWord = "Try again" | "Retry" | "Check again" | "Sign in agai
 
 /** Props for `TryAgainButton`. */
 export interface TryAgainButtonProps {
+  readonly ref?: React.Ref<HTMLButtonElement>;
   /** `Try again` unless the line's own words name another. */
   readonly word?: TryAgainWord;
   readonly disabled?: boolean;
@@ -20,6 +21,7 @@ export interface TryAgainButtonProps {
 export function TryAgainButton(props: TryAgainButtonProps): React.JSX.Element {
   const button = (
     <button
+      ref={props.ref}
       type="button"
       className="meridian-clickable-word"
       disabled={props.disabled}

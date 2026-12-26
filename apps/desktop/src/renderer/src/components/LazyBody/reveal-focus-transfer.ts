@@ -1,120 +1,79 @@
-// Where the keyboard is when a loader-backed body reveals, and where it goes after.
-//
-// A Suspense reveal deletes the reserved subtree and inserts the loaded one, so focus on the
-// pending chrome is lost. The chrome cannot be hoisted out of the suspending subtree because its
-// actions, entity and key claims come from the body's own module, so focus is transferred.
-//
-// Focus moves only when the reveal took it: the holder is gone and nothing else has claimed
-// it. A click elsewhere, or a body focusing something on mount, is left alone.
-
 import { isHTMLElement } from "@floating-ui/utils/dom";
+import { createContext, type RefCallback } from "react";
 
-/**
- * One mount's focus, carried across its own reveal. Per-mount state, so two panes revealing in
- * one commit each restore their own control.
- */
+/** A focusable frame and its persistent controls share one ref across body replacements. */
 export class RevealFocusTransfer {
-  #reserved: ReservedFocus | undefined;
+  #pending: ReservedFocus | undefined;
+  #frame: HTMLElement | undefined;
+  readonly #canRestoreFocus: boolean;
+  public readonly onControlFocus: (() => void) | undefined;
 
-  /**
-   * Remembers where the keyboard was as the reserved region is torn down. Called from the
-   * teardown, not a `blur` handler, because not every engine fires blur on removal. The document
-   * is the window's the region was drawn in, since each window has its own focus.
-   */
-  public recordReservedFocus(ownerDocument: Document): void {
-    const active = ownerDocument.activeElement;
-    this.#reserved =
-      isHTMLElement(active) && active !== ownerDocument.body
-        ? { element: active, ancestors: ancestorsOf(active), identity: controlIdentity(active) }
-        : undefined;
+  /** React releases the outgoing frame before removing its DOM and attaches the new one after. */
+  public readonly frameRef: RefCallback<HTMLElement> = (frame) => {
+    if (!frame || !this.#canRestoreFocus) return;
+    this.#frame = frame;
+    const pending = this.#pending;
+    if (pending) restoreFocus(frame, pending);
+    this.#pending = undefined;
+
+    return () => {
+      this.#frame = undefined;
+      const active = frame.ownerDocument.activeElement;
+      if (!isHTMLElement(active) || !frame.contains(active)) return;
+      const control = active.dataset["revealControl"];
+      if (active !== frame && control === undefined) return;
+      const reserved = { element: active, control };
+      this.#pending = reserved;
+      // If this commit didn't mount a replacement, a later mount has no claim to focus.
+      queueMicrotask(() => {
+        if (this.#pending === reserved) this.#pending = undefined;
+      });
+    };
+  };
+
+  public constructor(canRestoreFocus = true, onControlFocus?: () => void) {
+    this.#canRestoreFocus = canRestoreFocus;
+    // Carrying a control through a redraw isn't a new choice by the person.
+    if (onControlFocus)
+      this.onControlFocus = () => {
+        if (!this.#pending) onControlFocus();
+      };
   }
 
-  /**
-   * Puts the keyboard back on the same control once the body has landed. It does nothing if
-   * nothing was focused, the element is still attached, something else holds focus, or no
-   * control with the same identity exists.
-   */
-  public restoreAfterReveal(): void {
-    const reserved = this.#reserved;
-    this.#reserved = undefined;
-    if (reserved === undefined || reserved.element.isConnected) {
-      return;
-    }
-    if (focusHeldElsewhere(reserved.element, reserved.element.ownerDocument.activeElement)) {
-      return;
-    }
-    const container = reserved.ancestors.find((ancestor) => ancestor.isConnected);
-    if (container === undefined) {
-      return;
-    }
-    const replacement = [...container.querySelectorAll<HTMLElement>(reserved.element.tagName)].find(
-      (candidate) => controlIdentity(candidate) === reserved.identity,
-    );
-    replacement?.focus();
+  /** The reading-again line can replace just the retry button, leaving the frame mounted. */
+  public focusBeforeRetry(button: HTMLButtonElement | null): void {
+    if (button && button.ownerDocument.activeElement === button && this.#frame?.contains(button))
+      this.#frame.focus({ preventScroll: true });
   }
 }
 
-/** How a control is recognized again after the subtree holding it was replaced. */
+/** The host can reserve its frame before the session or its lazy body has loaded. */
+export const RevealFocusContext: React.Context<RevealFocusTransfer | undefined> = createContext<
+  RevealFocusTransfer | undefined
+>(undefined);
+
 interface ReservedFocus {
-  /** The element that held focus, kept to ask whether the reveal actually removed it. */
   readonly element: HTMLElement;
-  /**
-   * Its ancestors, nearest first, read while attached. The first one still connected at restore
-   * time is the container the loaded body was inserted into; a detached element cannot find it.
-   */
-  readonly ancestors: readonly HTMLElement[];
-  /**
-   * Tag, role and name, resolved at record time because `aria-labelledby` ids detach with the
-   * chrome.
-   */
-  readonly identity: string;
+  readonly control: string | undefined;
 }
 
-/** The accessible name an element publishes, by the three routes this app uses. */
-function accessibleName(element: HTMLElement): string {
-  const explicit = element.getAttribute("aria-label");
-  if (explicit !== null) {
-    return explicit.trim();
-  }
-  const labelledBy = element.getAttribute("aria-labelledby");
-  if (labelledBy !== null) {
-    return labelledBy
-      .split(/\s+/u)
-      .map((id) => element.ownerDocument.getElementById(id)?.textContent?.trim() ?? "")
-      .join(" ")
-      .trim();
-  }
-  return element.textContent?.trim() ?? "";
-}
+function restoreFocus(frame: HTMLElement, { element, control }: ReservedFocus): void {
+  const { ownerDocument } = frame;
+  const active = ownerDocument.activeElement;
+  if (
+    element.ownerDocument !== ownerDocument ||
+    element.isConnected ||
+    !frame.isConnected ||
+    (active !== null && active !== ownerDocument.body && active !== element)
+  )
+    return;
 
-/**
- * What makes one control the same control across the swap: tag, role and accessible name. Minted
- * ids are excluded because `useId` differs between the reserved and loaded chrome.
- */
-function controlIdentity(element: HTMLElement): string {
-  return [element.tagName, element.getAttribute("role") ?? "", accessibleName(element)].join(
-    "\u0000",
-  );
-}
-
-/** Every ancestor of an attached element, nearest first. */
-function ancestorsOf(element: HTMLElement): readonly HTMLElement[] {
-  const ancestors: HTMLElement[] = [];
-  for (let ancestor = element.parentElement; ancestor !== null; ancestor = ancestor.parentElement) {
-    ancestors.push(ancestor);
-  }
-  return ancestors;
-}
-
-/**
- * Whether a connected element other than the body or the reserved one holds focus. Engines
- * differ on where focus lands when its holder is removed, so this does not test for the body.
- */
-function focusHeldElsewhere(reserved: HTMLElement, active: Element | null): boolean {
-  return (
-    active !== null &&
-    active !== reserved &&
-    active.isConnected &&
-    active !== reserved.ownerDocument.body
-  );
+  // The heading may acquire its subject on reveal. Its accessible name isn't its identity.
+  const target =
+    control === undefined
+      ? frame
+      : [...frame.querySelectorAll<HTMLElement>("[data-reveal-control]")].find(
+          (candidate) => candidate.dataset["revealControl"] === control,
+        );
+  target?.focus({ preventScroll: true });
 }

@@ -2,10 +2,9 @@
 // a body that is still loading blanks only itself. The context is spread as props, so a body
 // module's `Body` is an ordinary component.
 
-import { Suspense, useState } from "react";
+import { Suspense, useContext, useState } from "react";
 
-import { RevealFocusTransfer } from "./reveal-focus-transfer.js";
-import { LazyBodyFocusTransfer } from "./LazyBodyFocusTransfer.js";
+import { RevealFocusContext, RevealFocusTransfer } from "./reveal-focus-transfer.js";
 
 /** Props for `LazyBody`; `context` is spread onto the body as its props. */
 export interface LazyBodyProps<TContext extends object> {
@@ -33,6 +32,7 @@ export function LazyBody<TContext extends object>(
   props: LazyBodyProps<TContext>,
 ): React.JSX.Element {
   const { Body, resolvedBody, fallback, context } = props;
+  const host = useContext(RevealFocusContext);
   // The arm is pinned per mount: the settled body and the lazy form are different component
   // types, so swapping mid-mount would remount the body and lose its state.
   //
@@ -41,27 +41,18 @@ export function LazyBody<TContext extends object>(
   // keep rendering the old registration's module. Re-deriving during render commits no stale
   // frame.
   const [held, setPinned] = useState(() => pinBody(Body, resolvedBody));
-  // The same object is rendered and stored, so the scheduled re-render settles on the first
-  // pass. The reveal record is re-minted with the pin: it belongs to one mount's two subtrees.
+  // The scheduled re-render settles on the first pass with the same object.
   const pinned = held.registration === Body ? held : pinBody(Body, resolvedBody);
   if (pinned !== held) {
     setPinned(pinned);
   }
   const { MountedBody, focusHandoff } = pinned;
   return (
-    <Suspense
-      fallback={
-        // Before the reserved region: React deletes a subtree in child order, so a recorder
-        // placed after the chrome would tear down once focus was already lost.
-        <>
-          <LazyBodyFocusTransfer handoff={focusHandoff} phase="reserved" />
-          {fallback(context)}
-        </>
-      }
-    >
-      <LazyBodyFocusTransfer handoff={focusHandoff} phase="revealed" />
-      <MountedBody {...context} />
-    </Suspense>
+    <RevealFocusContext value={host ?? focusHandoff}>
+      <Suspense fallback={fallback(context)}>
+        <MountedBody {...context} />
+      </Suspense>
+    </RevealFocusContext>
   );
 }
 
@@ -74,11 +65,11 @@ interface PinnedBody<TContext extends object> {
   readonly registration: React.ComponentType<TContext>;
   /** The arm this mount renders: the settled body if there was one, else the lazy form. */
   readonly MountedBody: React.ComponentType<TContext>;
-  /** The reveal record the reserved side writes and the loaded side reads. */
+  /** A host may already have drawn a focusable frame while waiting for the session. */
   readonly focusHandoff: RevealFocusTransfer;
 }
 
-/** Pin one registration's arm, with the reveal record that belongs to that mount. */
+/** Pin one registration's arm for this mount. */
 function pinBody<TContext extends object>(
   Body: React.ComponentType<TContext>,
   resolvedBody: React.ComponentType<TContext> | undefined,

@@ -4,7 +4,8 @@
 // is that its input is a field the table leaves alone. `$mod+I` opens the inspector on the
 // session's workspace beside the focused pane, which takes the focus back when it closes.
 
-import { act, cleanup, waitFor } from "@testing-library/react";
+import { act, cleanup, waitFor, within } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 
@@ -19,6 +20,7 @@ import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAn
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { registerPaneLayoutCommands } from "#renderer/features/sessions/index.js";
 import { SessionPaneLayout } from "#renderer/features/sessions/pane-layout/components/SessionPaneLayout.js";
+import { usePaneOpenRequests } from "#renderer/features/sessions/pane-layout/hooks/usePaneOpenRequests.js";
 import { failOnPaneSizesRefusal } from "#renderer/features/sessions/pane-layout/kept-sizes.test-support.js";
 import { openStore } from "#renderer/store/persistence/ui-state-store.test-support.js";
 import { PaneLayoutStore } from "#renderer/features/sessions/pane-layout/store.js";
@@ -33,6 +35,7 @@ import { CommandContributionRegistry } from "#renderer/registries/commands/contr
 import { CommandRegistry } from "#renderer/registries/commands/registry.js";
 import { KeybindingTable } from "#renderer/registries/keybindings/table.js";
 import { PaneRegistry } from "#renderer/registries/panes/registry.js";
+import { WindowStore } from "#renderer/store/window/store.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
@@ -92,14 +95,6 @@ function framedRegistry(kinds: readonly ("browser" | "agents" | "inspector")[]):
     });
   }
   return registry;
-}
-
-/** The frame drawn for the open pane of `kind`. */
-function frameOf(container: HTMLElement, kind: string): HTMLElement {
-  return (
-    container.querySelector<HTMLElement>(`.meridian-pane--${kind}`) ??
-    expect.fail(`no ${kind} pane is drawn`)
-  );
 }
 
 /** The pane commands and their chords in a table on this window, as the app composes them. */
@@ -193,33 +188,53 @@ describe("browser — the pane moves' chords", () => {
           }
         : passThrough(),
     );
+    const frameStore = new WindowStore();
+    const registry = framedRegistry(["browser", "agents", "inspector"]);
+    const uiStateStore = openStore();
+    function RestoredLayout(): React.JSX.Element {
+      const { inspector, onRestored } = usePaneOpenRequests({
+        layout,
+        sessionId: SESSION_ID,
+        requests: frameStore.paneOpenRequests,
+      });
+      useLayoutEffect(() => onRestored(SESSION_ID), [onRestored]);
+      return (
+        <SessionPaneLayout
+          layout={layout}
+          inspector={inspector}
+          registry={registry}
+          paneContextFor={(pane) =>
+            layoutPaneContext(pane, {
+              bridge: answered.bridge,
+              frameStore,
+              sessionStore: undefined,
+            })
+          }
+          isSessionOpen
+          sessionId={SESSION_ID}
+          conversation={<p>the conversation</p>}
+          uiStateStore={uiStateStore}
+          onPaneSizesRefused={failOnPaneSizesRefusal}
+        />
+      );
+    }
     const { container } = await renderSettled(
       <FixtureBridgeProvider fixture={{ ...fixture, bridge: answered.bridge }}>
         <LiveAnnouncerProvider>
-          <SessionPaneLayout
-            layout={layout}
-            registry={framedRegistry(["browser", "agents", "inspector"])}
-            paneContextFor={(pane) =>
-              layoutPaneContext(pane, { bridge: answered.bridge, sessionStore: undefined })
-            }
-            isSessionOpen
-            sessionId={SESSION_ID}
-            conversation={<p>the conversation</p>}
-            uiStateStore={openStore()}
-            onPaneSizesRefused={failOnPaneSizesRefusal}
-          />
+          <RestoredLayout />
         </LiveAnnouncerProvider>
       </FixtureBridgeProvider>,
     );
 
+    const panes = within(container);
     act(() => {
-      frameOf(container, "browser").focus();
+      panes.getByRole("region", { name: "Preview" }).focus();
     });
     await act(async () => {
       await userEvent.keyboard(`{${PLATFORM_MODIFIER_KEY}>}i{/${PLATFORM_MODIFIER_KEY}}`);
     });
     await waitFor(() => {
-      expect(document.activeElement).toBe(frameOf(container, "inspector"));
+      expect(document.activeElement).toBe(panes.getByRole("region", { name: "Inspector" }));
     });
     expect(layout.snapshot().panes.map((pane) => pane.kind)).toStrictEqual([
       "browser",
@@ -235,6 +250,6 @@ describe("browser — the pane moves' chords", () => {
       await userEvent.keyboard("{Alt>}{Backspace}{/Alt}");
     });
     expect(layout.snapshot().panes.map((pane) => pane.kind)).toStrictEqual(["browser", "agents"]);
-    expect(document.activeElement).toBe(frameOf(container, "browser"));
+    expect(document.activeElement).toBe(panes.getByRole("region", { name: "Preview" }));
   });
 });

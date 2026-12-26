@@ -117,13 +117,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return null;
     }
     if (!this.state.hasRetried && !this.state.isReadingAgain) {
-      return null;
+      // Keep the region's frame and its focus through the automatic redraw.
+      return this.props.frame?.(null) ?? null;
     }
     const line = this.state.isReadingAgain ? (
       <LoadingNotice clock={this.props.clock} title={READING_AGAIN_WORDS} />
     ) : (
       <RenderFailureCard
         regionName={this.props.regionName}
+        isFramed={this.props.frame !== undefined}
         onRetry={this.props.itemFailure === "inline" ? undefined : () => this.#retry(error, false)}
       />
     );

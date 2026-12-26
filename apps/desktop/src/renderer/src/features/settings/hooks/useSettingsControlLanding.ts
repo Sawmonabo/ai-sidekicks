@@ -14,7 +14,9 @@ import type { SettingsControl } from "../types.js";
 import { SettingsControlLanding } from "../control/landing.js";
 
 /** A repeated hit creates a new route even at the same address. */
-export const SettingsRouteContext = createContext<AppRoute | undefined>(undefined);
+export const SettingsRouteContext: React.Context<AppRoute | undefined> = createContext<
+  AppRoute | undefined
+>(undefined);
 
 /** Watch from arrival, before lazy bodies or resource reads can outlive a person's next act. */
 export function useSettingsControlLanding(

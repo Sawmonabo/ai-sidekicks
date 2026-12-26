@@ -9,9 +9,10 @@
 // wrapping the chrome from outside would put a box around the section.
 import "./PaneFrame.css";
 
-import { useId } from "react";
+import { useContext, useId } from "react";
 
 import { Glyph } from "../Glyph/Glyph.js";
+import { RevealFocusContext } from "../LazyBody/reveal-focus-transfer.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
@@ -67,6 +68,7 @@ export function paneRegionName(kind: PaneKind): string {
 /** The heading names the focusable pane and its resize handles. */
 export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
   const mintedHeadingId = useId();
+  const handoff = useContext(RevealFocusContext);
   const hostControls = usePaneControls();
   const headingId = hostControls?.titleId ?? mintedHeadingId;
   const onClose = props.onClose ?? hostControls?.onClose;
@@ -86,9 +88,14 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
 
   return (
     <section
+      ref={handoff?.frameRef}
       className={`meridian-pane meridian-pane--${props.kind} meridian-focus-inset`}
       aria-labelledby={headingId}
       tabIndex={-1}
+      onFocusCapture={(event) => {
+        if (event.target !== event.currentTarget) handoff?.onControlFocus?.();
+      }}
+      onPointerDownCapture={handoff?.onControlFocus}
       onKeyDownCapture={props.onKeyDownCapture}
     >
       {hasHeader ? (
@@ -98,6 +105,7 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
               type="button"
               className="meridian-pane__control"
               aria-label="Back"
+              data-reveal-control="back"
               onClick={props.onBack}
             >
               <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
@@ -120,6 +128,7 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
                   type="button"
                   className="meridian-pane__control"
                   onClick={hostControls.window.toggle}
+                  data-reveal-control="window"
                 >
                   <Glyph name="copy" size={GLYPH_SIZE_CHROME} />
                 </button>
@@ -136,6 +145,7 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
                   type="button"
                   className="meridian-pane__control"
                   aria-label="Full width"
+                  data-reveal-control="width"
                   aria-pressed={fullWidth.isHeld}
                   onClick={fullWidth.toggle}
                 >
@@ -145,7 +155,12 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
             )}
             {onClose === undefined ? null : (
               <HoverLabel text="Close this pane" textRole="name">
-                <button type="button" className="meridian-pane__control" onClick={onClose}>
+                <button
+                  type="button"
+                  className="meridian-pane__control"
+                  onClick={onClose}
+                  data-reveal-control="close"
+                >
                   <Glyph name="close" size={GLYPH_SIZE_CHROME} />
                 </button>
               </HoverLabel>

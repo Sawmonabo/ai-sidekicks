@@ -25,6 +25,7 @@ export type PaneSlotPlacement = "row" | "terminal-alone" | "terminal-stacked";
 /** What a pane slot is handed: the pane, where it stands, its registry and its handlers. */
 export interface SessionPaneSlotProps {
   readonly pane: SessionPane;
+  readonly isFocused: boolean;
   readonly placement: PaneSlotPlacement;
   readonly side: PaneBlockSide;
   readonly terminalPlace: TerminalPlace;
@@ -190,6 +191,7 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
         <PaneControlsContext.Provider value={controls}>
           <PaneBody
             descriptor={descriptor}
+            isFocused={props.isFocused}
             context={props.paneContextFor(pane)}
             isSessionOpen={props.isSessionOpen}
           />
