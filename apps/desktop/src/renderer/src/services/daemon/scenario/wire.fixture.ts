@@ -36,6 +36,7 @@ import type {
   ServedDaemonCall,
   Unsubscribe,
 } from "#shared/preload-api.js";
+import { isWireRecord } from "#renderer/lib/wire/record.js";
 import type { ScenarioEngine } from "../engine.fixture.js";
 import { FixtureBridgeError, refuseAbsentCapability } from "../refusal.fixture.js";
 import { resolveScriptedReply } from "../scripted/reply.fixture.js";
@@ -77,6 +78,8 @@ const FIXTURE_SERVICE_STATE: MainProcessState = {
 /** The daemon namespace answered from one scenario's engine. */
 export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire {
   const comparisons = new Map<SubscriptionId, ScenarioComparison>();
+  const playback = (request: unknown) =>
+    scenarioEngine.sessionFor(isWireRecord(request) ? request["sessionId"] : undefined);
   return {
     // The scenario's untyped reply is cast to `DaemonResult<M>` here, the one place the fixture
     // claims a type.
@@ -93,14 +96,21 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
           ) as DaemonResult<MethodName>,
         };
       }
+      const session = playback(params);
+      if (!session)
+        throw new FixtureBridgeError(
+          method,
+          "reply-unscripted",
+          "No such session in this scenario.",
+        );
       const logDerivedRead = LOG_DERIVED_READS.get(method);
       const reply =
-        logDerivedRead !== undefined && scenarioEngine.replyFor(method) === undefined
-          ? logDerivedRead(scenarioEngine, params)
-          : await resolveScriptedReply(scenarioEngine, method, params);
+        logDerivedRead !== undefined && session.replyFor(method) === undefined
+          ? logDerivedRead(session, params)
+          : await resolveScriptedReply(session, method, params);
       return {
         value: (method === SESSION_RECORD_READ
-          ? withDeliveredLog(scenarioEngine, reply)
+          ? withDeliveredLog(session, reply)
           : reply) as DaemonResult<MethodName>,
       };
     },
@@ -120,8 +130,13 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
       // carries bytes.
       const subscriptionId = crypto.randomUUID() as SubscriptionId;
       const follow = (): Unsubscribe => {
+        const session = playback(params);
+        if (!session) {
+          onEnded?.({ reason: "failed", message: "No such session in this scenario." });
+          return () => undefined;
+        }
         if (event === DIFF_STREAM) {
-          const comparison = scenarioEngine.scenario.comparison;
+          const comparison = session.scenario.comparison;
           const selected = comparison?.select(params as GitDiffReadRequest);
           if (!selected) {
             onEnded?.({
@@ -144,7 +159,7 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
               [],
             );
           if (comparison?.afterMs) {
-            void scenarioEngine.holdReply(comparison.afterMs).then((outcome) => {
+            void session.holdReply(comparison.afterMs).then((outcome) => {
               if (!comparisons.has(subscriptionId)) return;
               if (outcome === "due") deliver();
               else {
@@ -158,7 +173,7 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
           };
         }
         return subscribeToScenario(
-          scenarioEngine,
+          session,
           event,
           params,
           (delivered, attachments = []) => {

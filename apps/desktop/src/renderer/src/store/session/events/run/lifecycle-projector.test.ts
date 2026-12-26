@@ -11,7 +11,7 @@ import { validateAgentRunQueuedPayload } from "@ai-sidekicks/contracts/run/queue
 
 import { checkedValue } from "#test/helpers/checked-value.js";
 
-import { SCENARIOS } from "#fixtures/index.js";
+import { ENDURANCE_WORKLOADS, SCENARIOS } from "#fixtures/index.js";
 import { CONCURRENT_STREAMING_SCENARIO } from "#fixtures/scenarios/concurrent-streaming.js";
 import { SYNTHETIC_SESSION_ID } from "./lifecycle-projector.test-support.js";
 import type { Scenario } from "#fixtures/scenario.js";
@@ -66,7 +66,9 @@ function firstBeatOfKind(scenario: Scenario, kind: string): ProjectedSessionEven
 }
 
 describe("the run partition under every shipped scenario", () => {
-  it.each(SCENARIOS.map((scenario) => [scenario.id, scenario] as const))(
+  // Exercise each original log once. A grouped selection plays those same sessions together.
+  const scripts = [...SCENARIOS.filter((scenario) => !scenario.history), ...ENDURANCE_WORKLOADS];
+  it.each(scripts.map((scenario) => [scenario.id, scenario] as const))(
     "%s: every run its beats name reaches the run partition, and nothing else does",
     (_scenarioId, scenario) => {
       const store = storeDrivenBy(scenario);

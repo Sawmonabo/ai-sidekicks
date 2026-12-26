@@ -149,6 +149,8 @@ export class RealClock implements Clock {
  * tests: `pendingCount` says whether anything is still armed.
  */
 export class ManualClock implements Clock {
+  /** A driver sleeping between deadlines can wake when a caller arms work. */
+  public onScheduled: (() => void) | undefined;
   #currentTime: number;
   #nextHandle = 1;
   #entries: ScheduledEntry[] = [];
@@ -181,6 +183,14 @@ export class ManualClock implements Clock {
   /** Work still armed. Zero is the idle-CPU budget's precondition. */
   public get pendingCount(): number {
     return this.#entries.length;
+  }
+
+  /** The next timeout on this clock, or infinity while none is armed. */
+  public get nextTimeoutAt(): number {
+    return this.#entries.reduce(
+      (next, entry) => (entry.isFrame ? next : Math.min(next, entry.dueAt)),
+      Number.POSITIVE_INFINITY,
+    );
   }
 
   /** Armed frame callbacks, separated so a test can tell a paint from a timeout. */
@@ -225,6 +235,7 @@ export class ManualClock implements Clock {
     const handle = this.#nextHandle;
     this.#nextHandle += 1;
     this.#entries.push({ handle, dueAt: this.#currentTime + delayMs, callback, isFrame });
+    this.onScheduled?.();
     return handle;
   }
 }

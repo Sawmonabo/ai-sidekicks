@@ -11,7 +11,12 @@
 // The turns run until the stream has covered half an hour of scenario time, so a run that walks
 // the clock over the whole script has watched the session stream for that long.
 
-import { composeScriptBeats, newestBeatInstant, type ScriptEntry } from "../data/script-entries.js";
+import {
+  STREAM_BEAT_SPACING_MS,
+  composeScriptBeats,
+  newestBeatInstant,
+  type ScriptEntry,
+} from "../data/script-entries.js";
 import { defineScenario, type Scenario, type ScenarioBeat } from "../scenario.js";
 import { composeOpeningEntry } from "../data/opening-entries.js";
 import { SESSION_LIST_OPENING_NOTICES } from "../data/session-list.js";
@@ -39,13 +44,6 @@ const STARTED_AT_ISO: string = new Date(startedAtMs).toISOString();
 /** How long the session streams, in scenario time: half an hour. */
 const STREAMING_SPAN_MS = 30 * 60_000;
 
-/**
- * Scenario time between two beats. A reply arrives in pieces this far apart, so a turn of the
- * four agents lasts under half a minute and finished turns pile up above the reader early in the
- * half hour, long before it ends.
- */
-const BEAT_SPACING_MS = 200;
-
 /** Turns one after another, each a beat after the last one ended, until the span is covered. */
 function composeStreamingTurns(): readonly ScriptEntry[] {
   const entries: ScriptEntry[] = [];
@@ -56,8 +54,8 @@ function composeStreamingTurns(): readonly ScriptEntry[] {
       startedAtMs,
       runIdStem: RUN_ID_STEM,
       turnIndex,
-      startsAtMs: lastAtMs + BEAT_SPACING_MS,
-      beatSpacingMs: BEAT_SPACING_MS,
+      startsAtMs: lastAtMs + STREAM_BEAT_SPACING_MS,
+      beatSpacingMs: STREAM_BEAT_SPACING_MS,
       endsRuns: false,
     });
     entries.push(...turn);

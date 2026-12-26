@@ -120,13 +120,20 @@ function composeSessionChange(event: DeliveredScenarioEvent): ScenarioSessionStr
     event: composeScenarioEventEnvelope(event),
     ...(event.runStamp === undefined ? {} : { runStamp: event.runStamp }),
   };
+  if (event.piece) {
+    return {
+      ...change,
+      piece: event.piece,
+      ...(event.endedRows && { endedRows: event.endedRows }),
+    };
+  }
   const isPiece =
     event.runStamp !== undefined &&
     (event.kind === "agent.message.sent" || event.kind === "agent.thinking.updated");
   if (!isPiece && event.storedBody === undefined) return change;
   const content = transcriptRowContentOf(event.payload, event.storedBody);
   if (!isPiece) return { ...change, content };
-  // A scripted reply or thought is complete in one beat, so its only piece ends the row.
+  // An unfragmented reply or thought is complete in one beat, so its only piece ends the row.
   return {
     ...change,
     piece: { rowId: event.id, offset: 0, content },

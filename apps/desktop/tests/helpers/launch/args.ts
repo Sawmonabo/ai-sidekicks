@@ -9,6 +9,8 @@
 
 import process from "node:process";
 
+import { ENDURANCE_WORKLOADS } from "#fixtures/index.js";
+import { ENDURANCE_OPTION } from "#shared/fixture-launch.js";
 import { electronTestDisplayArgs } from "../display/launch.js";
 
 /** The platform a launch resolves its graphics stack for. */
@@ -85,6 +87,11 @@ export interface LaunchArgsOptions {
  * opening a window.
  */
 export function composeLaunchArgs(options: LaunchArgsOptions): string[] {
+  const fixtureOption = ENDURANCE_WORKLOADS.some(
+    (script) => script.id === options.fixtureScenarioId,
+  )
+    ? `--${ENDURANCE_OPTION}`
+    : "--fixture";
   return [
     `--user-data-dir=${options.profileDirectory}`,
     ...softwareGraphicsSwitchesFor(options.platform),
@@ -92,7 +99,7 @@ export function composeLaunchArgs(options: LaunchArgsOptions): string[] {
     ...(options.isPreciseHeapReadingRequired ? [PRECISE_MEMORY_INFO_FLAG] : []),
     options.mainEntryPath,
     // The application's own arguments follow the entry path, where the main process reads them.
-    ...(options.fixtureScenarioId === undefined ? [] : ["--fixture", options.fixtureScenarioId]),
+    ...(options.fixtureScenarioId === undefined ? [] : [fixtureOption, options.fixtureScenarioId]),
     ...(options.appLink === undefined ? [] : [options.appLink]),
   ];
 }

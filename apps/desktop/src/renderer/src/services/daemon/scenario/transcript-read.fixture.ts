@@ -130,7 +130,9 @@ export function runBeatsOf(log: readonly ProjectedSessionEvent[]): TranscriptRun
  */
 export function readScenarioTranscriptBody(engine: ScenarioEngine, request: unknown): unknown {
   const { rowId, offset } = checkedRequest(validateTranscriptBodyReadRequest, request);
-  const event = engine.deliveredEvents().find((delivered) => delivered.id === rowId);
+  const event = transcriptRows(engine.deliveredEvents()).find(
+    (delivered) => delivered.id === rowId,
+  );
   if (event === undefined) {
     const refusal: ScenarioRefusalEnvelope = {
       code: TRANSCRIPT_ROW_NOT_FOUND_CODE,
@@ -183,6 +185,35 @@ function checkedRequest<Request>(check: SchemaCheck<Request>, request: unknown):
   return request;
 }
 
+/**
+ * A window counts a fragmented reply once, at its first cursor. Read only the pieces delivered
+ * so far. The stream, resume positions, run facts and joinedThrough still use the entire log.
+ */
+function transcriptRows(log: readonly DeliveredScenarioEvent[]): readonly DeliveredScenarioEvent[] {
+  if (!log.some((event) => event.piece)) return log;
+  const bodies = new Map<string, { body: string; byteLength: number }>();
+  for (const event of log) {
+    if (!event.piece) continue;
+    const { rowId } = event.piece;
+    const body = bodies.get(rowId) ?? { body: "", byteLength: 0 };
+    body.body += event.storedBody?.body ?? "";
+    body.byteLength += event.storedBody?.byteLength ?? 0;
+    bodies.set(rowId, body);
+  }
+  return log
+    .filter((event) => !event.piece || event.piece.rowId === event.id)
+    .map((event) => {
+      const storedBody = bodies.get(event.id);
+      return storedBody
+        ? {
+            ...event,
+            storedBody,
+            payload: { ...event.payload, contentLength: storedBody.byteLength },
+          }
+        : event;
+    });
+}
+
 /** The position every page's rows joined their pieces through: the newest delivered event's. */
 function joinedThroughOf(log: readonly ProjectedSessionEvent[]): string | undefined {
   return log.at(-1)?.cursor;
@@ -195,7 +226,7 @@ function readForward(
   beforePosition: number | undefined,
   limit: number,
 ): unknown {
-  const candidates = log
+  const candidates = transcriptRows(log)
     .filter((event) => event.sequence > afterPosition)
     .slice(0, limit + 1)
     .filter((event) => beforePosition === undefined || event.sequence <= beforePosition);
@@ -223,7 +254,9 @@ function readBackward(
   beforePosition: number,
   limit: number,
 ): unknown {
-  const candidates = log.filter((event) => event.sequence <= beforePosition).slice(-(limit + 1));
+  const candidates = transcriptRows(log)
+    .filter((event) => event.sequence <= beforePosition)
+    .slice(-(limit + 1));
   const stretch = candidates.slice(-limit);
   const rows = rowsOf(log, stretch);
   const stretchRuns = servedRunFactsOf(runBeatsOf(log), runIdsNamedBy(rows));
@@ -265,7 +298,8 @@ function readAround(
   aroundCursor: EventCursor,
   limit: number,
 ): unknown {
-  const anchorIndex = log.findIndex((event) => event.cursor === aroundCursor);
+  const visible = transcriptRows(log);
+  const anchorIndex = visible.findIndex((event) => event.cursor === aroundCursor);
   if (anchorIndex === -1) {
     const refusal: ScenarioRefusalEnvelope = {
       code: TRANSCRIPT_ROW_NOT_FOUND_CODE,
@@ -276,7 +310,7 @@ function readAround(
   const earlierLimit = Math.floor((limit - 1) / 2);
   const laterLimit = limit - 1 - earlierLimit;
   const earlierStart = Math.max(0, anchorIndex - earlierLimit);
-  const stretch = log.slice(earlierStart, anchorIndex + 1 + laterLimit);
+  const stretch = visible.slice(earlierStart, anchorIndex + 1 + laterLimit);
   const rows = rowsOf(log, stretch);
   const stretchRuns = servedRunFactsOf(runBeatsOf(log), runIdsNamedBy(rows));
   const anchorAt = anchorIndex - earlierStart;

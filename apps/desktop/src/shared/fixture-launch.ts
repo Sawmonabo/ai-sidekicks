@@ -12,6 +12,7 @@ import { readSwitchValue } from "./renderer-switch.js";
 export interface FixtureLaunch {
   readonly scenarioId: string;
   readonly sessionId?: string;
+  readonly endurance?: true;
 }
 
 /**
@@ -20,11 +21,15 @@ export interface FixtureLaunch {
  */
 export const FIXTURE_LAUNCH_GLOBAL = "__fixtureLaunch__";
 
+/** Private launch option for the endurance tier's workloads. */
+export const ENDURANCE_OPTION = "sidekicks-endurance";
+const ENDURANCE_SWITCH = `--${ENDURANCE_OPTION}=`;
 const SCENARIO_SWITCH = "--sidekicks-fixture-scenario=";
 const SESSION_SWITCH = "--sidekicks-fixture-session=";
 
 /** The renderer switches that carry a launch into a window; each value is URI-encoded. */
 export function fixtureLaunchSwitches(launch: FixtureLaunch): string[] {
+  if (launch.endurance) return [`${ENDURANCE_SWITCH}${encodeURIComponent(launch.scenarioId)}`];
   const scenarioSwitch = `${SCENARIO_SWITCH}${encodeURIComponent(launch.scenarioId)}`;
   return launch.sessionId === undefined
     ? [scenarioSwitch]
@@ -33,6 +38,8 @@ export function fixtureLaunchSwitches(launch: FixtureLaunch): string[] {
 
 /** The launch a window's switches carry, or `undefined` for a window started without one. */
 export function readFixtureLaunchSwitches(argv: readonly string[]): FixtureLaunch | undefined {
+  const workload = readSwitchValue(argv, ENDURANCE_SWITCH);
+  if (workload !== undefined) return { scenarioId: workload, endurance: true };
   const scenarioId = readSwitchValue(argv, SCENARIO_SWITCH);
   if (scenarioId === undefined) {
     return undefined;

@@ -10,6 +10,7 @@ import { ScenarioFixtureControl } from "#renderer/services/daemon/selection.fixt
 import type { BridgeComposition } from "#renderer/services/platform/bridge-context.js";
 import { readFixtureLaunch, readInstalledBridge } from "#renderer/services/platform/live-bridge.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
+import type { FixtureLaunch } from "#shared/fixture-launch.js";
 import { findScenario } from "#fixtures/index.js";
 import {
   SCENARIO_FIXTURE_GLOBAL,
@@ -34,7 +35,7 @@ export function composeFixtureLaunch(): BridgeComposition | undefined {
     history.replaceState(null, "", formatRoute({ kind: "session", sessionId: launch.sessionId }));
   }
   registerPaneHarnessScreen(screenRegistry, paneRegistry);
-  return createFixtureComposition(launch.scenarioId);
+  return createFixtureComposition(launch);
 }
 
 /**
@@ -47,8 +48,11 @@ export function composeFixtureLaunch(): BridgeComposition | undefined {
  * several consoles mount into one document in the browser tiers, and an earlier window's
  * teardown must not strip a later window's handle.
  */
-export function createFixtureComposition(scenarioId: string): BridgeComposition {
-  const scenario = findScenario(scenarioId);
+export function createFixtureComposition(selection: string | FixtureLaunch): BridgeComposition {
+  const scenario =
+    typeof selection === "string"
+      ? findScenario(selection)
+      : findScenario(selection.scenarioId, selection.endurance);
   const page = globalThis as unknown as Record<string, unknown>;
   return {
     createBridge: () => {
@@ -76,7 +80,12 @@ export function createFixtureComposition(scenarioId: string): BridgeComposition 
             SCENARIO_FIXTURE_GLOBAL,
             new ScenarioFixtureControl(scenarioEngine),
           );
+          // An interactive group streams without a test driver. Browser callers and the
+          // endurance tier continue to choose their own exact frames.
+          const stop =
+            typeof selection !== "string" && scenario.history ? scenarioEngine.play() : undefined;
           return () => {
+            stop?.();
             removeScenarioControl();
             removeTripwires();
           };

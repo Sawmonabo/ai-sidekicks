@@ -13,13 +13,21 @@ import type {
 
 import type { ScenarioOpeningNotice } from "#renderer/services/daemon/scenario/reply.fixture.js";
 
+/** The local checkout in the project list. */
+export const ATLAS_PROJECT = attachedProject(
+  "019b79ee-0280-7c01-8510-ada11a5a2401",
+  "atlas",
+  "/work/atlas",
+  "active",
+);
+
 /** The project list a scenario's `project.subscribe` opens with. */
 export const PROJECT_LIST_OPENING_NOTICES: readonly ScenarioOpeningNotice[] = [
   {
     stream: "project.subscribe",
     payloadAtOpen: (): ProjectList => ({
       projects: [
-        attachedProject("019b79ee-0280-7c01-8510-ada11a5a2401", "atlas", "/work/atlas", "active"),
+        ATLAS_PROJECT,
         {
           ...attachedProject(
             "019b79ee-0280-7c01-8510-ada11a5a2402",

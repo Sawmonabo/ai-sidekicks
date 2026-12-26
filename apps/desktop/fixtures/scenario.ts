@@ -56,6 +56,8 @@ export interface Scenario {
   readonly label: string;
   /** What this scenario is for, so a reader knows which to reach for. */
   readonly purpose: string;
+  /** Earlier sessions already present when this session starts to play. */
+  readonly history?: readonly Scenario[];
   readonly sessionId: string;
   readonly beats: readonly ScenarioBeat[];
   readonly replies: readonly ScenarioReply[];
@@ -77,6 +79,11 @@ export interface Scenario {
   readonly updaterState?: UpdateState;
   /** Wall-clock instant the frozen clock reports as "now" at tick zero. */
   readonly startedAtIso: string;
+}
+
+/** The same session selection for startup validation and playback. */
+export function sessionsOf(scenario: Scenario): readonly Scenario[] {
+  return [scenario, ...(scenario.history ?? [])];
 }
 
 // A scenario's beats and the replies it answers with, some of which read the beats.

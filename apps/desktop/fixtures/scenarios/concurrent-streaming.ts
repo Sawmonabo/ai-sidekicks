@@ -39,6 +39,7 @@
 import {
   composeScenarioInstant,
   composeScriptBeats,
+  streamLastReply,
   type ScriptEntry,
   createRunEntryBuilders,
   newestBeatInstant,
@@ -567,8 +568,10 @@ export const CONCURRENT_STREAMING_SCENARIO_ID = "concurrent-streaming";
  */
 export const CONCURRENT_STREAMING_LANE_COUNT: number = CONCURRENT_STREAMING_AGENTS.length;
 
-function composeConcurrentStreamingBeats(): readonly ScenarioBeat[] {
-  return composeScriptBeats({
+function composeConcurrentStreamingBeats(
+  compose: typeof composeScriptBeats,
+): readonly ScenarioBeat[] {
+  return compose({
     sessionId: SESSION_ID,
     eventIdStem: EVENT_ID_STEM,
     startedAtMs,
@@ -610,23 +613,28 @@ export const CONCURRENT_STREAMING_SCENARIO: Scenario = defineScenario(
       ...PROJECT_LIST_OPENING_NOTICES,
     ],
   },
-  () => {
-    const beats = composeConcurrentStreamingBeats();
-    return {
-      beats,
-      replies: [
-        PROVIDER_LIST_REPLY,
-        sessionReadReply({
-          sessionId: SESSION_ID,
-          state: "active",
-          shape: "project",
-          createdAt: STARTED_AT_ISO,
-          updatedAt: newestBeatInstant(beats),
-          beats,
-        }),
-        ...SETTINGS_REPLIES,
-        ...WORKFLOW_REPLIES,
-      ],
-    };
-  },
+  () => concurrentScript("original"),
 );
+
+/** The same log and replies, optionally playing the last message a word at a time. */
+export function concurrentScript(pace: "original" | "words"): Pick<Scenario, "beats" | "replies"> {
+  const beats = composeConcurrentStreamingBeats(
+    pace === "words" ? streamLastReply : composeScriptBeats,
+  );
+  return {
+    beats,
+    replies: [
+      PROVIDER_LIST_REPLY,
+      sessionReadReply({
+        sessionId: SESSION_ID,
+        state: "active",
+        shape: "project",
+        createdAt: STARTED_AT_ISO,
+        updatedAt: newestBeatInstant(beats),
+        beats,
+      }),
+      ...SETTINGS_REPLIES,
+      ...WORKFLOW_REPLIES,
+    ],
+  };
+}

@@ -6,10 +6,11 @@
 
 import { parseArgs } from "node:util";
 
-import type { FixtureLaunch } from "#shared/fixture-launch.js";
+import { ENDURANCE_OPTION, type FixtureLaunch } from "#shared/fixture-launch.js";
 
 const LAUNCH_OPTIONS = {
   fixture: { type: "string" },
+  [ENDURANCE_OPTION]: { type: "string" },
   session: { type: "string" },
 } as const;
 
@@ -34,7 +35,11 @@ export function parseFixtureLaunch(argv: readonly string[]): FixtureLaunch | und
     if (token.kind !== "option" || !Object.hasOwn(LAUNCH_OPTIONS, token.name)) {
       continue;
     }
-    if (token.value === undefined || (token.inlineValue !== true && token.value.startsWith("-"))) {
+    if (
+      token.value === undefined ||
+      token.value.trim() === "" ||
+      (token.inlineValue !== true && token.value.startsWith("-"))
+    ) {
       throw new Error(`${token.rawName} needs a value`);
     }
     if (values.has(token.name)) {
@@ -44,6 +49,15 @@ export function parseFixtureLaunch(argv: readonly string[]): FixtureLaunch | und
   }
   const scenarioId = values.get("fixture");
   const sessionId = values.get("session");
+  const workload = values.get(ENDURANCE_OPTION);
+  if (workload !== undefined) {
+    if (!__TEST_TIER_BUILD__ || scenarioId !== undefined || sessionId !== undefined) {
+      throw new Error(
+        `--${ENDURANCE_OPTION} requires a test launch without --fixture or --session`,
+      );
+    }
+    return { scenarioId: workload, endurance: true };
+  }
   if (scenarioId === undefined) {
     if (sessionId !== undefined) {
       throw new Error("--session opens a session in a fixture scenario, so it needs --fixture");
@@ -58,13 +72,16 @@ export function parseFixtureLaunch(argv: readonly string[]): FixtureLaunch | und
  * scenario does not hold.
  */
 export async function checkFixtureLaunchAgainstCatalog(launch: FixtureLaunch): Promise<void> {
-  const { findScenario } = await import("#fixtures/index.js");
+  const { findScenario, sessionsOf } = await import("#fixtures/index.js");
   // Throws, naming every scenario the catalog holds, for an unknown one.
-  const scenario = findScenario(launch.scenarioId);
-  if (launch.sessionId !== undefined && launch.sessionId !== scenario.sessionId) {
+  const scenario = findScenario(launch.scenarioId, launch.endurance);
+  const sessions = sessionsOf(scenario);
+  if (
+    launch.sessionId !== undefined &&
+    !sessions.some((session) => launch.sessionId === session.sessionId)
+  ) {
     throw new Error(
-      `the scenario "${scenario.id}" holds the session ` +
-        `"${scenario.sessionId}", not "${launch.sessionId}"`,
+      `the scenario "${scenario.id}" holds ${sessions.map((session) => `"${session.sessionId}"`).join(", ")}, not "${launch.sessionId}"`,
     );
   }
 }

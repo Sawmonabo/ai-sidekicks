@@ -136,7 +136,7 @@ export const startedAtMs: number = Date.UTC(2026, 0, 1, 11, 5);
 
 const STARTED_AT_ISO: string = new Date(startedAtMs).toISOString();
 
-const PROJECT = {
+export const PROJECT = {
   ...attachedProject(
     "019b793b-7b60-7061-8510-ada11a5a2401",
     "sidekicks",
@@ -150,6 +150,31 @@ const PROJECT = {
   sessionTally: { running: 1, waiting: 0, done: 0 },
 } satisfies ProjectListEntry;
 const BRANCH = "feat/session-store";
+
+/** The session as it appears alone or alongside the other projects. */
+export function transcriptListing(): SessionSubscribeResponse {
+  return {
+    subscriptionId: "019b793b-7b60-7061-8510-ada11a5a2403" as SubscriptionId,
+    sessions: [
+      {
+        shape: "project",
+        sessionId: SESSION_ID,
+        projectId: PROJECT.projectId,
+        name: "Split the session store",
+        branch: BRANCH,
+        state: "active",
+        activity: "running",
+        activityRenewedAt: STARTED_AT_ISO,
+        muted: false,
+        lastActivityAt: STARTED_AT_ISO,
+        workStartedAt: STARTED_AT_ISO,
+      },
+    ],
+    chatCount: 0,
+    isComplete: true,
+  };
+}
+
 const EDIT_CALL_ID = "call-implementer-1";
 const STORE_PATH = "src/session/store.ts";
 const STORE_WINDOW = [
@@ -593,26 +618,7 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
       { stream: "project.subscribe", payloadAtOpen: () => ({ projects: [PROJECT] }) },
       {
         stream: "session.subscribe",
-        payloadAtOpen: (): SessionSubscribeResponse => ({
-          subscriptionId: "019b793b-7b60-7061-8510-ada11a5a2403" as SubscriptionId,
-          sessions: [
-            {
-              shape: "project",
-              sessionId: SESSION_ID,
-              projectId: PROJECT.projectId,
-              name: "Split the session store",
-              branch: BRANCH,
-              state: "active",
-              activity: "running",
-              activityRenewedAt: STARTED_AT_ISO,
-              muted: false,
-              lastActivityAt: STARTED_AT_ISO,
-              workStartedAt: STARTED_AT_ISO,
-            },
-          ],
-          chatCount: 0,
-          isComplete: true,
-        }),
+        payloadAtOpen: transcriptListing,
       },
       {
         stream: "agent.subscribe",

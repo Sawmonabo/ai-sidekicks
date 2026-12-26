@@ -29,6 +29,14 @@ export class HeldReplyQueue {
     return this.#held.length;
   }
 
+  /** The next settlement the playback driver needs to reach. */
+  public get nextDueAtMs(): number {
+    return this.#held.reduce(
+      (next, reply) => Math.min(next, reply.dueAtMs),
+      Number.POSITIVE_INFINITY,
+    );
+  }
+
   /** Park one reply. `false` when the queue is already at its cap. */
   public hold(dueAtMs: number, settle: (outcome: ScenarioReplyOutcome) => void): boolean {
     if (this.#held.length >= this.#cap) {

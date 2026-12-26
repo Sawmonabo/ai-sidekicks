@@ -18,6 +18,7 @@ import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentSubscribeEntry } from "@ai-sidekicks/contracts/agent/methods";
 import { RUN_INITIAL_STATE, type RunState } from "@ai-sidekicks/contracts/run/state";
+import { transcriptRowContentOf } from "@ai-sidekicks/contracts/transcript/content";
 import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 
 import type { ScenarioBeat } from "../scenario.js";
@@ -118,6 +119,57 @@ export function composeScriptBeats(options: ScriptOptions): readonly ScenarioBea
     };
   });
 }
+
+/**
+ * Replay the last existing reply as one row receiving one word per tick. Keep every separator
+ * with its word, and let the regular composer assign dense positions to the pieces and tail.
+ */
+export function streamLastReply(options: ScriptOptions): readonly ScenarioBeat[] {
+  const { entries } = options;
+  const index = entries.findLastIndex((entry) => entry.kind === "agent.message.sent");
+  const reply = entries[index];
+  const words = reply?.body?.match(/\s*\S+\s*/gu);
+  if (!reply || !words?.length) throw new RangeError("No scripted reply to stream");
+  const encoder = new TextEncoder();
+  const pieces = words.map((body, position) => ({
+    ...reply,
+    body,
+    atMs: reply.atMs + position * STREAM_BEAT_SPACING_MS,
+    payload: { ...reply.payload, contentLength: encoder.encode(body).byteLength },
+  }));
+  const shift = (words.length - 1) * STREAM_BEAT_SPACING_MS;
+  const beats = composeScriptBeats({
+    ...options,
+    entries: [
+      ...entries.slice(0, index),
+      ...pieces,
+      ...entries.slice(index + 1).map((entry) => ({ ...entry, atMs: entry.atMs + shift })),
+    ],
+  });
+  const rowId = beats[index]!.event.id;
+  let offset = 0;
+  return beats.map<ScenarioBeat>((beat, position) => {
+    const part = pieces[position - index];
+    if (!part) return beat;
+    const { body, payload } = part;
+    const byteLength = payload.contentLength;
+    const piece = { rowId, offset, content: transcriptRowContentOf(payload, { body, byteLength }) };
+    offset += byteLength;
+    return {
+      ...beat,
+      event: {
+        ...beat.event,
+        piece,
+        ...(position === index + pieces.length - 1 && {
+          endedRows: [{ rowId }] satisfies ScenarioBeat["event"]["endedRows"],
+        }),
+      },
+    };
+  });
+}
+
+/** Scenario time between the pieces of a streaming reply. */
+export const STREAM_BEAT_SPACING_MS = 200;
 
 /**
  * The cursor the beat at one log position is delivered with, for a reply that hands a position

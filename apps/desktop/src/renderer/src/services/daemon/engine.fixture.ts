@@ -8,7 +8,7 @@
 // delivers, is guarded here by the disposed flag. Attaching a sink needs no guard, since
 // `dispose()` clears the emitters.
 
-import { ManualClock, type Clock } from "#renderer/lib/clock.js";
+import { ManualClock, RealClock, type Clock, type ScheduledHandle } from "#renderer/lib/clock.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { parseInstant } from "#renderer/lib/instant.js";
 import { reportTripwire } from "#renderer/lib/tripwires/registry.js";
@@ -21,7 +21,7 @@ import {
   type ScenarioSubscribeOptions,
 } from "./event/delivery.fixture.js";
 import type { ScenarioReplyFor } from "./scenario/reply.fixture.js";
-import type { Scenario } from "#fixtures/scenario.js";
+import { sessionsOf, type Scenario } from "#fixtures/scenario.js";
 
 /**
  * Scripted replies the engine holds waiting for the frozen clock. A held reply is one
@@ -56,6 +56,7 @@ export interface ScenarioEngineOptions {
 export class ScenarioEngine {
   readonly #scenario: Scenario;
   readonly #clock: ManualClock;
+  readonly #history: readonly ScenarioEngine[];
   // Who is listening, and the record of what has landed.
   readonly #delivery = new ScenarioDelivery();
   readonly #heldReplies = new HeldReplyQueue(SCENARIO_PENDING_REPLY_CAP);
@@ -70,16 +71,39 @@ export class ScenarioEngine {
   #deliveredBeatCount = 0;
   #disposed = false;
 
-  public constructor(options: ScenarioEngineOptions) {
+  public constructor(options: ScenarioEngineOptions, clock?: ManualClock) {
     this.#scenario = options.scenario;
     // Not `Date.parse`: it answers `NaN` for a start that is not an instant, so no beat would
     // ever be due. The epoch is a visibly wrong start; silence is an invisible one.
     const declaredStart = parseInstant(options.scenario.startedAtIso);
-    this.#clock = new ManualClock(declaredStart.epochMilliseconds ?? 0);
+    this.#clock = clock ?? new ManualClock(declaredStart.epochMilliseconds ?? 0);
+    // A historical session opens at its tail. It shares the launch clock, but keeps its own
+    // cursors, log, subscribers and request history even while another session streams.
+    this.#history = sessionsOf(options.scenario)
+      .slice(1)
+      .map((scenario) => {
+        const session = new ScenarioEngine({ scenario }, this.#clock);
+        session.#delivery.admitScriptedBeats(scenario.beats);
+        session.#deliveredBeatCount = scenario.beats.length;
+        return session;
+      });
+    if (this.#history.length) {
+      // Open the live transcript just before its word stream, with the earlier rows in place.
+      const beats = options.scenario.beats;
+      const firstPiece = beats.findIndex((beat) => beat.event.piece);
+      this.advance(beats[firstPiece - 1]?.atMs ?? 0);
+    }
   }
 
   public get scenario(): Scenario {
     return this.#scenario;
+  }
+
+  /** A machine request uses the launch script. A grouped session request must name a member. */
+  public sessionFor(sessionId: unknown): ScenarioEngine | undefined {
+    if (sessionId === undefined || sessionId === this.#scenario.sessionId || !this.#history.length)
+      return this;
+    return this.#history.find((session) => session.scenario.sessionId === sessionId);
   }
 
   /** The frozen clock. Every app subsystem in fixture mode reads this one. */
@@ -123,6 +147,52 @@ export class ScenarioEngine {
   }
 
   /**
+   * Pace an interactive launch. The script, pending calls and renderer still read one manual
+   * clock. The host wakes it for a paint or its nearest deadline and sleeps between them.
+   */
+  public play(): () => void {
+    const host = new RealClock();
+    let last = host.now();
+    let handle: ScheduledHandle | undefined;
+    let advancing = false;
+    let active = true;
+    const wake = (): void => {
+      if (!active || advancing || this.#disposed) return;
+      if (handle !== undefined) host.cancel(handle);
+      else last = host.now();
+      handle = undefined;
+      if (this.#clock.pendingFrameCount) {
+        handle = host.scheduleFrame(tick);
+        return;
+      }
+      const delay = Math.min(
+        this.#clock.nextTimeoutAt - this.#clock.now(),
+        this.#nextDeliveryDelay(),
+        ...this.#history.map((session) => session.#nextDeliveryDelay()),
+      );
+      if (Number.isFinite(delay)) {
+        handle = host.scheduleTimeout(tick, Math.max(0, delay - (host.now() - last)));
+      }
+    };
+    const tick = (): void => {
+      handle = undefined;
+      advancing = true;
+      const now = host.now();
+      this.advance(Math.max(0, now - last));
+      this.runFrame();
+      advancing = false;
+      wake();
+    };
+    this.#clock.onScheduled = wake;
+    wake();
+    return () => {
+      active = false;
+      this.#clock.onScheduled = undefined;
+      if (handle !== undefined) host.cancel(handle);
+    };
+  }
+
+  /**
    * Advance the frozen clock and deliver every beat that falls due. After `dispose()` it drops
    * the advance and fires the tripwire, since a timer that outlives its pane is a real bug.
    */
@@ -149,12 +219,17 @@ export class ScenarioEngine {
     }
     const due = beats.slice(this.#deliveredBeatCount, dueEnd);
     this.#elapsedMs = target;
+    for (const session of this.#history) session.#elapsedMs = target;
     this.#clock.advance(deltaMs);
     // Held replies are released before this advance's beats, so a caller cannot observe a beat
     // delivered by an advance whose own reply it is still waiting on. Notices follow replies,
     // since each is pushed by a reply that has already settled.
     this.#heldReplies.releaseThrough(this.#elapsedMs);
     this.#heldNotices.releaseThrough(this.#elapsedMs);
+    for (const session of this.#history) {
+      session.#heldReplies.releaseThrough(target);
+      session.#heldNotices.releaseThrough(target);
+    }
     if (due.length > 0) {
       this.#deliveredBeatCount += due.length;
       this.#delivery.admitScriptedBeats(due);
@@ -196,6 +271,8 @@ export class ScenarioEngine {
     return new Promise<ScenarioReplyOutcome>((resolve) => {
       if (!this.#heldReplies.hold(dueAtMs, resolve)) {
         resolve("backlog-full");
+      } else {
+        this.#clock.onScheduled?.();
       }
     });
   }
@@ -279,11 +356,13 @@ export class ScenarioEngine {
       deliver();
       return true;
     }
-    return this.#heldNotices.hold(this.#elapsedMs + afterMs, (outcome) => {
+    const held = this.#heldNotices.hold(this.#elapsedMs + afterMs, (outcome) => {
       if (outcome === "due") {
         deliver();
       }
     });
+    if (held) this.#clock.onScheduled?.();
+    return held;
   }
 
   /**
@@ -305,9 +384,20 @@ export class ScenarioEngine {
    */
   public dispose(): void {
     this.#disposed = true;
+    for (const session of this.#history) session.dispose();
     this.#delivery.clear();
     this.#notices.clear();
     this.#heldReplies.abandonAll();
     this.#heldNotices.abandonAll();
+  }
+
+  #nextDeliveryDelay(): number {
+    return (
+      Math.min(
+        this.#scenario.beats[this.#deliveredBeatCount]?.atMs ?? Number.POSITIVE_INFINITY,
+        this.#heldReplies.nextDueAtMs,
+        this.#heldNotices.nextDueAtMs,
+      ) - this.#elapsedMs
+    );
   }
 }
