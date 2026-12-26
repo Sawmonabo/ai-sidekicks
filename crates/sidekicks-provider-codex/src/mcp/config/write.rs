@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -13,12 +12,10 @@ use sidekicks_provider::driver::mcp_server::write::{
     provider_words_without_values,
 };
 
-use crate::app_server_protocol::{
-    CONFIG_BATCH_WRITE_METHOD, CONFIG_MCP_SERVER_RELOAD_METHOD, ConfigBatchWriteParams, ConfigEdit,
-    MergeStrategy,
-};
+use crate::app_server_protocol::CONFIG_MCP_SERVER_RELOAD_METHOD;
 use crate::config_read::{
     CODEX_INTERNAL_ERROR_CODE, CONFIG_VALIDATION_ERROR_CODE, config_write_error_code,
+    replace_user_settings,
 };
 use crate::lifecycle::CodexDriver;
 use crate::mcp::config::compose::before_members;
@@ -29,26 +26,16 @@ use crate::service::registry::personal_folder::read::{PersonalFolder, PersonalFo
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::transport::connection::CodexAppServerConnection;
 
 /// Codex's code for a write whose expected version is no longer the config's.
 const CONFIG_VERSION_CONFLICT_CODE: &str = "configVersionConflict";
-
-/// The batch write's statuses for a write that landed.
-const LANDED_WRITE_STATUSES: [&str; 2] = ["ok", "okOverridden"];
 
 /// Shown when an edit landed but no reload result is available.
 pub(super) const RELOAD_UNANSWERED_WORDS: &str = "Couldn't confirm that Codex reloaded the change";
 
 /// The words for a switch of a binding whose switch Codex's config does not keep.
 const NO_SWITCH_WORDS: &str = "Codex's config keeps no switch for this server.";
-
-/// The batch write's reply, by the status it names.
-#[derive(Deserialize)]
-struct BatchWriteReply {
-    /// Whether the write landed as written or under an override.
-    status: String,
-}
 
 /// If settlement later verifies the write, it must still report the skipped reload.
 pub(super) fn unconfirmed() -> McpServerWriteOutcome {
@@ -384,25 +371,16 @@ async fn write_user_file(
     cwd: &Path,
 ) -> Result<(), McpServerWriteOutcome> {
     let written_members = written_members(&edits, binding.server_name());
-    let params = ConfigBatchWriteParams {
-        edits: edits
-            .into_iter()
-            .map(|(key_path, value)| ConfigEdit {
-                key_path,
-                merge_strategy: MergeStrategy::Replace,
-                value,
-            })
-            .collect(),
-        expected_version: before.config_version.clone(),
-        file_path: None,
-        reload_user_config: None,
-    };
-    match connection.request(CONFIG_BATCH_WRITE_METHOD, &params).await {
-        Ok(reply) => match read_codex_object::<BatchWriteReply>(reply.get()) {
-            Some(reply) if LANDED_WRITE_STATUSES.contains(&reply.status.as_str()) => Ok(()),
-            // A reply that does not read as a landed write leaves the write's fate unknown.
-            Some(_) | None => Err(unconfirmed()),
-        },
+    match replace_user_settings(
+        connection.into(),
+        edits,
+        before.config_version.clone(),
+        None,
+    )
+    .await
+    {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(unconfirmed()),
         Err(error) => {
             Err(
                 batch_write_failure(connection, error, binding, &written_members, before, cwd)

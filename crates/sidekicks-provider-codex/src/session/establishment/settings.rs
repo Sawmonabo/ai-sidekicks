@@ -36,7 +36,7 @@ use crate::DESCRIPTOR;
 use crate::capabilities::{read_codex_service_model_catalog, read_codex_turn_catalog};
 use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
 use crate::config_read::permission_profiles::{CodexPermissionRequirements, resolve_active_denies};
-use crate::config_read::{read_codex_config, read_codex_requirements};
+use crate::config_read::{FeatureRequirements, read_codex_config, read_codex_requirements};
 use crate::exec_relay::session_environments::require_relay;
 use crate::mcp::session_table::CodexLoadedServers;
 use crate::output_speed::{
@@ -54,9 +54,7 @@ use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::helper_roles::write_codex_helper_roles;
-use crate::session::memory::{
-    MemoryPolicy, MemoryRequirements, other_home_restriction, read_memory_restriction,
-};
+use crate::session::memory::{MemoryPolicy, other_home_restriction, read_memory_restriction};
 use crate::session::starting_level::CodexSessionConfig;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
@@ -780,7 +778,7 @@ struct SessionRequirements {
     #[serde(flatten)]
     permissions: CodexPermissionRequirements,
     #[serde(flatten)]
-    memory: MemoryRequirements,
+    features: FeatureRequirements,
 }
 
 async fn read_selected_permissions_on(
@@ -813,12 +811,12 @@ async fn read_selected_permissions_on(
             memory_restriction: MemoryPolicy::read(
                 &folder.config.memory,
                 &folder.origins,
-                &requirements.memory,
+                &requirements.features,
             )
             .explanation(
                 true,
                 &folder.origins,
-                &requirements.memory,
+                &requirements.features,
                 if service.dependencies().guest.is_some() {
                     PathRules::Posix
                 } else {

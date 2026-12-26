@@ -505,9 +505,9 @@ impl Login {
         }
     }
 
-    // An acknowledged cancel can race credentials already saved. Only the
-    // matching negative completion proves cancellation. Lost evidence goes
-    // through the broker's ordinary unavailable observation.
+    // An acknowledged cancel can race credentials already saved. A matching
+    // negative completion settles the broker's cancellation, but the primary
+    // still needs to confirm its policy. A lost verdict remains unavailable.
     async fn wait_for_end(&mut self, deadline: &mut Instant) -> Option<ProviderSignInEnd> {
         let mut is_input_open = true;
         let mut cancel_answer = None;

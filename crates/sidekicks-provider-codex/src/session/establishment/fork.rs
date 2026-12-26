@@ -13,14 +13,14 @@ use crate::app_server_protocol::{
     AskForApproval, SandboxMode, THREAD_FORK_METHOD, THREAD_NAME_SET_METHOD, ThreadForkParams,
     ThreadSetNameParams,
 };
-use crate::config_read::{read_codex_config, read_codex_requirements, unreadable_config_reply};
+use crate::config_read::{
+    FeatureRequirements, read_codex_config, read_codex_requirements, unreadable_config_reply,
+};
 use crate::lifecycle::naming::quiet_thread_config_from_read;
 use crate::service::home::CodexConversationHome;
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
-use crate::session::memory::{
-    CodexMemorySwitchConfig, MemoryPolicy, MemoryRequirements, other_home_restriction,
-};
+use crate::session::memory::{CodexMemorySwitchConfig, MemoryPolicy, other_home_restriction};
 use crate::session::slots::{CODEX_LET_GO_TIMEOUT, request_unsubscribe};
 use crate::thread::settings::apply_thread_effort;
 use crate::thread::settings::memories::CODEX_GENERATE_MEMORIES_KEY;
@@ -82,7 +82,7 @@ impl CodexSessionEstablishment {
             let memory: CodexMemorySwitchConfig =
                 serde_json::from_value(Value::Object(read.config))
                     .map_err(|_| unreadable_config_reply())?;
-            let requirements = read_codex_requirements::<MemoryRequirements>(&connection)
+            let requirements = read_codex_requirements::<FeatureRequirements>(&connection)
                 .await?
                 .unwrap_or_default();
             if !MemoryPolicy::read(&memory, &read.origins, &requirements).blocked()

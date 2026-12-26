@@ -1,7 +1,7 @@
 //! Codex's settings as the daemon reads them. A reader with a service running on the Codex home it
 //! reads asks Codex itself through `config/read`: the effective config Codex merged from its layers
 //! for a folder or for none, the layer that set each key, and on request each layer as it stands.
-//! The shared privacy and plugin input before a managed start reads the person's
+//! The shared settings input before a managed start reads the person's
 //! `config.toml` itself through [`read_codex_config_file`]. The service's processing region is read
 //! here too, from the host of the base URL its model provider sends requests to.
 
@@ -17,10 +17,15 @@ use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use url::Url;
 
 use crate::app_server_protocol::{
-    CONFIG_READ_METHOD, CONFIG_REQUIREMENTS_READ_METHOD, ConfigReadParams,
-    EXPERIMENTAL_FEATURE_LIST_METHOD, ExperimentalFeatureListParams,
+    CONFIG_BATCH_WRITE_METHOD, CONFIG_READ_METHOD, CONFIG_REQUIREMENTS_READ_METHOD,
+    ConfigBatchWriteParams, ConfigEdit, ConfigReadParams, EXPERIMENTAL_FEATURE_LIST_METHOD,
+    ExperimentalFeatureListParams, MergeStrategy,
 };
 use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
+use crate::thread::settings::memories::{
+    CODEX_LEGACY_MEMORIES_FEATURE, CODEX_LEGACY_MEMORIES_FEATURE_KEY, CODEX_MEMORIES_FEATURE,
+    CODEX_MEMORIES_FEATURE_KEY,
+};
 use crate::transport::connection::{
     CodexAppServerConnection, CodexPageCursors, CodexRequests, read_codex_object, unreadable_reply,
 };
@@ -214,6 +219,49 @@ pub(crate) async fn read_codex_config<'a, Config: DeserializeOwned>(
     read_codex_object(reply.get()).ok_or_else(unreadable_config_reply)
 }
 
+/// A successful user-layer edit does not imply that the effective value changed.
+#[derive(Deserialize)]
+pub(crate) enum ConfigWriteStatus {
+    /// Codex accepted the edit.
+    #[serde(rename = "ok")]
+    Applied,
+    /// A higher layer took precedence.
+    #[serde(rename = "okOverridden")]
+    Overridden,
+}
+
+#[derive(Deserialize)]
+struct BatchWriteReply {
+    status: ConfigWriteStatus,
+}
+
+/// Replace or remove just the selected paths in one versioned user-layer edit.
+/// None means the service replied but did not confirm the write.
+pub(crate) async fn replace_user_settings(
+    connection: CodexRequests<'_>,
+    edits: impl IntoIterator<Item = (String, Value)>,
+    expected_version: Option<String>,
+    reload_user_config: Option<bool>,
+) -> Result<Option<ConfigWriteStatus>, CodexError> {
+    let params = ConfigBatchWriteParams {
+        edits: edits
+            .into_iter()
+            .map(|(key_path, value)| ConfigEdit {
+                key_path,
+                merge_strategy: MergeStrategy::Replace,
+                value,
+            })
+            .collect(),
+        expected_version,
+        file_path: None,
+        reload_user_config,
+    };
+    let reply = connection
+        .request(CONFIG_BATCH_WRITE_METHOD, &params)
+        .await?;
+    Ok(read_codex_object::<BatchWriteReply>(reply.get()).map(|reply| reply.status))
+}
+
 // One page of `experimentalFeature/list`, as far as each feature's name and whether it is on.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -283,10 +331,34 @@ pub(crate) async fn read_feature_switches<const N: usize>(
     }
 }
 
+/// Feature pins from the managed layer on the selected account.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FeatureRequirements {
+    feature_requirements: Option<HashMap<String, bool>>,
+}
+
+impl FeatureRequirements {
+    /// Codex matches requirement names, not dotted user configuration paths.
+    pub(crate) fn pin(&self, name: &str) -> Option<bool> {
+        self.feature_requirements.as_ref()?.get(name).copied()
+    }
+
+    /// Names are applied in sorted order. The memory alias sorts last.
+    pub(crate) fn memory_pin(&self) -> Option<(&'static str, bool)> {
+        self.pin(CODEX_LEGACY_MEMORIES_FEATURE)
+            .map(|value| (CODEX_LEGACY_MEMORIES_FEATURE_KEY, value))
+            .or_else(|| {
+                self.pin(CODEX_MEMORIES_FEATURE)
+                    .map(|value| (CODEX_MEMORIES_FEATURE_KEY, value))
+            })
+    }
+}
+
 /// The managed requirements Codex reports for this home, or `None` on an unrestricted home.
 /// Fails as the request fails or with `CodexError::Transport` for an unreadable reply.
-pub(crate) async fn read_codex_requirements<Requirements: DeserializeOwned>(
-    connection: &CodexAppServerConnection,
+pub(crate) async fn read_codex_requirements<'a, Requirements: DeserializeOwned>(
+    connection: impl Into<CodexRequests<'a>>,
 ) -> Result<Option<Requirements>, CodexError> {
     #[derive(Deserialize)]
     struct Reply<Requirements> {
@@ -298,6 +370,7 @@ pub(crate) async fn read_codex_requirements<Requirements: DeserializeOwned>(
     }
 
     let reply = connection
+        .into()
         .request(CONFIG_REQUIREMENTS_READ_METHOD, &())
         .await?;
     read_codex_object::<Reply<Requirements>>(reply.get())

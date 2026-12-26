@@ -22,7 +22,9 @@ use super::slots::no_live_session_refusal;
 use crate::account::memory::{
     CodexMemorySettings, CodexMemoryStore, read_effective_config, resolve_codex_memory_store,
 };
-use crate::config_read::{read_codex_config, read_codex_requirements, read_feature_switch};
+use crate::config_read::{
+    FeatureRequirements, read_codex_config, read_codex_requirements, read_feature_switch,
+};
 use crate::lifecycle::{CodexDriver, internal};
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::CodexServiceRegistry;
@@ -36,7 +38,7 @@ mod conversation_modes;
 mod policy;
 
 pub(super) use policy::{
-    CodexMemorySwitchConfig, MemoryPolicy, MemoryRequirements, other_home_restriction,
+    CodexMemorySwitchConfig, MemoryPolicy, other_home_restriction,
     restriction as read_memory_restriction,
 };
 
@@ -136,7 +138,7 @@ impl CodexDriver {
         let connection = &home.connection;
         let folder = sidekicks_platforms::wsl::process_path(&session.working_folder);
         let read = read_codex_config::<Value>(connection, Some(Path::new(&folder)), false).await?;
-        let requirements = read_codex_requirements::<MemoryRequirements>(connection)
+        let requirements = read_codex_requirements::<FeatureRequirements>(connection)
             .await?
             .unwrap_or_default();
         let config: CodexMemorySwitchConfig =
@@ -297,7 +299,7 @@ mod tests {
     use sidekicks_provider::driver::test_registry::new_session_id;
 
     use super::{
-        CodexMemorySwitchConfig, MemoryPolicy, MemoryRequirements, compose_codex_memory_read,
+        CodexMemorySwitchConfig, FeatureRequirements, MemoryPolicy, compose_codex_memory_read,
     };
     use crate::account::memory::CodexMemorySettings;
     use crate::service::home::{CodexConversationHome, CodexHomeKind, CodexServiceHome};
@@ -409,7 +411,7 @@ mod tests {
         let auto_memory = is_on.then_some(true);
         let is_feature_on = auto_memory.unwrap_or_default();
         let memory = CodexMemorySwitchConfig::default();
-        let policy = MemoryPolicy::read(&memory, &HashMap::new(), &MemoryRequirements::default());
+        let policy = MemoryPolicy::read(&memory, &HashMap::new(), &FeatureRequirements::default());
         let settings = CodexMemorySettings::read(config, is_feature_on).expect("the config reads");
         let is_enabled = policy.enabled(&memory, auto_memory, is_feature_on);
         compose_codex_memory_read(new_session_id(), home, settings, Some(is_enabled), kept)

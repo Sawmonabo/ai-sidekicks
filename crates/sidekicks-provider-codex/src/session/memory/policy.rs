@@ -12,7 +12,8 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::wsl::GuestHome;
 
 use crate::config_read::{
-    CodexConfigLayerSource, CodexConfigOrigin, read_codex_config, read_codex_requirements,
+    CodexConfigLayerSource, CodexConfigOrigin, FeatureRequirements, read_codex_config,
+    read_codex_requirements,
 };
 use crate::service::home::CodexHomeKind;
 use crate::service::registry::CodexServiceRegistry;
@@ -21,8 +22,8 @@ use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::thread::settings::memories::{
-    CODEX_GENERATE_MEMORIES_KEY, CODEX_LEGACY_MEMORIES_FEATURE, CODEX_LEGACY_MEMORIES_FEATURE_KEY,
-    CODEX_MEMORIES_FEATURE, CODEX_MEMORIES_FEATURE_KEY, CODEX_USE_MEMORIES_KEY,
+    CODEX_GENERATE_MEMORIES_KEY, CODEX_LEGACY_MEMORIES_FEATURE_KEY, CODEX_MEMORIES_FEATURE_KEY,
+    CODEX_USE_MEMORIES_KEY,
 };
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -44,28 +45,6 @@ struct MemoryKeys {
     generate_memories: Option<bool>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub(in crate::session) struct MemoryRequirements {
-    feature_requirements: Option<HashMap<String, bool>>,
-}
-
-impl MemoryRequirements {
-    // The provider applies feature names in sorted order. The legacy alias sorts last
-    // and resolves to the same feature. Dotted config paths are not feature names.
-    fn pinned(&self) -> Option<(&'static str, bool)> {
-        let requirements = self.feature_requirements.as_ref()?;
-        requirements
-            .get(CODEX_LEGACY_MEMORIES_FEATURE)
-            .map(|value| (CODEX_LEGACY_MEMORIES_FEATURE_KEY, *value))
-            .or_else(|| {
-                requirements
-                    .get(CODEX_MEMORIES_FEATURE)
-                    .map(|value| (CODEX_MEMORIES_FEATURE_KEY, *value))
-            })
-    }
-}
-
 /// The three independent controls that can prevent the session choice from taking effect.
 pub(in crate::session) struct MemoryPolicy {
     feature_key: &'static str,
@@ -79,7 +58,7 @@ impl MemoryPolicy {
     pub(in crate::session) fn read(
         config: &CodexMemorySwitchConfig,
         origins: &HashMap<String, CodexConfigOrigin>,
-        requirements: &MemoryRequirements,
+        requirements: &FeatureRequirements,
     ) -> Self {
         let held = |key: &str, value: Option<bool>| {
             value.filter(|_| {
@@ -92,7 +71,7 @@ impl MemoryPolicy {
                 })
             })
         };
-        let (feature_key, feature) = if let Some((key, value)) = requirements.pinned() {
+        let (feature_key, feature) = if let Some((key, value)) = requirements.memory_pin() {
             (key, Some(value))
         } else if let Some(legacy) = config.features.as_ref().and_then(|f| f.memory_tool) {
             (
@@ -144,7 +123,7 @@ impl MemoryPolicy {
         &self,
         enabled: bool,
         origins: &HashMap<String, CodexConfigOrigin>,
-        requirements: &MemoryRequirements,
+        requirements: &FeatureRequirements,
         rules: PathRules,
     ) -> Option<ComposedText> {
         let key = self.restriction(enabled)?;
@@ -154,7 +133,7 @@ impl MemoryPolicy {
             format!("Choice saved · Managed settings control {key}")
         };
         if requirements
-            .pinned()
+            .memory_pin()
             .is_none_or(|(required, _)| required != key)
             && let Some(file) = origins
                 .get(key)
@@ -249,7 +228,7 @@ pub(in crate::session) async fn restriction(
 ) -> Result<Option<ComposedText>, CodexError> {
     let read =
         read_codex_config::<CodexMemorySwitchConfig>(connection, Some(folder), false).await?;
-    let requirements = read_codex_requirements::<MemoryRequirements>(connection)
+    let requirements = read_codex_requirements::<FeatureRequirements>(connection)
         .await?
         .unwrap_or_default();
     let policy = MemoryPolicy::read(&read.config, &read.origins, &requirements);
@@ -265,7 +244,7 @@ mod tests {
     use serde_json::{Value, json};
     use sidekicks_platforms::PathRules;
 
-    use super::{CodexMemorySwitchConfig, MemoryPolicy, MemoryRequirements, restriction};
+    use super::{CodexMemorySwitchConfig, FeatureRequirements, MemoryPolicy, restriction};
     use crate::config_read::CodexConfigRead;
     use crate::transport::connection::scripted_service::scripted_connection;
 
@@ -377,7 +356,7 @@ mod tests {
             serde_json::from_value(json!({"config": config, "origins": origins}))
                 .expect("the read parses");
         let policy =
-            MemoryPolicy::read(&read.config, &read.origins, &MemoryRequirements::default());
+            MemoryPolicy::read(&read.config, &read.origins, &FeatureRequirements::default());
         let actual = policy.restriction(is_enabled).map(|key| {
             let file = read
                 .origins

@@ -154,10 +154,13 @@ impl CodexLoadedServers {
         level: PermissionLevel,
     ) {
         if let Some(admitted) = self.admits_apps {
-            if admitted {
-                config.remove("features.apps");
-            } else {
-                config.insert("features.apps".to_owned(), Value::Bool(false));
+            // Either spelling in the profile can enable the same feature.
+            for key in ["features.apps", "features.connectors"] {
+                if admitted {
+                    config.remove(key);
+                } else {
+                    config.insert(key.to_owned(), Value::Bool(false));
+                }
             }
         }
         if !self.has_connector_approvals() {
