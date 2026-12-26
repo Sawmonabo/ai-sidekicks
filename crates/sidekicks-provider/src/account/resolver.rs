@@ -33,17 +33,20 @@ use sidekicks_store::database::stored_column::{closed_word, optional_text_column
 use crate::account::credential_home::CredentialHome;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observed_auth_modes::{ObservedAuthModeRead, ObservedAuthModes};
-use crate::account::registry::ProviderAccountRegistry;
 use crate::account::registry::record::{ACCOUNT_HEALTH_SQL, query_registered_account};
 use crate::account::registry::tokens::SealedTokens;
+use crate::account::registry::{
+    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY, ProviderAccountRegistry,
+};
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader,
     ProviderDescriptor, ProviderDescriptorLookup,
 };
 
-/// The statements the accounts reader prepares on a read connection: the current account and one
-/// registered account, plus the authorization to read a sealed token.
-pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize = 3;
+/// The accounts reader shares the registry's pool, including its registered account and
+/// sealed token queries. Only the current account query needs another slot.
+pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize =
+    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY + 1;
 
 // The removal's marking write clears the mark, so a row marked for removal is never current.
 static SELECT_CURRENT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {

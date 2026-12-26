@@ -121,7 +121,10 @@ struct RecordingPublisher(mpsc::UnboundedSender<ProviderAccountNotification>);
 
 /// A watcher that records each account it is handed.
 #[derive(Default)]
-pub(crate) struct RecordingWatcher(Mutex<Vec<ProviderAccountId>>);
+pub(crate) struct RecordingWatcher {
+    watched: Mutex<Vec<ProviderAccountId>>,
+    invalidated: Mutex<Vec<ProviderAccountId>>,
+}
 
 impl ScriptedFlow {
     /// Ends the flow as `end`.
@@ -264,8 +267,12 @@ impl ProviderAccountNotificationPublisher for RecordingPublisher {
 }
 
 impl SignedInAccountWatcher for RecordingWatcher {
+    fn invalidate_windows(&self, account_id: &ProviderAccountId) {
+        lock(&self.invalidated).push(account_id.clone());
+    }
+
     fn watch_signed_in(&self, account: &RegisteredAccount) {
-        lock(&self.0).push(account.account_id.clone());
+        lock(&self.watched).push(account.account_id.clone());
     }
 
     fn recover_watch(&self, _account_id: &ProviderAccountId) {
@@ -570,7 +577,7 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
             .expect("the settled attempt frees the account's home"),
     );
     // A finished sign-in, new or registered, is observed from then on, and no other end is.
-    let watched = lock(&watcher.0).clone();
+    let watched = lock(&watcher.watched).clone();
     if outcome == ProviderSignInOutcome::Succeeded {
         assert_eq!(watched, vec![flow.account_id.clone()]);
     } else {
@@ -733,7 +740,7 @@ async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
             .expect("the account reads"),
         after_reset
     );
-    assert!(lock(&watcher.0).is_empty());
+    assert!(lock(&watcher.watched).is_empty());
     assert!(published.try_recv().is_err(), "nothing more is published");
 }
 

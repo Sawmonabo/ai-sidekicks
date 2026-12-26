@@ -16,7 +16,7 @@ use sidekicks_ipc::registry::{
 use sidekicks_provider::account::credential_home::{
     CredentialHomeResetError, reset_credential_home,
 };
-use sidekicks_provider::account::sign_in::ProviderSignInError;
+use sidekicks_provider::account::sign_in::{ProviderSignInError, SignedInAccountWatcher};
 use tokio::sync::oneshot;
 
 use super::ProviderAccountMethodSources;
@@ -38,11 +38,11 @@ pub(super) fn register_provider_account_credential_home_reset(
                 let method = ProviderAccountCredentialHomeReset::DESCRIPTOR.method;
                 let device = context.calling_device(method)?;
                 let change = sources.sign_in.begin_account_change()?;
-                let account = sources.accounts.read(request.account_id).await?;
                 let in_flight = sources
                     .accounts_in_flight
-                    .begin(account.account_id.clone())
+                    .begin(request.account_id.clone())
                     .ok_or(ProviderSignInError::InFlight)?;
+                let account = sources.accounts.read(request.account_id).await?;
                 let (unanswered, pending) = oneshot::channel();
                 let reset = tokio::spawn(async move {
                     let _change = change;
@@ -79,6 +79,12 @@ pub(super) fn register_provider_account_credential_home_reset(
                                 | CredentialHomeResetError::TokenCleanup(_))
                     ) {
                         let publication = sources.accounts.publication().await;
+                        // The old resets no longer apply, even if the publication read fails.
+                        if account.has_pasted_credential() {
+                            sources.observer.forget(&account.account_id);
+                        } else {
+                            sources.observer.invalidate_windows(&account.account_id);
+                        }
                         let reset = match publication.read(account.account_id.clone()).await {
                             Ok(reset) => reset,
                             Err(source) => {
@@ -93,11 +99,6 @@ pub(super) fn register_provider_account_credential_home_reset(
                             }
                         };
                         sources.publisher.publish_change(method, &device, &reset);
-                        if reset.has_pasted_credential() {
-                            sources.observer.forget(&reset.account_id);
-                        } else {
-                            sources.observer.look_at_windows(account.account_id.clone());
-                        }
                     }
                     Ok::<_, HandlerError>(ProviderAccountCredentialHomeResetResponse {
                         account_id: account.account_id,

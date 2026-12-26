@@ -576,6 +576,14 @@ impl Reservation {
                 reservation.minted = None;
             }
             let publication = registry.publication().await;
+            // A registered completion advances the generation even if the provider
+            // could not name the account or the new row cannot be read.
+            if selected.is_some() {
+                reservation
+                    .services
+                    .watcher
+                    .invalidate_windows(&reservation.account_id);
+            }
             // A resync closes the subscription. Defer it until the terminal result has
             // reached the same broadcast, even for an attempt whose writer must be retained.
             match registry.read(reservation.account_id.clone()).await {

@@ -72,11 +72,10 @@ pub mod record;
 pub mod removal;
 pub(super) mod tokens;
 
-/// The statements the account plane prepares on a read connection: every account, a provider's
-/// accounts, one account, every account id with its removal intent, the workflow runs waiting on
-/// an account, the stored quota readings, one account's read hold, and the window start's two, an
-/// account's window resets and its last window-start turn, plus sealed token authorization.
-pub const PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY: usize = 10;
+/// The registry reads all accounts, a provider's accounts, one account, removal intents,
+/// waiting workflow runs, display label use, wake helper use and sealed token authorization.
+/// The observer also reads stored quotas, the read hold, resets and the last window-start turn.
+pub const PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY: usize = 12;
 
 // The provider's first account becomes its current one; a later one leaves the mark where it is.
 static INSERT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -517,6 +516,20 @@ impl ProviderAccountRegistry {
         run_on_blocking_thread(move || clear_minted_mark(&data, &home))
             .await
             .map_err(ProviderAccountRegistryError::from)
+    }
+
+    /// Whether any registered account has opted into the machine's wake helper. Fails when
+    /// the stored switches cannot be read.
+    pub async fn uses_wake_helper(&self) -> Result<bool, ProviderAccountRegistryError> {
+        self.reads
+            .read(ReadLength::Short, |connection| {
+                const SQL: &str = "SELECT EXISTS (SELECT 1 FROM provider_accounts
+                    WHERE removal_intent = 0 AND wake_for_window_start_enabled = 1)";
+                Ok(connection
+                    .prepare_cached(SQL)?
+                    .query_row([], |row| row.get(0))?)
+            })
+            .await
     }
 
     /// Every registered account, or `provider`'s alone, oldest first. Fails when the accounts

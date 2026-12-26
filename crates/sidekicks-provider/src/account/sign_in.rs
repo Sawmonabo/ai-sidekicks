@@ -102,6 +102,10 @@ pub trait ProviderAccountNotificationPublisher: Send + Sync {
 /// Where an account the broker signed in goes to be observed from then on: the background
 /// observer, which reads it on its schedule.
 pub trait SignedInAccountWatcher: Send + Sync {
+    /// Withdraw the previous login's window timer and wake, leaving its observation
+    /// interval alone. A replacement login may still fail to name the account.
+    fn invalidate_windows(&self, account_id: &ProviderAccountId);
+
     /// Starts observing `account`, which a sign-in just finished on; a failure is the watcher's
     /// to log.
     fn watch_signed_in(&self, account: &RegisteredAccount);

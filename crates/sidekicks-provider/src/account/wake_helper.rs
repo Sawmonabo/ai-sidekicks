@@ -14,13 +14,14 @@ use sidekicks_contracts::provider::account::methods::{
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::{Spawner, WakeHelper, WakeHelperError, WakeHelperStatus, WakeReply};
 use sidekicks_std::text_cut::cut_to_code_points;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::RwLock;
 
 /// The wake helper the window start books its wakes on and the account settings install.
 pub trait MachineWakeHelper: Send + Sync {
-    /// Order wake switch changes across accounts, from checking the installation through
-    /// committing the setting and removing the helper if the last switch turned off.
-    fn hold_settings(&self) -> BoxFuture<'_, MutexGuard<'_, ()>>;
+    /// A write orders changes across accounts, from checking the installation through
+    /// committing the setting and removing an unused helper. A status read can take a shared
+    /// hold without waiting for an administrator prompt.
+    fn settings(&self) -> &RwLock<()>;
 
     /// Books a wake one minute before `asked_at` and answers the helper's reply. Fails when the
     /// helper cannot be reached or answers no reply it writes.
@@ -44,7 +45,7 @@ pub trait MachineWakeHelper: Send + Sync {
 
 /// The system's wake helper, installed from the helper program the service ships beside it.
 pub struct SystemWakeHelper {
-    settings: Mutex<()>,
+    settings: RwLock<()>,
     helper: WakeHelper,
     spawner: Spawner,
     helper_program: PathBuf,
@@ -68,7 +69,7 @@ pub enum WakeHelperCall {
 /// status it is set to, and installs unless told to refuse.
 #[cfg(any(test, feature = "test-support"))]
 pub struct ScriptedWakeHelper {
-    settings: Mutex<()>,
+    settings: RwLock<()>,
     calls: std::sync::Mutex<Vec<WakeHelperCall>>,
     status: std::sync::Mutex<WakeHelperStatus>,
     is_install_refused: std::sync::atomic::AtomicBool,
@@ -99,7 +100,7 @@ impl SystemWakeHelper {
     /// administrator prompt.
     pub fn new(helper: WakeHelper, spawner: Spawner, helper_program: PathBuf) -> Self {
         Self {
-            settings: Mutex::default(),
+            settings: RwLock::default(),
             helper,
             spawner,
             helper_program,
@@ -108,8 +109,8 @@ impl SystemWakeHelper {
 }
 
 impl MachineWakeHelper for SystemWakeHelper {
-    fn hold_settings(&self) -> BoxFuture<'_, MutexGuard<'_, ()>> {
-        self.settings.lock().boxed()
+    fn settings(&self) -> &RwLock<()> {
+        &self.settings
     }
 
     fn book(&self, asked_at: SystemTime) -> BoxFuture<'_, Result<WakeReply, WakeHelperError>> {
@@ -147,7 +148,7 @@ impl ScriptedWakeHelper {
     /// A helper that reads as `status`.
     pub fn new(status: WakeHelperStatus) -> Self {
         Self {
-            settings: Mutex::default(),
+            settings: RwLock::default(),
             calls: std::sync::Mutex::default(),
             status: std::sync::Mutex::new(status),
             is_install_refused: std::sync::atomic::AtomicBool::new(false),
@@ -176,8 +177,8 @@ impl ScriptedWakeHelper {
 
 #[cfg(any(test, feature = "test-support"))]
 impl MachineWakeHelper for ScriptedWakeHelper {
-    fn hold_settings(&self) -> BoxFuture<'_, MutexGuard<'_, ()>> {
-        self.settings.lock().boxed()
+    fn settings(&self) -> &RwLock<()> {
+        &self.settings
     }
 
     fn book(&self, asked_at: SystemTime) -> BoxFuture<'_, Result<WakeReply, WakeHelperError>> {

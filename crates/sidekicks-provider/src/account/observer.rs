@@ -53,7 +53,7 @@ use crate::account::credential_home::{
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::{AccountHomeActEnded, AccountHomeFlights, AccountHomeLock};
 use crate::account::observer::schedule::ObservationSchedule;
-use crate::account::observer::window_start::{WindowStartTimers, WindowStartWakes};
+use crate::account::observer::window_start::schedule::WindowSchedule;
 use crate::account::registry::{
     HealthObservation, HealthObserver, ProviderAccountRegistry, RegisteredAccount,
 };
@@ -256,8 +256,7 @@ struct ObserverShared {
     // The accounts whose turn-end read a live turn turned away, read again once a turn closes.
     turn_end_reads_owed: Mutex<HashSet<ProviderAccountId>>,
     schedule: ObservationSchedule,
-    window_timers: WindowStartTimers,
-    window_wakes: WindowStartWakes,
+    windows: WindowSchedule,
     wake_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -311,15 +310,15 @@ impl ProviderAccountObserver {
                         }
                     }),
                 ),
-                window_timers: WindowStartTimers::new(
+                windows: WindowSchedule::new(
                     deps.scheduler,
+                    deps.wake_helper,
                     Arc::new(move |account_id| {
                         if let Some(shared) = window_due.upgrade() {
                             shared.spawn_window_start(account_id);
                         }
                     }),
                 ),
-                window_wakes: WindowStartWakes::new(deps.wake_helper),
                 wake_watch: Mutex::default(),
             }
         });
@@ -358,15 +357,16 @@ impl ProviderAccountObserver {
     /// sign-in just read it, and looks at its windows now; an account of a provider with no limits
     /// read is not scheduled. Refused once the scheduler has stopped.
     pub fn watch(&self, account: &RegisteredAccount) -> Result<(), ProviderAccountObserverError> {
-        if self.can_schedule(account) {
+        let watched = if self.can_schedule(account) {
             self.shared
                 .schedule
-                .watch(account.account_id.clone(), schedule::OBSERVATION_INTERVAL)?;
+                .watch(account.account_id.clone(), schedule::OBSERVATION_INTERVAL)
         } else {
             self.shared.schedule.forget(&account.account_id);
-        }
-        Arc::clone(&self.shared).spawn_window_start(account.account_id.clone());
-        Ok(())
+            Ok(())
+        };
+        self.look_at_windows(account);
+        watched.map_err(Into::into)
     }
 
     fn can_schedule(&self, account: &RegisteredAccount) -> bool {
@@ -378,22 +378,29 @@ impl ProviderAccountObserver {
     /// Stops observing a removed or signed-out account, forgets its last read and cancels its wake.
     pub fn forget(&self, provider_account_id: &ProviderAccountId) {
         self.shared.schedule.forget(provider_account_id);
-        self.shared.window_timers.forget(provider_account_id);
+        self.invalidate_windows(provider_account_id);
         lock(&self.shared.accounts).remove(provider_account_id);
         lock(&self.shared.turn_end_reads_owed).remove(provider_account_id);
-        Arc::clone(&self.shared).spawn_wake_cancel(provider_account_id.clone());
     }
 
-    /// Looks at `provider_account_id`'s windows again in a task of its own, after its window
-    /// start or wake switch changed, so its timer and its booked wake follow the switches.
-    pub fn look_at_windows(&self, provider_account_id: ProviderAccountId) {
-        Arc::clone(&self.shared).spawn_window_start(provider_account_id);
+    /// Withdraw disabled timers and wakes together with the setting. A fresh look reads the
+    /// next reset and applies its wake after the publication hold is released.
+    pub fn look_at_windows(&self, account: &RegisteredAccount) {
+        if !self.shared.can_start_windows(account) {
+            self.invalidate_windows(&account.account_id);
+            return;
+        }
+        if !account.wake_for_window_start_enabled {
+            self.shared.windows.disable_wake(&account.account_id);
+            Arc::clone(&self.shared).spawn_wake_update();
+        }
+        Arc::clone(&self.shared).spawn_window_start(account.account_id.clone());
     }
 
     /// Stops every account's job, timer and the wake watch; a read or turn under way finishes.
     pub fn stop(&self) {
         self.shared.schedule.forget_all();
-        self.shared.window_timers.forget_all();
+        self.shared.windows.stop();
         if let Some(wake_watch) = lock(&self.shared.wake_watch).take() {
             wake_watch.abort();
         }
@@ -450,6 +457,11 @@ impl AccountTurnObserver for ProviderAccountObserver {
 }
 
 impl SignedInAccountWatcher for ProviderAccountObserver {
+    fn invalidate_windows(&self, account_id: &ProviderAccountId) {
+        self.shared.windows.forget(account_id);
+        Arc::clone(&self.shared).spawn_wake_update();
+    }
+
     /// Watches the account as [`ProviderAccountObserver::watch`] does, its failure logged: it fails
     /// only once the scheduler has stopped, which the daemon's stop does.
     fn watch_signed_in(&self, account: &RegisteredAccount) {

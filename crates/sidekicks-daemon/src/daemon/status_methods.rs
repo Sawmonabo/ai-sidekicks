@@ -249,15 +249,20 @@ async fn read_wake_helper(
     let Some(helper) = &deps.wake_helper else {
         return Ok(None);
     };
-    let accounts = deps.accounts.list(None).await?;
-    if !accounts
-        .iter()
-        .any(|account| account.wake_for_window_start_enabled)
-    {
+    // Omit a changing installation instead of delaying the whole status behind a prompt.
+    let Ok(_settings) = helper.settings().try_read() else {
+        return Ok(None);
+    };
+    if !deps.accounts.uses_wake_helper().await? {
         return Ok(None);
     }
     match helper.status().await {
-        Ok(status) => Ok(Some(wake_helper_state(status))),
+        // A removal can withdraw the last account while the system checks the helper.
+        Ok(status) => Ok(deps
+            .accounts
+            .uses_wake_helper()
+            .await?
+            .then(|| wake_helper_state(status))),
         Err(error) => {
             tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),

@@ -23,8 +23,7 @@
 //!   it; the turn runs under the account's home lock, the windows read again there, joined by any
 //!   look while it runs, and one at a time on a provider whose processes run one at a time.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
@@ -33,9 +32,6 @@ use sidekicks_contracts::provider::account::record::{
     ProviderAccountHealthState, ProviderAccountId,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_platforms::{WakeRefusal, WakeReply};
-use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::{JobCondition, ScheduleError, ScheduledJobHandle, Scheduler};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
@@ -46,20 +42,21 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observer::{
-    AccountReading, ObserverShared, ProviderAccountObserverError, READ_BOUND, ladder,
-    log_read_failure,
+    AccountReading, ObserverShared, ProviderAccountObserver, ProviderAccountObserverError,
+    READ_BOUND, ladder, log_read_failure,
 };
 use crate::account::registry::{HealthObserver, RegisteredAccount, refusal_or_failure};
 use crate::account::usage_turns::unpriced::UnpricedUsageKey;
 use crate::account::usage_turns::{
     credential_generation_binding, mint_sessionless_turn_id, sessionless_usage_turn_statement,
 };
-use crate::account::wake_helper::MachineWakeHelper;
 use crate::driver::contract::account::{
     ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnReceipt,
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::ports::HeldRequest;
+
+pub(super) mod schedule;
 
 const WINDOW_START_JOB: &str = "provider account window start";
 
@@ -88,139 +85,11 @@ static RECORD_WINDOW_START_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// What a due timer calls with its account; it starts the look and returns at once.
-pub(super) type WindowStartDue = Arc<dyn Fn(ProviderAccountId) + Send + Sync>;
-
-/// Each account's one timer, armed for its earliest window reset ahead.
-pub(super) struct WindowStartTimers {
-    scheduler: Arc<Scheduler>,
-    on_due: WindowStartDue,
-    timers: Mutex<HashMap<ProviderAccountId, ScheduledJobHandle>>,
-}
-
-/// The wake booked on the machine's wake helper for each account's timer, while its wake switch
-/// is on.
-pub(super) struct WindowStartWakes {
-    helper: Option<Arc<dyn MachineWakeHelper>>,
-    booked: tokio::sync::Mutex<HashMap<ProviderAccountId, SystemTime>>,
-}
-
 // An account's stored windows' resets, `None` where none is stored, and its last window-start
 // turn.
 struct AccountWindows {
     resets: Vec<Option<jiff::Timestamp>>,
     last_sent: Option<jiff::Timestamp>,
-}
-
-impl WindowStartTimers {
-    /// Timers on `scheduler`'s wall-clock timer that call `on_due`.
-    pub(super) fn new(scheduler: Arc<Scheduler>, on_due: WindowStartDue) -> Self {
-        Self {
-            scheduler,
-            on_due,
-            timers: Mutex::default(),
-        }
-    }
-
-    /// Arms `account_id`'s timer for `reset` in place of the one it had, or disarms it with
-    /// `None`. Refused once the scheduler has stopped.
-    fn arm(
-        &self,
-        account_id: &ProviderAccountId,
-        reset: Option<SystemTime>,
-    ) -> Result<(), ScheduleError> {
-        let replaced = match reset {
-            Some(reset) => {
-                let on_due = Arc::clone(&self.on_due);
-                let due_account = account_id.clone();
-                let timer = self.scheduler.schedule_at(
-                    WINDOW_START_JOB,
-                    JobCondition::Always,
-                    reset,
-                    move |_| {
-                        on_due(due_account.clone());
-                        async { Ok(()) }.boxed()
-                    },
-                )?;
-                lock(&self.timers).insert(account_id.clone(), timer)
-            }
-            None => lock(&self.timers).remove(account_id),
-        };
-        if let Some(replaced) = replaced {
-            replaced.cancel();
-        }
-        Ok(())
-    }
-
-    /// Disarms `account_id`'s timer.
-    pub(super) fn forget(&self, account_id: &ProviderAccountId) {
-        if let Some(timer) = lock(&self.timers).remove(account_id) {
-            timer.cancel();
-        }
-    }
-
-    /// Disarms every timer.
-    pub(super) fn forget_all(&self) {
-        for (_, timer) in lock(&self.timers).drain() {
-            timer.cancel();
-        }
-    }
-}
-
-impl WindowStartWakes {
-    /// Wakes booked on `helper`; none where the system has no helper.
-    pub(super) fn new(helper: Option<Arc<dyn MachineWakeHelper>>) -> Self {
-        Self {
-            helper,
-            booked: tokio::sync::Mutex::default(),
-        }
-    }
-
-    /// Books `account_id`'s wake for `reset` in place of the one booked before, or cancels it
-    /// with `None`; a time another account still holds is not canceled. A booking the helper
-    /// refuses or cannot take is logged and left unbooked, so the next look books it again.
-    async fn book(&self, account_id: &ProviderAccountId, reset: Option<SystemTime>) {
-        let Some(helper) = &self.helper else {
-            return;
-        };
-        let mut booked = self.booked.lock().await;
-        let before = booked.get(account_id).copied();
-        if before == reset {
-            return;
-        }
-        booked.remove(account_id);
-        if let Some(reset) = reset {
-            match helper.book(reset).await {
-                Ok(WakeReply::Booked) => {
-                    booked.insert(account_id.clone(), reset);
-                }
-                Ok(reply) => {
-                    tracing::warn!(reply = %reply, "the wake helper did not book a window's wake");
-                }
-                Err(error) => tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a window's wake could not be booked"
-                ),
-            }
-        }
-        if let Some(before) = before
-            && !booked.values().any(|held| *held == before)
-        {
-            match helper.cancel(before).await {
-                Ok(WakeReply::Canceled | WakeReply::Refused(WakeRefusal::NotBooked)) => {}
-                Ok(reply) => {
-                    tracing::warn!(
-                        reply = %reply,
-                        "the wake helper did not cancel a window's wake"
-                    );
-                }
-                Err(error) => tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a window's wake could not be canceled"
-                ),
-            }
-        }
-    }
 }
 
 impl AccountWindows {
@@ -275,6 +144,17 @@ impl AccountWindows {
     }
 }
 
+impl ProviderAccountObserver {
+    /// Wait out any booking already in progress and cancel all outstanding wakes before
+    /// uninstalling the helper. Return false if a wake may still be booked.
+    pub async fn release_wakes(&self) -> bool {
+        self.shared
+            .windows
+            .release_wakes(self.shared.wall_clock.as_ref())
+            .await
+    }
+}
+
 impl ObserverShared {
     /// Looks at `provider_account_id`'s windows in a task no caller waits on, its failure written
     /// to the service log.
@@ -286,10 +166,13 @@ impl ObserverShared {
         });
     }
 
-    /// Cancels the wake booked for `provider_account_id`, removed, in a task no caller waits on.
-    pub(super) fn spawn_wake_cancel(self: Arc<Self>, provider_account_id: ProviderAccountId) {
+    /// Drain only changed wake times, without holding up any provider read or turn.
+    pub(super) fn spawn_wake_update(self: Arc<Self>) {
+        if !self.windows.begin_update() {
+            return;
+        }
         tokio::spawn(async move {
-            self.window_wakes.book(&provider_account_id, None).await;
+            self.windows.apply_pending(self.wall_clock.as_ref()).await;
         });
     }
 
@@ -336,22 +219,9 @@ impl ObserverShared {
         self: &Arc<Self>,
         provider_account_id: ProviderAccountId,
     ) -> Result<(), ProviderAccountObserverError> {
-        let account = self.registry.read(provider_account_id.clone()).await?;
-        if !self.can_start_windows(&account) {
-            self.schedule_reset(&account, None).await?;
-            return Ok(());
-        }
-        let Some(legs) = self.window_turn_legs.get(&account.provider).cloned() else {
+        let Some((account, legs)) = self.refresh_windows(&provider_account_id).await? else {
             return Ok(());
         };
-        let now = ladder::timestamp(self.wall_clock.now());
-        let windows =
-            AccountWindows::read(&self.database_reads, provider_account_id.clone()).await?;
-        self.schedule_reset(&account, windows.next_reset(now))
-            .await?;
-        if !windows.has_unstarted_closed_window(now) {
-            return Ok(());
-        }
         let shared = Arc::clone(self);
         let answer = self
             .window_starts
@@ -371,18 +241,47 @@ impl ObserverShared {
         }
     }
 
-    async fn schedule_reset(
-        &self,
-        account: &RegisteredAccount,
-        reset: Option<SystemTime>,
-    ) -> Result<(), ProviderAccountObserverError> {
-        self.window_timers.arm(&account.account_id, reset)?;
-        let wake = reset.filter(|_| account.wake_for_window_start_enabled);
-        self.window_wakes.book(&account.account_id, wake).await;
-        Ok(())
+    // Read and arm under the same hold as switch changes and removal. Only a closed window
+    // needs a turn. Neither the turn nor helper I/O runs under the publication hold.
+    async fn refresh_windows(
+        self: &Arc<Self>,
+        id: &ProviderAccountId,
+    ) -> Result<
+        Option<(RegisteredAccount, Arc<dyn ProviderWindowTurnLegs>)>,
+        ProviderAccountObserverError,
+    > {
+        let turn = async {
+            let _publication = self.registry.publication().await;
+            let account = match self.registry.read(id.clone()).await {
+                Ok(account) => account,
+                Err(ProviderAccountRegistryError::NotFound) => {
+                    self.windows.forget(id);
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let Some(legs) = self
+                .window_turn_legs
+                .get(&account.provider)
+                .filter(|_| self.can_start_windows(&account))
+            else {
+                self.windows.forget(id);
+                return Ok(None);
+            };
+            let windows = AccountWindows::read(&self.database_reads, id.clone()).await?;
+            let now = ladder::timestamp(self.wall_clock.now());
+            self.windows.arm(&account, windows.next_reset(now))?;
+            Ok(windows
+                .has_unstarted_closed_window(now)
+                .then(|| (account, Arc::clone(legs))))
+        }
+        .await;
+        Arc::clone(self).spawn_wake_update();
+        turn
     }
 
-    fn can_start_windows(&self, account: &RegisteredAccount) -> bool {
+    /// Whether a registered account's switches and login permit window starts.
+    pub(super) fn can_start_windows(&self, account: &RegisteredAccount) -> bool {
         account.probe_enabled
             && account.window_start_enabled
             && !account.health.as_ref().is_some_and(|health| {
@@ -397,7 +296,7 @@ impl ObserverShared {
     // Under the home's hold: the windows read again, since a turn that ended since the look may
     // have started them, and one turn spent where a closed window is still not started.
     async fn send_window_turn(
-        &self,
+        self: &Arc<Self>,
         account: RegisteredAccount,
         legs: Arc<dyn ProviderWindowTurnLegs>,
     ) -> Result<(), ProviderAccountObserverError> {
@@ -443,15 +342,7 @@ impl ObserverShared {
             self.store(&account, &reading, HealthObserver::Background)
                 .await?;
             self.schedule.restart(&account.account_id)?;
-            let account = self.registry.read(account.account_id).await?;
-            let reset = if self.can_start_windows(&account) {
-                AccountWindows::read(&self.database_reads, account.account_id.clone())
-                    .await?
-                    .next_reset(ladder::timestamp(self.wall_clock.now()))
-            } else {
-                None
-            };
-            return self.schedule_reset(&account, reset).await;
+            return self.refresh_windows(&account.account_id).await.map(drop);
         }
         self.read_window_turn(&account, |receipt| {
             legs.start_window(
@@ -673,6 +564,7 @@ mod tests {
             .start_windows(account.account_id.clone())
             .await
             .expect("the windows are looked at");
+        fixture.observer.shared.windows.wait_idle().await;
     }
 
     fn window_starts(fixture: &Fixture, provider: &ProviderId) -> usize {

@@ -353,7 +353,13 @@ async fn resupply_token(
         .replace(&hold, resupply.display_label, resupply.billing_mode, &token)
         .await
     {
-        Ok(()) => Ok((account.account_id, account.provider)),
+        Ok(()) => {
+            // A default switch can delay publication of this replacement. Withdraw the
+            // old generation's resets while the account is still held.
+            let _publication = sources.accounts.publication().await;
+            sources.observer.invalidate_windows(&account.account_id);
+            Ok((account.account_id, account.provider))
+        }
         Err(
             error @ (TokenCustodyError::Sealing(_)
             | TokenCustodyError::Registry(_)
@@ -362,6 +368,9 @@ async fn resupply_token(
             // Another window may have read the pending state. Publish the actual row
             // after a rollback, an unresolved write or a commit with a failed handoff.
             let publication = sources.accounts.publication().await;
+            if matches!(error, TokenCustodyError::Handing(_)) {
+                sources.observer.invalidate_windows(&account.account_id);
+            }
             match publication.read(account.account_id.clone()).await {
                 Ok(current) => {
                     sources.publisher.publish_change(method, device, &current);
@@ -402,7 +411,7 @@ async fn update_account(
     // A last uninstall must finish before a later enable can trust the installation.
     // Only wake settings queue behind a prompt. Account publication is held separately.
     let _wake_change = match helper {
-        Some(helper) => Some(helper.hold_settings().await),
+        Some(helper) => Some(helper.settings().write().await),
         None => None,
     };
     let account = sources.accounts.read(request.account_id).await?;
@@ -445,7 +454,7 @@ async fn update_account(
         sources.observer.watch(&account)
     } else {
         if is_window_change {
-            sources.observer.look_at_windows(account.account_id.clone());
+            sources.observer.look_at_windows(&account);
         }
         Ok(())
     };
@@ -488,11 +497,7 @@ async fn remove_unused_wake_helper(
                 .expect("the missing helper's reason is text"),
         });
     }
-    let accounts = sources.accounts.list(None).await?;
-    if accounts
-        .iter()
-        .any(|account| account.wake_for_window_start_enabled)
-    {
+    if sources.accounts.uses_wake_helper().await? || !sources.observer.release_wakes().await {
         return Ok(ProviderWakeHelperState::Installed {});
     }
     match helper.uninstall().await {
