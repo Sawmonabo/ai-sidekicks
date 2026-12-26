@@ -248,7 +248,7 @@ pub fn write_and_flush_while(
         parent,
         publication,
         is_current,
-        ready,
+        |_| ready(),
     )
     .map_err(|error| write_failure(target, error))?
     else {

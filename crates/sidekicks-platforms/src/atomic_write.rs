@@ -301,6 +301,7 @@ pub fn replace_file_atomically_without_flush(
 
 /// Stage through the selected parent, then check the contents and destination before
 /// publication. Check the original file and readiness again after staging checks.
+/// Pass the staged identity to the last check so a durable intent can name this file.
 /// Return the published identity or `None` for a changed file, concurrent
 /// app edit or competing creation. Blocks and fails on filesystem errors.
 pub fn write_file_atomically_while(
@@ -309,7 +310,7 @@ pub fn write_file_atomically_while(
     parent: &HeldFolder,
     publication: ConditionalWrite<'_>,
     is_current: impl FnOnce() -> io::Result<bool>,
-    ready: impl FnOnce() -> bool,
+    ready: impl FnOnce(EntryIdentity) -> bool,
 ) -> Result<Option<EntryIdentity>, AtomicWriteError> {
     let folder = target
         .parent()
@@ -342,14 +343,16 @@ pub fn write_file_atomically_while(
     } else {
         None
     };
-    let mut staged = None;
+    let staged = std::cell::OnceCell::new();
     let written = write_regular_file(
         folder,
         name,
         WritePermissions::Conditional(publication, None),
         Some(parent),
         |file| {
-            staged = Some(crate::open_file_identity(file)?);
+            staged
+                .set(crate::open_file_identity(file)?)
+                .expect("one staged file");
             file.write_all(contents)
         },
         || {
@@ -377,10 +380,10 @@ pub fn write_file_atomically_while(
             {
                 return Ok(false);
             }
-            Ok(ready())
+            Ok(ready(*staged.get().expect("the file was staged")))
         },
     )?;
-    Ok(staged.filter(|_| written))
+    Ok(staged.into_inner().filter(|_| written))
 }
 
 impl HeldFolder {
@@ -395,7 +398,7 @@ impl HeldFolder {
             self,
             ConditionalWrite::ReplacePreservingAccess(file),
             || Ok(true),
-            || {
+            |_| {
                 permitted = true;
                 false
             },
@@ -768,7 +771,7 @@ mod tests {
             &crate::HeldFolder::open(scratch.path()).expect("the folder opens"),
             ConditionalWrite::Replace(&original),
             || Ok(false),
-            || true,
+            |_| true,
         )
         .expect("a refused write is no failure");
 

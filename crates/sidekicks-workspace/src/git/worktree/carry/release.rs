@@ -330,7 +330,7 @@ impl CarriedStash {
                 &stack.logs,
                 ConditionalWrite::ReplacePreservingAccess(stack.log.file()),
                 current,
-                || {
+                |_| {
                     publishing = publication.try_hold();
                     publishing.is_some() && ready()
                 },

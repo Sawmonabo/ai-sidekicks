@@ -243,7 +243,7 @@ impl MonitorSocket {
             &self.folder,
             ConditionalWrite::Private(None),
             || Ok(self.binding(binding.monitor)? == binding),
-            || true,
+            |_| true,
         )
         .map_err(io::Error::other)?
         .ok_or(io::ErrorKind::InvalidData)?;

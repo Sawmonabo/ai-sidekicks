@@ -342,7 +342,7 @@ impl ServiceLog {
                 verify_folder()?;
                 Ok(true)
             },
-            || verify_folder().is_ok(),
+            |_| verify_folder().is_ok(),
         )
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::other("the provider service's previous log changed"))?;

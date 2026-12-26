@@ -156,7 +156,7 @@ impl Directory {
             &self.folder,
             publication,
             || self.is_current(previous),
-            || true,
+            |_| true,
         )
         .map_err(io::Error::other)?;
         written.ok_or_else(conflict)?;

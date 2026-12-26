@@ -387,7 +387,7 @@ fn publish_report(
             folder.verify()?;
             Ok(control.current())
         },
-        || {
+        |_| {
             verified = folder.verify();
             if verified.is_err() {
                 return false;
@@ -524,7 +524,7 @@ fn make_key(
         data_folder.held()?,
         ConditionalWrite::CreatePrivateRecord,
         || data_folder.verify().map(|()| true),
-        || true,
+        |_| true,
     )
     .map_err(io::Error::other)?
     {

@@ -177,7 +177,7 @@ fn write_crash_record(data: &RemovalRoot, report: &str) -> std::io::Result<()> {
         folder.held()?,
         ConditionalWrite::Private(None),
         || folder.verify().map(|()| true),
-        || {
+        |_| {
             verified = folder.verify();
             verified.is_ok()
         },
