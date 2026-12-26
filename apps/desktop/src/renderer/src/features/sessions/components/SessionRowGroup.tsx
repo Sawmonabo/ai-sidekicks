@@ -107,7 +107,7 @@ function SectionHeader({
   readonly onToggle: (section: SessionSection) => void;
   readonly nowMilliseconds: number;
 }): React.JSX.Element {
-  const { project, group, label, folded: isFolded, activityRows } = section;
+  const { project, group, label, prefix, folded: isFolded, activityRows } = section;
   const { edit, setEdit, perform } = useSessionActions();
   const destinations = useSessionDestinations();
   const menu = useRowMenu(section.key);
@@ -120,43 +120,51 @@ function SectionHeader({
       {isRenaming ? (
         <SessionNameField edit={edit} initialName={group.name} />
       ) : (
-        <button
-          className="meridian-session-list__fold"
-          {...target}
-          type="button"
-          aria-expanded={!isFolded}
-          onContextMenu={group === undefined ? undefined : menu.open}
-          onClick={(event) => {
-            if (group !== undefined && event.detail > 1) {
-              setEdit({ kind: "renameGroup", groupId: group.groupId });
-            }
-            onToggle(section);
-          }}
+        <HoverLabel
+          text={prefix?.description ?? label}
+          textRole={prefix ? "description" : "visible-text"}
         >
-          {activity && (
-            <span className="meridian-session-list__activity">
-              <StatusDot state={activity} />
-              <span className="meridian-visually-hidden">{STATUS_DOT_WORDS[activity]}</span>
+          <button
+            className="meridian-session-list__fold"
+            {...target}
+            type="button"
+            aria-expanded={!isFolded}
+            onContextMenu={group === undefined ? undefined : menu.open}
+            onClick={(event) => {
+              if (group !== undefined && event.detail > 1) {
+                setEdit({ kind: "renameGroup", groupId: group.groupId });
+              }
+              onToggle(section);
+            }}
+          >
+            {activity && (
+              <span className="meridian-session-list__activity">
+                <StatusDot state={activity} />
+                <span className="meridian-visually-hidden">{STATUS_DOT_WORDS[activity]}</span>
+              </span>
+            )}
+            <span className="meridian-session-list__heading">
+              {prefix && <bdi className="meridian-session-list__prefix">{prefix.text}</bdi>}
+              <span className="meridian-session-list__name" data-hover-label-overflow="">
+                {label}
+              </span>
             </span>
-          )}
-          <HoverLabel text={label} textRole="visible-text">
-            <span className="meridian-session-list__name">{label}</span>
-          </HoverLabel>
-          {tally === undefined
-            ? null
-            : TALLY_STATES.map((state) =>
-                tally[state] === 0 ? null : (
-                  <span key={state} className="meridian-session-list__tally">
-                    <StatusDot state={state} />
-                    <span className="meridian-visually-hidden">{state}</span>
-                    {formatCount(tally[state])}
-                  </span>
-                ),
-              )}
-          <span className="meridian-session-list__chevron">
-            <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
-          </span>
-        </button>
+            {tally === undefined
+              ? null
+              : TALLY_STATES.map((state) =>
+                  tally[state] === 0 ? null : (
+                    <span key={state} className="meridian-session-list__tally">
+                      <StatusDot state={state} />
+                      <span className="meridian-visually-hidden">{state}</span>
+                      {formatCount(tally[state])}
+                    </span>
+                  ),
+                )}
+            <span className="meridian-session-list__chevron">
+              <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
+            </span>
+          </button>
+        </HoverLabel>
       )}
       {menu.anchor !== undefined && group !== undefined && project !== undefined ? (
         <Menu.Root

@@ -11,7 +11,6 @@ import {
   WindowedListRow,
   type WindowedRowTargetProps,
 } from "#renderer/components/WindowedListRow/WindowedListRow.js";
-import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { ScheduledHandle } from "#renderer/lib/clock.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -29,12 +28,10 @@ import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSe
 import { SESSION_LIST_SEARCH_ID } from "../contributions/navigation.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { SessionMenuAnchor } from "../hooks/useRowMenu.js";
+import { useSessionFolds } from "../hooks/useSessionFolds.js";
 import { useSessionListWindow } from "../hooks/useSessionListWindow.js";
-import {
-  sessionListOrder,
-  type SessionListItem,
-  type SessionSection,
-} from "../rows/session-list-order.js";
+import { projectPrefixes } from "../rows/project-prefixes.js";
+import { sessionListOrder, type SessionListItem } from "../rows/session-list-order.js";
 import { SessionPositions, useSessionPositions } from "../hooks/useSessionPositions.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { PendingClonesContext } from "../SessionDestinationsProvider.js";
@@ -50,7 +47,7 @@ const NO_SESSIONS: readonly SessionListEntry[] = [];
 
 /** One live directory for the picker, search and rows. Opening the picker probes no folders. */
 export function SessionList(
-  props: Pick<ScreenContext, "bridge" | "frameStore">,
+  props: Pick<ScreenContext, "bridge" | "frameStore" | "uiStateStore">,
 ): React.JSX.Element {
   const { bridge, frameStore } = props;
   const current = useWindowStore(frameStore, (state) => routeSessionId(state.route));
@@ -66,7 +63,6 @@ export function SessionList(
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
   const { isOnScreen } = useSessionViews();
-  const [folds, setFolds] = useState<ReadonlySet<string>>(() => new Set(["archived"]));
   const destinations = useSessionDestinations();
   const pending = useContext(PendingClonesContext);
   const { edit } = useSessionActions();
@@ -120,6 +116,7 @@ export function SessionList(
     [sessions, projects, query],
   );
   const recentProjects = useMemo(() => projects.filter(canUseProjectFolder), [projects]);
+  const prefixes = useMemo(() => projectPrefixes(projects), [projects]);
   const needle = query.trim().toLowerCase();
   const matchingClones = useMemo(
     () => pending.filter(({ project }) => project.name.toLowerCase().includes(needle)),
@@ -136,7 +133,7 @@ export function SessionList(
     !hasMatches &&
     matchingClones.length === 0 &&
     (sessions.length > 0 || pending.length > 0);
-  const inSearch = useSubjectScopedState<ReadonlySet<string>>(bridge, needle, () => new Set());
+  const { isFolded, toggle } = useSessionFolds(props.uiStateStore, needle);
   const chatCount = directory.status === "served" ? directory.chatCount : undefined;
   const showChats = chatCount !== undefined && chatCount > 0;
   const showProjectFailure = projectList.status === "failed";
@@ -146,8 +143,8 @@ export function SessionList(
         clones: matchingClones,
         showChats,
         showProjectFailure,
-        isFolded: (key, matches) =>
-          folds.has(key) && (!needle || !matches || inSearch.value.has(key)),
+        prefixes,
+        isFolded,
         isOnScreen: (id) => id === current || isOnScreen(id),
         edit,
       }),
@@ -156,9 +153,8 @@ export function SessionList(
       matchingClones,
       showChats,
       showProjectFailure,
-      folds,
-      needle,
-      inSearch.value,
+      prefixes,
+      isFolded,
       current,
       isOnScreen,
       edit,
@@ -175,17 +171,6 @@ export function SessionList(
   const nowMilliseconds = useDrawnInstant(clock, drawn, (instant) =>
     sessionRowsChangeAt(drawn, instant),
   );
-
-  function toggle(section: SessionSection): void {
-    function changed(previous: ReadonlySet<string>): ReadonlySet<string> {
-      const next = new Set(previous);
-      if (section.folded) next.delete(section.key);
-      else next.add(section.key);
-      return next;
-    }
-    setFolds(changed);
-    if (needle) inSearch.publish(changed(inSearch.value));
-  }
 
   function close(): void {
     frameStore.toggleSessionsTrackList("sessions");

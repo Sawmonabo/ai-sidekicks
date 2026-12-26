@@ -170,6 +170,29 @@
   transform: rotate(90deg);
 }
 
+.meridian-session-list__heading {
+  display: flex;
+  flex: 1;
+  min-inline-size: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--meridian-space-1);
+}
+
+.meridian-session-list__prefix {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--meridian-text-faint);
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-session-list__heading .meridian-session-list__name {
+  flex-basis: auto;
+  min-inline-size: 0;
+}
+
 .meridian-session-list__name {
   flex: 1;
   overflow: hidden;
