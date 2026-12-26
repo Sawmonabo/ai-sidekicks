@@ -1,10 +1,11 @@
 import { useMemo } from "react";
 import { useCodeSpanReader } from "#renderer/services/highlight/hooks/useCodeSpanReader.js";
 import type { DiffModel } from "../model.js";
-import { DiffSyntax } from "../syntax.js";
+import { type DiffSyntax, SyntaxFiles } from "../syntax.js";
 
 /** Keep a model's visible syntax reads across scrolling, split changes and gap expansion. */
-export function useDiffSyntax(model: DiffModel): DiffSyntax {
+export function useDiffSyntax(model: DiffModel, files?: SyntaxFiles): DiffSyntax {
   const reader = useCodeSpanReader();
-  return useMemo(() => new DiffSyntax(model, reader), [model, reader]);
+  const sources = useMemo(() => files ?? new SyntaxFiles(reader), [files, reader]);
+  return useMemo(() => ({ model, sources }), [model, sources]);
 }

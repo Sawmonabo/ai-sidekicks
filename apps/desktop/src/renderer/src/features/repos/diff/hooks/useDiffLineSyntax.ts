@@ -16,16 +16,17 @@ export function useDiffLineSyntax(
   const code = useRef<HTMLElement>(null);
   const whenUnselected = useSyntaxSelection(code);
   const { fileIndex, hunkIndex, source } = row;
+  const file = syntax?.sources.forFile(syntax, fileIndex);
   const lineIndex = side === "head" ? (row.pairedLineIndex ?? row.lineIndex) : row.lineIndex;
   const { value, publish } = useSubjectScopedState<LinePaint>(
-    syntax ?? code,
-    syntaxKey({ fileIndex, hunkIndex, source, side, lineIndex }),
+    file ?? code,
+    syntaxKey({ hunkIndex, source, side, lineIndex }),
     () => ({ color: undefined, reading }),
   );
   useEffect(() => {
-    if (!syntax) return;
+    if (!file) return;
     let cancel: (() => void) | undefined;
-    const release = syntax.watch({ fileIndex, hunkIndex, source, side, lineIndex }, (color) => {
+    const release = file.watch({ hunkIndex, source, side, lineIndex }, (color) => {
       cancel?.();
       cancel = whenUnselected(() => publish((previous) => ({ ...previous, color })));
     });
@@ -33,17 +34,17 @@ export function useDiffLineSyntax(
       cancel?.();
       release?.();
     };
-  }, [syntax, fileIndex, hunkIndex, source, side, lineIndex, publish, whenUnselected]);
+  }, [file, hunkIndex, source, side, lineIndex, publish, whenUnselected]);
 
   useEffect(() => {
     // An unpaired row gets a fresh plain reading on every render. Only the worker can
     // add marks to a mounted line, and a cache eviction cannot take visible marks away.
-    if (!syntax || reading === value.reading || !reading.segments.some((part) => part.changed)) {
+    if (!file || reading === value.reading || !reading.segments.some((part) => part.changed)) {
       return;
     }
     return whenUnselected(() => publish((previous) => ({ ...previous, reading })));
-  }, [syntax, reading, value.reading, publish, whenUnselected]);
-  return { code, color: value.color, reading: syntax ? value.reading : reading };
+  }, [file, reading, value.reading, publish, whenUnselected]);
+  return { code, color: value.color, reading: file ? value.reading : reading };
 }
 
 interface LinePaint {

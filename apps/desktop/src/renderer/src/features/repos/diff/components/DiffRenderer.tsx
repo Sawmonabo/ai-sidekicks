@@ -100,7 +100,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   );
 
   const intraline = useIntralineSegmentCache(props.model);
-  const syntax = useDiffSyntax(props.model);
+  const syntax = useDiffSyntax(props.model, pages?.syntax);
   // Each file's line-number columns, read once per model.
   const gutterDigitCounts = useMemo(
     () =>
