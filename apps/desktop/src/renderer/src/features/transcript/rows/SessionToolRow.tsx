@@ -46,7 +46,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const copy = useClipboardCopy(() => {
     if (reply) return { text: [reply.firstLine, body].filter(Boolean).join("\n") };
     const includesFirstLine =
-      word === "SessionRead" || word === "SessionAsk" || word === "SessionWait";
+      failed || word === "SessionRead" || word === "SessionAsk" || word === "SessionWait";
     return { text: [includesFirstLine ? result : "", body, ...files].filter(Boolean).join("\n") };
   });
   return (

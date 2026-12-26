@@ -40,7 +40,7 @@ pub(crate) mod output;
 
 /// The most text one result carries, in UTF-8 bytes, so a read stays a small part of the calling
 /// model's context; the rest follows a page at a time.
-const READ_PAGE_MAX_BYTES: usize = 64 * 1024;
+pub(super) const READ_PAGE_MAX_BYTES: usize = 64 * 1024;
 
 // One session being read: the directory and store it is read through, the key its line cursors
 // are drawn under, its id and the name a result uses.

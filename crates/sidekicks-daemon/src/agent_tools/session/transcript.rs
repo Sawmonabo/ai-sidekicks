@@ -45,13 +45,16 @@ impl SessionToolExecutor {
         Ok(Some(row))
     }
 
-    /// List, reminder and wait handlers supply their result labels from typed values.
+    /// Keep a handler's visible result when its reply to the agent includes extra details.
     pub(in crate::agent_tools) async fn end_row(
         &self,
         call: &CallbackToolInvocation,
         mut row: SessionToolUpdatedPayload,
         outcome: &ToolResult,
     ) -> Result<(), CallbackToolPortError> {
+        if row.failed {
+            return self.write_row(call, row).await;
+        }
         let tool = call.tool_name.as_str();
         row.failed = outcome.is_err();
         let result = match outcome {

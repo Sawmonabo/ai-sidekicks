@@ -1,6 +1,9 @@
 //! A session started from a tool uses the same creation, fork, workspace and delivery
 //! services as the local client.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
 use sidekicks_agent::tools::session::start::{
     LevelOrigin, SessionStartArguments, SessionStartResult,
 };
@@ -19,6 +22,8 @@ use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_curso
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::methods::SessionRenameRequest;
+use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
+use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
@@ -41,6 +46,7 @@ use sidekicks_workspace::project::records::{
     read_project_root_on, read_roots_on, session_project_sql,
 };
 
+use super::read::READ_PAGE_MAX_BYTES;
 use super::send::Prompt;
 use super::{
     CallerReference, SessionDirectoryListing, SessionToolExecutor, ToolResult, tool_error,
@@ -55,6 +61,7 @@ impl SessionToolExecutor {
         listing: &SessionDirectoryListing,
         mut request: SessionStartArguments,
         links: &mut Vec<CallbackToolSessionLink>,
+        row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult {
         if let Some(computer) = &request.computer
             && listing
@@ -111,22 +118,7 @@ impl SessionToolExecutor {
                 )
                 .await
                 .map_err(tool_error)?;
-            let id = match copied {
-                SessionForkResponse::Chat { session_id } => session_id,
-                SessionForkResponse::Project {
-                    session_id,
-                    failure,
-                    ..
-                } => {
-                    if let Some(error) = failure {
-                        return Err(AgentToolError::Refused(format!(
-                            "The copy {session_id} could not restore every file: {}",
-                            error.reason.as_str()
-                        )));
-                    }
-                    session_id
-                }
-            };
+            let id = copy_for_prompt(copied, row)?;
             if self.stored_level(id).await? != level {
                 origin = LevelOrigin::CopiedSession {
                     name: source.label(),
@@ -598,6 +590,81 @@ impl SessionToolExecutor {
             .map_err(|error| AgentToolError::Refused(error.to_string()))?
             .fs_root)
     }
+}
+
+// The fork already exists. Leave it at its original checkout for inspection
+// before changing folders, sending the first prompt or registering a wait.
+fn copy_for_prompt(
+    copy: SessionForkResponse,
+    row: Option<&mut SessionToolUpdatedPayload>,
+) -> ToolResult<SessionId> {
+    const RESULT: &str = "Fork created · First message not sent";
+    let (session_id, files, failure) = match copy {
+        SessionForkResponse::Chat { session_id } => return Ok(session_id),
+        SessionForkResponse::Project {
+            session_id,
+            files,
+            failure,
+            ..
+        } => (session_id, files, failure),
+    };
+    let skipped = files.map(|files| files.skipped).unwrap_or_default();
+    if failure.is_none() && skipped.is_empty() {
+        return Ok(session_id);
+    }
+    let mut report = format!("{RESULT} · {session_id}\n");
+    let body_limit = READ_PAGE_MAX_BYTES - report.len();
+    let mut body = String::new();
+    let mut counts = BTreeMap::new();
+    for file in skipped {
+        let reason = match file.reason {
+            SessionRestoreSkipReason::SymbolicLink => "symbolic link",
+            SessionRestoreSkipReason::HardLink => "hard link",
+            SessionRestoreSkipReason::NotARegularFile => "not a regular file",
+            SessionRestoreSkipReason::DirectoryMoved => "folder moved",
+            SessionRestoreSkipReason::TooLarge => "too large to keep",
+            SessionRestoreSkipReason::NoPlaceOnVolume => {
+                "no storage location outside the checkout on this volume"
+            }
+            SessionRestoreSkipReason::BranchMovedByCommand => "a Git command moved the branch",
+            SessionRestoreSkipReason::AlsoChanged => "also changed by another session",
+            SessionRestoreSkipReason::ChangedSinceCapture => {
+                "changed since capture or couldn’t be verified"
+            }
+            SessionRestoreSkipReason::Unmerged => "unresolved merge conflict",
+        };
+        *counts.entry(reason).or_insert(0_usize) += 1;
+        if body.len() <= body_limit {
+            writeln!(body, "Skipped {:?} · {reason}", file.path.as_str())
+                .expect("writing to a string cannot fail");
+        }
+    }
+    // Preserve every cause when the individual names would crowd out the failure.
+    let failure = failure.as_ref().map(|error| error.reason.as_str());
+    if body.len() + failure.map_or(0, str::len) > body_limit {
+        body.clear();
+        for (reason, count) in counts {
+            writeln!(body, "Skipped {count} · {reason}").expect("writing to a string cannot fail");
+        }
+    }
+    if let Some(reason) = failure {
+        let room = body_limit - body.len();
+        if reason.len() > room {
+            body.push_str(&reason[..reason.floor_char_boundary(room - '…'.len_utf8())]);
+            body.push('…');
+        } else {
+            body.push_str(reason);
+        }
+    } else {
+        body.pop();
+    }
+    report.push_str(&body);
+    if let Some(row) = row {
+        row.failed = true;
+        row.result = Some(RESULT.to_owned());
+        row.body = Some(body);
+    }
+    Err(AgentToolError::Refused(report))
 }
 
 fn project_of(reader: &rusqlite::Connection, session: SessionId) -> ToolResult<Option<ProjectId>> {

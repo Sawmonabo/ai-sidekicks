@@ -500,7 +500,7 @@ impl FilePlan {
             let version = &stored.version;
             match self.action(version) {
                 FileAction::Failed => failures.push(format!(
-                    "{} (The file could not be captured)",
+                    "{:?} (The file could not be captured)",
                     version.path.as_str()
                 )),
                 FileAction::Skip(reason) => counts.skip(version, reason),
@@ -513,7 +513,9 @@ impl FilePlan {
                     match self.restore_path(data_folder, source, fork, version, origins) {
                         Ok(PathResult::Restored(lines)) => counts.restored(lines),
                         Ok(PathResult::Skipped(reason)) => counts.skip(version, reason),
-                        Err(error) => failures.push(format!("{} ({error})", version.path.as_str())),
+                        Err(error) => {
+                            failures.push(format!("{:?} ({error})", version.path.as_str()))
+                        }
                     }
                 }
             }

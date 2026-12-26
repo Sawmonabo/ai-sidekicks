@@ -168,8 +168,16 @@ impl CallbackToolExecutor for SessionToolExecutor {
             let result = self
                 .session_call(&invocation, access, arguments, &mut links, row.as_mut())
                 .await;
-            if let Some(row) = row {
-                self.end_row(&invocation, row, &result).await?;
+            // The tool may already have created a session or delivered a message.
+            // A failed transcript write must not replace that outcome.
+            if let Some(row) = row
+                && let Err(error) = self.end_row(&invocation, row, &result).await
+            {
+                tracing::error!(
+                    tool = invocation.tool_name.as_str(),
+                    error = error.as_ref() as &(dyn Error + 'static),
+                    "a session tool finished but its final transcript row could not be stored"
+                );
             }
             match result {
                 Ok(text) => Ok(CallbackToolResult::Completed {
@@ -312,7 +320,7 @@ impl SessionToolExecutor {
                     .await
             }
             name if name == session::start::DESCRIPTION.name => {
-                self.start(call, &listing, arguments_of(arguments)?, links)
+                self.start(call, &listing, arguments_of(arguments)?, links, row)
                     .await
             }
             name if name == session::send::DESCRIPTION.name => {
