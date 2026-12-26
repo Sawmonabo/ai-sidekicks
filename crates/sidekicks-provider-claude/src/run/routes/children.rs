@@ -2,6 +2,8 @@
 //! gave its helper, found by that id, marked once the helper's reported effort is recorded, and
 //! dropped when its helper or its session's process ends.
 
+use std::sync::Arc;
+
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use tokio::pin;
@@ -37,9 +39,19 @@ impl ClaudeRunRoutes {
         }
     }
 
-    /// Drops a child run's route once its helper ended.
-    pub(crate) fn retire_child_run(&self, run_id: RunId) {
-        self.lock().children.remove(&run_id);
+    /// A continuation can reuse the run id. Its fresh background event distinguishes it
+    /// from the invocation whose end we observed.
+    pub(crate) fn retire_child_run(&self, run_id: RunId, prior: &ClaudeChildRunRoute) -> bool {
+        let mut tables = self.lock();
+        if tables
+            .children
+            .get(&run_id)
+            .is_some_and(|current| Arc::ptr_eq(&current.backgrounded, &prior.backgrounded))
+        {
+            tables.children.remove(&run_id);
+            return true;
+        }
+        false
     }
 
     /// A control addressed to a helper by Claude Code's id is safe only while it

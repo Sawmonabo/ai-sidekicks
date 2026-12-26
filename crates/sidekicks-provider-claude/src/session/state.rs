@@ -37,6 +37,8 @@ use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
 use crate::compaction::bound::ClaudeCompaction;
+use crate::delivery::mcp_tasks::ClaudeTaskRun;
+use crate::event_normalizer::ClaudeHelperOutcome;
 use crate::frame_routing::ClaudeThreadUsageTally;
 use crate::inbox::distribution::ProcessSocket;
 use crate::session::added_folders::ClaudeAddedFolderReports;
@@ -104,8 +106,29 @@ pub(crate) struct ClaudeSessionRoutingBand {
     /// The `SendMessage` calls read in the lead's running turn, answered or not: a helper one wakes
     /// runs on past the call's result, so its start waits on no call.
     pub(crate) message_call_ids: HashSet<String>,
-    /// Each helper's original parent within this process. A resume reuses the helper id.
-    pub(crate) helper_parents: HashMap<String, String>,
+    /// Helpers registered in this process or named by its latest live task list.
+    pub(crate) helper_tasks: HashMap<String, ClaudeHelperTask>,
+}
+
+/// The newest report can precede the corresponding start. Only registration binds a thread.
+#[derive(Default)]
+pub(crate) struct ClaudeHelperTask {
+    /// The newest run reported on any frame of this helper.
+    pub(crate) latest: ClaudeTaskRun,
+    /// The last accepted start, retained after its end to recognize replays and resumes.
+    pub(crate) registered: Option<ClaudeRegisteredHelper>,
+}
+
+/// A resumed helper keeps its original parent on messages and gets a new native run.
+pub(crate) struct ClaudeRegisteredHelper {
+    /// The first launching call, when known.
+    pub(crate) original_parent: Option<String>,
+    /// The thread that can answer this start's foreground call, even if it registered later.
+    pub(crate) launcher: String,
+    /// The run of this start.
+    pub(crate) run: ClaudeTaskRun,
+    /// Claude Code's final status if its notification has not settled this invocation yet.
+    pub(crate) terminal: Option<ClaudeHelperOutcome>,
 }
 
 /// The thread of a session's stream that made one tool call.
@@ -321,8 +344,12 @@ pub(crate) enum ClaudeSessionSlot {
 impl ClaudeSessionRoutingBand {
     /// A parent id can identify a helper only while exactly one live start claims it.
     pub(crate) fn helper_started_by(&self, call_id: &str) -> Option<&str> {
-        let mut children = self.helper_parents.iter().filter(|(child, parent)| {
-            *parent == call_id && self.router.child_attribution_for(child).is_some()
+        let mut children = self.helper_tasks.iter().filter(|(child, task)| {
+            task.registered
+                .as_ref()
+                .and_then(|start| start.original_parent.as_deref())
+                == Some(call_id)
+                && self.router.child_attribution_for(child).is_some()
         });
         let (child, _) = children.next()?;
         children.next().is_none().then_some(child)
@@ -338,7 +365,7 @@ impl ClaudeSessionRoutingBand {
             accountant: UsageDeltaAccountant::new(DESCRIPTOR.provider_id()),
             usage_tally: ClaudeThreadUsageTally::default(),
             message_call_ids: HashSet::new(),
-            helper_parents: HashMap::new(),
+            helper_tasks: HashMap::new(),
         }
     }
 }

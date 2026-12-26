@@ -15,7 +15,7 @@ use sidekicks_provider::record_readers::is_digits;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use uuid::Uuid;
 
-use crate::event_normalizer::ClaudeSubagentLifecycleSignal;
+use crate::event_normalizer::{ClaudeHelperOutcome, ClaudeSubagentLifecycleSignal};
 use crate::session::transport::control::ClaudePermissionMode;
 
 /// A fast-mode declaration as sent: `fast_mode_state` and `fast_mode_disabled_reason`, as the
@@ -170,6 +170,22 @@ pub(crate) struct ClaudeMcpTool {
 /// Every MCP call by its wire id, including calls whose identity is missing or ambiguous.
 pub(crate) type ClaudeMcpToolCalls = HashMap<String, Option<ClaudeMcpTool>>;
 
+/// Native task observations that can identify a helper or its current run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeHelperTaskRuns {
+    /// A single task event belongs to exactly one run.
+    Event {
+        /// The stable native task id.
+        task_id: String,
+        /// The run of that task, where numbered.
+        run_id: Option<String>,
+        /// A terminal status observed in a task update.
+        terminal: Option<ClaudeHelperOutcome>,
+    },
+    /// A list can carry updates for several helpers alongside unrelated tasks.
+    Listed(Vec<(String, Option<String>)>),
+}
+
 /// The routing facts of one inbound stream frame, not the frame itself.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeInboundFrameObservation {
@@ -187,6 +203,8 @@ pub(crate) struct ClaudeInboundFrameObservation {
     pub(crate) commands_changed: Option<Vec<String>>,
     /// The helper lifecycle signal it carries.
     pub(crate) subagent_lifecycle: Option<ClaudeSubagentLifecycleSignal>,
+    /// Absent run ids leave attribution by task id alone.
+    pub(crate) helper_task_runs: Option<ClaudeHelperTaskRuns>,
     /// The helper a `task_updated` frame moves to the background.
     pub(crate) backgrounded_helper_id: Option<String>,
     /// The tool calls a `user` frame's tool results answer.

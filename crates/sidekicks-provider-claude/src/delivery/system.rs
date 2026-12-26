@@ -24,6 +24,7 @@ use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 
 use crate::DESCRIPTOR;
 use crate::delivery::commands::ClaudeTaskFrame;
+use crate::event_normalizer::ClaudeHelperOutcome;
 
 /// The `model_fallback` trigger that names a blocked model; any other names one unavailable.
 const CLAUDE_MODEL_BLOCKED_TRIGGER: &str = "model_blocked";
@@ -220,14 +221,19 @@ pub(crate) fn read_claude_command_lifecycle(
     })
 }
 
-/// The move a helper's child run makes on its `task_notification`, read with why the daemon
-/// stopped the helper (`stop`). `completed` ends it completed, or stopped at its token limit when
-/// that limit stopped it; `failed` ends it failed with the summary's words; `stopped` ends it
-/// stopped, with that stop's trigger, when the person stopped it with every other agent or its
-/// token limit stopped it, and interrupted otherwise, as Claude Code's own stop or a worker
-/// restart. Any other status reads as `None`.
+/// Evidence for ending one helper invocation.
+#[derive(Clone, Copy)]
+pub(crate) enum ClaudeHelperEnd<'frame> {
+    /// The provider reported the outcome.
+    Notification(&'frame ClaudeTaskFrame),
+    /// A new start superseded the run. Its earlier terminal update may supply the outcome.
+    Replaced(Option<ClaudeHelperOutcome>),
+}
+
+/// Report the provider's outcome when known. A superseded run with no recorded outcome
+/// fails without attributing a cause or provider message to it.
 pub(crate) fn read_claude_helper_end(
-    task: &ClaudeTaskFrame,
+    end: ClaudeHelperEnd<'_>,
     child_run_id: RunId,
     stop: Option<&HelperStopReason>,
 ) -> Option<RunStateReport> {
@@ -235,8 +241,20 @@ pub(crate) fn read_claude_helper_end(
         intended_close: None,
         trigger: Some(StopTrigger::TokenLimit),
     };
-    let entry = match task.status()? {
-        "completed" => match stop {
+    let (outcome, detail) = match end {
+        ClaudeHelperEnd::Notification(task) => match task.status()? {
+            "completed" => (Some(ClaudeHelperOutcome::Completed), None),
+            "failed" => (
+                Some(ClaudeHelperOutcome::Failed),
+                task.summary().and_then(read_provider_words),
+            ),
+            "stopped" => (Some(ClaudeHelperOutcome::Stopped), None),
+            _ => return None,
+        },
+        ClaudeHelperEnd::Replaced(outcome) => (outcome, None),
+    };
+    let entry = match outcome {
+        Some(ClaudeHelperOutcome::Completed) => match stop {
             Some(HelperStopReason::TokenLimit) => stopped_at_token_limit,
             Some(HelperStopReason::SetupRefused { .. } | HelperStopReason::StopAll) | None => {
                 RunStateEntry::Completed {
@@ -245,24 +263,45 @@ pub(crate) fn read_claude_helper_end(
                 }
             }
         },
-        "failed" => RunStateEntry::Failed {
-            intended_close: None,
-            failure_cause: None,
-            provider_failure_detail: task.summary().and_then(read_provider_words),
-            process_exit: None,
-        },
-        "stopped" => match stop {
-            Some(HelperStopReason::StopAll) => RunStateEntry::Stopped {
+        Some(ClaudeHelperOutcome::Stopped) | None
+            if matches!(stop, Some(HelperStopReason::TokenLimit)) =>
+        {
+            stopped_at_token_limit
+        }
+        Some(ClaudeHelperOutcome::Stopped) | None
+            if matches!(stop, Some(HelperStopReason::StopAll)) =>
+        {
+            RunStateEntry::Stopped {
                 intended_close: None,
                 trigger: Some(StopTrigger::StopAll),
+            }
+        }
+        Some(ClaudeHelperOutcome::Stopped) => match end {
+            // The provider's ordinary stop notification can continue after a worker restart.
+            ClaudeHelperEnd::Notification(_) => RunStateEntry::Interrupted {
+                intended_close: None,
+                trigger: None,
             },
-            Some(HelperStopReason::TokenLimit) => stopped_at_token_limit,
-            Some(HelperStopReason::SetupRefused { .. }) | None => RunStateEntry::Interrupted {
+            // A killed task alone supplies no evidence of an interruption to continue.
+            ClaudeHelperEnd::Replaced(_) => RunStateEntry::Stopped {
                 intended_close: None,
                 trigger: None,
             },
         },
-        _ => return None,
+        Some(ClaudeHelperOutcome::Failed) | None => {
+            if outcome.is_none() {
+                tracing::info!(
+                    %child_run_id,
+                    "a new helper run started before the previous outcome was recorded"
+                );
+            }
+            RunStateEntry::Failed {
+                intended_close: None,
+                failure_cause: None,
+                provider_failure_detail: detail,
+                process_exit: None,
+            }
+        }
     };
     let is_failed = matches!(entry, RunStateEntry::Failed { .. });
     Some(RunStateReport {

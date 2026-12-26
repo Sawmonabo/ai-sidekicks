@@ -29,17 +29,17 @@ use sidekicks_provider::{lenient_object, skip_other_shapes};
 use uuid::Uuid;
 
 use crate::capabilities::without_larger_window_mark;
-use crate::delivery::commands::CLAUDE_HELPER_TASK_TYPE;
+use crate::delivery::commands::{CLAUDE_HELPER_TASK_TYPE, ClaudeListedTask};
 use crate::event_normalizer::{
-    ClaudeSubagentLifecycleSignal, ClaudeSubagentSignal, compose_claude_wire_frame_kind,
-    is_claude_result_frame_kind,
+    ClaudeHelperOutcome, ClaudeSubagentLifecycleSignal, ClaudeSubagentSignal,
+    compose_claude_wire_frame_kind, is_claude_result_frame_kind,
 };
 use crate::hooks::registration::CLAUDE_MESSAGE_TOOL_NAME;
 use crate::session::transport::declarations::{
     ClaudeCompactionBoundaryObservation, ClaudeCumulativeUsageObservation,
-    ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration, ClaudeInboundFrameObservation,
-    ClaudeMcpTool, ClaudeMcpToolCalls, ClaudeMessageRequestFacts, ClaudeMessageUsageObservation,
-    ClaudeModelCost,
+    ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration, ClaudeHelperTaskRuns,
+    ClaudeInboundFrameObservation, ClaudeMcpTool, ClaudeMcpToolCalls, ClaudeMessageRequestFacts,
+    ClaudeMessageUsageObservation, ClaudeModelCost,
 };
 use crate::tools::normalize_claude_mcp_server_init_census;
 
@@ -77,6 +77,10 @@ pub(crate) struct ClaudeStreamFrameRead {
     task_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     task_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    run_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    tasks: Option<LenientList<ClaudeListedTask>>,
     #[serde(default, deserialize_with = "read_lenient")]
     tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -214,6 +218,8 @@ struct ClaudeCompactMetadata {
 struct ClaudeTaskPatch {
     #[serde(default, deserialize_with = "read_lenient")]
     is_backgrounded: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    status: Option<String>,
 }
 
 // A message's or a turn's token counts, each member as sent, and what prices a message's request.
@@ -382,6 +388,7 @@ impl ClaudeStreamFrameRead {
                     .collect()
             });
         let subagent_lifecycle = self.read_helper_lifecycle(&frame_kind);
+        let helper_task_runs = self.read_helper_task_runs(&frame_kind);
         let answered_call_ids = (frame_kind == "user")
             .then(|| self.message.as_ref()?.content.as_ref())
             .flatten()
@@ -401,6 +408,7 @@ impl ClaudeStreamFrameRead {
         let mcp_tool_calls =
             mcp_tool_calls(self.tool_uses(&frame_kind), self.tool_use_meta.as_ref());
         let backgrounded_helper_id = (frame_kind == "system/task_updated"
+            && self.may_name_helper()
             && self.patch.as_ref().and_then(|patch| patch.is_backgrounded) == Some(true))
         .then(|| filter_non_empty(self.task_id.clone()))
         .flatten();
@@ -437,6 +445,7 @@ impl ClaudeStreamFrameRead {
             message_usage,
             commands_changed,
             subagent_lifecycle,
+            helper_task_runs,
             backgrounded_helper_id,
             answered_call_ids,
             message_call_ids,
@@ -486,19 +495,66 @@ impl ClaudeStreamFrameRead {
         }
     }
 
+    fn may_name_helper(&self) -> bool {
+        filter_non_empty(self.task_type.as_deref())
+            .is_none_or(|kind| kind == CLAUDE_HELPER_TASK_TYPE)
+    }
+
+    fn read_helper_task_runs(&self, frame_kind: &str) -> Option<ClaudeHelperTaskRuns> {
+        match frame_kind {
+            "system/background_tasks_changed" => Some(ClaudeHelperTaskRuns::Listed(
+                self.tasks
+                    .as_ref()?
+                    .0
+                    .iter()
+                    .filter_map(ClaudeListedTask::helper_run)
+                    .collect(),
+            )),
+            "system/task_started"
+            | "system/task_updated"
+            | "system/task_progress"
+            | "system/task_notification"
+                if self.may_name_helper() =>
+            {
+                let terminal = match (
+                    frame_kind,
+                    self.patch
+                        .as_ref()
+                        .and_then(|patch| patch.status.as_deref()),
+                ) {
+                    ("system/task_updated", Some("completed")) => {
+                        Some(ClaudeHelperOutcome::Completed)
+                    }
+                    ("system/task_updated", Some("failed")) => Some(ClaudeHelperOutcome::Failed),
+                    ("system/task_updated", Some("killed")) => Some(ClaudeHelperOutcome::Stopped),
+                    _ => None,
+                };
+                Some(ClaudeHelperTaskRuns::Event {
+                    task_id: filter_non_empty(self.task_id.clone())?,
+                    run_id: filter_non_empty(self.run_id.clone()),
+                    terminal,
+                })
+            }
+            _ => None,
+        }
+    }
+
     // A helper's start from its `task_started`, and its end from the `task_notification` of the
     // task the frame names; a background command's task reads as no helper.
     fn read_helper_lifecycle(&self, frame_kind: &str) -> Option<ClaudeSubagentLifecycleSignal> {
         let subagent_id = filter_non_empty(self.task_id.clone())?;
+        if !self.may_name_helper() {
+            return None;
+        }
         let signal = match frame_kind {
-            "system/task_started" if self.task_type.as_deref() == Some(CLAUDE_HELPER_TASK_TYPE) => {
-                ClaudeSubagentSignal::SubagentStart
-            }
+            "system/task_started" => ClaudeSubagentSignal::SubagentStart,
             "system/task_notification" => ClaudeSubagentSignal::SubagentStop,
             _ => return None,
         };
         Some(ClaudeSubagentLifecycleSignal {
             signal,
+            is_declared_helper: self.task_type.as_deref() == Some(CLAUDE_HELPER_TASK_TYPE),
+            prior_outcome: None,
             subagent_id,
             parent_tool_use_id: filter_non_empty(self.tool_use_id.clone()),
             parent_task_id: filter_non_empty(self.parent_task_id.clone()),

@@ -21,6 +21,7 @@ use sidekicks_provider::thread_frame_router::{SubagentLifecycleEmission, ThreadF
 use super::body::ClaudeFrameBody;
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, bound};
 use crate::delivery::messages::ClaudeMessageFrame;
+use crate::delivery::system::ClaudeHelperEnd;
 use crate::event_normalizer::{ClaudeSubagentLifecycleSignal, ClaudeWireFrameKind};
 use crate::hooks::registration::CLAUDE_MESSAGE_TOOL_NAME;
 use crate::run::routes::{ClaudeBoundRun, ClaudeChildRunRoute, ClaudeRunRoute, ClaudeRunRoutes};
@@ -176,11 +177,21 @@ impl ClaudeHelperResumes {
     }
 
     /// Records how the helper `agent_id`'s own run `run_id` ended, where it is still the newest.
-    pub(super) fn record_end(&mut self, agent_id: &str, run_id: RunId, is_interrupted: bool) {
+    pub(super) fn record_end(
+        &mut self,
+        agent_id: &str,
+        run_id: RunId,
+        is_interrupted: bool,
+        end: ClaudeHelperEnd<'_>,
+    ) {
         if let Some(record) = self.helpers.get_mut(agent_id)
             && record.run_id == run_id
         {
             record.is_interrupted = is_interrupted;
+            // A late interrupt receipt can outlive an ordinary end, never a new start.
+            if matches!(end, ClaudeHelperEnd::Replaced(_)) {
+                record.invocation = None;
+            }
         }
     }
 

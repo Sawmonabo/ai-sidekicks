@@ -90,17 +90,31 @@ struct ClaudeTaskPatch {
     is_backgrounded: Option<bool>,
 }
 
+/// One entry of the native background task list, shared with helper routing.
 #[derive(Deserialize)]
-struct ClaudeListedTask {
+pub(crate) struct ClaudeListedTask {
     #[serde(default, deserialize_with = "read_lenient")]
     task_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     task_type: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
+    run_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
     description: Option<String>,
 }
 
 impl ClaudeListedTask {
+    /// A listed helper and its optional run. A list by itself establishes no new helper.
+    pub(crate) fn helper_run(&self) -> Option<(String, Option<String>)> {
+        if self.task_type.as_deref() != Some(CLAUDE_HELPER_TASK_TYPE) {
+            return None;
+        }
+        Some((
+            filter_non_empty(self.task_id.clone())?,
+            filter_non_empty(self.run_id.clone()),
+        ))
+    }
+
     // Whether the listed task is one of the session's running commands.
     fn is_command(&self) -> bool {
         is_command_task(filter_non_empty(self.task_type.as_deref()))

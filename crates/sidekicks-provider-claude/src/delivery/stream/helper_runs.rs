@@ -1,7 +1,7 @@
 //! A helper's child run: started when routing reads the helper's start, beneath the run of the
 //! helper that launched it unless the daemon refused that run, else the lead run, bound by the
 //! agent id its frames and requests carry once the run engine answers, and moved on the helper's
-//! own `task_notification`, after which its route retires and its pause or hold is dropped. A
+//! own `task_notification` or retired when a replacement starts before that notification. A
 //! helper started again in the same process goes beneath the run that read the `SendMessage` call
 //! its start names, else, for a start naming its newest own run's call, beneath that run's parent;
 //! a start naming a call not read yet is parked until the call is read, or the helper's next frame
@@ -35,9 +35,9 @@ use super::{
     ClaudeDeliveryStream, ClaudeSessionStream, UNHELD_FRAME_REASON, bound, record_unmapped,
 };
 use crate::DESCRIPTOR;
-use crate::delivery::commands::ClaudeTaskFrame;
-use crate::delivery::system::read_claude_helper_end;
-use crate::event_normalizer::ClaudeSubagentLifecycleSignal;
+use crate::delivery::commands::{CLAUDE_HELPER_TASK_TYPE, ClaudeTaskFrame};
+use crate::delivery::system::{ClaudeHelperEnd, read_claude_helper_end};
+use crate::event_normalizer::{ClaudeSubagentLifecycleSignal, ClaudeSubagentSignal};
 use crate::hooks::callbacks::ClaudeHelperCall;
 use crate::run::routes::{ClaudeBoundRun, ClaudeChildRunRoute};
 
@@ -63,6 +63,21 @@ impl ClaudeDeliveryStream {
             .await;
         let routes = &self.dependencies.routes;
         let turn_lead = lead_at_read.or_else(|| routes.lead_run_on(session.session_id));
+        let prior = routes.child_route_for(session.session_id, &emission.subagent_id);
+        // When the foreground result already emitted the end row, only the start arrives.
+        // Either way, retire the previous invocation before a resume can reuse its run id.
+        if let Some(start) =
+            signal.filter(|signal| signal.signal == ClaudeSubagentSignal::SubagentStart)
+            && let Some((run_id, route)) = &prior
+        {
+            self.finish_helper(
+                session,
+                *run_id,
+                route,
+                ClaudeHelperEnd::Replaced(start.prior_outcome),
+            )
+            .await;
+        }
         match emission.event_type {
             SubagentLifecycleEventType::Started => {
                 let resume = {
@@ -105,8 +120,12 @@ impl ClaudeDeliveryStream {
                     .helper_tool_calls
                     .end_helper(&emission.subagent_id);
                 // An end goes on the run its start went beneath.
-                let carrier = self
-                    .helper_parent_run(session, &emission.subagent_id)
+                let carrier = prior
+                    .as_ref()
+                    .map(|(_, route)| ClaudeBoundRun {
+                        run_id: route.parent_run_id,
+                        binding_id: route.binding_id.clone(),
+                    })
                     .or_else(|| turn_lead.clone());
                 let Some(carrier) = self
                     .open_carrier(session, carrier, turn_lead.as_ref(), emission.event_type)
@@ -115,7 +134,7 @@ impl ClaudeDeliveryStream {
                     return;
                 };
                 // A helper's end names the child run its start was given.
-                let child_run_id = routes.child_run_for(session.session_id, &emission.subagent_id);
+                let child_run_id = prior.map(|(run_id, _)| run_id);
                 self.send_lifecycle_row(session, &carrier, &emission, subagent_id, child_run_id)
                     .await;
             }
@@ -322,6 +341,12 @@ impl ClaudeDeliveryStream {
     // helper from the console or a pause or an interrupt holds it, so an end landing on a run
     // already interrupted is no late event. A start of the helper still parked is delivered first.
     pub(super) async fn end_helper(&self, session: &ClaudeSessionStream, task: &ClaudeTaskFrame) {
+        if task
+            .task_type()
+            .is_some_and(|kind| kind != CLAUDE_HELPER_TASK_TYPE)
+        {
+            return;
+        }
         let Some(task_id) = task.task_id() else {
             return;
         };
@@ -331,17 +356,47 @@ impl ClaudeDeliveryStream {
         else {
             return;
         };
-        let (stop, is_held) = {
-            let pauses = lock(&self.dependencies.pauses);
+        self.finish_helper(
+            session,
+            child_run_id,
+            &route,
+            ClaudeHelperEnd::Notification(task),
+        )
+        .await;
+    }
+
+    // Stops and holds are recorded under the same lock. Drop the old route there too, before
+    // waiting on the engine, so an in-flight control cannot transfer a hold to a replacement.
+    async fn finish_helper(
+        &self,
+        session: &ClaudeSessionStream,
+        child_run_id: RunId,
+        route: &ClaudeChildRunRoute,
+        end: ClaudeHelperEnd<'_>,
+    ) {
+        let agent_id = route.agent_id.as_str();
+        let (change, is_daemon_interrupt_end) = {
+            let mut pauses = lock(&self.dependencies.pauses);
+            let stop = pauses.helper_stop_reason(&session.session_id, agent_id);
+            let Some(change) = read_claude_helper_end(end, child_run_id, stop.as_ref()) else {
+                return;
+            };
+            if !self
+                .dependencies
+                .routes
+                .retire_child_run(child_run_id, route)
+            {
+                return;
+            }
+            let is_held = pauses.is_helper_held(&session.session_id, agent_id);
+            // An ended helper holds no callback, so none is answered.
+            pauses.resume_helper(&session.session_id, agent_id, None);
             (
-                pauses.helper_stop_reason(&session.session_id, route.agent_id.as_str()),
-                pauses.is_helper_held(&session.session_id, route.agent_id.as_str()),
+                change,
+                matches!(stop, Some(HelperStopReason::StopAll)) || is_held,
             )
         };
-        let is_daemon_interrupt_end = matches!(stop, Some(HelperStopReason::StopAll)) || is_held;
-        let Some(change) = read_claude_helper_end(task, child_run_id, stop.as_ref()) else {
-            return;
-        };
+        drop(lock(&self.dependencies.helper_steers).take(session.session_id, agent_id));
         // A refused run ended failed at its setup, whatever Claude Code reports of the helper.
         let is_interrupted = !route.is_refused
             && (matches!(change.entry, RunStateEntry::Interrupted { .. })
@@ -350,7 +405,7 @@ impl ClaudeDeliveryStream {
         let delivery = InboundDelivery::RunLifecycle {
             binding: bound(&ClaudeBoundRun {
                 run_id: child_run_id,
-                binding_id: route.binding_id,
+                binding_id: route.binding_id.clone(),
             }),
             turn_end: sidekicks_provider::run::turn_end::ProviderTurnEnd::for_helper(
                 route.turn_number,
@@ -359,25 +414,15 @@ impl ClaudeDeliveryStream {
             change,
             is_daemon_interrupt_end,
         };
-        self.send(session, delivery, Some("system/task_notification"))
-            .await;
-        session.lock().helper_resumes.record_end(
-            route.agent_id.as_str(),
-            child_run_id,
-            is_interrupted,
-        );
-        // A pause or an interrupt's hold ends with the run, so the helper's next own run is not
-        // held unreported; an ended helper holds no call, so none is answered.
-        lock(&self.dependencies.pauses).resume_helper(
-            &session.session_id,
-            route.agent_id.as_str(),
-            None,
-        );
-        routes.retire_child_run(child_run_id);
-        drop(
-            lock(&self.dependencies.helper_steers)
-                .take(session.session_id, route.agent_id.as_str()),
-        );
+        session
+            .lock()
+            .helper_resumes
+            .record_end(agent_id, child_run_id, is_interrupted, end);
+        let kind = match end {
+            ClaudeHelperEnd::Notification(_) => "system/task_notification",
+            ClaudeHelperEnd::Replaced(_) => "system/task_started",
+        };
+        self.send(session, delivery, Some(kind)).await;
     }
 
     // The child run of the helper `agent_id` with its binding, while it is bound and the daemon did
@@ -395,22 +440,6 @@ impl ClaudeDeliveryStream {
                 run_id,
                 binding_id: route.binding_id,
             })
-    }
-
-    // The run the helper `agent_id` was started beneath, while its child run is bound.
-    fn helper_parent_run(
-        &self,
-        session: &ClaudeSessionStream,
-        agent_id: &str,
-    ) -> Option<ClaudeBoundRun> {
-        let (_, route) = self
-            .dependencies
-            .routes
-            .child_route_for(session.session_id, agent_id)?;
-        Some(ClaudeBoundRun {
-            run_id: route.parent_run_id,
-            binding_id: route.binding_id,
-        })
     }
 
     // The run a helper's start or end of `event_type` goes on, with the lead's turn opened first:

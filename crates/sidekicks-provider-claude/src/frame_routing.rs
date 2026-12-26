@@ -7,7 +7,7 @@
 //! `usage` raises it where the messages read short of it. Each change names the message whose
 //! request it belongs to and what prices that request; a `result`'s names the turn's last message.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -31,6 +31,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
+use crate::delivery::mcp_tasks::ClaudeTaskRun;
 use crate::event_normalizer::{
     ClaudeSubagentSignal, classify_claude_frame_family_for_routing,
     normalize_claude_subagent_lifecycle,
@@ -38,11 +39,11 @@ use crate::event_normalizer::{
 use crate::handshake_register::{ClaudeHandshakeRegister, ClaudeSettledOutputSpeed};
 use crate::session::process::ClaudeStreamFrame;
 use crate::session::state::{
-    CLAUDE_THREAD_FRAME_ROUTER_CONFIG, ClaudeRoutableFrame, ClaudeSessionRoutingBand,
-    ClaudeUsageEstablishment,
+    CLAUDE_THREAD_FRAME_ROUTER_CONFIG, ClaudeHelperTask, ClaudeRegisteredHelper,
+    ClaudeRoutableFrame, ClaudeSessionRoutingBand, ClaudeUsageEstablishment,
 };
 use crate::session::transport::declarations::{
-    self, ClaudeMessageRequestFacts, ClaudeMessageUsageObservation,
+    self, ClaudeHelperTaskRuns, ClaudeMessageRequestFacts, ClaudeMessageUsageObservation,
 };
 
 /// Both the registration and the run binding share the original frame's wait.
@@ -211,15 +212,48 @@ impl ClaudeFrameRouting {
         band: &mut ClaudeSessionRoutingBand,
         session_id: SessionId,
         provider_session_id: &str,
-        observation: &declarations::ClaudeInboundFrameObservation,
+        observation: &mut declarations::ClaudeInboundFrameObservation,
         routed: &mut ClaudeRoutedObservation,
     ) -> Vec<(ClaudeStreamFrame, ClaudeRoutedObservation)> {
         let Some(signal) = observation.subagent_lifecycle.clone() else {
             return Vec::new();
         };
-        let normalized = normalize_claude_subagent_lifecycle(signal, provider_session_id, |id| {
-            band.router.child_attribution_for(id).is_some()
-        });
+        let id = &signal.subagent_id;
+        let known = band.helper_tasks.get(id);
+        if !signal.is_declared_helper && known.is_none() {
+            return Vec::new();
+        }
+        let run_id = match &observation.helper_task_runs {
+            Some(ClaudeHelperTaskRuns::Event { run_id, .. }) => run_id.as_deref(),
+            Some(ClaudeHelperTaskRuns::Listed(_)) | None => None,
+        };
+        let registered = known.and_then(|task| task.registered.as_ref());
+        let is_active = band.accountant.has_thread(id);
+        if let Some(task) = known
+            && let Some(start) = registered
+            && ((start.run == task.latest && (run_id.is_some() || is_active))
+                || (is_active && !start.run.is_numbered()))
+        {
+            // A replay after completion must not reopen the run or its foreground wait.
+            report(
+                session_id,
+                DriverDiagnosticKind::ThreadDuplicateChildAnnouncement,
+                Some(&observation.frame_kind),
+                "a repeated helper start keeps the original registration",
+                [("childThreadId", Value::from(id.clone()))],
+            );
+            return Vec::new();
+        }
+        let launcher = signal
+            .parent_task_id
+            .clone()
+            .unwrap_or_else(|| provider_session_id.to_owned());
+        let normalized = normalize_claude_subagent_lifecycle(
+            signal,
+            provider_session_id,
+            registered.is_some(),
+            |id| band.router.child_attribution_for(id).is_some(),
+        );
         let Some(mut announcement) = normalized.announcement else {
             return Vec::new();
         };
@@ -230,6 +264,19 @@ impl ClaudeFrameRouting {
         {
             announcement.waiting_call_id = None;
         }
+        // A newer start can beat the previous run's notification. Complete its live openings
+        // before admitting the replacement. A foreground result may have done this already.
+        if band
+            .router
+            .child_attribution_for(&normalized.subagent_id)
+            .is_some()
+        {
+            let prior_call = band
+                .router
+                .call_awaiting_child(&normalized.subagent_id)
+                .map(str::to_owned);
+            complete_helper(band, &normalized.subagent_id, prior_call, routed);
+        }
         let ChildRegistrationResult::Registered {
             child_thread_id,
             released_frames,
@@ -238,38 +285,55 @@ impl ClaudeFrameRouting {
         else {
             return Vec::new();
         };
-        if band.accountant.has_thread(&child_thread_id) {
-            // Establishing again would zero its register and count its spend twice.
-            report(
-                session_id,
-                DriverDiagnosticKind::ThreadDuplicateChildAnnouncement,
-                Some(&observation.frame_kind),
-                "a helper announced again while registered keeps its usage base and starts no \
-                 second time",
-                [("childThreadId", Value::from(child_thread_id))],
-            );
-        } else {
-            // A resume names the new call on the task but keeps the first parent on messages.
-            if let Some(parent) = &normalized.parent_tool_use_id
-                && !band.message_call_ids.contains(parent)
-            {
-                band.helper_parents
-                    .entry(child_thread_id.clone())
-                    .or_insert_with(|| parent.clone());
-            }
-            if let Some(parent) = band.helper_parents.get(&child_thread_id)
-                && band.helper_started_by(parent) == Some(child_thread_id.as_str())
-            {
-                routed.original_parent = Some(parent.clone());
-            }
-            band.accountant
-                .establish_thread(child_thread_id, ThreadBaseEstablishment::Fresh);
-            routed.helper_lifecycle.push(SubagentLifecycleEmission {
-                event_type: SubagentLifecycleEventType::Started,
-                subagent_id: normalized.subagent_id,
-                parent_tool_call_id: normalized.parent_tool_use_id,
+        let task = band
+            .helper_tasks
+            .entry(child_thread_id.clone())
+            .or_insert_with(|| ClaudeHelperTask {
+                latest: ClaudeTaskRun::new(run_id),
+                registered: None,
             });
+        // An unnumbered resume can inherit a newer list entry, never an ended run's number.
+        let run = if run_id.is_none()
+            && task
+                .registered
+                .as_ref()
+                .is_some_and(|prior| prior.run == task.latest)
+        {
+            ClaudeTaskRun::default()
+        } else {
+            task.latest.clone()
+        };
+        // A resume names the new call on the task but keeps the first parent on messages.
+        let original_parent = match task.registered.take() {
+            Some(previous) => {
+                if let Some(start) = &mut observation.subagent_lifecycle {
+                    start.prior_outcome = previous.terminal;
+                }
+                previous.original_parent
+            }
+            None => normalized
+                .parent_tool_use_id
+                .clone()
+                .filter(|id| !band.message_call_ids.contains(id)),
+        };
+        task.registered = Some(ClaudeRegisteredHelper {
+            original_parent: original_parent.clone(),
+            launcher,
+            run,
+            terminal: None,
+        });
+        if let Some(parent) = original_parent
+            && band.helper_started_by(&parent) == Some(child_thread_id.as_str())
+        {
+            routed.original_parent = Some(parent);
         }
+        band.accountant
+            .establish_thread(child_thread_id, ThreadBaseEstablishment::Fresh);
+        routed.helper_lifecycle.push(SubagentLifecycleEmission {
+            event_type: SubagentLifecycleEventType::Started,
+            subagent_id: normalized.subagent_id,
+            parent_tool_call_id: normalized.parent_tool_use_id,
+        });
         Self::route_released(band, released_frames)
     }
 
@@ -282,6 +346,14 @@ impl ClaudeFrameRouting {
     ) -> Vec<(ClaudeStreamFrame, ClaudeRoutedObservation)> {
         let mut helper_frames = Vec::new();
         for mut frame in released {
+            // A helper can resume while a notification waits for its sender's registration.
+            if matches!(
+                &frame.frame.observation.helper_task_runs,
+                Some(ClaudeHelperTaskRuns::Event { .. })
+            ) && !accept_helper_runs(band, &frame.frame.observation)
+            {
+                continue;
+            }
             let now = Instant::now();
             let route = band.router.route_frame(&frame, now);
             if let Some((deadline, registered)) = frame.call_registration.take() {
@@ -367,6 +439,17 @@ pub(crate) fn route_in_band(
         observation.subagent_id = Some(child.to_owned());
         observation.unresolved_parent = false;
     }
+    // An older run cannot complete the live thread, move it to the background or reach the
+    // delivery task that closes the helper's run, calls and controls.
+    if !accept_helper_runs(band, observation) {
+        observation.subagent_lifecycle = None;
+        observation.backgrounded_helper_id = None;
+        return ClaudeRoutedFrames {
+            frame,
+            routed,
+            released_helper_frames,
+        };
+    }
     // A helper a `SendMessage` call wakes runs on past the call's result, whether its start
     // came before the call or comes after it.
     for call_id in &observation.message_call_ids {
@@ -429,6 +512,88 @@ pub(crate) fn route_in_band(
         frame: frame.frame,
         routed,
         released_helper_frames,
+    }
+}
+
+// The latest list supplies evidence for starts that have not arrived yet. A listed task gets
+// no route. Its evidence expires at the first list that omits it unless a start registered it.
+fn accept_helper_runs(
+    band: &mut ClaudeSessionRoutingBand,
+    observation: &declarations::ClaudeInboundFrameObservation,
+) -> bool {
+    match &observation.helper_task_runs {
+        Some(ClaudeHelperTaskRuns::Event {
+            task_id,
+            run_id,
+            terminal,
+        }) => {
+            let Some(task) = band.helper_tasks.get_mut(task_id) else {
+                return true;
+            };
+            // A replacement can be listed before it starts. A numbered terminal report
+            // still belongs to the original invocation while its registration is current.
+            let is_ending =
+                terminal.is_some() || observation.frame_kind == "system/task_notification";
+            if let Some(id) = run_id
+                && !(is_ending
+                    && task
+                        .registered
+                        .as_ref()
+                        .is_some_and(|start| start.run.matches(id)))
+            {
+                let is_active = band.router.child_attribution_for(task_id).is_some();
+                if !task.observe_run(id, is_active || is_ending) {
+                    return false;
+                }
+                // An update from a future run cannot move or end the previous registration.
+                if observation.frame_kind != "system/task_started"
+                    && task
+                        .registered
+                        .as_ref()
+                        .is_some_and(|start| start.run != task.latest)
+                {
+                    return false;
+                }
+            }
+            if let (Some(status), Some(start)) = (terminal, &mut task.registered) {
+                start.terminal = Some(*status);
+            }
+            true
+        }
+        Some(ClaudeHelperTaskRuns::Listed(entries)) => {
+            let listed: HashSet<_> = entries.iter().map(|(id, _)| id.as_str()).collect();
+            band.helper_tasks
+                .retain(|id, task| task.registered.is_some() || listed.contains(id.as_str()));
+            for (task_id, run_id) in entries {
+                let task = band.helper_tasks.entry(task_id.clone()).or_default();
+                if let Some(run_id) = run_id {
+                    task.observe_run(run_id, band.router.child_attribution_for(task_id).is_some());
+                }
+            }
+            true
+        }
+        None => true,
+    }
+}
+
+impl ClaudeHelperTask {
+    // The first numbered report can identify a start whose own run id was omitted.
+    fn observe_run(&mut self, run_id: &str, can_identify_start: bool) -> bool {
+        let order = self.latest.observe(run_id);
+        if order.is_lt() {
+            return false;
+        }
+        if can_identify_start
+            && let Some(registered) = &mut self.registered
+            && !registered.run.is_numbered()
+        {
+            // The previous run's last id can be replayed after an unnumbered resume.
+            if order.is_eq() {
+                return false;
+            }
+            registered.run = self.latest.clone();
+        }
+        true
     }
 }
 
@@ -622,11 +787,14 @@ fn complete_ended_helpers(
         return;
     }
     // Only the parent that issued this call can end its child by answering it.
-    let awaited = band.router.calls_awaited_by(&frame.thread_id);
     for call_id in &observation.answered_call_ids {
-        if awaited.contains(call_id)
-            && let Some(helper_id) = band.helper_started_by(call_id)
+        if let Some(helper_id) = band.helper_started_by(call_id)
             && band.router.child_waiting_on_call(call_id) == Some(helper_id)
+            && let Some(start) = band
+                .helper_tasks
+                .get(helper_id)
+                .and_then(|task| task.registered.as_ref())
+            && start.launcher == frame.thread_id
         {
             let helper_id = helper_id.to_owned();
             complete_helper(band, &helper_id, Some(call_id.clone()), routed);

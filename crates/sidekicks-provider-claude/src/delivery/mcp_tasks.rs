@@ -4,6 +4,7 @@
 //! failed or stopped is kept settled until the process ends, so a later ending of its task still
 //! closes it again. Such a task is no running command.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 
@@ -177,7 +178,7 @@ impl ClaudeToolServerTasks {
             ClaudeHeldCall {
                 tool_use_id: tool_use_id.to_owned(),
                 opened,
-                task_run: ClaudeTaskRun(run_id.map(str::to_owned)),
+                task_run: ClaudeTaskRun::new(run_id),
                 backgrounded: false,
             }
         };
@@ -477,24 +478,41 @@ impl ClaudeToolServerTasks {
     }
 }
 
-/// The newest native task run seen by the lead or a helper.
-#[derive(Default)]
-pub(super) struct ClaudeTaskRun(Option<String>);
+/// The newest numbered run of one native task. Only runs of the same task are ordered.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ClaudeTaskRun(Option<String>);
 
 impl ClaudeTaskRun {
+    /// The run reported on the task's first observed start, if numbered.
+    pub(crate) fn new(run_id: Option<&str>) -> Self {
+        Self(run_id.map(str::to_owned))
+    }
+
+    /// Whether any frame for this run carried its id.
+    pub(crate) fn is_numbered(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Whether this is the precise numbered invocation an event identifies.
+    pub(crate) fn matches(&self, run_id: &str) -> bool {
+        self.0.as_deref() == Some(run_id)
+    }
+
+    /// Order one numbered report against the previous high point, if any, and keep the newest.
+    pub(crate) fn observe(&mut self, run_id: &str) -> Ordering {
+        let order = self
+            .0
+            .as_deref()
+            .map_or(Ordering::Greater, |previous| run_id.cmp(previous));
+        if order.is_gt() {
+            self.0 = Some(run_id.to_owned());
+        }
+        order
+    }
+
     /// Accept an unnumbered frame or one at least as new as the last numbered run.
     pub(super) fn accept(&mut self, run_id: Option<&str>) -> bool {
-        let Some(run_id) = run_id else {
-            return true;
-        };
-        match self.0.as_deref() {
-            Some(newest) if run_id < newest => false,
-            Some(newest) if run_id == newest => true,
-            Some(_) | None => {
-                self.0 = Some(run_id.to_owned());
-                true
-            }
-        }
+        run_id.is_none_or(|id| !self.observe(id).is_lt())
     }
 }
 

@@ -34,11 +34,26 @@ pub(crate) enum ClaudeSubagentSignal {
     SubagentStop,
 }
 
+/// A terminal state Claude Code reported for a helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeHelperOutcome {
+    /// The task completed.
+    Completed,
+    /// The task failed.
+    Failed,
+    /// A task update reported it killed or a notification reported it stopped.
+    Stopped,
+}
+
 /// One Claude helper lifecycle signal, as the driver core read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeSubagentLifecycleSignal {
     /// Whether the helper started or stopped.
     pub(crate) signal: ClaudeSubagentSignal,
+    /// The frame itself identifies a local agent. Otherwise a start needs prior evidence.
+    pub(crate) is_declared_helper: bool,
+    /// A replacement can carry the prior registration's terminal update to delivery.
+    pub(crate) prior_outcome: Option<ClaudeHelperOutcome>,
     /// The helper's `task_id`, which its own frames and hook callbacks carry as `agent_id`.
     pub(crate) subagent_id: String,
     /// The helper-tool call's `tool_use_id` that started the helper, copied verbatim.
@@ -64,9 +79,8 @@ pub(crate) struct ClaudeSubagentLifecycleNormalization {
     pub(crate) subagent_id: String,
     /// The helper-tool call that started it, if known.
     pub(crate) parent_tool_use_id: Option<String>,
-    /// For a start, the router announcement: its parent the launching helper while that one is
-    /// registered, else the session's own thread, and none for a start with no helper-tool call,
-    /// which the router refuses; `None` for a stop.
+    /// A start names the registered launcher or the session thread when its call or an earlier
+    /// registration confirms that linkage. The router refuses an unlinked start.
     pub(crate) announcement: Option<ChildThreadAnnouncement>,
 }
 
@@ -404,10 +418,13 @@ pub(crate) fn compose_claude_wire_frame_kind<'frame>(
 pub(crate) fn normalize_claude_subagent_lifecycle(
     lifecycle_signal: ClaudeSubagentLifecycleSignal,
     session_thread_id: &str,
+    was_registered: bool,
     is_registered_helper: impl Fn(&str) -> bool,
 ) -> ClaudeSubagentLifecycleNormalization {
     let ClaudeSubagentLifecycleSignal {
         signal,
+        is_declared_helper: _,
+        prior_outcome: _,
         subagent_id,
         parent_tool_use_id,
         parent_task_id,
@@ -416,11 +433,12 @@ pub(crate) fn normalize_claude_subagent_lifecycle(
     } = lifecycle_signal;
     let (event_type, announcement) = match signal {
         ClaudeSubagentSignal::SubagentStart => {
-            let declared_parent_thread_id = parent_tool_use_id.is_some().then(|| {
-                parent_task_id
-                    .filter(|parent_task_id| is_registered_helper(parent_task_id))
-                    .unwrap_or_else(|| session_thread_id.to_owned())
-            });
+            let declared_parent_thread_id = parent_task_id
+                .filter(|parent| parent != &subagent_id && is_registered_helper(parent))
+                .or_else(|| {
+                    (parent_tool_use_id.is_some() || was_registered)
+                        .then(|| session_thread_id.to_owned())
+                });
             (
                 SessionEventType::AgentSubagentStarted,
                 Some(ChildThreadAnnouncement {
