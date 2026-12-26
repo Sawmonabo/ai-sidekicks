@@ -39,12 +39,12 @@ Read all [22 design rules and the Sidekicks exception](docs/operations/developme
 ## Working style
 
 - Work autonomously within authorization. Explain any step that could damage the user's machine or environment and obtain permission before taking it. Keep unrelated work intact.
-- Resolving every confirmed defect encountered while implementing or reviewing is part of the assignment, including inherited defects and nits. A restricted writer reports outside-file findings to the lead, who assigns and verifies each fix. Respect explicit holds and read-only requests. Keep genuine external blockers open with evidence and an unblock condition.
+- Fix defects affecting the current change. Report findings outside the assigned files to the lead for coordinated fixes. Assign other findings in the owning brief for consolidated correction. Resolve and verify every confirmed finding, including inherited defects and nits. Respect explicit holds and read-only requests. Keep genuine external blockers open with evidence and an unblock condition.
 - Review ownership across the combined change, even after a conflict-free merge. Tools check unused code and dependency boundaries. Read the actual flows to establish reuse and correctness. No custom structure checkers, source-parsing tests, prose gates or coverage quotas.
-- Use independent code and security review. Never use CodeRabbit or its integrations.
-- Write and review first. Keep generation, builds and existing checks together in the authorized validation phase. **No new tests during writing.** Only a reproduced important behavioral failure during validation can warrant a [focused regression case](docs/operations/development/review.md#regression-tests).
+- Self-review and integrate coherent changes continuously. Complete all remaining functionality before simplifying and deduplicating the whole codebase. Then conduct comprehensive [independent code and security reviews](docs/operations/development/review.md#independent-review) and resolve and verify every finding. Limit earlier independent review to architectural, security, data-loss or correctness risks that make continuing unsafe or would invalidate dependent work. Never use CodeRabbit or its integrations.
+- After verified corrections, run generation, builds and existing checks together in the authorized validation phase, then exercise the product and repair failures. **No new tests during writing.** Only a reproduced important behavioral failure during validation can warrant a [focused regression case](docs/operations/development/review.md#regression-tests).
 - Remote Control defaults off and stays off on the work computer. Here macOS and Remote Control are source-only. Never build, enable, simulate or test either here. Ordinary local development is allowed.
-- Ground every report in current evidence. Distinguish written, reviewed, integrated, pushed, built and exercised changes. Resolve failures and name any remaining limits.
+- Ground every report in current evidence. Distinguish writing, self-review, integration, verified push, final independent reviews, build and product acceptance. Resolve failures and name any remaining limits.
 
 ## How work lands
 
