@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 use super::account_home_read::HeldServiceOnHome;
 use super::transient::withdrawn_refusal;
 use super::{CodexHomeResolver, CodexServiceRegistry, home_socket_path};
-use crate::service::home::{CodexConversationHome, CodexHomeKind, CodexServiceHome, personal_home};
+use crate::service::home::{
+    CodexConversationHome, CodexHomeKind, CodexServiceHome, PersonalHome, personal_home,
+};
 use crate::service::process::LaunchFolders;
 use crate::service::program::CodexGuestProgram;
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
@@ -341,7 +343,7 @@ impl CodexServiceRegistry {
     ) -> Arc<CodexServiceDependencies> {
         let personal = personal_folder(&guest);
         Arc::new(CodexServiceDependencies {
-            personal_home: guest.host_path(&personal),
+            personal_home: PersonalHome::Selected(guest.host_path(&personal)),
             session_shell_kind: Arc::new(|| CodexShellKind::Sh),
             program: self
                 .dependencies

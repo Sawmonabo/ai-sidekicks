@@ -51,6 +51,9 @@ pub(crate) struct LastingServiceRecord {
     /// The home's own control socket, a link to the service's socket where it listens on one of
     /// its own, which an end of the service takes off it.
     pub(crate) home_socket: PathBuf,
+    /// Key of the personal folder selected for this process. An unknown folder cannot
+    /// authorize reuse of an account's launch switches.
+    pub(crate) personal_home_key: Option<String>,
     /// Where the service's socket really is, which the home's link names while the service holds
     /// it; `None` from the launch until the service answers on it.
     pub(crate) physical_socket: Option<PathBuf>,
@@ -132,6 +135,7 @@ impl LastingServiceRecord {
         Self {
             process,
             home_socket,
+            personal_home_key: None,
             physical_socket: None,
             is_draining: false,
             is_replaced: false,

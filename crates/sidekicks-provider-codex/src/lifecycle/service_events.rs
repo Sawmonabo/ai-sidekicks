@@ -13,6 +13,7 @@ use sidekicks_contracts::run::control::ProcessExit;
 
 use crate::lifecycle::CodexDriverParts;
 use crate::lifecycle::effects::CodexDriverLink;
+use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::events::{CodexServiceEvents, CodexServiceRecoveryCause};
 use crate::session::errors::CodexError;
@@ -121,7 +122,11 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
 
     fn planned_restart_requested(&self, service: &Arc<CodexService>) {
         let Some(parts) = self.link.parts() else {
-            log_event_before_any_session(service, "planned restart");
+            if service.kind() == CodexServiceKind::Account {
+                service.request_home_change(true);
+            } else {
+                log_event_before_any_session(service, "planned restart");
+            }
             return;
         };
         parts

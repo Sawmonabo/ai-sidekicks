@@ -32,7 +32,7 @@ use tokio_util::task::TaskTracker;
 use crate::service::command_line::compose_thread_unload_override;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::process::LaunchFolders;
-use crate::service::registry::account_home_read::RemovedHome;
+use crate::service::registry::account_home_read::{HomeHold, RemovedHome};
 use crate::service::registry::personal_folder::read::ReadFolderAction;
 use crate::service::registry::retire::HomeLookup;
 use crate::service::registry::{
@@ -62,7 +62,7 @@ pub(super) enum TransientUse<'a> {
         folders: Option<&'a ProviderAccountFolders>,
     },
     /// Shared by readers whose own folder is absent.
-    StandIn,
+    StandIn(&'a Path),
 }
 
 /// A transient service with its home's hold, held among the transient services; dropping it
@@ -205,8 +205,11 @@ impl CodexServiceRegistry {
         guest: Option<(&Arc<GuestHome>, &Path)>,
         usage: TransientUse<'_>,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
-        let shared = matches!(usage, TransientUse::Shared { .. } | TransientUse::StandIn);
-        let is_own_folder = matches!(usage, TransientUse::StandIn);
+        let shared = matches!(
+            usage,
+            TransientUse::Shared { .. } | TransientUse::StandIn(_)
+        );
+        let is_own_folder = matches!(usage, TransientUse::StandIn(_));
         let sqlite_home = match &usage {
             TransientUse::Shared { sqlite, .. } => {
                 sqlite.as_ref().map(|folder| folder.path().to_owned())
@@ -247,6 +250,14 @@ impl CodexServiceRegistry {
         );
         // Another reader can start this service as soon as it is published.
         // Bind launch authority before exposing it to any holder.
+        if service.home().kind == CodexHomeKind::PersonalFolder {
+            let source = if let TransientUse::StandIn(absent) = &usage {
+                *absent
+            } else {
+                &service.home().codex_home
+            };
+            service.bind_personal_read(source);
+        }
         let (read_folder, lookup) = match usage {
             TransientUse::Shared {
                 sqlite,
@@ -268,7 +279,7 @@ impl CodexServiceRegistry {
                 service.bind_folders(LaunchFolders::Removed(selected.clone()))?;
                 (None, Some(lookup))
             }
-            TransientUse::Private | TransientUse::StandIn => (None, None),
+            TransientUse::Private | TransientUse::StandIn(_) => (None, None),
         };
         let mut services = self.lock();
         // A withdrawal may have finished during guest discovery. Never let a
@@ -298,12 +309,12 @@ impl CodexServiceRegistry {
 
     // A transient service on the home `hold` holds, made as [`Self::transient_service`] makes
     // one and shared there with every caller of the same kind until its last holder lets it go,
-    // each waiting caller woken to look; where `is_own_folder`, the home is a folder of the
+    // each waiting caller woken to look; for an absent source, the home is a folder of the
     // daemon's own its retirement removes. Fails as that does.
     pub(super) fn share_transient_service(
         &self,
         hold: KeyHold<'static, CodexServiceHome>,
-        is_own_folder: bool,
+        absent: Option<&Path>,
         guest: Option<&Arc<GuestHome>>,
         sqlite: Option<ReadFolder>,
         lookup: Option<&HomeLookup<'_>>,
@@ -325,8 +336,8 @@ impl CodexServiceRegistry {
         } else {
             None
         };
-        let usage = if is_own_folder {
-            TransientUse::StandIn
+        let usage = if let Some(source) = absent {
+            TransientUse::StandIn(source)
         } else {
             TransientUse::Shared {
                 sqlite,
@@ -341,12 +352,21 @@ impl CodexServiceRegistry {
     pub(super) fn join_shared_transient(
         &self,
         home: &CodexServiceHome,
+        hold: HomeHold<'_>,
     ) -> Option<Arc<HeldTransientService>> {
-        self.lock()
+        let held = self
+            .lock()
             .shared_transients
             .by_home
             .get(home)
-            .and_then(Weak::upgrade)
+            .and_then(Weak::upgrade)?;
+        // Different absent homes use the same scratch directory, never the same settings.
+        if let HomeHold::OwnFolder(source) = hold
+            && held.service.launch_personal_home().as_os_str() != source.as_os_str()
+        {
+            return None;
+        }
+        Some(held)
     }
 
     // What wakes every caller waiting for a home's hold once a transient service is shared on any
@@ -368,6 +388,7 @@ impl CodexServiceRegistry {
                 && service.home().kind == CodexHomeKind::PersonalFolder
                 && !transient.is_own_folder
             {
+                service.check_personal_home()?;
                 tokio::fs::create_dir_all(&service.home().codex_home)
                     .await
                     .map_err(|error| CodexError::Transport {

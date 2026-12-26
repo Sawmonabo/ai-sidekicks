@@ -135,9 +135,12 @@ impl CodexServiceRegistry {
                 .await
                 .map_err(internal)?;
             let socket = home_socket_path(&home.codex_home);
-            let mut dependencies = (*self.dependencies).clone();
-            dependencies.personal_home.clone_from(&home.codex_home);
-            (home, socket, Arc::new(dependencies), Some(make_default))
+            (
+                home,
+                socket,
+                Arc::clone(&self.dependencies),
+                Some(make_default),
+            )
         };
         let selected = dependencies.guest.as_ref();
         if let Some(previous) = self.terminal_home_service(distribution.as_ref()) {
@@ -297,7 +300,10 @@ impl CodexServiceRegistry {
 
 /// Prevents a personal command or join from using an app account.
 /// Fails if the folder cannot be checked on the provider's file system.
-pub(super) async fn check_personal_folder(data: &Path, folder: &Path) -> io::Result<()> {
+pub(in crate::service) async fn check_personal_folder(
+    data: &Path,
+    folder: &Path,
+) -> io::Result<()> {
     if !folder.is_absolute() {
         return Err(io::Error::other("Choose an absolute path for CODEX_HOME."));
     }

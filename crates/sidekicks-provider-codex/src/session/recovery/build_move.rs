@@ -41,6 +41,8 @@ use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::{CodexSessionClaim, let_go_registered_thread};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
+mod transfer;
+
 /// How a restart of a service runs.
 #[derive(Clone, Debug)]
 pub(crate) enum CodexServiceRestart {
@@ -90,10 +92,10 @@ struct ReplacementMark {
 }
 
 /// A move's mark on the service a session moves toward, held while the move runs, so the service
-/// is not retired under it; dropped, it lets the service retire again.
+/// is not retired under it. The last move checks for a promotion that deferred retirement.
 pub(super) struct MoveToward<'recovery> {
     recovery: &'recovery CodexServiceRecovery,
-    service_id: CodexServiceId,
+    service: &'recovery Arc<CodexService>,
 }
 
 /// A session's slot as a move found it.
@@ -259,9 +261,8 @@ impl CodexServiceRecovery {
         Ok(())
     }
 
-    // Moves each session on `service` to the home's service once idle, each told of `change`, the
-    // one that started `replacement`, once it resumed there, and retires `service` once it holds
-    // none.
+    // Every account promotion owns the whole backlog. An earlier promotion may have
+    // failed to move a session even when its immediate successor held none.
     fn move_sessions_to(
         self: &Arc<Self>,
         service: &Arc<CodexService>,
@@ -271,17 +272,19 @@ impl CodexServiceRecovery {
         self.lock()
             .replacement_changes
             .insert(replacement.id(), change.cloned());
-        let sessions = service.attached_sessions();
-        if sessions.is_empty() {
-            self.retire_when_empty(service);
-        }
-        for inbound in sessions {
-            let recovery = Arc::clone(self);
-            let from = Arc::clone(service);
-            let change = change.cloned();
-            self.dependencies.tasks.spawn(async move {
-                recovery.move_when_idle(&inbound, from, change).await;
-            });
+        let sources = if service.kind() == CodexServiceKind::Account {
+            self.dependencies.services.transfer_sources(replacement)
+        } else {
+            vec![Arc::clone(service)]
+        };
+        for from in sources {
+            let sessions = from.attached_sessions();
+            if sessions.is_empty() {
+                self.retire_when_empty(&from);
+            }
+            for inbound in sessions {
+                self.schedule_transfer(inbound, &from, replacement.id(), change);
+            }
         }
     }
 
@@ -420,119 +423,6 @@ impl CodexServiceRecovery {
             self.report_moved(service, &inbound, result, change).await;
         }
         Ok(())
-    }
-
-    // Moves one session off `from` once it is idle, inside its slot, to the home's service as it is
-    // then, its resume settled as a recovery's is, and tells it of the build it moved to, `change`
-    // where that service is the one `change` started. One that landed on a service replaced
-    // meanwhile moves on from there; one another move took off `from` is left to that move.
-    async fn move_when_idle(
-        &self,
-        inbound: &CodexSessionInboundSender,
-        mut from: Arc<CodexService>,
-        mut change: Option<ProviderBuildChange>,
-    ) {
-        loop {
-            // Independent agents have separate slots. Keep them on this
-            // service with the lead until their last run releases the queue.
-            tokio::select! {
-                () = from.when_shut_down(), if from.kind() != CodexServiceKind::Terminal => break,
-                () = inbound.closed() => break,
-                () = wait_for_agents(&from, Some(inbound.session_id())) => {}
-            }
-            match self.claim_idle(inbound).await {
-                ClaimedIdle::Idle(claim, reading) => {
-                    let to = self
-                        .dependencies
-                        .services
-                        .home_service(&from.home().codex_home);
-                    let Some(to) = to.filter(|to| {
-                        Arc::ptr_eq(&reading.service, &from) && !Arc::ptr_eq(to, &from)
-                    }) else {
-                        break;
-                    };
-                    // Mark the destination before any wait on its login.
-                    let Some(toward) = MoveToward::begin(self, &to) else {
-                        continue;
-                    };
-                    let _payers = if from.kind() == CodexServiceKind::Account {
-                        // Acquire before checking a held switch. If one is
-                        // waiting, let this queue consume its landed move first.
-                        let source = from.lease_turn();
-                        if let Some(mut held) = from.dependencies().switching.held_login() {
-                            drop(source);
-                            drop(toward);
-                            drop(claim);
-                            tokio::select! {
-                                () = inbound.closed() => break,
-                                _ = held.wait_for(|count| *count == 0) => continue,
-                            }
-                        }
-                        let account = &reading.provider_account_id;
-                        if !reading
-                            .connection
-                            .as_ref()
-                            .is_ok_and(|dial| from.serves_account_on(account, dial))
-                        {
-                            break;
-                        }
-                        // No source conversations leave until both accounts
-                        // are confirmed and held through resume and attachment.
-                        match to
-                            .dependencies()
-                            .switching
-                            .hold_for_transfer(&to, account)
-                            .await
-                        {
-                            Ok(target) => Some((source, target)),
-                            Err(error) => {
-                                report_restart_failed(&to, &error);
-                                break;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let told = self.read_told_change(change.take(), &to);
-                    let resumed = match self.move_claimed(inbound, &from, &to, *reading).await {
-                        Some(outcome) => {
-                            Some(self.settle_resumed(&to, inbound, claim, outcome).await)
-                        }
-                        None => None,
-                    };
-                    drop(toward);
-                    let Some(result) = resumed else {
-                        to.detach_session(inbound);
-                        self.retire_if_replaced(&to);
-                        break;
-                    };
-                    let is_resumed = matches!(result, DriverResumeResult::Resumed { .. });
-                    // The service the record runs on keeps the session; the other lets it go.
-                    if is_resumed {
-                        from.detach_session(inbound);
-                    } else {
-                        to.detach_session(inbound);
-                    }
-                    self.report_moved(&to, inbound, result, told.as_ref()).await;
-                    if !is_resumed {
-                        self.retire_if_replaced(&to);
-                        break;
-                    }
-                    self.retire_when_empty(&from);
-                    from = to;
-                }
-                ClaimedIdle::Busy => {
-                    if wait_for_codex_turns(inbound, CodexTurnWait::Idle, None)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                ClaimedIdle::Gone => break,
-            }
-        }
-        self.retire_if_replaced(&from);
     }
 
     // The build change to tell a session that moved to `to` under `change`: from the build it
@@ -843,7 +733,7 @@ impl<'recovery> MoveToward<'recovery> {
     /// still refused.
     pub(super) fn begin(
         recovery: &'recovery CodexServiceRecovery,
-        service: &CodexService,
+        service: &'recovery Arc<CodexService>,
     ) -> Option<Self> {
         let mut state = recovery.lock();
         let is_home_service = recovery
@@ -855,20 +745,19 @@ impl<'recovery> MoveToward<'recovery> {
             return None;
         }
         *state.moving_toward.entry(service.id()).or_default() += 1;
-        Some(Self {
-            recovery,
-            service_id: service.id(),
-        })
+        Some(Self { recovery, service })
     }
 }
 
 impl Drop for MoveToward<'_> {
     fn drop(&mut self) {
         let mut state = self.recovery.lock();
-        if let Entry::Occupied(mut moves) = state.moving_toward.entry(self.service_id) {
+        if let Entry::Occupied(mut moves) = state.moving_toward.entry(self.service.id()) {
             *moves.get_mut() -= 1;
             if *moves.get() == 0 {
                 moves.remove();
+                drop(state);
+                self.recovery.retire_if_replaced(self.service);
             }
         }
     }

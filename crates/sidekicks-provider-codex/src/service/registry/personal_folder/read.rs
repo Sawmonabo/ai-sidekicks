@@ -246,7 +246,7 @@ impl PersonalFolder {
     ) -> Result<(), CodexError> {
         let services = service.dependencies();
         let guest = services.guest.as_deref();
-        let source = guest.map_or_else(|| services.personal_home.clone(), personal_folder);
+        let source = guest.map_or_else(|| services.personal_home.current(), personal_folder);
         let host = guest.map_or_else(|| source.clone(), |guest| guest.host_path(&source));
         let writing = purpose == PersonalFolderRead::Write;
         if self.source.as_os_str() != source.as_os_str()
@@ -345,30 +345,21 @@ impl CodexServiceRegistry {
         &self,
         guest: Option<&Arc<GuestHome>>,
     ) -> io::Result<Option<(HeldServiceOnHome, PathBuf, DirectoryIdentity)>> {
-        let PersonalFolder {
-            home,
-            source,
-            identity,
-            ..
-        } = self
+        let selection = self
             .select_personal_folder(guest)
             .await
             .map_err(io::Error::other)?;
-        let Some(identity) = identity else {
+        let Some(identity) = selection.identity else {
             return Ok(None);
         };
         if identity.is_ambiguous() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let path = home.codex_home.clone();
         let held = self
-            .hold_service(home, None, guest, HomeHold::ServingFirst)
+            .hold_selected_personal_service(guest, PersonalFolderRead::Config, &selection)
             .await
             .map_err(io::Error::other)?;
-        if held.service().home().codex_home.as_os_str() != path.as_os_str() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(Some((held, source, identity)))
+        Ok(Some((held, selection.source, identity)))
     }
 
     /// Runs `read` on a started service on the person's own Codex folder: for a config read the
@@ -405,7 +396,8 @@ impl CodexServiceRegistry {
             .await
     }
 
-    /// Start on the selection already checked by a versioned write.
+    /// Hold the service on the original selection through startup, including a shared
+    /// stand-in for an absent folder. Fail if the login now selects a different folder.
     pub(crate) async fn hold_selected_personal_service(
         &self,
         guest: Option<&Arc<GuestHome>>,
@@ -414,26 +406,37 @@ impl CodexServiceRegistry {
     ) -> Result<HeldServiceOnHome, CodexError> {
         let home = selection.home.clone();
         let identity = selection.identity;
-        if identity.is_none() && purpose != PersonalFolderRead::Write {
+        let source = &selection.home.codex_home;
+        if guest.is_none() && self.personal_home().as_os_str() != source.as_os_str() {
+            return Err(changed_folder());
+        }
+        let held = if identity.is_none() && purpose != PersonalFolderRead::Write {
             let stand_in = CodexServiceHome {
                 codex_home: self.absent_read_folder(guest.map(AsRef::as_ref)),
                 kind: CodexHomeKind::PersonalFolder,
             };
-            return self
-                .hold_service(stand_in, None, guest, HomeHold::OwnFolder)
-                .await;
-        }
-        let hold = if purpose == PersonalFolderRead::Probe {
+            self.hold_service(stand_in, None, guest, HomeHold::OwnFolder(source))
+                .await?
+        } else if purpose == PersonalFolderRead::Probe {
             if let Some(service) = self.serving_service_on(&home.codex_home)
                 && service.kind() == CodexServiceKind::Terminal
             {
-                return self.hold_lasting(service, guest).await;
+                self.hold_lasting(service, guest).await?
+            } else {
+                self.hold_service(home, None, guest, HomeHold::TransientOnly)
+                    .await?
             }
-            HomeHold::TransientOnly
         } else {
-            HomeHold::ServingFirst
+            self.hold_service(home, None, guest, HomeHold::ServingFirst)
+                .await?
         };
-        self.hold_service(home, None, guest, hold).await
+        let service = held.service();
+        if service.launch_personal_home().as_os_str() != source.as_os_str()
+            || service.dependencies().personal_home.current().as_os_str() != source.as_os_str()
+        {
+            return Err(changed_folder());
+        }
+        Ok(held)
     }
 
     /// Runs `probe`, the machine probe, on `service`, the one a read on the person's own folder

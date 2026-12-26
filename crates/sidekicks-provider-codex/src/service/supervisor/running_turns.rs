@@ -262,8 +262,20 @@ impl CodexService {
 
     /// Keep this account through a request on this connection and its reply.
     /// Register before checking so no login can overtake a blocked write.
-    /// Fails if either the connection or its confirmed payer has changed.
+    /// Fails if the connection, its confirmed payer or its personal folder has changed.
     pub(crate) fn hold_payer(
+        &self,
+        account: &ProviderAccountId,
+        connection: &CodexAppServerConnection,
+    ) -> Result<CodexTurnLease, CodexError> {
+        let lease = self.hold_existing_payer(account, connection)?;
+        self.check_personal_home()?;
+        Ok(lease)
+    }
+
+    /// A steer on an admitted turn still belongs to its original connection during
+    /// a settings handoff. Reject a displaced connection or payer.
+    pub(crate) fn hold_existing_payer(
         &self,
         account: &ProviderAccountId,
         connection: &CodexAppServerConnection,

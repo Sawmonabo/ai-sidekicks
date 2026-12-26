@@ -64,9 +64,9 @@ use crate::run::self_started_turns::CodexSelfStartedTurnDependencies;
 use crate::run::start::record::{CodexBindingAdoptions, CodexRunCallDependencies};
 use crate::run::start::{CodexRunStart, CodexRunStartDependencies};
 use crate::run::stopped_helpers::CodexStoppedHelpers;
-use crate::service::home::CodexHomes;
+use crate::service::home::{CodexHomes, PersonalHome};
 use crate::service::program::CodexInstalledProgram;
-use crate::service::registry::{CodexHomeResolver, CodexServiceRegistry};
+use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::drain::LastingServiceDrains;
 use crate::service::supervisor::{CodexServiceDependencies, CodexServiceId};
 use crate::service::switching::CodexSwitchingAccount;
@@ -406,7 +406,7 @@ impl CodexDriver {
             )),
             data_folder: services.data_folder.clone(),
             logs_folder: service_log_folder(&services.data_folder),
-            personal_home: homes.terminal_reach_home().codex_home,
+            personal_home: PersonalHome::Native(Arc::clone(&homes)),
             additional_config_overrides: Vec::new(),
             startup_timeout: CODEX_SERVICE_STARTUP_TIMEOUT,
             dispatches_hook_mode: services.dispatches_hook_mode,

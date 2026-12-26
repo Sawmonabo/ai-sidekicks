@@ -414,7 +414,7 @@ async fn send_codex_steer(
         responsesapi_client_metadata_patch: None,
     };
     if let Some(held) = &send.held {
-        let _payer = held.hold(&send.connection)?;
+        let _payer = held.hold_steer(&send.connection)?;
         let pending = inbound.answer_echo.expect(
             &send.thread_id,
             Some((&send.targeted_turn_id, &held.answer)),

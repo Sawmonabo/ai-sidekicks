@@ -78,6 +78,16 @@ impl CodexService {
         &self.socket.home_socket
     }
 
+    /// The `--listen` address a launch on `socket` starts with: a bare `unix://` on the home's own
+    /// control socket, the path otherwise.
+    pub(crate) fn listen_address(&self, socket: &Path) -> String {
+        if socket == self.socket.home_socket && self.dependencies.guest.is_none() {
+            "unix://".to_owned()
+        } else {
+            format!("unix://{}", socket.display())
+        }
+    }
+
     /// The `-c` switches a launch of the service carries past the ones every service shares: the
     /// driver's, then the service's own, so its own win where both set a key.
     pub(crate) fn launch_config_overrides(&self) -> Vec<String> {

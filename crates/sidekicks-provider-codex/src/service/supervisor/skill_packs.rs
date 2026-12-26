@@ -22,7 +22,8 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(super) struct InstalledSkills {
     connection: Weak<CodexAppServerConnection>,
     revisions: HashMap<String, String>,
-    has_personal_root: bool,
+    // None means a redial or retained service still needs its roots replaced.
+    has_personal_root: Option<bool>,
 }
 
 impl CodexService {
@@ -53,34 +54,41 @@ impl CodexService {
             .await
             .map_err(CodexError::Driver)?;
         let connection = self.connection()?;
+        let personal = self.launch_personal_home();
+        self.check_personal_connection(&connection)?;
         if !installed.connection.ptr_eq(&Arc::downgrade(&connection)) {
-            crate::plugins::accounts::refresh(self).await?;
+            crate::plugins::accounts::refresh(self, &connection, &personal).await?;
             installed.revisions.clear();
+            // A redial may reach the previous process, whose extra roots survived the
+            // disconnect. A retained service may also remember an earlier registration.
+            let retained = self.lock_live().retained;
+            let empty = installed.connection.ptr_eq(&Weak::new())
+                || installed.has_personal_root == Some(false);
+            installed.has_personal_root = (empty && !retained).then_some(false);
             installed.connection = Arc::downgrade(&connection);
-            installed.has_personal_root = false;
         }
-        if !installed.has_personal_root {
-            let personal = self.dependencies.personal_home.join("skills");
-            if tokio::fs::try_exists(&personal)
-                .await
-                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?
-            {
-                let root = if self.dependencies.guest.is_some() {
-                    process_path(&personal)
-                } else {
-                    personal.to_string_lossy().into_owned()
-                };
-                connection
-                    .request(
-                        SKILLS_EXTRA_ROOTS_SET_METHOD,
-                        &json!({"extraRoots": [root]}),
-                    )
-                    .await?;
-                installed.has_personal_root = true;
-            }
+        let skills = personal.join("skills");
+        let exists = tokio::fs::try_exists(&skills)
+            .await
+            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+        if installed.has_personal_root != Some(exists) {
+            let roots = if !exists {
+                Vec::new()
+            } else if self.dependencies.guest.is_some() {
+                vec![process_path(&skills)]
+            } else {
+                vec![skills.to_string_lossy().into_owned()]
+            };
+            self.check_personal_connection(&connection)?;
+            installed.has_personal_root = None;
+            connection
+                .request(SKILLS_EXTRA_ROOTS_SET_METHOD, &json!({"extraRoots": roots}))
+                .await?;
+            installed.has_personal_root = Some(exists);
         }
         if installed.revisions.get(&pack.name) != Some(&pack.plugin_revision) {
             for plugin in pack.plugins.keys() {
+                self.check_personal_connection(&connection)?;
                 connection
                     .request(
                         PLUGIN_INSTALL_METHOD,
@@ -98,14 +106,31 @@ impl CodexService {
                 source.plugins_installed();
             }
         }
+        self.check_personal_connection(&connection)?;
         Ok(pack)
     }
-}
 
-impl CodexService {
     /// Refreshes the terminal's plugins between project pack updates.
     pub(crate) async fn refresh_plugins(&self) -> Result<(), CodexError> {
         let _installed = self.installed_skills.lock().await;
-        crate::plugins::accounts::refresh(self).await
+        let connection = self.connection()?;
+        let personal = self.launch_personal_home();
+        self.check_personal_connection(&connection)?;
+        crate::plugins::accounts::refresh(self, &connection, &personal).await?;
+        self.check_personal_connection(&connection)
+    }
+
+    /// A reconnect or restart during a file read must not redirect a settings write.
+    pub(crate) fn check_personal_connection(
+        &self,
+        connection: &CodexAppServerConnection,
+    ) -> Result<(), CodexError> {
+        if connection.is_closed() || !std::ptr::eq(self.connection()?.as_ref(), connection) {
+            return Err(CodexError::Transport {
+                detail: "Codex connection changed".to_owned(),
+                cause: None,
+            });
+        }
+        self.check_personal_home()
     }
 }

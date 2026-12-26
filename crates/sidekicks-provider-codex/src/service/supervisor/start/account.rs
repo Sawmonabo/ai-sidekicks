@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::service_log::provider_home_key;
 use sidekicks_provider::spawned_version::{
     ResolvedProviderExecutable, SpawnedProviderVersionReading,
 };
@@ -18,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app_server_protocol::ENVIRONMENT_ADD_METHOD;
 use crate::exec_relay::compose_codex_executor_arguments;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
-use crate::service::process::{LaunchFolders, ServiceLaunchCheck};
+use crate::service::process::{LaunchFolders, PersonalLaunchCheck, ServiceLaunchCheck};
 use crate::service::record::LockedServiceRecord;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::{retire_last_process_record, socket_record_file};
@@ -137,6 +138,10 @@ pub(super) async fn start_relayed_service(
         let mut native =
             compose_codex_native_launch(&dependencies.data_folder, executable, arguments).await?;
         native.launch.check = service.launch_check();
+        native.launch.personal = PersonalLaunchCheck::native(
+            &dependencies.personal_home,
+            service.launch_personal_home(),
+        );
         native.launch.cancel = Some(cancel.clone());
         Ok(native.launch)
     })
@@ -337,7 +342,12 @@ async fn settle_account_records(
             .collect()
     };
     let (running, _ended_services) = sort_kept_records(kept, service.socket_path()).await?;
-    let joined = find_joinable(&running, locked.file());
+    // A rejoin cannot replace command-line privacy switches. Let the previous process
+    // drain its active turns and launch beside it if it still owns the socket.
+    service.check_personal_home()?;
+    let personal = provider_home_key(&service.launch_personal_home());
+    let joined = find_joinable(&running, locked.file())
+        .filter(|(index, _)| running[*index].record.personal_home_key.as_ref() == Some(&personal));
     let (join, drained) = join_one_drain_others(service, running, joined).await?;
     let holds_own_socket = drained
         .iter()

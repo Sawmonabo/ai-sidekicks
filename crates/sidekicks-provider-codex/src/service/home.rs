@@ -103,6 +103,33 @@ pub(crate) struct CodexHomes {
     home_folder: PathBuf,
 }
 
+/// The native login follows each capture. A distribution has its own selected login.
+#[derive(Clone)]
+pub(crate) enum PersonalHome {
+    /// The same resolver terminal reach uses.
+    Native(Arc<CodexHomes>),
+    /// The host path selected together with the service's environment.
+    Selected(PathBuf),
+}
+
+impl PersonalHome {
+    /// The person's current Codex folder as seen by the daemon.
+    pub(crate) fn current(&self) -> PathBuf {
+        match self {
+            Self::Native(homes) => homes.terminal_reach_home().codex_home,
+            Self::Selected(folder) => folder.clone(),
+        }
+    }
+
+    /// Only a native service can follow the host's login changes.
+    pub(super) fn login(&self) -> Option<LoginEnvironment> {
+        match self {
+            Self::Native(homes) => Some(homes.base_environment.clone()),
+            Self::Selected(_) => None,
+        }
+    }
+}
+
 impl CodexServiceHome {
     /// The account the home belongs to; `None` for the switching home, the person's own folder
     /// and the folders the capability read, an MCP sign-in and a pasted key's status read run in.

@@ -255,20 +255,35 @@ impl CodexAnswerTarget {
         routes.resume_run(run_id, &self.binding)
     }
 
-    /// Refuse a displaced dial after the previous steer settles. Keep the
-    /// original payer until this request has been answered.
+    /// An answer that needs a new turn also requires current launch settings.
     pub(crate) fn hold(
         &self,
         dial: &Arc<CodexAppServerConnection>,
     ) -> Result<CodexTurnLease, CodexError> {
         let payer = self.service.hold_payer(&self.account, dial)?;
+        self.check_owner(dial)?;
+        Ok(payer)
+    }
+
+    /// Preserve the accepted turn for a steer or its give-back during a home change.
+    /// Refuse a displaced dial, payer or registration.
+    pub(crate) fn hold_steer(
+        &self,
+        dial: &Arc<CodexAppServerConnection>,
+    ) -> Result<CodexTurnLease, CodexError> {
+        let payer = self.service.hold_existing_payer(&self.account, dial)?;
+        self.check_owner(dial)?;
+        Ok(payer)
+    }
+
+    fn check_owner(&self, dial: &Arc<CodexAppServerConnection>) -> Result<(), CodexError> {
         if !Arc::ptr_eq(&self.connection, dial) || !self.still_registered() {
             return Err(CodexError::Transport {
                 detail: "The Codex conversation changed before delivery.".to_owned(),
                 cause: None,
             });
         }
-        Ok(payer)
+        Ok(())
     }
 }
 
@@ -394,7 +409,7 @@ impl CodexAnswerSteers {
             }
             Err(error) => CodexError::Driver(error),
         };
-        if let Ok(_payer) = steer.target.hold(&steer.target.connection)
+        if let Ok(_payer) = steer.target.hold_steer(&steer.target.connection)
             && steer.target.inbound.same_receiver(inbound)
             && self
                 .dependencies

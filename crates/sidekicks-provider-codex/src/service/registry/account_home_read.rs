@@ -82,7 +82,7 @@ pub(super) enum HomeHold<'a> {
     TransientOnly,
     /// The shared transient service alone, on a folder of the daemon's own that the caller who
     /// makes the service empties and makes first, and that the service's retirement removes.
-    OwnFolder,
+    OwnFolder(&'a Path),
 }
 
 impl RemovedHome {
@@ -418,7 +418,7 @@ impl CodexServiceRegistry {
         guest: Option<&Arc<GuestHome>>,
         hold: HomeHold<'_>,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        let may_take_serving = !matches!(hold, HomeHold::TransientOnly | HomeHold::OwnFolder);
+        let may_take_serving = !matches!(hold, HomeHold::TransientOnly | HomeHold::OwnFolder(_));
         let account = home.provider_account_id().cloned();
         let lookup = if let Some(id) = &account {
             self.retry_account_withdrawal(id).await?;
@@ -448,7 +448,7 @@ impl CodexServiceRegistry {
             };
             let selected = if may_take_serving && let Some(service) = lasting() {
                 HeldService::Lasting(service)
-            } else if let Some(transient) = self.join_shared_transient(&home)
+            } else if let Some(transient) = self.join_shared_transient(&home, hold)
                 && (matches!(hold, HomeHold::Credentials(_))
                     || !transient.service().uses_mounted_home())
             {
@@ -508,8 +508,7 @@ impl CodexServiceRegistry {
         folders: Option<&ProviderAccountFolders>,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
         home_hold = self.settle_prior_transient(home_hold).await?;
-        let is_own_folder = hold == HomeHold::OwnFolder;
-        if is_own_folder {
+        let absent = if let HomeHold::OwnFolder(source) = hold {
             // A cancelled reader must keep the home held until the disk operation
             // completes. Otherwise a delayed removal can erase the next reader's home.
             let services = Arc::clone(&self.dependencies);
@@ -528,7 +527,10 @@ impl CodexServiceRegistry {
                     detail: "The Codex settings folder could not be prepared.".to_owned(),
                     cause: Some(Box::new(error)),
                 })??;
-        }
+            Some(source)
+        } else {
+            None
+        };
         let mounted = if matches!(hold, HomeHold::Credentials(_)) {
             self.preferred_guest(None)
                 .await
@@ -558,7 +560,7 @@ impl CodexServiceRegistry {
         };
         self.share_transient_service(
             home_hold,
-            is_own_folder,
+            absent,
             mounted.as_ref().or(guest),
             sqlite,
             lookup,

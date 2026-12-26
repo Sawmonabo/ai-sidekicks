@@ -86,6 +86,7 @@ async fn a_former_service_its_record_no_longer_pins_leaves_no_tree_running() {
     };
     let launch = CodexProcessLaunch {
         selection: None,
+        personal: None,
         check: None,
         cancel: None,
         distribution: None,
@@ -166,7 +167,7 @@ async fn every_launch_carries_the_person_s_privacy_choices_last() {
         Arc::new(UnheardEvents),
         Arc::new(UnrecordedChildren),
     );
-    let personal_home = dependencies.personal_home.clone();
+    let personal_home = dependencies.personal_home.current();
     std::fs::create_dir(&personal_home).expect("the person's folder is made");
     std::fs::write(
         personal_home.join("config.toml"),

@@ -416,6 +416,22 @@ impl Supervision {
                 self.lasting_end(Some(intent)),
                 Vec::new(),
             ),
+            // Preserve active turns. Before recovery exists even a retained process may be
+            // answering, so wait for Codex's own graceful drain instead of forcing a stop.
+            (state @ State::Up { launch, .. }, Event::PersonalHomeChanged { drain })
+                if !self.is_replaced && self.kind == CodexServiceKind::Account =>
+            {
+                if drain {
+                    Self::stop(
+                        launch,
+                        StoppingThen::Starting,
+                        LastingServiceEnd::Drain,
+                        Vec::new(),
+                    )
+                } else {
+                    (state, vec![Action::BeginPlannedRestart])
+                }
+            }
             // A replaced service serves only until it is retired: no third service follows it.
             (state @ State::Up { .. }, Event::PlannedRestart) if self.is_replaced => {
                 (state, Vec::new())

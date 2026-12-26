@@ -112,6 +112,8 @@ struct RecoveryState {
     retiring: HashSet<CodexServiceId>,
     // How many moves toward each service are under way, which keep it from retiring.
     moving_toward: HashMap<CodexServiceId, usize>,
+    // A session id can outlive a closed queue. Only the same queue shares a move.
+    transfers: HashMap<SessionId, Vec<CodexSessionInboundSender>>,
     // The build change each service a build move started beside another was started for, which a
     // session reaching it from an older service is told of.
     replacement_changes: HashMap<CodexServiceId, Option<ProviderBuildChange>>,

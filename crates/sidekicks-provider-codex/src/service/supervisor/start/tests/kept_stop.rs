@@ -76,7 +76,7 @@ async fn prepare_beside_launch(folder: &Path, home_socket: PathBuf) -> Option<Be
         Arc::new(UnrecordedChildren),
     );
     let data_folder = dependencies.data_folder.clone();
-    let codex_home = dependencies.personal_home.clone();
+    let codex_home = dependencies.personal_home.current();
     std::fs::create_dir(&codex_home).expect("the person's folder is made");
     let service = CodexService::new(
         CodexServiceHome {

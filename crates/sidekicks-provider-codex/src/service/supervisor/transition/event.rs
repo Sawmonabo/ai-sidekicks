@@ -14,6 +14,11 @@ use crate::session::errors::CodexError;
 pub(crate) enum SupervisorEvent {
     /// A caller needs the service up.
     Start,
+    /// A native account's launch still carries the previous login's settings.
+    PersonalHomeChanged {
+        /// Before session recovery is installed the process drains in place.
+        drain: bool,
+    },
     /// A start brought the service up, its process and connection parked under `launch`.
     Started {
         /// The start's ticket.

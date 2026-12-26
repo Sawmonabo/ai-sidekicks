@@ -24,6 +24,7 @@ use tokio::sync::{OwnedMutexGuard, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
+use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::{EarlierRecordFile, retire_own_record};
 use crate::service::supervisor::refusals::SharedCodexError;
@@ -31,10 +32,10 @@ use crate::service::supervisor::start::{
     CodexServiceProcess, StartedService, TerminalVacancy, read_codex_loaded_threads,
     start_codex_service,
 };
-use crate::service::supervisor::transition::SERVICE_SILENCE_LIMIT;
 use crate::service::supervisor::transition::action::SupervisorAction;
 use crate::service::supervisor::transition::event::SupervisorEvent;
 use crate::service::supervisor::transition::state::SupervisorState;
+use crate::service::supervisor::transition::{CodexServiceAvailability, SERVICE_SILENCE_LIMIT};
 use crate::service::threads::CodexServiceThreads;
 use crate::service::trust::TerminalVerification;
 use crate::transport::connection::CodexAppServerConnection;
@@ -152,6 +153,7 @@ impl super::LiveService {
             connection.revoke_hooks();
         }
         if forget_process {
+            self.retained = false;
             self.process = None;
             self.version = None;
             self.target = None;
@@ -189,10 +191,28 @@ impl ServiceRunner {
     /// Runs until the service is let go of: each event in turn, and between them the report of
     /// the held frames that fell due, re-armed whenever the oldest held frame changes.
     pub(super) async fn run(mut self) {
+        let mut login = self
+            .service
+            .upgrade()
+            .filter(|service| service.kind() == CodexServiceKind::Account)
+            .and_then(|service| service.dependencies.personal_home.login());
         loop {
             let held_frame_due = *self.held_frame_expiry.borrow_and_update();
             let input = tokio::select! {
                 input = self.inputs.recv() => input,
+                changed = async {
+                    match &mut login {
+                        Some(login) => login.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if !changed {
+                        login = None;
+                    } else if let Some(service) = self.service.upgrade() {
+                        service.request_home_change(false);
+                    }
+                    continue;
+                }
                 changed = self.held_frame_expiry.changed() => {
                     if changed.is_err() {
                         return;
@@ -225,6 +245,11 @@ impl ServiceRunner {
                 expected_launch,
                 stop_receipt,
             } = input;
+            if matches!(event, SupervisorEvent::PersonalHomeChanged { .. })
+                && !service.personal_home_changed()
+            {
+                continue;
+            }
             if let Some(launch) = expected_launch
                 && service.current_launch() != Some(launch)
             {
@@ -438,6 +463,12 @@ impl ServiceRunner {
                 .report();
             }
             SupervisorAction::Publish(availability) => {
+                // A capture during the start or reconnect can precede adoption.
+                if matches!(availability, CodexServiceAvailability::Up)
+                    && service.personal_home_changed()
+                {
+                    service.request_home_change(false);
+                }
                 service.publish_availability(availability);
             }
             SupervisorAction::ReportUnanswered => service.publish_unanswered(),
@@ -543,16 +574,17 @@ impl ServiceRunner {
         if !matches!(&started.process, Some(CodexServiceProcess::Lasting { .. })) {
             service.forget_owned_record();
         }
-        if started
+        let retained = started
             .earlier_record_file
             .as_ref()
-            .is_none_or(|prior| prior.is_joining())
-        {
+            .is_some_and(|prior| prior.is_joining());
+        if started.earlier_record_file.is_none() || retained {
             // A rejoined process has only its record. A transient child uses
             // pipes. Neither writes through a previous launch's log handle.
             *service.lock_lasting_log_file() = None;
         }
         *service.lock_live() = super::LiveService {
+            retained,
             connection: Some(started.connection),
             hook_commands: started.terminal.commands,
             terminal_messages: None,

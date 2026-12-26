@@ -29,6 +29,11 @@ impl LoginEnvironment {
     pub fn snapshot(&self) -> Arc<[(String, String)]> {
         Arc::clone(&self.0.borrow())
     }
+
+    /// Waits for another capture. Returns false when this login has no more updates.
+    pub async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
 }
 
 /// Where the provider base environment comes from.

@@ -47,7 +47,7 @@ mod managed;
 
 pub(in crate::service) use managed::start_managed_codex_service;
 
-pub(crate) use folders::{LaunchFolders, ServiceLaunchCheck};
+pub(crate) use folders::{LaunchFolders, PersonalLaunchCheck, ServiceLaunchCheck};
 
 /// The variable that opens a lasting service's shutdown socket; Codex reads it only on Windows.
 const CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_NAME: &str = "CODEX_DAEMON_SHUTDOWN_SOCKET";
@@ -73,6 +73,8 @@ pub(crate) struct CodexProcessLaunch {
     pub(crate) distribution: Option<Arc<GuestHome>>,
     /// A supervised account launch keeps its original selection through dispatch.
     pub(crate) check: Option<ServiceLaunchCheck>,
+    /// Native services also pin the settings source, even without an account folder.
+    pub(crate) personal: Option<PersonalLaunchCheck>,
     /// The supervisor's pending start, even when no account folders are selected.
     pub(crate) cancel: Option<CancellationToken>,
     /// The absolute program selected by command discovery, including any native vendor binary.
@@ -296,6 +298,7 @@ impl CodexProcessLaunch {
                 self.selection.as_ref(),
                 &self.program,
                 self.check.as_ref(),
+                self.personal.as_ref(),
                 self.cancel.as_ref(),
             )
         })
@@ -314,6 +317,7 @@ fn verify_native_launch(
     selection: Option<&sidekicks_provider::spawned_version::LaunchSelection>,
     program: &Path,
     check: Option<&ServiceLaunchCheck>,
+    personal: Option<&PersonalLaunchCheck>,
     cancel: Option<&CancellationToken>,
 ) -> io::Result<()> {
     if let Some(selection) = selection {
@@ -321,6 +325,9 @@ fn verify_native_launch(
     }
     if let Some(check) = check {
         check.folders.verify_entry()?;
+    }
+    if let Some(personal) = personal {
+        personal.verify()?;
     }
     check_admission(check, cancel)
 }
@@ -648,15 +655,15 @@ pub(crate) async fn start_lasting_codex_service(
     let selected_log = Arc::clone(&log);
     let started = spawner
         .run(move || {
+            selected_log.verify()?;
             verify_native_launch(
                 &worker,
                 launch.selection.as_ref(),
                 &command.program,
                 launch.check.as_ref(),
+                launch.personal.as_ref(),
                 Some(&cancel),
             )?;
-            selected_log.verify()?;
-            check_admission(launch.check.as_ref(), Some(&cancel))?;
             spawn_lasting_child(command)
         })
         .await

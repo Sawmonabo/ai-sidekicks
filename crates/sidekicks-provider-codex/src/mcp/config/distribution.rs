@@ -131,7 +131,7 @@ impl ProjectRequest {
         }
         let request = Self {
             project: PathBuf::from(scope_ref.as_str()),
-            personal: guest.map_or_else(|| services.personal_home.clone(), personal_folder),
+            personal: guest.map_or_else(|| services.personal_home.current(), personal_folder),
             server: server_name.clone(),
             change,
         };

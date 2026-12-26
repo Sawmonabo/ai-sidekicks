@@ -1,6 +1,7 @@
 //! The exact directory entries a service or command must keep through dispatch.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -11,7 +12,15 @@ use sidekicks_provider::wsl::{self, GuestHome};
 use sidekicks_std::file::run_on_blocking_thread;
 use tokio_util::sync::CancellationToken;
 
+use crate::service::home::{CodexHomes, PersonalHome};
+use crate::service::registry::CodexHomeResolver;
 use crate::service::registry::account_home_read::RemovedHome;
+
+/// The login that supplied the native service's personal settings before dispatch.
+pub(crate) struct PersonalLaunchCheck {
+    homes: Arc<CodexHomes>,
+    selected: PathBuf,
+}
 
 /// The directories selected for an account command, independent of their path spelling.
 #[derive(Clone, PartialEq, Eq)]
@@ -35,6 +44,27 @@ pub(crate) struct ServiceLaunchCheck {
     pub(crate) withdrawing: CancellationToken,
     /// A command may also be bound to a particular account registration.
     pub(crate) admission: Option<Arc<CancellationToken>>,
+}
+
+impl PersonalLaunchCheck {
+    /// A fixed selection, including a distribution's login, never follows the host login.
+    pub(in crate::service) fn native(source: &PersonalHome, selected: PathBuf) -> Option<Self> {
+        let PersonalHome::Native(homes) = source else {
+            return None;
+        };
+        Some(Self {
+            homes: Arc::clone(homes),
+            selected,
+        })
+    }
+
+    /// Refuse a login change while this launch waited on the log or the native spawner.
+    pub(super) fn verify(&self) -> io::Result<()> {
+        if self.homes.terminal_reach_home().codex_home.as_os_str() != self.selected.as_os_str() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
 }
 
 impl ServiceLaunchCheck {

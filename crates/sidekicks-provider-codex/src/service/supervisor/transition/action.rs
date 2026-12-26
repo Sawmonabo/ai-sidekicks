@@ -79,8 +79,7 @@ pub(crate) enum SupervisorAction {
         /// The ticket of the connection it is joined on.
         dial: u64,
     },
-    /// Hands the planned restart of a terminal service to the session's recovery, which starts
-    /// the second service and moves the conversations.
+    /// Hands the planned restart to recovery to move conversations to a second process.
     BeginPlannedRestart,
     /// Tells the session's recovery the service is back and its conversations need resuming.
     ReportRecovered(CodexServiceRecoveryCause),

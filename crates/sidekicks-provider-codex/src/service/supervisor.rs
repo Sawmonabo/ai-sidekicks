@@ -35,7 +35,7 @@ use crate::server_requests::{CodexServerRequestResponder, CodexTokenRefresher};
 use crate::service::asks::CodexServiceAsks;
 use crate::service::command::catalog::CatalogCredential;
 use crate::service::command_line::CodexHookCommands;
-use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
+use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind, PersonalHome};
 use crate::service::process::LaunchFolders;
 use crate::service::supervisor::connection_events::ServiceConnectionEvents;
 use crate::service::supervisor::drain::LastingServiceDrains;
@@ -71,6 +71,7 @@ pub(crate) mod events;
 mod launch;
 mod loaded_threads;
 pub(crate) mod own_record;
+mod personal_home;
 mod rate_limit_readings;
 pub(crate) mod reconnect;
 pub(crate) mod refusals;
@@ -139,8 +140,8 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) data_folder: PathBuf,
     /// The daemon's logs folder, where each lasting service writes its log.
     pub(crate) logs_folder: PathBuf,
-    /// The person's own Codex folder, whose privacy choices each account service's start reads.
-    pub(crate) personal_home: PathBuf,
+    /// The source of the personal folder for the next launch.
+    pub(crate) personal_home: PersonalHome,
     /// More `key=value` switches every service the daemon starts runs with.
     pub(crate) additional_config_overrides: Vec<String>,
     /// How long a start or redial has to dial and complete its handshake.
@@ -196,6 +197,8 @@ pub(crate) struct CodexServiceId(u64);
 /// Only an adopted connection can publish the commands it verified.
 #[derive(Default)]
 struct LiveService {
+    // A process joined from its record can still hold the former daemon's extra skill roots.
+    retained: bool,
     target: Option<Arc<sidekicks_provider::installation::CommandTarget>>,
     credential: Option<Arc<CatalogCredential>>,
     connection: Option<Arc<CodexAppServerConnection>>,
@@ -213,6 +216,8 @@ pub(crate) struct CodexService {
     home: CodexServiceHome,
     // A path may be reused. A shared service may never adopt a new selection at that path.
     launch_folders: OnceLock<LaunchFolders>,
+    // Set under the start lock. A redial keeps the original launch's privacy choices.
+    launch_personal_home: Mutex<Option<PathBuf>>,
     socket: CodexServiceSocket,
     dependencies: Arc<CodexServiceDependencies>,
     // The `-c` switches this service alone starts with, after the driver's.
@@ -284,6 +289,7 @@ impl CodexService {
             id: CodexServiceId(NEXT_SERVICE_ID.fetch_add(1, Ordering::Relaxed)),
             home,
             launch_folders: OnceLock::new(),
+            launch_personal_home: Mutex::default(),
             socket,
             dependencies,
             config_overrides,
@@ -416,16 +422,6 @@ impl CodexService {
         self.lock_routing().attached()
     }
 
-    /// The `--listen` address a launch on `socket` starts with: a bare `unix://` on the home's own
-    /// control socket, the path otherwise.
-    pub(crate) fn listen_address(&self, socket: &Path) -> String {
-        if socket == self.socket.home_socket && self.dependencies.guest.is_none() {
-            "unix://".to_owned()
-        } else {
-            format!("unix://{}", socket.display())
-        }
-    }
-
     /// Starts the service, or joins it, waiting at most `bound`; callers meanwhile share the
     /// start, and a restart or redial under way is waited for. Fails with `CodexError::Transport`
     /// while the service is down after a crash loop or shut down, while it is still reconnecting
@@ -434,7 +430,9 @@ impl CodexService {
         let mut availability = self.availability.subscribe();
         let current = availability.borrow_and_update().clone();
         match current {
-            CodexServiceAvailability::Up if self.is_ready(None) => return Ok(()),
+            CodexServiceAvailability::Up if self.is_ready(None) => {
+                return self.check_personal_home();
+            }
             CodexServiceAvailability::CrashLoop => return Err(crash_loop_refusal()),
             CodexServiceAvailability::ShutDown => return Err(shut_down_refusal()),
             CodexServiceAvailability::Up
@@ -495,7 +493,7 @@ impl CodexService {
                 match current {
                     CodexServiceAvailability::Up => {
                         if self.is_ready(previous) {
-                            return Ok(());
+                            return self.check_personal_home();
                         }
                     }
                     CodexServiceAvailability::StartFailed(failure) => {
@@ -565,7 +563,7 @@ impl CodexService {
                 data: None,
             });
         }
-        Ok(())
+        self.check_personal_home()
     }
 
     /// Services that depend on a login supplied by the daemon.

@@ -69,9 +69,9 @@ use crate::DESCRIPTOR;
 use crate::exec_relay::CodexExecRelayDependencies;
 use crate::lifecycle::CODEX_SERVICE_STARTUP_TIMEOUT;
 use crate::pricing::compose_codex_live_pricing;
-use crate::service::home::CodexServiceHome;
 #[cfg(test)]
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
+use crate::service::home::{CodexServiceHome, PersonalHome};
 #[cfg(test)]
 use crate::service::process::{
     CodexProcessLaunch, LastingCodexService, start_lasting_codex_service,
@@ -373,7 +373,7 @@ pub(crate) fn test_codex_service_dependencies(
         program,
         data_folder: folder.join("data"),
         logs_folder: folder.join("logs"),
-        personal_home: folder.join("personal"),
+        personal_home: PersonalHome::Selected(folder.join("personal")),
         additional_config_overrides: Vec::new(),
         startup_timeout: CODEX_SERVICE_STARTUP_TIMEOUT,
         dispatches_hook_mode: TEST_DISPATCHES_HOOK_MODE,
@@ -781,6 +781,7 @@ pub(crate) async fn keep_former_service(
         &service.dependencies().spawner,
         CodexProcessLaunch {
             selection: None,
+            personal: None,
             check: None,
             cancel: None,
             distribution: None,
@@ -829,6 +830,9 @@ pub(crate) async fn keep_former_service(
         .expect("the record is locked")
         .write(&LastingServiceRecord {
             physical_socket: Some(physical_socket),
+            personal_home_key: Some(sidekicks_provider::service_log::provider_home_key(
+                &service.launch_personal_home(),
+            )),
             is_draining,
             ..LastingServiceRecord::launched(
                 kept.record().clone(),

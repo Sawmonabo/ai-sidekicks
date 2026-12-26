@@ -8,7 +8,9 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_platforms::read_socket_link;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
-use sidekicks_provider::service_log::{RunningServiceLog, provider_service_log_file};
+use sidekicks_provider::service_log::{
+    RunningServiceLog, provider_home_key, provider_service_log_file,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
@@ -88,11 +90,13 @@ pub(super) async fn launch_lasting_service(
     let record_file = locked.file().clone();
     // Published before the write, so a daemon stop under way leaves the record to this service.
     let published = PublishedRecordFile::publish(service, record_file.clone(), lasting.record());
-    let launched = LastingServiceRecord::launched(
+    let mut launched = LastingServiceRecord::launched(
         lasting.record().clone(),
         service.socket.home_socket.clone(),
         lasting.kept_telemetry(),
     );
+    launched.personal_home_key = Some(provider_home_key(&service.launch_personal_home()));
+    let answered = launched.clone();
     if let Err(error) = on_record(locked, move |locked| locked.write(&launched)).await {
         return Err(StartFailure {
             error: record_unkept(error),
@@ -113,11 +117,6 @@ pub(super) async fn launch_lasting_service(
         cancel,
     )
     .await;
-    let answered = LastingServiceRecord::launched(
-        lasting.record().clone(),
-        service.socket.home_socket.clone(),
-        lasting.kept_telemetry(),
-    );
     let process = CodexServiceProcess::Lasting {
         service: Arc::new(lasting),
         unpublished: None,

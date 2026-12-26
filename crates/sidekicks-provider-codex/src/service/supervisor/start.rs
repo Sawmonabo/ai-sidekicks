@@ -217,6 +217,7 @@ pub(super) async fn start_codex_service(
     let credential =
         CatalogCredential::fixed(&service).filter(|credential| credential.ready(&service));
     let prepare = async {
+        service.select_personal_home().await?;
         service.hook_identities.clear().await;
         service
             .dependencies()
@@ -564,8 +565,9 @@ async fn compose_launch(
     if let Some(export) = switches.launch.as_mut() {
         export.listener = listener;
     }
-    crate::plugins::accounts::prepare(service).await?;
-    let privacy = CodexPrivacyReading::for_launch(service.dependencies()).await?;
+    let personal = service.launch_personal_home();
+    crate::plugins::accounts::prepare(service, &personal).await?;
+    let privacy = CodexPrivacyReading::for_launch(service.dependencies(), &personal).await?;
     let mut config_overrides = switches.config_overrides;
     config_overrides.extend(additional_config_overrides);
     config_overrides.extend(privacy.config_overrides());
@@ -581,6 +583,11 @@ async fn compose_launch(
         .await?;
     launch.environment.extend(switches.environment);
     launch.check = service.launch_check();
+    launch.personal = crate::service::process::PersonalLaunchCheck::native(
+        &service.dependencies().personal_home,
+        personal,
+    );
+    service.check_personal_home()?;
     service.set_native_command(Some(command));
     Ok((launch, switches.launch))
 }
@@ -624,6 +631,7 @@ pub(crate) async fn compose_codex_native_launch(
     Ok(CodexNativeLaunch {
         launch: CodexProcessLaunch {
             selection: executable.selection.clone(),
+            personal: None,
             check: None,
             cancel: None,
             distribution: executable.guest.clone(),

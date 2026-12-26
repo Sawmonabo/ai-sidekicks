@@ -26,13 +26,12 @@ use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
-fn managed(service: &CodexService) -> bool {
+fn managed(service: &CodexService, personal: &Path) -> bool {
     let home = service.home();
-    let dependencies = service.dependencies();
     // The mounted account home belongs to Windows. A guest sign-in or renewal may use its
     // credential store, but must never replace its plugin choices with the Linux terminal's.
     !service.uses_mounted_home()
-        && home.codex_home != dependencies.personal_home
+        && home.codex_home != personal
         && matches!(
             home.kind,
             CodexHomeKind::Account(_) | CodexHomeKind::ApiKeyAccount(_) | CodexHomeKind::Switching
@@ -178,14 +177,17 @@ fn follow(current: &mut Value, personal: &Value) {
 }
 
 /// Pins the account's marketplaces before Codex starts its automatic upgrades.
-pub(crate) async fn prepare(service: &CodexService) -> Result<(), CodexError> {
-    if !managed(service) {
+pub(crate) async fn prepare(
+    service: &CodexService,
+    personal_home: &Path,
+) -> Result<(), CodexError> {
+    if !managed(service, personal_home) {
         return Ok(());
     }
     let home = &service.home().codex_home;
     let mut account = config(home).await?;
     let before = account.clone();
-    let personal = pinned_settings(&service.dependencies().personal_home).await?;
+    let personal = pinned_settings(personal_home).await?;
     follow(&mut account, &personal);
     if before == account {
         return Ok(());
@@ -228,6 +230,7 @@ pub(crate) async fn prepare(service: &CodexService) -> Result<(), CodexError> {
             .map_err(|_invalid_toml| invalid())?;
         hooks.insert("state", Item::Value(state));
     }
+    service.check_personal_home()?;
     write_file_atomically(&path, document.to_string(), 0o600)
         .await
         .map_err(|error| CodexError::Transport {
@@ -236,7 +239,11 @@ pub(crate) async fn prepare(service: &CodexService) -> Result<(), CodexError> {
         })
 }
 
-async fn update(connection: &CodexAppServerConnection, personal: &Value) -> Result<(), CodexError> {
+async fn update(
+    service: &CodexService,
+    connection: &CodexAppServerConnection,
+    personal: &Value,
+) -> Result<(), CodexError> {
     let layer = read_codex_config::<Value>(connection, None, true)
         .await?
         .layers
@@ -259,6 +266,7 @@ async fn update(connection: &CodexAppServerConnection, personal: &Value) -> Resu
     .map(|(key, path)| json!({"keyPath":key,"value":after.pointer(path),"mergeStrategy":"replace"}))
     .collect();
     if !edits.is_empty() {
+        service.check_personal_connection(connection)?;
         connection
             .request(
                 CONFIG_BATCH_WRITE_METHOD,
@@ -271,9 +279,13 @@ async fn update(connection: &CodexAppServerConnection, personal: &Value) -> Resu
     Ok(())
 }
 
-async fn upgrade(connection: &CodexAppServerConnection) -> Result<(), CodexError> {
+async fn upgrade(
+    service: &CodexService,
+    connection: &CodexAppServerConnection,
+) -> Result<(), CodexError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
+        service.check_personal_connection(connection)?;
         let result: Result<Value, _> =
             request(connection, MARKETPLACE_UPGRADE_METHOD, json!({})).await;
         let reason = match &result {
@@ -298,11 +310,15 @@ async fn upgrade(connection: &CodexAppServerConnection) -> Result<(), CodexError
 
 /// Loads the installed plugins before the first thread and after terminal changes. Codex
 /// fetches its own remote installations. Only local markets need the forced list.
-pub(crate) async fn refresh(service: &CodexService) -> Result<(), CodexError> {
-    if !managed(service) {
+pub(crate) async fn refresh(
+    service: &CodexService,
+    connection: &CodexAppServerConnection,
+    personal_home: &Path,
+) -> Result<(), CodexError> {
+    if !managed(service, personal_home) {
         return Ok(());
     }
-    let personal = pinned_settings(&service.dependencies().personal_home).await?;
+    let personal = pinned_settings(personal_home).await?;
     let account = config(&service.home().codex_home).await?;
     if [&personal, &account].iter().all(|settings| {
         settings["plugins"].as_object().is_none_or(|plugins| {
@@ -316,12 +332,14 @@ pub(crate) async fn refresh(service: &CodexService) -> Result<(), CodexError> {
     }) {
         return Ok(());
     }
-    let connection = service.connection()?;
-    update(&connection, &personal).await?;
-    let reconciliation: Value = request(&connection, PLUGIN_RECONCILE_METHOD, json!({})).await?;
-    upgrade(&connection).await?;
+    service.check_personal_connection(connection)?;
+    update(service, connection, &personal).await?;
+    service.check_personal_connection(connection)?;
+    let reconciliation: Value = request(connection, PLUGIN_RECONCILE_METHOD, json!({})).await?;
+    upgrade(service, connection).await?;
+    service.check_personal_connection(connection)?;
     let listed: Value = request(
-        &connection,
+        connection,
         PLUGIN_LIST_METHOD,
         json!({
             "marketplaceKinds":["local"],"forceRefetch":true

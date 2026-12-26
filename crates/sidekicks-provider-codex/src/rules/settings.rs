@@ -2,7 +2,7 @@
 //! the filesystem owner. A failed configuration read leaves the other homes and projects visible.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -80,9 +80,10 @@ impl CodexPrivacyReading {
     /// needs its selected live channel even if the privacy file itself is absent.
     pub(crate) async fn for_launch(
         services: &CodexServiceDependencies,
+        personal: &Path,
     ) -> Result<Self, CodexError> {
         let Some(guest) = &services.guest else {
-            return Ok(read_codex_privacy(&services.personal_home).await);
+            return Ok(read_codex_privacy(personal).await);
         };
         RuleFileRequest::send_if_running(
             &services.spawner,

@@ -42,8 +42,8 @@ pub(crate) trait CodexServiceEvents: Send + Sync {
     /// The account's rate-limit readings changed on a push from the service.
     fn rate_limits_observed(&self, service: &Arc<CodexService>);
 
-    /// The terminal service asks for a second service on the program as it is now, its
-    /// conversations moved and the first stopped once no terminal session is inside it.
+    /// A terminal or account service asks for a second process, moving conversations as
+    /// they become idle and retiring the original once it is free.
     fn planned_restart_requested(&self, service: &Arc<CodexService>);
 
     /// The up service restarts in place on the program as it is now, its conversations resumed on

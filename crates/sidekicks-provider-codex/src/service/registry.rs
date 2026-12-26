@@ -279,6 +279,46 @@ impl CodexServiceRegistry {
         self.lock().by_home.get(codex_home).cloned()
     }
 
+    /// A promotion can unblock conversations still on an earlier predecessor. Only the
+    /// current owner can schedule moves, and withdrawal takes precedence over a promotion.
+    pub(crate) fn transfer_sources(&self, promoted: &CodexService) -> Vec<Arc<CodexService>> {
+        let services = self.lock();
+        let home = promoted.home();
+        if !services.may_replace(promoted, true)
+            || services
+                .check_admission(home.provider_account_id(), &home.codex_home)
+                .is_err()
+        {
+            return Vec::new();
+        }
+        services
+            .replaced
+            .iter()
+            .filter(|prior| prior.home() == home)
+            .cloned()
+            .collect()
+    }
+
+    /// Only a promoted service can inherit an account conversation. A home reopened after
+    /// withdrawal has no claim on a conversation from the prior registration.
+    pub(crate) fn transfer_target(
+        &self,
+        from: &Arc<CodexService>,
+        account: &ProviderAccountId,
+    ) -> Option<Arc<CodexService>> {
+        let services = self.lock();
+        let home = &from.home().codex_home;
+        services.check_admission(Some(account), home).ok()?;
+        let current = services.by_home.get(home)?;
+        (current.home() == from.home()
+            && !Arc::ptr_eq(current, from)
+            && services
+                .replaced
+                .iter()
+                .any(|prior| Arc::ptr_eq(prior, from)))
+        .then(|| Arc::clone(current))
+    }
+
     /// The service the registry holds on `codex_home`, or one that left it and still runs; `None`
     /// when no service of the driver is on that home.
     pub(crate) fn service_on(&self, codex_home: &Path) -> Option<Arc<CodexService>> {
@@ -470,6 +510,7 @@ impl CodexServiceRegistry {
                 if cancel.is_cancelled()
                     || (is_beside && original.is_shut_down())
                     || next.is_shut_down()
+                    || next.personal_home_changed()
                     || !services.may_replace(&original, is_beside)
                     || !services.replacing.contains_key(&next.id())
                     || services
