@@ -1,5 +1,5 @@
 // Main owns service lifecycle and file paths. The helper shares one client across windows,
-// checking each port's method allowlist and canceling outstanding work when its port closes.
+// checking each port's method allowlist and withdrawing abandoned reads on their own client.
 // The addon owns the link's timers, reconnection and each shell's input queue.
 
 import type { StreamEvent, WireReply } from "@ai-sidekicks/client-sdk";
@@ -19,6 +19,7 @@ import {
 } from "#main/bridge/file-path/relay.js";
 import { pageSafeMessage } from "#main/bridge/page-safe-message.js";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
+import { canAbandonDaemonCall } from "#shared/daemon/method-bindings.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import { TERMINAL_OUTPUT_STREAM } from "#shared/daemon/streams.js";
 import { describeFailure } from "#shared/failure-message.js";
@@ -36,18 +37,19 @@ import type {
   ClientHelperConnectAnswer,
   ClientHelperDaemonClient,
 } from "./addon.js";
-import { PageRequests } from "./page-requests.js";
+import { Channel, type HeldCall, HeldStream } from "./channel.js";
 import { ConnectionShells, type FlowTelling } from "./connection-shells.js";
 import type {
   ClientHelperLinkState,
   ClientHelperToMainMessage,
   MainToClientHelperMessage,
 } from "./messages.js";
-import { requestRefusal, type ClientHelperChannelKind } from "./method-allowlist.js";
+import { requestRefusal } from "./method-allowlist.js";
+import { PageRequests } from "./page-requests.js";
 import { answerServiceAsk } from "./service-asks.js";
 import { ShellInputs, type FollowedShell } from "./shell-inputs.js";
 import { describeIssues, describeRefusal, wireErrorOf } from "./wire-error.js";
-import { isOpenedTwice, readWindowRequest } from "./window-request.js";
+import { isOpenedTwice, readFlowUpdate, readWindowRequest } from "./window-request.js";
 
 const FLOW_CONTROL_METHOD = "terminal.flowControl.update";
 
@@ -108,65 +110,25 @@ const CLOSED_LINK: LinkOutcome = Object.freeze({ isClosed: true as const });
 /** A file-path answer from main, by the kind the helper waits for. */
 type FilePathAnswer = Extract<MainToClientHelperMessage, { readonly kind: `filePaths.${string}` }>;
 
-/** One call an asker holds open: the client it went to and the addon's id, once it has them. */
-interface HeldCall {
-  /** A file-path lookup can outlive the client this call belongs to. */
-  readonly link: Promise<LinkOutcome>;
-  addon: { readonly client: ClientHelperDaemonClient; readonly callId: number } | undefined;
-  isCanceled: boolean;
-}
-
-/**
- * One stream an asker holds open: the client it went to and the addon's id, once the subscribe
- * answered. A cancel goes to that client, since a later link numbers its own streams afresh.
- */
-interface HeldStream {
-  readonly method: string;
-  /** The params the stream was opened with, for main's mint on a frame offering a path. */
-  readonly params: unknown;
-  addon: { readonly client: ClientHelperDaemonClient; readonly streamId: number } | undefined;
-  /** Events the addon sent before the subscribe's answer was told, in order. */
-  readonly early: StreamEvent[];
-  isOpened: boolean;
-  /** The delivery waiting on main's mint, which every later event waits behind. */
-  waiting: Promise<void> | undefined;
-}
-
-/** One asker: main, or a window by its id, with the calls and streams it holds open. */
-class Channel {
-  public readonly calls = new Map<number, HeldCall>();
-  public readonly streams = new Map<number, HeldStream>();
-  public isClosed = false;
-
-  public constructor(
-    public readonly windowId: number | undefined,
-    public readonly post: (answer: ClientHelperAnswer) => void,
-  ) {}
-
-  /** Which allowlist the channel's requests pass. */
-  public get kind(): ClientHelperChannelKind {
-    return this.windowId === undefined ? "main" : "window";
-  }
-}
-
 /** The helper's state: the link, main's channel, and the asks main has yet to answer. */
 class ClientHelper {
   readonly #parentPort: ClientHelperParentPort;
   readonly #addon: ClientHelperAddon;
   readonly #mainChannel: Channel;
   /** The connect requests wait on while none has settled since main last asked for one. */
-  #pendingLink = Promise.withResolvers<LinkOutcome>();
+  readonly #pendingLink = new Set<(outcome: LinkOutcome) => void>();
   #linkOutcome: LinkOutcome | undefined;
   #isConnecting = false;
   /** Counts connects and closes, so a state the addon reports for a closed link is not told. */
   #linkGeneration = 0;
   #deviceId: ConnectionInitializeResponse["deviceId"] | undefined;
-  readonly #asks = new Map<number, (answer: FilePathAnswer) => void>();
+  readonly #asks = new Map<number, (answer: FilePathAnswer | undefined) => void>();
   readonly #pageRequests = new PageRequests((request) => {
     this.#parentPort.postMessage(request);
   });
   #nextAskId = 0;
   #nextAddonCallId = 0;
+  readonly #activeAddonCallIds = new Set<number>();
   readonly #shells = new ConnectionShells<Channel>((update, telling) => {
     void this.#tellFlowControl(update, telling);
   });
@@ -231,10 +193,7 @@ class ClientHelper {
     if (this.#isConnecting || (this.#linkOutcome !== undefined && "client" in this.#linkOutcome)) {
       return;
     }
-    if (this.#linkOutcome !== undefined) {
-      this.#linkOutcome = undefined;
-      this.#pendingLink = Promise.withResolvers<LinkOutcome>();
-    }
+    this.#linkOutcome = undefined;
     this.#isConnecting = true;
     this.#shells.forgetConnection();
     this.#shellInputs.forgetClient();
@@ -320,13 +279,14 @@ class ClientHelper {
   ): Promise<void> {
     const link = await this.#link();
     // With no link up the daemon holds nothing for this connection; the next one is told.
-    if (!("client" in link)) {
+    if (!("client" in link) || link !== this.#linkOutcome) {
       return;
     }
     let message: string;
+    const addonCallId = this.#takeAddonCallId();
     try {
       const { error, unsentRefusal } = await link.client.call(
-        this.#takeAddonCallId(),
+        addonCallId,
         FLOW_CONTROL_METHOD,
         JSON.stringify(update),
         [],
@@ -338,6 +298,8 @@ class ClientHelper {
       message = wireErrorOf(failure).message;
     } catch (failure) {
       message = describeFailure(failure);
+    } finally {
+      this.#activeAddonCallIds.delete(addonCallId);
     }
     telling.putBack();
     this.#parentPort.postMessage({ kind: "flowControl.failed", message });
@@ -350,32 +312,36 @@ class ClientHelper {
   async #closeLink(): Promise<void> {
     this.#pageRequests.close();
     const outcome = this.#linkOutcome;
-    if (this.#isConnecting) {
-      this.#isConnecting = false;
-      this.#linkGeneration += 1;
-      this.#settleLink(CLOSED_LINK);
-      return;
-    }
-    if (outcome === undefined || !("client" in outcome)) {
-      return;
-    }
+    this.#isConnecting = false;
     this.#linkGeneration += 1;
     this.#settleLink(CLOSED_LINK);
-    await outcome.client.close();
+    for (const settle of this.#asks.values()) settle(undefined);
+    this.#asks.clear();
+    if (outcome && "client" in outcome) await outcome.client.close();
   }
 
   #settleLink(outcome: LinkOutcome): void {
     this.#linkOutcome = outcome;
-    this.#pendingLink.resolve(outcome);
+    for (const settle of this.#pendingLink) settle(outcome);
+    this.#pendingLink.clear();
   }
 
   /** The link a request goes over: the one settled, or the connect under way. */
-  #link(): Promise<LinkOutcome> {
+  #link(signal?: AbortSignal): Promise<LinkOutcome> {
     if (this.#linkOutcome !== undefined) return Promise.resolve(this.#linkOutcome);
     const device = this.#deviceId;
-    return this.#pendingLink.promise.then((link) =>
-      device !== undefined && this.#deviceId !== device ? CLOSED_LINK : link,
-    );
+    return new Promise((resolve) => {
+      const cancel = (): void => {
+        this.#pendingLink.delete(settle);
+        resolve(CLOSED_LINK);
+      };
+      const settle = (link: LinkOutcome): void => {
+        signal?.removeEventListener("abort", cancel);
+        resolve(device !== undefined && this.#deviceId !== device ? CLOSED_LINK : link);
+      };
+      this.#pendingLink.add(settle);
+      signal?.addEventListener("abort", cancel, { once: true });
+    });
   }
 
   #serveWindow(windowId: number, port: ClientHelperWindowPort): void {
@@ -386,6 +352,7 @@ class ClientHelper {
       port.postMessage(answer);
     });
     port.on("message", ({ data }) => {
+      if (channel.isClosed) return;
       const request = readWindowRequest(data);
       const refusal =
         request === undefined || isOpenedTwice(channel, request)
@@ -425,7 +392,7 @@ class ClientHelper {
         void this.#call(channel, request);
         return;
       case "call.cancel":
-        this.#cancelCall(channel, request.callId);
+        channel.cancelCall(request.callId);
         return;
       case "stream.open":
         void this.#openStream(channel, request);
@@ -446,15 +413,23 @@ class ClientHelper {
       channel.post({ kind: "call.refused", callId, refusal });
       return;
     }
-    const held: HeldCall = { link: this.#link(), addon: undefined, isCanceled: false };
+    const held: HeldCall = {
+      method,
+      canAbandon: canAbandonDaemonCall(method),
+      lifetime: new AbortController(),
+    };
     channel.calls.set(callId, held);
     const params = request.params;
     if (method === FLOW_CONTROL_METHOD) {
-      // A window's request is its contract's type; a refused update puts back what it declared.
-      const update = params as TerminalFlowControlUpdateRequest;
+      const update = readFlowUpdate(request);
+      if (!update) {
+        this.#logUnsent(method, "The shell flow update was invalid.");
+        channel.settleCall(callId, held, { kind: "call.unsendable", callId });
+        return;
+      }
       const telling = this.#shells.declareFlow(channel, update);
       if (telling === undefined) {
-        this.#settleCall(channel, callId, {
+        channel.settleCall(callId, held, {
           kind: "call.served",
           callId,
           json: FLOW_CONTROL_TAKEN_JSON,
@@ -463,37 +438,46 @@ class ClientHelper {
         return;
       }
       const flowParams = { ...update, paused: telling.paused };
-      const answer = await this.#callOverLink(channel, request, held, flowParams, undefined);
+      const link = await this.#link(held.lifetime.signal);
+      const answer = await this.#callOverLink(channel, request, held, link, flowParams, undefined);
       // An update the daemon did not take leaves it holding what it was told before.
       if (answer?.kind !== "call.served") {
         telling.putBack();
       }
       return;
     }
-    const swap = await this.#swap(channel, method, params);
+    const opening = this.#link(held.lifetime.signal);
+    const swap = await this.#swap(channel, method, params, held.lifetime.signal);
+    if (channel.calls.get(callId) !== held) return;
     if (swap?.kind === "filePaths.swapRefused") {
-      this.#settleCall(channel, callId, { kind: "call.unsendable", callId });
+      // The link may still be opening.
+      held.lifetime.abort();
+      channel.settleCall(callId, held, { kind: "call.unsendable", callId });
       return;
     }
     await this.#callOverLink(
       channel,
       request,
       held,
+      await opening,
       swap?.params ?? params,
       swap?.readsReply ? swap.askId : undefined,
     );
   }
 
-  async #swap(channel: Channel, method: string, params: unknown) {
+  async #swap(channel: Channel, method: string, params: unknown, signal: AbortSignal) {
     if (channel.windowId === undefined || !FILE_PATH_METHODS.has(method)) return undefined;
-    const swap = await this.#askMain<"filePaths.swapped" | "filePaths.swapRefused">({
-      kind: "filePaths.swap",
-      askId: this.#nextAskId++,
-      windowId: channel.windowId,
-      method,
-      params,
-    });
-    if (swap.kind === "filePaths.swapRefused") {
+    const swap = await this.#askMain<"filePaths.swapped" | "filePaths.swapRefused">(
+      {
+        kind: "filePaths.swap",
+        askId: this.#nextAskId++,
+        windowId: channel.windowId,
+        method,
+        params,
+      },
+      signal,
+    );
+    if (!signal.aborted && swap?.kind === "filePaths.swapRefused") {
       this.#logUnsent(
         method,
         `The file paths of ${method} were refused${describeIssues(swap.issues)}`,
@@ -507,22 +491,20 @@ class ClientHelper {
     channel: Channel,
     request: Extract<ClientHelperRequest, { readonly kind: "call" }>,
     held: HeldCall,
+    link: LinkOutcome,
     params: unknown,
     replyAsk: number | undefined,
   ): Promise<ClientHelperAnswer | undefined> {
     const { callId, method } = request;
-    const link = await held.link;
-    if (channel.isClosed) {
-      return undefined;
-    }
+    if (channel.calls.get(callId) !== held) return undefined;
+    const failed = { kind: "call.failed", callId, message: NOT_ANSWERING_MESSAGE } as const;
     if ("isClosed" in link || link !== this.#linkOutcome) {
-      const failed = { kind: "call.failed", callId, message: NOT_ANSWERING_MESSAGE } as const;
-      this.#settleCall(channel, callId, failed);
+      channel.settleCall(callId, held, failed);
       return failed;
     }
     if ("error" in link) {
       const refused = { kind: "call.refused", callId, refusal: link.error } as const;
-      this.#settleCall(channel, callId, refused);
+      channel.settleCall(callId, held, refused);
       return refused;
     }
     const addonCallId = this.#takeAddonCallId();
@@ -535,19 +517,19 @@ class ClientHelper {
         request.attachments.map(bufferOf),
       );
       held.addon = { client: link.client, callId: addonCallId };
-      // A cancel that came while the call waited reaches it now, so the addon settles it canceled.
-      if (held.isCanceled) {
-        link.client.cancelCall(addonCallId);
-      }
       const { reply, error, unsentRefusal } = await outcome;
-      if (unsentRefusal !== undefined) {
+      if (channel.calls.get(callId) !== held) return undefined;
+      delete held.addon;
+      if (held.canAbandon && link !== this.#linkOutcome) {
+        answer = failed;
+      } else if (unsentRefusal !== undefined) {
         this.#logUnsent(method, describeRefusal(wireErrorOf(unsentRefusal)));
         answer = { kind: "call.unsendable", callId };
+      } else if (reply === undefined) {
+        answer = { kind: "call.refused", callId, refusal: wireErrorOf(error) };
       } else {
-        answer =
-          reply === undefined
-            ? { kind: "call.refused", callId, refusal: wireErrorOf(error) }
-            : await this.#served(channel, callId, method, params, reply, replyAsk);
+        const served = await this.#served(channel, callId, held, params, reply, replyAsk);
+        answer = held.canAbandon && link !== this.#linkOutcome ? failed : served;
       }
     } catch (failure) {
       answer = {
@@ -555,8 +537,10 @@ class ClientHelper {
         callId,
         message: pageSafeMessage(failure, NOT_ANSWERING_MESSAGE),
       };
+    } finally {
+      this.#activeAddonCallIds.delete(addonCallId);
     }
-    this.#settleCall(channel, callId, answer);
+    channel.settleCall(callId, held, answer);
     return answer;
   }
 
@@ -566,8 +550,13 @@ class ClientHelper {
   }
 
   #takeAddonCallId(): number {
-    const addonCallId = this.#nextAddonCallId;
-    this.#nextAddonCallId = (addonCallId + 1) % 2 ** 32;
+    // The addon's u32 can wrap while an earlier call or its cancellation still awaits an answer.
+    let addonCallId: number;
+    do {
+      addonCallId = this.#nextAddonCallId;
+      this.#nextAddonCallId = (addonCallId + 1) % 2 ** 32;
+    } while (this.#activeAddonCallIds.has(addonCallId));
+    this.#activeAddonCallIds.add(addonCallId);
     return addonCallId;
   }
 
@@ -575,11 +564,12 @@ class ClientHelper {
   async #served(
     channel: Channel,
     callId: number,
-    method: string,
+    held: HeldCall,
     params: unknown,
     reply: WireReply,
     replyAsk: number | undefined,
   ): Promise<ClientHelperAnswer> {
+    const { method, lifetime } = held;
     const served = {
       kind: "call.served",
       callId,
@@ -591,36 +581,29 @@ class ClientHelper {
     }
     if (replyAsk === undefined) {
       if (mayOfferPathsToOpen(method, reply.json)) {
-        const fileRefs = await this.#mintEventPaths(channel.windowId, method, params, reply.json);
+        const fileRefs = await this.#mintEventPaths(
+          channel.windowId,
+          method,
+          params,
+          reply.json,
+          lifetime.signal,
+        );
         return { ...served, fileRefs };
       }
       return served;
     }
-    const minted = await this.#askMain<"filePaths.minted">({
-      kind: "filePaths.mint",
-      askId: replyAsk,
-      windowId: channel.windowId,
-      method,
-      params,
-      value: replyFileOffers(method, JSON.parse(reply.json)),
-    });
-    return { ...served, fileRefs: minted.fileRefs };
-  }
-
-  #settleCall(channel: Channel, callId: number, answer: ClientHelperAnswer): void {
-    if (channel.isClosed || !channel.calls.delete(callId)) {
-      return;
-    }
-    channel.post(answer);
-  }
-
-  #cancelCall(channel: Channel, callId: number): void {
-    const held = channel.calls.get(callId);
-    if (held === undefined) {
-      return;
-    }
-    held.isCanceled = true;
-    held.addon?.client.cancelCall(held.addon.callId);
+    const minted = await this.#askMain<"filePaths.minted">(
+      {
+        kind: "filePaths.mint",
+        askId: replyAsk,
+        windowId: channel.windowId,
+        method,
+        params,
+        value: replyFileOffers(method, JSON.parse(reply.json)),
+      },
+      lifetime.signal,
+    );
+    return minted ? { ...served, fileRefs: minted.fileRefs } : served;
   }
 
   async #openStream(
@@ -633,22 +616,15 @@ class ClientHelper {
       channel.post({ kind: "stream.ended", streamId, end: { reason: "refused", refusal } });
       return;
     }
-    const held: HeldStream = {
-      method,
-      params: request.params,
-      addon: undefined,
-      early: [],
-      isOpened: false,
-      waiting: undefined,
-    };
+    const held = new HeldStream(method, request.params);
     channel.streams.set(streamId, held);
-    const opening = this.#link();
-    const swap = await this.#swap(channel, method, request.params);
+    const opening = this.#link(held.lifetime.signal);
+    const swap = await this.#swap(channel, method, request.params, held.lifetime.signal);
+    if (channel.streams.get(streamId) !== held) return;
     if (swap?.kind === "filePaths.swapRefused") {
       this.#endStream(channel, streamId, held, { reason: "unsendable" });
       return;
     }
-    if (channel.streams.get(streamId) !== held) return;
     const link = await opening;
     if (channel.streams.get(streamId) !== held) return;
     if ("isClosed" in link || link !== this.#linkOutcome) {
@@ -668,13 +644,18 @@ class ClientHelper {
         JSON.stringify(swap?.params ?? request.params),
         request.attachments.map(bufferOf),
         (event) => {
-          if (held.isOpened) {
-            this.#deliver(channel, streamId, held, event);
-          } else {
-            held.early.push(event);
-          }
+          if (channel.streams.get(streamId) !== held) return;
+          if (held.accept(event)) void this.#deliver(channel, streamId, held);
         },
       );
+      if (channel.streams.get(streamId) !== held || link !== this.#linkOutcome) {
+        if (opened.streamId !== undefined) link.client.cancelStream(opened.streamId);
+        this.#endStream(channel, streamId, held, {
+          reason: "failed",
+          message: NOT_ANSWERING_MESSAGE,
+        });
+        return;
+      }
       if (opened.unsentRefusal !== undefined) {
         this.#logUnsent(method, describeRefusal(wireErrorOf(opened.unsentRefusal)));
         this.#endStream(channel, streamId, held, { reason: "unsendable" });
@@ -688,14 +669,10 @@ class ClientHelper {
         return;
       }
       held.addon = { client: link.client, streamId: opened.streamId };
-      if (channel.isClosed || channel.streams.get(streamId) !== held) {
-        link.client.cancelStream(opened.streamId);
-        return;
-      }
       if (method === TERMINAL_OUTPUT_STREAM) {
         // The addon opened the stream on params its contract admits, which name the shell.
         const shell = request.params as FollowedShell;
-        this.#shellInputs.follow(channel, streamId, shell, opened.acknowledgment.json, link.client);
+        this.#shellInputs.follow(channel, held, shell, opened.acknowledgment.json, link.client);
       }
       channel.post({
         kind: "stream.opened",
@@ -704,44 +681,65 @@ class ClientHelper {
         attachments: opened.acknowledgment.attachments,
       });
       held.isOpened = true;
-      for (const event of held.early.splice(0)) {
-        this.#deliver(channel, streamId, held, event);
-      }
+      if (held.current) void this.#deliver(channel, streamId, held);
     } catch (failure) {
-      this.#endStream(channel, streamId, held, {
-        reason: "failed",
-        message: pageSafeMessage(failure, NOT_ANSWERING_MESSAGE),
-      });
+      this.#failStream(channel, streamId, held, failure);
     }
   }
 
-  /**
-   * Hands one of the addon's stream events to the asker while it still holds the stream: at once,
-   * or behind main's mint for a window's frame that may offer a path to open, and behind any
-   * delivery still waiting on one, so the asker gets them in the order the daemon sent them.
-   */
-  #deliver(channel: Channel, streamId: number, held: HeldStream, event: StreamEvent): void {
+  /** Drain in order, waiting only for a frame that offers a file to open. */
+  async #deliver(channel: Channel, streamId: number, held: HeldStream): Promise<void> {
     const windowId = channel.windowId;
-    const minted =
-      windowId !== undefined &&
-      event.value !== undefined &&
-      mayOfferPathsToOpen(held.method, event.value.json)
-        ? this.#mintEventPaths(windowId, held.method, held.params, event.value.json)
-        : undefined;
-    if (minted === undefined && held.waiting === undefined) {
-      this.#tell(channel, streamId, held, event, undefined);
-      return;
-    }
-    const waiting = (async () => {
-      await held.waiting;
-      this.#tell(channel, streamId, held, event, await minted);
-    })();
-    held.waiting = waiting;
-    void waiting.then(() => {
-      if (held.waiting === waiting) {
-        held.waiting = undefined;
+    try {
+      while (held.current && this.#holdsStream(channel, streamId, held)) {
+        const event = held.current;
+        const value = event.value;
+        let refs: Readonly<Record<string, FilePathRef>> | undefined;
+        if (windowId !== undefined && value && mayOfferPathsToOpen(held.method, value.json)) {
+          refs = await this.#mintEventPaths(
+            windowId,
+            held.method,
+            held.params,
+            value.json,
+            held.lifetime.signal,
+          );
+          if (!this.#holdsStream(channel, streamId, held)) return;
+        }
+        this.#tell(channel, streamId, held, event, refs);
+        held.advance();
       }
+      // The owner retries from the last delivered value. An end before the first value can
+      // leave it waiting for a reconnect even though this link is healthy.
+      if (held.hasOverflowed && this.#holdsStream(channel, streamId, held)) {
+        this.#endStream(channel, streamId, held, {
+          reason: "refused",
+          refusal: {
+            code: JsonRpcErrorCode.InternalError,
+            message: "Live updates arrived faster than they could be delivered.",
+          },
+        });
+        this.#cancelAddonStream(held);
+      }
+    } catch (failure) {
+      this.#failStream(channel, streamId, held, failure);
+    }
+  }
+
+  #failStream(channel: Channel, streamId: number, held: HeldStream, failure: unknown): void {
+    if (channel.streams.get(streamId) !== held) return;
+    this.#endStream(channel, streamId, held, {
+      reason: "failed",
+      message: pageSafeMessage(failure, NOT_ANSWERING_MESSAGE),
     });
+    this.#cancelAddonStream(held);
+  }
+
+  #holdsStream(channel: Channel, streamId: number, held: HeldStream): boolean {
+    if (channel.streams.get(streamId) !== held) return false;
+    const link = this.#linkOutcome;
+    if (link && "client" in link && held.addon?.client === link.client) return true;
+    this.#endStream(channel, streamId, held, { reason: "failed", message: NOT_ANSWERING_MESSAGE });
+    return false;
   }
 
   /** Main's tokens for the paths in a stream frame or transcript page. */
@@ -750,16 +748,20 @@ class ClientHelper {
     method: string,
     params: unknown,
     json: string,
+    signal: AbortSignal,
   ): Promise<Readonly<Record<string, FilePathRef>>> {
-    const minted = await this.#askMain<"filePaths.minted">({
-      kind: "filePaths.mint",
-      askId: this.#nextAskId++,
-      windowId,
-      method,
-      params,
-      value: eventFileOffers(method, JSON.parse(json)),
-    });
-    return minted.fileRefs;
+    const minted = await this.#askMain<"filePaths.minted">(
+      {
+        kind: "filePaths.mint",
+        askId: this.#nextAskId++,
+        windowId,
+        method,
+        params,
+        value: eventFileOffers(method, JSON.parse(json)),
+      },
+      signal,
+    );
+    return minted?.fileRefs ?? {};
   }
 
   /** Tells the asker one stream event, with the tokens main minted for a frame's paths. */
@@ -781,7 +783,7 @@ class ClientHelper {
       );
       return;
     }
-    if (event.value !== undefined && !channel.isClosed && channel.streams.get(streamId) === held) {
+    if (event.value !== undefined) {
       channel.post({
         kind: "stream.value",
         streamId,
@@ -802,21 +804,14 @@ class ClientHelper {
     held: HeldStream,
     end: DaemonSubscriptionEnd,
   ): void {
-    if (channel.isClosed || channel.streams.get(streamId) !== held) {
-      return;
-    }
-    channel.streams.delete(streamId);
+    if (!channel.releaseStream(streamId, held) || channel.isClosed) return;
     channel.post({ kind: "stream.ended", streamId, end });
-    this.#shellInputs.forget(channel, streamId);
+    this.#shellInputs.forget(channel, held);
   }
 
   #closeStream(channel: Channel, streamId: number): void {
-    const held = channel.streams.get(streamId);
-    if (held === undefined) {
-      return;
-    }
-    channel.streams.delete(streamId);
-    this.#cancelOnceFinished(channel, streamId, held);
+    const held = channel.releaseStream(streamId);
+    if (held) this.#cancelOnceFinished(channel, held);
   }
 
   /**
@@ -824,8 +819,8 @@ class ClientHelper {
    * names the stream's subscription; the pane's finish never rejects, logging its failure, so the
    * stream is canceled either way.
    */
-  #cancelOnceFinished(channel: Channel, streamId: number, held: HeldStream): void {
-    const finishing = this.#shellInputs.finish(channel, streamId);
+  #cancelOnceFinished(channel: Channel, held: HeldStream): void {
+    const finishing = this.#shellInputs.finish(channel, held);
     if (finishing === undefined) {
       this.#cancelAddonStream(held);
     } else {
@@ -841,9 +836,8 @@ class ClientHelper {
   }
 
   /**
-   * A window's port closed: every call it held is canceled, a shell it alone was behind on
-   * resumes, each stream it held is canceled once its pane's queued writes have left, and nothing
-   * more is told.
+   * A window's port closed. Release its reads, resume a shell it alone was behind on, and
+   * cancel each stream once its pane's queued writes have left.
    */
   #closeChannel(channel: Channel): void {
     if (channel.isClosed) {
@@ -851,15 +845,8 @@ class ClientHelper {
     }
     channel.isClosed = true;
     this.#shells.forgetAsker(channel);
-    for (const held of channel.calls.values()) {
-      held.isCanceled = true;
-      held.addon?.client.cancelCall(held.addon.callId);
-    }
-    channel.calls.clear();
-    for (const [streamId, held] of channel.streams) {
-      this.#cancelOnceFinished(channel, streamId, held);
-    }
-    channel.streams.clear();
+    for (const callId of channel.calls.keys()) channel.cancelCall(callId);
+    for (const streamId of channel.streams.keys()) this.#closeStream(channel, streamId);
     this.#shellInputs.removeWindow(channel);
   }
 
@@ -867,13 +854,24 @@ class ClientHelper {
    * Sends main one file-path ask and resolves with its answer, of the kinds `Kind` names: main
    * answers a swap with `swapped` or `swapRefused` and a mint with `minted`.
    */
-  #askMain<Kind extends FilePathAnswer["kind"]>(
+  async #askMain<Kind extends FilePathAnswer["kind"]>(
     ask: Extract<ClientHelperToMainMessage, { readonly kind: `filePaths.${string}` }>,
-  ): Promise<Extract<FilePathAnswer, { readonly kind: Kind }>> {
-    const answered = Promise.withResolvers<Extract<FilePathAnswer, { readonly kind: Kind }>>();
-    this.#asks.set(ask.askId, answered.resolve as (answer: FilePathAnswer) => void);
-    this.#parentPort.postMessage(ask);
-    return answered.promise;
+    signal: AbortSignal,
+  ): Promise<Extract<FilePathAnswer, { readonly kind: Kind }> | undefined> {
+    if (signal.aborted) return undefined;
+    const answered = Promise.withResolvers<
+      Extract<FilePathAnswer, { readonly kind: Kind }> | undefined
+    >();
+    const cancel = (): void => answered.resolve(undefined);
+    this.#asks.set(ask.askId, answered.resolve as (answer: FilePathAnswer | undefined) => void);
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      this.#parentPort.postMessage(ask);
+      return await answered.promise;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      this.#asks.delete(ask.askId);
+    }
   }
 }
 

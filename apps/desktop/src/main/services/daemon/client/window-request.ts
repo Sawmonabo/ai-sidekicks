@@ -3,17 +3,26 @@
 // or a shell input's close, and a request that opens a call or stream under an id its asker holds
 // open is told apart.
 
-import type { ClientHelperWindowRequest } from "#shared/daemon/port-message.js";
+import { validateSessionId } from "@ai-sidekicks/contracts/session/id";
+import {
+  validateTerminalId,
+  type TerminalFlowControlUpdateRequest,
+} from "@ai-sidekicks/contracts/terminal";
+
+import { isPlainObject } from "#main/services/plain-object.js";
+import type {
+  ClientHelperRequest,
+  ClientHelperWindowRequest,
+} from "#shared/daemon/port-message.js";
 
 /**
  * A window's message read as a request, a shell input or its close, or `undefined` for anything
  * else.
  */
-export function readWindowRequest(data: unknown): ClientHelperWindowRequest | undefined {
-  if (data === null || typeof data !== "object") {
+export function readWindowRequest(message: unknown): ClientHelperWindowRequest | undefined {
+  if (!isPlainObject(message)) {
     return undefined;
   }
-  const message = data as Record<string, unknown>;
   switch (message["kind"]) {
     case "call":
       return isId(message["callId"]) && isRequestBody(message)
@@ -40,6 +49,26 @@ export function readWindowRequest(data: unknown): ClientHelperWindowRequest | un
     default:
       return undefined;
   }
+}
+
+/** A flow update can be consumed locally, before the addon would check its contract. */
+export function readFlowUpdate(
+  request: Extract<ClientHelperRequest, { kind: "call" }>,
+): TerminalFlowControlUpdateRequest | undefined {
+  const { params, attachments } = request;
+  if (attachments.length !== 0 || !isPlainObject(params) || Object.keys(params).length !== 3) {
+    return undefined;
+  }
+  const { sessionId, terminalId, paused } = params;
+  if (
+    !validateSessionId(sessionId) ||
+    !validateTerminalId(terminalId) ||
+    !terminalId.isWellFormed() ||
+    typeof paused !== "boolean"
+  ) {
+    return undefined;
+  }
+  return { sessionId, terminalId, paused };
 }
 
 /** The calls and streams one asker holds open, by id. */

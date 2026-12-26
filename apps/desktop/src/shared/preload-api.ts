@@ -473,9 +473,11 @@ export type StartedDataExport =
  * helper that exited among them, with an `Error`.
  */
 export interface DaemonWire extends ServiceControls {
+  /** A read's signal stays in the renderer. Only its request id travels on cancellation. */
   call<M extends RegisteredDaemonMethod>(
     method: M,
     params: DaemonParams<M>,
+    signal?: AbortSignal,
   ): Promise<ServedDaemonCall<DaemonResult<M>>>;
   /**
    * Open one subscription. `daemon.status` is main's own topic: it opens while no service

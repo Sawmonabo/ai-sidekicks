@@ -43,6 +43,8 @@ struct DueDeadline {
 /// nothing behind.
 pub(crate) struct Deadline {
     id: u64,
+    /// When the deadline passes, even if its caller stops listening.
+    pub(crate) at: Instant,
 }
 
 /// Sets a deadline `wait` of wall-clock time from now: the receiver answers once it passes, while
@@ -62,7 +64,7 @@ pub(crate) fn deadline_after(wait: Duration) -> io::Result<(Deadline, oneshot::R
     deadlines.due.push(Reverse(DueDeadline { at, id, passed }));
     drop(deadlines);
     DEADLINE_SET.notify_one();
-    Ok((Deadline { id }, passed_received))
+    Ok((Deadline { id, at }, passed_received))
 }
 
 impl Drop for Deadline {

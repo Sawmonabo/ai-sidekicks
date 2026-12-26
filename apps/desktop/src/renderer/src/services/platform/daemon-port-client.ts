@@ -17,8 +17,15 @@ import type {
   SubscriptionId,
 } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 
+import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { DAEMON_PORT_MESSAGE } from "#shared/bridge-channels.js";
 import { requestUnsendable, type DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
+import {
+  canAbandonDaemonCall,
+  type DaemonParams,
+  type DaemonResult,
+  type RegisteredDaemonMethod,
+} from "#shared/daemon/method-bindings.js";
 import type {
   ClientHelperWindowAnswer,
   ClientHelperWindowRequest,
@@ -41,6 +48,7 @@ export interface DaemonPort {
   onclose: (() => void) | null;
   postMessage(message: ClientHelperWindowRequest): void;
   start(): void;
+  close?(): void;
 }
 
 /** The window the preload posts each new port to. */
@@ -61,7 +69,7 @@ export class DaemonPortClient {
   #port: DaemonPort | undefined;
   #isPortAsked = false;
   /** Requests made while no port was held, sent in order once one arrives. */
-  readonly #waiting: ClientHelperWindowRequest[] = [];
+  readonly #waiting = new Map<number, ClientHelperWindowRequest>();
   readonly #calls = new Map<number, PendingCall>();
   readonly #streams = new Map<number, OpenStream>();
   /** Each open shell input's listener, by the output subscription it is bound to. */
@@ -83,20 +91,38 @@ export class DaemonPortClient {
    * rejects with the refusal in the wire's shape, the app's `request-unsendable` error when the
    * helper did not send it, or an `Error` when the helper failed it or the port closed first.
    */
-  public call(method: string, params: unknown): Promise<ServedDaemonCall<unknown>> {
-    const callId = this.#nextId++;
-    const answered = new Promise<ServedDaemonCall<unknown>>((resolve, reject) => {
-      this.#calls.set(callId, { resolve, reject });
-    });
+  public call<M extends RegisteredDaemonMethod>(
+    method: M,
+    params: DaemonParams<M>,
+    signal?: AbortSignal,
+  ): Promise<ServedDaemonCall<DaemonResult<M>>> {
+    const read = signal && canAbandonDaemonCall(method) ? signal : undefined;
+    if (isReadAbandoned(read)) return Promise.reject(abandonedRead());
     const attachments: Uint8Array[] = [];
-    this.#send({
-      kind: "call",
-      callId,
-      method,
-      params: withBytesTaken(params, attachments),
-      attachments,
+    const body = withBytesTaken(params, attachments);
+    const callId = this.#nextId++;
+    const { promise, resolve, reject } = Promise.withResolvers<ServedDaemonCall<unknown>>();
+    const cancel = (): void => {
+      const pending = this.#takeCall(callId);
+      if (!pending) return;
+      pending.reject(abandonedRead());
+      // A queued call has no port. Never queue its cancel or forward it to a new helper.
+      try {
+        pending.port?.postMessage({ kind: "call.cancel", callId });
+      } catch {
+        // A port closing at the same time releases its own calls in the helper.
+      }
+    };
+    this.#calls.set(callId, {
+      resolve,
+      reject,
+      release: () => read?.removeEventListener("abort", cancel),
     });
-    return answered;
+    read?.addEventListener("abort", cancel, { once: true });
+    if (isReadAbandoned(read)) cancel();
+    else this.#send({ kind: "call", callId, method, params: body, attachments });
+    // The window and the service share the generated result type for this method.
+    return promise as Promise<ServedDaemonCall<DaemonResult<M>>>;
   }
 
   /**
@@ -122,7 +148,7 @@ export class DaemonPortClient {
       attachments,
     });
     return () => {
-      if (this.#streams.delete(streamId)) {
+      if (this.#streams.delete(streamId) && !this.#waiting.delete(streamId)) {
         this.#send({ kind: "stream.close", streamId });
       }
     };
@@ -159,32 +185,72 @@ export class DaemonPortClient {
 
   #send(request: ClientHelperWindowRequest): void {
     if (this.#port !== undefined) {
-      this.#port.postMessage(request);
+      this.#post(this.#port, request);
       return;
     }
-    this.#waiting.push(request);
-    this.#askForPort();
+    const id =
+      request.kind === "call"
+        ? request.callId
+        : request.kind === "stream.open"
+          ? request.streamId
+          : this.#nextId++;
+    this.#waiting.set(id, request);
+    if (this.#askForPort()) return;
+    this.#waiting.delete(id);
+    const failure = new Error(NOT_ANSWERING_MESSAGE);
+    if (request.kind === "call") {
+      this.#takeCall(id)?.reject(failure);
+      return;
+    }
+    if (request.kind === "stream.open") this.#streams.delete(id);
+    throw failure;
   }
 
-  #askForPort(): void {
-    if (!this.#isPortAsked) {
-      this.#isPortAsked = true;
+  #post(port: DaemonPort, request: ClientHelperWindowRequest): void {
+    if (request.kind !== "call") {
+      port.postMessage(request);
+      return;
+    }
+    const pending = this.#calls.get(request.callId);
+    if (!pending) return;
+    pending.port = port;
+    try {
+      port.postMessage(request);
+    } catch {
+      this.#takeCall(request.callId)?.reject(requestUnsendable());
+    }
+  }
+
+  #askForPort(): boolean {
+    if (this.#isPortAsked || this.#port) return true;
+    this.#isPortAsked = true;
+    try {
       this.#preload.openPort();
+      return true;
+    } catch {
+      this.#isPortAsked = false;
+      return false;
     }
   }
 
   #adopt(port: DaemonPort): void {
+    if (!this.#isPortAsked) {
+      if (port !== this.#port) port.close?.();
+      return;
+    }
     this.#port = port;
     this.#isPortAsked = false;
     port.onmessage = (event) => {
-      this.#receive(event.data as ClientHelperWindowAnswer);
+      if (this.#port === port) this.#receive(event.data as ClientHelperWindowAnswer);
     };
     port.onclose = () => {
       this.#closed(port);
     };
     port.start();
-    for (const request of this.#waiting.splice(0)) {
-      port.postMessage(request);
+    for (const [id, request] of this.#waiting) {
+      if (this.#port !== port) return;
+      this.#waiting.delete(id);
+      this.#post(port, request);
     }
   }
 
@@ -192,12 +258,16 @@ export class DaemonPortClient {
     switch (answer.kind) {
       case "call.served": {
         const pending = this.#takeCall(answer.callId);
-        const value = JSON.parse(answer.json) as unknown;
-        pending?.resolve({
-          value,
-          ...(answer.attachments.length === 0 ? {} : { attachments: answer.attachments }),
-          ...(answer.fileRefs === undefined ? {} : { fileRefs: answer.fileRefs }),
-        });
+        if (!pending) return;
+        try {
+          pending.resolve({
+            value: JSON.parse(answer.json) as unknown,
+            ...(answer.attachments.length === 0 ? {} : { attachments: answer.attachments }),
+            ...(answer.fileRefs === undefined ? {} : { fileRefs: answer.fileRefs }),
+          });
+        } catch {
+          pending.reject(new Error(NOT_ANSWERING_MESSAGE));
+        }
         return;
       }
       case "call.refused":
@@ -212,12 +282,13 @@ export class DaemonPortClient {
         return;
       case "stream.opened": {
         // A subscribe answered with more than its id, as a list's carries the list, opens with it.
-        const acknowledgment = JSON.parse(answer.json) as SubscribeAcknowledgmentResponse;
         const stream = this.#streams.get(answer.streamId);
+        if (!stream) return;
+        const acknowledgment = JSON.parse(answer.json) as SubscribeAcknowledgmentResponse;
         if (carriesMoreThanId(acknowledgment)) {
-          stream?.deliver(acknowledgment, answer.attachments);
+          stream.deliver(acknowledgment, answer.attachments);
         } else {
-          stream?.onOpened?.(acknowledgment.subscriptionId);
+          stream.onOpened?.(acknowledgment.subscriptionId);
         }
         return;
       }
@@ -246,6 +317,8 @@ export class DaemonPortClient {
   #takeCall(callId: number): PendingCall | undefined {
     const pending = this.#calls.get(callId);
     this.#calls.delete(callId);
+    this.#waiting.delete(callId);
+    pending?.release();
     return pending;
   }
 
@@ -259,17 +332,18 @@ export class DaemonPortClient {
       return;
     }
     this.#port = undefined;
-    const calls = [...this.#calls.values()];
-    this.#calls.clear();
+    port.onclose = null;
+    port.onmessage = null;
+    this.#waiting.clear();
+    for (const callId of this.#calls.keys()) {
+      this.#takeCall(callId)?.reject(new Error(NOT_ANSWERING_MESSAGE));
+    }
     const streams = [...this.#streams.values()];
     this.#streams.clear();
     // Newest first: a pane's bound input, opened after its inputs still closing, is told before
     // their close lets what the pane holds go, so nothing is sent on an input already closed.
     const shellAnswers = [...this.#shellAnswers.values()].reverse();
     this.#shellAnswers.clear();
-    for (const call of calls) {
-      call.reject(new Error(NOT_ANSWERING_MESSAGE));
-    }
     for (const onAnswer of shellAnswers) {
       onAnswer({ kind: "closed" });
     }
@@ -284,9 +358,7 @@ export class DaemonPortClient {
 export function createDaemonPortWire(preload: DaemonPreload, page: DaemonPortWindow): DaemonWire {
   const client = new DaemonPortClient(preload, page);
   return {
-    // The reply's type is the method's: the window's types and the service's share one contract.
-    call: ((method: string, params: unknown) =>
-      client.call(method, params)) as unknown as DaemonWire["call"],
+    call: client.call.bind(client),
     subscribe: (event, params, handler, onEnded, onOpened) =>
       event === DAEMON_STATUS_TOPIC
         ? preload.subscribeStatus(handler as (state: unknown) => void)
@@ -313,6 +385,12 @@ type StreamDelivery = (
 interface PendingCall {
   readonly resolve: (served: ServedDaemonCall<unknown>) => void;
   readonly reject: (failure: unknown) => void;
+  readonly release: () => void;
+  port?: DaemonPort;
+}
+
+function abandonedRead(): Error {
+  return new DOMException("The read was closed.", "AbortError");
 }
 
 /** A stream the page holds open. */

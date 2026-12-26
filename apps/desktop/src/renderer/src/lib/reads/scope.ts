@@ -10,11 +10,8 @@
 // being stoppable. Aborting is a synchronous flag flip; nothing awaits it, and a returning view
 // gets a new scope.
 //
-// Only reads are cancelable. A mutation that reached the daemon has happened, a run control is a
-// mutation, and a store-owned subscription or base snapshot read outlives any pane; none receives a
-// signal. There is no daemon-side per-request cancel: what is canceled is the app's interest (the
-// promise is dropped and the reply never parsed), since `$/subscription/cancel` ends a stream, not
-// a one-shot call. This is not a scheduler (`lib/reads/refresh/scheduler.ts`) or a timeout.
+// The port uses each signal to withdraw its one-shot read. Durable operations and shared snapshots
+// outlive a pane. A shared read's own scope ends when its last reader leaves.
 
 import { GenerationLatch, type CurrentGenerationClaim } from "./generation-latch.js";
 /** The one key every scope claims under: a scope has one round at a time. */

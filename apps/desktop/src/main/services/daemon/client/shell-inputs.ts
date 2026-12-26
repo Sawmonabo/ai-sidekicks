@@ -25,6 +25,7 @@ import { describeFailure } from "#shared/failure-message.js";
 import type { ShellWriteAnswer, UnsentShellInput } from "#shared/preload-api.js";
 
 import type { ClientHelperDaemonClient } from "./addon.js";
+import type { HeldStream } from "./channel.js";
 import { wireErrorOf } from "./wire-error.js";
 
 /** What the helper uses of the addon's client to open a pane's input. */
@@ -52,12 +53,12 @@ export class ShellInputs<Window> {
   }
 
   /**
-   * Note the window's terminal output stream `streamId`, opened over `client` on `shell`, whose
+   * Note the window's terminal output stream, opened over `client` on `shell`, whose
    * acknowledgment `acknowledgmentJson` names the subscription its pane's input is bound to.
    */
   public follow(
     window: Window,
-    streamId: number,
+    stream: HeldStream,
     shell: FollowedShell,
     acknowledgmentJson: string,
     client: ShellInputOpener,
@@ -65,7 +66,7 @@ export class ShellInputs<Window> {
     // The daemon acknowledges a terminal output subscribe with the subscription's id.
     const { subscriptionId } = JSON.parse(acknowledgmentJson) as { subscriptionId: SubscriptionId };
     this.#windows.get(window)?.panes.set(subscriptionId, {
-      streamId,
+      stream,
       shell,
       client,
       handle: undefined,
@@ -137,10 +138,10 @@ export class ShellInputs<Window> {
     }
   }
 
-  /** The window's stream `streamId` ended: its pane's handle closes, handing back what it held. */
-  public forget(window: Window, streamId: number): void {
+  /** A stream ended. Its pane's handle closes, handing back what it held. */
+  public forget(window: Window, stream: HeldStream): void {
     const served = this.#windows.get(window);
-    const found = served === undefined ? undefined : paneOf(served, streamId);
+    const found = served === undefined ? undefined : paneOf(served, stream);
     if (served !== undefined && found !== undefined) {
       void this.#close(window, served, ...found);
     }
@@ -177,14 +178,14 @@ export class ShellInputs<Window> {
   }
 
   /**
-   * The window closes its stream `streamId`, or goes holding it: its pane's handle finishes,
+   * The window closes its stream, or goes holding it. Its pane's handle finishes,
    * sending everything it queued, while the pane still hears each of those writes answered, or ends
    * its close under way. Answers once each of those writes is answered, when the stream may be
    * canceled, and never rejects; none when the pane never typed.
    */
-  public finish(window: Window, streamId: number): Promise<void> | undefined {
+  public finish(window: Window, stream: HeldStream): Promise<void> | undefined {
     const served = this.#windows.get(window);
-    const found = served === undefined ? undefined : paneOf(served, streamId);
+    const found = served === undefined ? undefined : paneOf(served, stream);
     if (served === undefined || found === undefined) {
       return undefined;
     }
@@ -278,7 +279,7 @@ interface WindowInputs {
 
 /** One pane's output stream and, once it has typed, its handle onto the shell's queue. */
 interface PaneInput {
-  readonly streamId: number;
+  readonly stream: HeldStream;
   readonly shell: FollowedShell;
   readonly client: ShellInputOpener;
   handle: ShellInputHandle | undefined;
@@ -294,12 +295,15 @@ interface ClosingPane {
   readonly arrived: UnsentShellInput[];
 }
 
-/** The pane following the window's stream `streamId`, with its subscription. */
+// A new stream may use the same number while the previous pane's input is still draining.
 function paneOf(
   served: WindowInputs,
-  streamId: number,
+  stream: HeldStream,
 ): readonly [SubscriptionId, PaneInput] | undefined {
-  return [...served.panes].find(([, pane]) => pane.streamId === streamId);
+  for (const entry of served.panes) {
+    if (entry[1].stream === stream) return entry;
+  }
+  return undefined;
 }
 
 function tellUnsent(

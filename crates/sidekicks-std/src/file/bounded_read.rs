@@ -10,17 +10,15 @@
 //!   tokio's blocking pool.
 //! - The reads in flight, abandoned ones included, are capped, so hung reads cannot start threads
 //!   without end; a read waiting for room counts its wait against its ceiling.
-//! - A path whose read was abandoned is kept until that read returns, and a read of it or of a path
-//!   beneath it answers `TimedOut` at once with no thread, so one dead mount read again and again
-//!   holds one thread, never the whole cap.
+//! - Each worker holds its path and deadline until it returns, even if its caller leaves. Once
+//!   overdue, another read there or below it answers `TimedOut` without starting another thread.
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 
 use crate::mutex_lock::lock;
 use crate::wall_clock_deadline::deadline_after;
@@ -33,23 +31,18 @@ const READS_IN_FLIGHT_MAX: usize = 512;
 
 static READS_IN_FLIGHT: Semaphore = Semaphore::const_new(READS_IN_FLIGHT_MAX);
 
-// Each path whose read was abandoned and has not returned, once per such read.
-static ABANDONED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+// Bounded by the semaphore. A dropped caller disarms its wake-up, but the worker can still hang.
+static ACTIVE_READS: Mutex<Vec<Arc<FileRead>>> = Mutex::new(Vec::new());
 
-// What became of one read, its two flags changed only while `ABANDONED_PATHS` is held, so a read
-// that returns as its caller gives up on it either is abandoned and removes its path, or is not
-// abandoned.
-#[derive(Default)]
-struct ReadFate {
-    has_returned: AtomicBool,
-    is_abandoned: AtomicBool,
+struct FileRead {
+    path: PathBuf,
+    deadline: Instant,
 }
 
-// The end of a read on its thread, marked when this drops, a panicking read included: the read
-// counts as returned, and an abandoned read's path is released.
+// Release this worker's entry before its permit, including on a panic or thread start failure.
 struct ReadReturn {
-    path: PathBuf,
-    fate: Arc<ReadFate>,
+    reading: Arc<FileRead>,
+    _room: SemaphorePermit<'static>,
 }
 
 /// Runs `read` of `path` on a thread of its own and returns its answer, or fails with `TimedOut`
@@ -61,17 +54,8 @@ pub async fn read_within_ceiling<Output: Send + 'static>(
     path: &Path,
     read: impl FnOnce(&Path) -> io::Result<Output> + Send + 'static,
 ) -> io::Result<Output> {
-    if lock_abandoned_paths()
-        .iter()
-        .any(|abandoned| path.starts_with(abandoned))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "an earlier read of this place in the file system has not answered yet",
-        ));
-    }
-    // Held to the end, so the deadline stays set while either wait below runs.
-    let (_deadline, mut deadline_passed) = deadline_after(read_ceiling(path))?;
+    check_overdue_reads(path, &lock(&ACTIVE_READS))?;
+    let (deadline, mut deadline_passed) = deadline_after(read_ceiling(path))?;
     // A read still waiting for room never started, so no thread holds its path; a deadline past
     // when room comes wins, so no thread starts for a read already answered.
     let room = tokio::select! {
@@ -79,24 +63,41 @@ pub async fn read_within_ceiling<Output: Send + 'static>(
         _ = &mut deadline_passed => return Err(timed_out()),
         room = READS_IN_FLIGHT.acquire() => room.expect("the read cap is never closed"),
     };
-    let fate = Arc::new(ReadFate::default());
     let (answer, answer_received) = oneshot::channel();
     {
-        let read_return = ReadReturn {
-            path: path.to_path_buf(),
-            fate: Arc::clone(&fate),
+        let read_return = {
+            // A read on the same mount may have passed its deadline while we waited for room.
+            let mut active = lock(&ACTIVE_READS);
+            if Instant::now() >= deadline.at {
+                return Err(timed_out());
+            }
+            check_overdue_reads(path, &active)?;
+            let reading = Arc::new(FileRead {
+                path: path.to_path_buf(),
+                deadline: deadline.at,
+            });
+            active.push(Arc::clone(&reading));
+            ReadReturn {
+                reading,
+                _room: room,
+            }
         };
         std::thread::Builder::new()
             .name("bounded file read".to_owned())
             .spawn(move || {
-                // Held until the read returns, so an abandoned read still counts against the cap.
-                let _room = room;
                 #[cfg(any(test, feature = "test-support"))]
-                stalled_reads::wait_while_stalled(&read_return.path);
-                let read_answer = read(&read_return.path);
+                stalled_reads::wait_while_stalled(&read_return.reading.path);
+                let read_answer = read(&read_return.reading.path);
+                // The wake-up and the caller can both run late. Only completion counts.
+                let finished_at = Instant::now();
+                let result = if finished_at < read_return.reading.deadline {
+                    read_answer
+                } else {
+                    Err(timed_out())
+                };
                 drop(read_return);
                 // A caller that stopped waiting no longer listens; its answer is dropped.
-                drop(answer.send(read_answer));
+                drop(answer.send(result));
             })?;
     }
     tokio::select! {
@@ -104,14 +105,7 @@ pub async fn read_within_ceiling<Output: Send + 'static>(
         read_answer = answer_received => read_answer.map_err(|_unanswered| {
             io::Error::other("the bounded read's thread ended unanswered")
         })?,
-        _ = deadline_passed => {
-            let mut abandoned = lock_abandoned_paths();
-            if !fate.has_returned.load(Ordering::Relaxed) {
-                fate.is_abandoned.store(true, Ordering::Relaxed);
-                abandoned.push(path.to_path_buf());
-            }
-            Err(timed_out())
-        }
+        _ = deadline_passed => Err(timed_out()),
     }
 }
 
@@ -134,14 +128,28 @@ pub async fn run_on_own_thread<Output: Send + 'static>(
 
 impl Drop for ReadReturn {
     fn drop(&mut self) {
-        let mut abandoned = lock_abandoned_paths();
-        self.fate.has_returned.store(true, Ordering::Relaxed);
-        if self.fate.is_abandoned.load(Ordering::Relaxed)
-            && let Some(index) = abandoned.iter().position(|held| *held == self.path)
+        let mut active = lock(&ACTIVE_READS);
+        if let Some(index) = active
+            .iter()
+            .position(|held| Arc::ptr_eq(held, &self.reading))
         {
-            abandoned.swap_remove(index);
+            active.swap_remove(index);
         }
     }
+}
+
+fn check_overdue_reads(path: &Path, active: &[Arc<FileRead>]) -> io::Result<()> {
+    let now = Instant::now();
+    if active
+        .iter()
+        .any(|read| read.deadline <= now && path.starts_with(&read.path))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "an earlier read of this place in the file system has not answered yet",
+        ));
+    }
+    Ok(())
 }
 
 // The answer to a read past its ceiling.
@@ -153,10 +161,6 @@ fn timed_out() -> io::Error {
             FILE_READ_CEILING.as_secs()
         ),
     )
-}
-
-fn lock_abandoned_paths() -> MutexGuard<'static, Vec<PathBuf>> {
-    lock(&ABANDONED_PATHS)
 }
 
 // How long a read of `path` may take: a read a test stalls gives up in moments rather than after

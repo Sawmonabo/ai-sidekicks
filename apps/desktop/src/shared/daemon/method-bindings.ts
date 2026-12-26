@@ -556,8 +556,7 @@ export const DAEMON_METHOD_BINDINGS: DaemonMethodBindings =
 
 /**
  * The descriptor for one method name known only at runtime, or `undefined` for a name no window
- * calls. For the fixture bridge and the scenario checks, each handed a call name at runtime; typed
- * callers index the table directly.
+ * calls. Typed callers can index the table directly.
  */
 export function daemonMethodBindingFor(
   method: string,
@@ -565,6 +564,11 @@ export function daemonMethodBindingFor(
   return Object.hasOwn(DAEMON_METHOD_BINDINGS, method)
     ? DAEMON_METHOD_BINDINGS[method as RegisteredDaemonMethod]
     : undefined;
+}
+
+/** Text generation, for example, uses a mutation procedure but makes no durable change. */
+export function canAbandonDaemonCall(method: string): boolean {
+  return daemonMethodBindingFor(method)?.mutating === false;
 }
 
 // The merged tables arrive as an argument, so the subscriptions dropped from them are not kept in a

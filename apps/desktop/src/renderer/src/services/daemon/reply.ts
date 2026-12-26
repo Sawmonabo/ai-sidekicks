@@ -17,10 +17,11 @@
 
 import type { Issue } from "@ai-sidekicks/contracts/jsonrpc/issue";
 
-import type {
-  DaemonParams,
-  DaemonResult,
-  RegisteredDaemonMethod,
+import {
+  canAbandonDaemonCall,
+  type DaemonParams,
+  type DaemonResult,
+  type RegisteredDaemonMethod,
 } from "#shared/daemon/method-bindings.js";
 import { REQUEST_UNSENDABLE_CODE } from "#shared/daemon/forwarding.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
@@ -92,9 +93,7 @@ export type DaemonReply<TValue> =
   | { readonly status: "refused"; readonly refusal: ExtendedRefusal };
 
 /**
- * How a caller says this call has an owner who may walk away from it. A mutation passes nothing:
- * a durable act that reached the daemon happened, so it is never abandoned. Passing `signal` is
- * the read-versus-mutation distinction at the call site.
+ * A view can give up a read. A durable operation always returns its own result.
  */
 export interface DaemonCallOptions {
   /**
@@ -122,10 +121,8 @@ export function abandonedReadRefusal(): Refusal {
  * member of the closed call set, and `request` and the served value take their types from the
  * method map. `async` so a synchronous bridge throw becomes a rejection.
  *
- * Whether the read was abandoned is asked at four points: before the send, racing the call, after
- * the race, and on the rejection arm. That saves the caller's projection, the most expensive
- * main-thread work for a large diff. Abandonment cancels the app's interest and not the daemon's
- * work: the wire has no per-request cancellation, so the pending promise is dropped.
+ * The port cancels abandoned reads. The caller also stops waiting on a bridge that has yet to
+ * answer, and skips the projection if a reply and an abort cross.
  */
 export async function callDaemon<MethodName extends RegisteredDaemonMethod>(
   bridge: PlatformBridge,
@@ -133,7 +130,7 @@ export async function callDaemon<MethodName extends RegisteredDaemonMethod>(
   request: DaemonParams<MethodName>,
   options: DaemonCallOptions = {},
 ): Promise<DaemonReply<DaemonResult<MethodName>>> {
-  const { signal } = options;
+  const signal = options.signal && canAbandonDaemonCall(method) ? options.signal : undefined;
 
   if (isReadAbandoned(signal)) {
     return abandonedRead();
@@ -141,7 +138,8 @@ export async function callDaemon<MethodName extends RegisteredDaemonMethod>(
 
   let reply: ServedDaemonCall<unknown>;
   try {
-    const settlement = await settleUnlessAbandoned(bridge.daemon.call(method, request), signal);
+    const pending = bridge.daemon.call(method, request, signal);
+    const settlement = await settleUnlessAbandoned(pending, signal);
     if (settlement.status === "abandoned") {
       return abandonedRead();
     }

@@ -150,5 +150,6 @@ interface ConnectionShell<Asker> {
 }
 
 function shellKeyOf(subject: ShellSubject): string {
-  return `${subject.sessionId} ${subject.terminalId}`;
+  // The daemon reads a UUID regardless of hex case. The shell's own id is opaque.
+  return `${subject.sessionId.toLowerCase()} ${subject.terminalId}`;
 }
