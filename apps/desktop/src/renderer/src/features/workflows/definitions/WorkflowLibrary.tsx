@@ -1,7 +1,6 @@
-import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useState } from "react";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import { ActionButton } from "../components/ActionButton.js";
 import type { WorkflowsScreenHold } from "../hooks/useWorkflowsScreen.js";
@@ -17,7 +16,7 @@ export function WorkflowLibrary(props: {
   readonly files: WorkflowFiles;
 }): React.JSX.Element {
   const { screen, files, edit } = props;
-  const { definitionsState: state, definitions, sources, refreshDefinitions } = screen;
+  const { definitions = [], sources, refreshDefinitions, namingRefusal } = screen;
   const [search, setSearch] = useState("");
   const [enabled, setEnabled] = useState(false);
   const [scheduled, setScheduled] = useState(false);
@@ -58,15 +57,10 @@ export function WorkflowLibrary(props: {
       New workflow
     </ActionButton>
   );
-  if (state.kind === "not-loaded")
+  if (namingRefusal.definitions !== undefined)
+    return <InlineRefusal {...namingRefusal.definitions} />;
+  if (screen.definitions === undefined)
     return <LoadingNotice clock={sources.clock} title="Loading workflows…" />;
-  if (state.kind === "failed")
-    return (
-      <div role="alert">
-        {refusedActWords("load workflows", state.refusal)}{" "}
-        <TryAgainButton onPress={refreshDefinitions} />
-      </div>
-    );
   if (definitions.length === 0)
     return (
       <section className="meridian-workflow-empty">

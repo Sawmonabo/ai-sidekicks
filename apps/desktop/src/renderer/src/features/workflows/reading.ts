@@ -122,7 +122,7 @@ export function createAttentionRead(
   });
 }
 
-/** The saved workflows the workflow filter offers, read again when a definition changes. */
+/** Saved workflows and their trigger activity for the library, builder and run filters. */
 export function createDefinitionListRead(
   sources: WorkflowReadSources,
 ): PushDrivenRead<WorkflowDefinitionListResponse> {
@@ -130,6 +130,7 @@ export function createDefinitionListRead(
   return new PushDrivenRead({
     clock,
     origin: "workflow-definitions",
+    shouldRetryFailedReads: true,
     read: async (signal) => {
       let page = unwrapDaemonReply(
         await callDaemon(bridge, "workflow.definition.list", {}, { signal }),

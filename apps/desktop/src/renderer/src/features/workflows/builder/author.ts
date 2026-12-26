@@ -1,11 +1,9 @@
 import type { WorkflowDraftDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
-import type {
-  WorkflowDefinitionReadResponse,
-  WorkflowDefinitionSummary,
-} from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import type { PartialExecution } from "../hooks/useWorkflowStart.js";
+import type { WorkflowsScreenHold } from "../hooks/useWorkflowsScreen.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import type { WorkflowFiles } from "../definitions/hooks/useWorkflowFiles.js";
 import type { WorkflowVersionsHandoff } from "../handoffs.js";
@@ -23,7 +21,8 @@ export interface BuilderLocation {
   readonly definitionId: string | undefined;
   readonly frameStore: WindowStore;
   readonly sources: WorkflowReadSources;
-  readonly definitions: readonly WorkflowDefinitionSummary[];
+  readonly definitions: WorkflowsScreenHold["definitions"];
+  readonly definitionsFailure: WorkflowsScreenHold["namingRefusal"]["definitions"];
   readonly files: WorkflowFiles;
   readonly missing: () => void;
   readonly refresh: () => void;

@@ -21,7 +21,6 @@ import { useWorkflowListener } from "#renderer/services/daemon/hooks/useWorkflow
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { ActionButton } from "../../components/ActionButton.js";
 import { WorkflowPopover } from "../../components/WorkflowPopover.js";
@@ -30,7 +29,8 @@ import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
 import type { WorkflowNoticeFeed } from "../../notice-feed.js";
 
 /** The address never includes the bearer token. Only the rotation reply can show it. */
-export function Webhook({ saved, feed }: WebhookProps): React.JSX.Element {
+export function Webhook(props: WebhookProps): React.JSX.Element {
+  const { feed } = props;
   const clock = useClock();
   const subscribe = useCallback((notify: () => void) => feed.onChange(notify), [feed]);
   const state = useSyncExternalStore(subscribe, () => feed.state);
@@ -43,18 +43,19 @@ export function Webhook({ saved, feed }: WebhookProps): React.JSX.Element {
     return <LoadingNotice clock={clock} title="Loading…" />;
   }
   // A gap retires the one-time reply, even on a synchronous reconnect.
-  return <ActiveWebhook key={state.attachment} saved={saved} feed={feed} />;
+  return <ActiveWebhook key={state.attachment} {...props} />;
 }
 
 interface WebhookProps {
   readonly saved: WorkflowDefinitionReadResponse;
   readonly feed: WorkflowNoticeFeed;
+  readonly locale: string;
+  readonly skippedAt: string | undefined;
 }
 
-function ActiveWebhook({ saved, feed }: WebhookProps): React.JSX.Element {
+function ActiveWebhook({ saved, feed, skippedAt, locale }: WebhookProps): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
-  const locale = useClockLocale();
   const [revision, recheck] = useState(0);
   const { listener, refusal, retry, missing } = useWorkflowListener(revision, {
     feed,
@@ -65,7 +66,9 @@ function ActiveWebhook({ saved, feed }: WebhookProps): React.JSX.Element {
   const created = activity?.dates?.createdAt;
   const generation = activity?.dates?.generationId;
   const used = activity?.dates?.lastUsedAt;
-  const fire = current ? activity?.lastFire : undefined;
+  // The trigger already shows both times when this exact call was skipped.
+  const latest = current ? activity?.lastFire : undefined;
+  const fire = latest?.outcome === "skipped" && latest.at === skippedAt ? undefined : latest;
   const [confirm, setConfirm] = useState<typeof generation>();
   const warning = useId();
   const rotate = useWorkflowCall(async (request: WorkflowWebhookTokenRotateRequest) => {

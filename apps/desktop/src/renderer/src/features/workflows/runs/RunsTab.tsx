@@ -24,7 +24,6 @@ import type { Clock } from "#renderer/lib/clock.js";
 import type { WorkflowsScreenHold } from "../hooks/useWorkflowsScreen.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -126,9 +125,7 @@ export function RunsTab(props: RunsTabProps): React.JSX.Element {
           <DeleteOlderRuns bridge={props.bridge} />
         </span>
       </div>
-      {props.namingRefusal.definitions && (
-        <WorkflowRefusal action="load names" refusal={props.namingRefusal.definitions} />
-      )}
+      {props.namingRefusal.definitions && <InlineRefusal {...props.namingRefusal.definitions} />}
       {props.namingRefusal.accounts && <InlineRefusal {...props.namingRefusal.accounts} />}
       {filters.lastRefusal === undefined ? null : (
         <InlineRefusal

@@ -1,4 +1,5 @@
 import { EnabledSwitch } from "./EnabledSwitch.js";
+import { SkippedFire } from "./SkippedFire.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import "./DefinitionListItem.css";
 import { Popover } from "@base-ui/react/popover";
@@ -6,7 +7,6 @@ import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow
 import {
   formatCount,
   formatRelativeTime,
-  formatClockTime,
   formatZonedDateTime,
 } from "#renderer/lib/wire/figures.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -35,7 +35,7 @@ export function DefinitionListItem(props: {
   readonly refresh: () => void;
 }): React.JSX.Element {
   const { definition, bridge, edit, refresh, now } = props;
-  const { id, name, schedule, lastSkippedFire: skip, lastRun, runCount } = definition;
+  const { id, name, schedule, lastRun, runCount } = definition;
   const locale = useClockLocale();
   const start = useWorkflowStart(bridge, props.openRun);
   const duplicate = useWorkflowCall(
@@ -89,12 +89,7 @@ export function DefinitionListItem(props: {
             )}
           </>
         )}
-        {skip !== undefined && (
-          <small>
-            {formatClockTime(skip.scheduledAt, locale)} skipped · the{" "}
-            {formatClockTime(skip.runningSince, locale)} run was still going
-          </small>
-        )}
+        <SkippedFire definition={definition} locale={locale} />
       </td>
       <td>
         <EnabledSwitch bridge={bridge} definition={definition} refresh={refresh} />

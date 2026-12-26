@@ -163,9 +163,7 @@ function AnsweredWorkflowsScreen(props: {
         frameStore={props.context.frameStore}
         actions={actions}
         followHeldStart={isPaused ? followHeldStart : undefined}
-        definitionCount={
-          screen.definitionsState.kind === "loaded" ? screen.definitions.length : undefined
-        }
+        definitionCount={screen.definitions?.length}
         runCount={runCountState.kind === "loaded" ? runCountState.value : undefined}
       >
         {route === missingRoute && <p role="status">That workflow is not here.</p>}
@@ -193,6 +191,7 @@ function AnsweredWorkflowsScreen(props: {
               frameStore={frameStore}
               sources={screen.sources}
               definitions={screen.definitions}
+              definitionsFailure={screen.namingRefusal.definitions}
               files={files}
               missing={missing}
               refresh={screen.refreshDefinitions}
@@ -240,7 +239,7 @@ function AnsweredWorkflowsScreen(props: {
                 onLoadEarlier={screen.loadEarlierRuns}
                 attentionState={screen.attentionState}
                 readAttentionAgain={screen.readAttentionAgain}
-                definitions={screen.definitions}
+                definitions={screen.definitions ?? []}
                 namingRefusal={screen.namingRefusal}
                 filters={screen.filters}
                 payerOf={screen.payerOf}

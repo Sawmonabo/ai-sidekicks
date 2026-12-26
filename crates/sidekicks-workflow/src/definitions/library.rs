@@ -11,13 +11,13 @@ use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::builder::{
     WorkflowWebhookActivity, WorkflowWebhookDates, WorkflowWebhookGenerationId,
     WorkflowWebhookLastFire,
 };
 use sidekicks_contracts::workflow::definition::document::{
-    WORKFLOW_NAME_MAX_LEN, WorkflowDefinitionId, WorkflowName, WorkflowVersionId,
+    WORKFLOW_NAME_MAX_LEN, WorkflowDefinitionId, WorkflowName, WorkflowTriggerNode,
+    WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowDefinitionLastRun, WorkflowDefinitionListCursor, WorkflowDefinitionListRequest,
@@ -96,12 +96,10 @@ const READ_DEFINITION_SQL: &str = "SELECT definition.name,
 // The last run is the one started last. A negative limit reads every row.
 const DEFINITION_ROWS: &str = "SELECT definition.id, definition.name,
     definition.content_hash, definition.tags, definition.created_at,
-    json_extract(definition.definition_body, '$.trigger.kind') AS trigger_kind,
+    json_extract(definition.definition_body, '$.trigger') AS trigger_node,
     latest.id AS latest_version_id, latest.version_number AS latest_version_number,
     definition.updated_at,
-    COALESCE(armed.enabled, 0) AS enabled,
-    CASE WHEN json_extract(definition.definition_body, '$.trigger.kind') = 'trigger.schedule'
-      THEN json_extract(definition.definition_body, '$.trigger.params') END AS schedule_params,
+    armed.config_hash, armed.enabled,
     armed.next_fire_at, armed.last_skipped_at, armed.running_since,
     (SELECT COUNT(*) FROM workflow_runs run
       JOIN workflow_versions run_version ON run_version.id = run.workflow_version_id
@@ -571,14 +569,24 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
             )?,
         }),
     };
-    let schedule_params = optional_text_column(row, column(row, "schedule_params")?, |text| {
-        serde_json::from_str::<JsonRecord>(&text)
-    })?;
-    let next_fire_at =
-        optional_text_column(row, column(row, "next_fire_at")?, WireInstant::try_from)?;
-    let schedule = schedule_params
-        .and_then(|params| crate::triggers::schedule::describe(&params, next_fire_at));
-    let last_skipped_fire =
+    let index = column(row, "trigger_node")?;
+    let trigger: WorkflowTriggerNode = text_column(row, index, |text| serde_json::from_str(&text))?;
+    // Disarming keeps the last skip. A later save can replace the trigger under the same node id.
+    let current = match row.get::<_, Option<String>>(column(row, "config_hash")?)? {
+        None => false,
+        Some(hash) => {
+            hash == crate::triggers::trigger_config_hash(&trigger).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, error)
+            })?
+        }
+    };
+    let schedule = if trigger.kind.0.as_str() == "trigger.schedule" {
+        let next = optional_text_column(row, column(row, "next_fire_at")?, WireInstant::try_from)?;
+        crate::triggers::schedule::describe(&trigger.params, next.filter(|_| current))
+    } else {
+        None
+    };
+    let last_skipped_fire = if current {
         match optional_text_column(row, column(row, "last_skipped_at")?, WireInstant::try_from)? {
             None => None,
             Some(scheduled_at) => Some(WorkflowSkippedFire {
@@ -589,9 +597,12 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
                     WireInstant::try_from,
                 )?,
             }),
-        };
+        }
+    } else {
+        None
+    };
     Ok(WorkflowDefinitionSummary {
-        enabled: row.get(column(row, "enabled")?)?,
+        enabled: current && row.get(column(row, "enabled")?)?,
         schedule,
         last_skipped_fire,
         id: text_column(row, column(row, "id")?, |text| {
@@ -603,7 +614,7 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
             WorkflowVersionId::new(&text)
         })?,
         content_hash: text_column(row, column(row, "content_hash")?, closed_word)?,
-        trigger_kind: text_column(row, column(row, "trigger_kind")?, closed_word)?,
+        trigger_kind: trigger.kind,
         last_run,
         tags: text_column(row, column(row, "tags")?, |text| {
             serde_json::from_str(&text)

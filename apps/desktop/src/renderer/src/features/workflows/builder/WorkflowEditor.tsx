@@ -12,6 +12,7 @@ import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDi
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { formatPercent } from "#renderer/lib/wire/figures.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
@@ -47,6 +48,7 @@ export function WorkflowEditor(props: {
 }): React.JSX.Element {
   const { location, start } = props;
   const { sources, files, openRun } = location;
+  const locale = useClockLocale();
   const editing = useEditing(start, location);
   const { document, saved, change, unsaved, selected, save, canSave } = editing;
   const [versionOpen, setVersionOpen] = useState(location.version !== undefined);
@@ -54,7 +56,7 @@ export function WorkflowEditor(props: {
   const [saveDialog, setSaveDialog] = useState<"save" | "retryPackages">();
   const [pending, setPending] = useState<"manual" | PartialExecution>();
   const created = useRef(location.pendingRun);
-  const summary = location.definitions.find((row) => row.id === saved?.id);
+  const summary = location.definitions?.find((row) => row.id === saved?.id);
   const latest = summary?.lastRun?.workflowRunId;
   // Another trigger may fire while this window is controlling the run it started.
   const [selectedRun, setSelectedRun] = useState(location.copy?.workflowRunId);
@@ -223,6 +225,8 @@ export function WorkflowEditor(props: {
         key={selected.id}
         node={selected}
         editing={editing}
+        summary={summary}
+        locale={locale}
         kinds={start.kinds}
         run={overlay?.run}
         runDocument={overlay?.document}
@@ -293,7 +297,12 @@ export function WorkflowEditor(props: {
             Run now
           </ActionButton>
         )}
-        <DefinitionSettings editing={editing} location={location} />
+        <DefinitionSettings
+          editing={editing}
+          location={location}
+          summary={summary}
+          locale={locale}
+        />
         {saved !== undefined && (
           <WorkflowPopover
             label={`v${saved.versionNumber}`}

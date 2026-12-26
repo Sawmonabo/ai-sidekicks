@@ -49,7 +49,7 @@ mod paused;
 pub(crate) mod schedule;
 mod store;
 mod webhook;
-pub(crate) use store::disarm_statements;
+pub(crate) use store::{disarm_statements, trigger_config_hash};
 
 /// Cached reads of definitions, runs, events, held fires, pending cards, paused starts and webhooks.
 pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 10;

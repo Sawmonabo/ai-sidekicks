@@ -13,6 +13,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/useWorkflowCommandTarget.js";
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
+import { useRunTimesNow } from "#renderer/features/workflows/hooks/useRunTimesNow.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { WorkflowCommandTargetsContext } from "#renderer/features/workflows/command-target.js";
@@ -34,55 +35,82 @@ const CHAIN_ANSWERS: readonly { readonly label: string; readonly decision: Appro
  * `Answer this run` presses. Once answered it is a one-line receipt with no way back, drawn at
  * once and then from the daemon's record.
  */
-export function ChainQuestion(props: {
-  readonly isSession?: boolean;
-  /** The run has no step of its own asking for the answer shortcut. */
-  readonly isMainAnswer?: boolean;
-  readonly question: WorkflowChainQuestion;
-  readonly chainRoot: WorkflowChainRoot;
-  readonly bridge: PlatformBridge;
-  /** The instant the first run's start is counted from, for its day. */
-  readonly nowMs: number;
-  /** Called once the daemon has taken the answer. */
-  readonly onAnswered: () => void;
-}): React.JSX.Element {
-  const { question } = props;
-  return question.state === "answered" ? (
-    <ChainReceipt answered={question} />
+export function ChainQuestion(
+  props: QuestionPlace & {
+    readonly question: WorkflowChainQuestion;
+    readonly chainRoot: WorkflowChainRoot;
+    readonly bridge: PlatformBridge;
+    /** Called once the daemon has taken the answer. */
+    readonly onAnswered: () => void;
+  },
+): React.JSX.Element {
+  const [receipt, setReceipt] = useState<AnsweredChainQuestion>();
+  const answered = props.question.state === "answered" ? props.question : receipt;
+  if (answered !== undefined) {
+    return (
+      <p className="meridian-workflow-run__chain-receipt">
+        <FigureSentence parts={chainReceipt(answered)} />
+      </p>
+    );
+  }
+  const prompt: ChainPrompt = {
+    chainRoot: props.chainRoot,
+    bridge: props.bridge,
+    onAnswered(answer) {
+      setReceipt(answer);
+      props.onAnswered();
+    },
+  };
+  return props.isSession ? (
+    <SessionChainQuestion {...prompt} />
   ) : (
     <OpenChainQuestion
-      isSession={props.isSession === true}
+      {...prompt}
+      isSession={false}
       isMainAnswer={props.isMainAnswer === true}
-      chainRoot={props.chainRoot}
-      bridge={props.bridge}
       nowMs={props.nowMs}
-      onAnswered={props.onAnswered}
     />
   );
 }
 
-/** A chain question once answered. */
+type QuestionPlace =
+  | { readonly isSession: true }
+  | {
+      readonly isSession?: false;
+      /** The run has no step of its own asking for the answer shortcut. */
+      readonly isMainAnswer?: boolean;
+      /** The day clock shared by the run's page. */
+      readonly nowMs: number;
+    };
+
 type AnsweredChainQuestion = Extract<WorkflowChainQuestion, { state: "answered" }>;
 
-function ChainReceipt(props: { readonly answered: AnsweredChainQuestion }): React.JSX.Element {
-  return (
-    <p className="meridian-workflow-run__chain-receipt">
-      <FigureSentence parts={chainReceipt(props.answered)} />
-    </p>
-  );
-}
-
-function OpenChainQuestion(props: {
-  readonly isSession: boolean;
-  readonly isMainAnswer: boolean;
+interface ChainPrompt {
   readonly chainRoot: WorkflowChainRoot;
   readonly bridge: PlatformBridge;
-  readonly nowMs: number;
-  readonly onAnswered: () => void;
-}): React.JSX.Element {
+  readonly onAnswered: (receipt: AnsweredChainQuestion) => void;
+}
+
+// Only the open session prompt names a day. Its receipt can precede the approval list refresh.
+function SessionChainQuestion(props: ChainPrompt): React.JSX.Element {
+  const nowMs = useRunTimesNow({
+    drawn: [props.chainRoot],
+    isTicking: false,
+    namesDays: true,
+    isPartOfDayShown: false,
+  });
+  return <OpenChainQuestion {...props} isSession isMainAnswer={false} nowMs={nowMs} />;
+}
+
+function OpenChainQuestion(
+  props: ChainPrompt & {
+    readonly isSession: boolean;
+    readonly isMainAnswer: boolean;
+    readonly nowMs: number;
+  },
+): React.JSX.Element {
   const { chainRoot, bridge } = props;
   const clockLocale = useClockLocale();
-  const [answered, setAnswered] = useState<AnsweredChainQuestion | undefined>();
   const answer = useWorkflowCall(
     (decision: ApprovalDecision) =>
       callDaemon(bridge, "workflow.gate.resolve", {
@@ -90,13 +118,12 @@ function OpenChainQuestion(props: {
         decision,
       }),
     (resolved, decision) => {
-      setAnswered({
+      props.onAnswered({
         state: "answered",
         decision,
         runCount: chainRoot.runCount,
         answeredAt: resolved.decidedAt,
       });
-      props.onAnswered();
     },
   );
   const commandTargets = useContext(WorkflowCommandTargetsContext);
@@ -111,23 +138,21 @@ function OpenChainQuestion(props: {
       },
     },
     "control",
-    props.isMainAnswer && answered === undefined,
+    props.isMainAnswer,
   );
-  if (answered !== undefined) {
-    // The receipt stands at once; the run reading back answered then draws the same line.
-    return <ChainReceipt answered={answered} />;
-  }
   const opening: readonly FigureSentencePart[] = [
     `${chainRoot.workflowName} ${props.isSession ? "has started" : "started"} `,
     { wire: formatCount(chainRoot.runCount) },
     props.isSession ? " runs from its " : " runs since ",
   ];
   // The group's accessible name spells the start out; on screen it is a figure that hovers.
-  const askName = `${CHAIN_QUESTION} ${joinFigureSentence(opening)}${formatDayClock(
+  const start = `${joinFigureSentence(opening)}${formatDayClock(
     chainRoot.startedAt,
     props.nowMs,
     clockLocale,
   )}`;
+  const ending = props.isSession ? ` start. ${CHAIN_QUESTION}` : null;
+  const askName = ending === null ? `${CHAIN_QUESTION} ${start}` : `${start}${ending}`;
   return (
     <div className="meridian-workflow-run__chain-question" role="group" aria-label={askName}>
       {props.isSession ? null : (
@@ -142,7 +167,7 @@ function OpenChainQuestion(props: {
         <p className="meridian-workflow-run__chain-sentence">
           <FigureSentence parts={opening} />
           <DayClockFigure at={chainRoot.startedAt} nowMs={props.nowMs} locale={clockLocale} />
-          {props.isSession ? ` start. ${CHAIN_QUESTION}` : null}
+          {ending}
         </p>
       </div>
       <div className="meridian-workflow-run__chain-answers">

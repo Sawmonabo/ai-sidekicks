@@ -1,14 +1,12 @@
 import { useRunList } from "../runs/hooks/useRunList.js";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import type {
-  WorkflowDefinitionListResponse,
-  WorkflowDefinitionSummary,
-} from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowRunAttentionListResponse } from "@ai-sidekicks/contracts/workflow/run/attention";
 import type { WorkflowNewRunHoldState } from "@ai-sidekicks/contracts/workflow/run/new-run-hold";
 
 import type { WorkflowVersionsHandoff } from "../handoffs.js";
+import type { InlineRefusalProps } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { workflowRunsRoute, workflowsRunId } from "#renderer/routing/readers.js";
@@ -26,6 +24,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { failedRead } from "#renderer/store/providers/lead.js";
 import { useRunFilters, type RunFiltersHold } from "../runs/hooks/useRunFilters.js";
 import type { RunListAnswer, RunListAsk } from "../runs/list-pages.js";
 import { readPayer, type PayerReading } from "#renderer/lib/provider-accounts/listing.js";
@@ -72,15 +71,15 @@ export interface WorkflowsScreenHold {
   readonly loadEarlierRuns: () => void;
   readonly attentionState: PushDrivenReadState<WorkflowRunAttentionListResponse>;
   readonly readAttentionAgain: () => void;
-  readonly definitionsState: PushDrivenReadState<WorkflowDefinitionListResponse>;
   readonly refreshDefinitions: () => void;
-  readonly definitions: readonly WorkflowDefinitionSummary[];
+  /** Only a completed read can say there are no saved workflows. */
+  readonly definitions: readonly WorkflowDefinitionSummary[] | undefined;
   /**
    * Why the saved workflows or the accounts could not be read, where one could not: the filter
    * then offers no workflow and a cost names no account.
    */
   readonly namingRefusal: {
-    readonly definitions: Refusal | undefined;
+    readonly definitions: InlineRefusalProps | undefined;
     readonly accounts: ProviderAccountReadHold["failure"];
   };
   readonly filters: RunFiltersHold;
@@ -171,11 +170,8 @@ export function useWorkflowsScreen(
     runsTabKey,
     () => (isOnRunsTab ? createAttentionRead(sources) : undefined),
   );
-  const { read: definitionsRead, state: definitionsState } = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    sources,
-    undefined,
-    () => createDefinitionListRead(sources),
+  const library = useWindowTriggeredRead(bridge.transportReconnect, sources, undefined, () =>
+    createDefinitionListRead(sources),
   );
   const { state: accountsState, failure: accountFailure } = useProviderAccountRead(
     bridge,
@@ -223,13 +219,11 @@ export function useWorkflowsScreen(
       ),
     [accountsState, providerSections],
   );
-  const definitions = useMemo(
-    () => (definitionsState.kind === "loaded" ? definitionsState.value.definitions : []),
-    [definitionsState],
-  );
+  const definitions = library.state.kind === "loaded" ? library.state.value.definitions : undefined;
+  const libraryFailure = failedRead(library, "Couldn't load workflows");
   const definitionNameFor = useCallback(
     (definitionId: string) =>
-      definitions.find((definition) => definition.id === definitionId)?.name,
+      definitions?.find((definition) => definition.id === definitionId)?.name,
     [definitions],
   );
   const openRun = useCallback(
@@ -318,13 +312,15 @@ export function useWorkflowsScreen(
     readAttentionAgain: () => {
       attentionRead?.refresh("user-request");
     },
-    definitionsState,
     refreshDefinitions: () => {
-      definitionsRead.refresh("user-request");
+      library.read.refresh("user-request");
     },
     definitions,
     namingRefusal: {
-      definitions: definitionsState.kind === "failed" ? definitionsState.refusal : undefined,
+      definitions: libraryFailure && {
+        ...libraryFailure,
+        attempt: library.state.kind === "failed" ? library.state.refusal : undefined,
+      },
       accounts: accountFailure,
     },
     filters,

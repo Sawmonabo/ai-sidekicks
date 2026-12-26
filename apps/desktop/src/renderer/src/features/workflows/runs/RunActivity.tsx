@@ -105,13 +105,6 @@ function WorkflowQuestion(
     [bridge, runId],
   );
   const { reply, retry } = useDaemonRead(load);
-  const chain = reply?.status === "served" ? reply.value : undefined;
-  const nowMs = useRunTimesNow({
-    drawn: [chain],
-    isTicking: false,
-    namesDays: chain?.chainQuestion?.state === "open" && chain.chainRoot !== undefined,
-    isPartOfDayShown: false,
-  });
   if (question.kind === "form")
     return <StepForm bridge={bridge} stepKey={question.step} onAnswered={question.onAnswered} />;
   if (reply === undefined)
@@ -134,7 +127,6 @@ function WorkflowQuestion(
       question={chainQuestion}
       chainRoot={chainRoot}
       bridge={bridge}
-      nowMs={nowMs}
       onAnswered={question.onAnswered}
     />
   );

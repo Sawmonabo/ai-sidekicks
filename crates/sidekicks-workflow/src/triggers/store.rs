@@ -76,18 +76,18 @@ pub(super) struct Definition {
     unchanged: bool,
 }
 
+/// The configuration stored beside a trigger's node id. Fails if its parameters cannot be
+/// serialized or represented as canonical JSON.
+pub(crate) fn trigger_config_hash(node: &WorkflowTriggerNode) -> Result<String, PortError> {
+    let config = serde_json::to_value((&node.kind, node.kind_version, &node.params))?;
+    Ok(hash_canonical_json(&config)?.0.as_str().to_owned())
+}
+
 impl Definition {
     fn read(row: &Row<'_>) -> Result<Self, PortError> {
         let node: WorkflowTriggerNode = text_column(row, 3, |text| serde_json::from_str(&text))?;
         let kind = closed_word(node.kind.0.as_str().to_owned())?;
-        let hash = hash_canonical_json(&serde_json::to_value((
-            &node.kind,
-            node.kind_version,
-            &node.params,
-        ))?)?
-        .0
-        .as_str()
-        .to_owned();
+        let hash = trigger_config_hash(&node)?;
         let unchanged = row.get::<_, Option<String>>(5)?.as_deref() == Some(node.id.as_str())
             && row.get::<_, Option<String>>(6)?.as_ref() == Some(&hash);
         let mut definition = Self {

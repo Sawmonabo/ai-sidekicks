@@ -4,16 +4,18 @@ import { useId, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
 import type { PermissionLevel } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { WorkflowBackgroundBrowser } from "@ai-sidekicks/contracts/workflow/definition/builder";
+import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import { LEVEL_WORDS, PERMISSION_ORDER } from "#renderer/components/LeadControls/levels.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
 import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { scheduledFire } from "../../definitions/rows.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
-import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { ActionButton } from "../../components/ActionButton.js";
 import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
 import type { BuilderLocation } from "../author.js";
@@ -26,19 +28,18 @@ const NOT_SANDBOXED = { value: "notSandboxed", label: "Not sandboxed" } as const
 export function DefinitionSettings(props: {
   readonly location: BuilderLocation;
   readonly editing: WorkflowEditing;
+  readonly summary: WorkflowDefinitionSummary | undefined;
+  readonly locale: string;
 }): React.JSX.Element {
-  const { editing, location } = props;
+  const { editing, location, summary, locale } = props;
   const { saved, document, change, setting } = editing;
   const { bridge } = location.sources;
-  const id = saved?.id;
-  const summary = location.definitions.find((row) => row.id === id);
   const sections = useProviderSections();
-  const locale = useClockLocale();
   const { settings } = useMachineSettings(bridge);
   const [tag, setTag] = useState("");
   const tagChoices = useId();
   const tags = document.tags ?? [];
-  const choices = [...new Set(location.definitions.flatMap((row) => row.tags))].filter(
+  const choices = [...new Set(location.definitions?.flatMap((row) => row.tags))].filter(
     (value) => !tags.includes(value),
   );
   const changeTags = useWorkflowCall(
@@ -129,10 +130,21 @@ export function DefinitionSettings(props: {
         }}
       >
         <Glyph name="clock" size={GLYPH_SIZE_ROW} />
-        {schedule?.nextFireAt === undefined
-          ? "Schedule · off"
-          : scheduledFire(schedule.nextFireAt, locale, schedule.timeZone)}
+        {saved !== undefined && summary === undefined
+          ? "Schedule"
+          : schedule?.nextFireAt === undefined
+            ? "Schedule · off"
+            : scheduledFire(schedule.nextFireAt, locale, schedule.timeZone)}
       </ActionButton>
+      {location.definitionsFailure !== undefined ? (
+        <InlineRefusal {...location.definitionsFailure} />
+      ) : saved !== undefined && location.definitions === undefined ? (
+        <LoadingNotice
+          clock={location.sources.clock}
+          placement="inline"
+          title="Loading workflows…"
+        />
+      ) : null}
       {summary !== undefined && (
         <label>
           <EnabledSwitch bridge={bridge} definition={summary} refresh={location.refresh} /> Enabled

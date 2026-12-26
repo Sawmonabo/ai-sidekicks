@@ -8,6 +8,7 @@ import { useBindingCatalog } from "#renderer/services/provider-models/hooks/useB
 import { ActionButton } from "../../components/ActionButton.js";
 import { NodeLink } from "../../components/NodeLink.js";
 import { StepPermission } from "../../components/StepPermission.js";
+import { SkippedFire } from "../../definitions/components/SkippedFire.js";
 import { latestStepByNode } from "../../runs/page/graph/node-views.js";
 import { StepError } from "../../runs/page/step/components/StepError.js";
 import { nodeKindWords } from "../../words.js";
@@ -27,8 +28,20 @@ const TABS = [...EDITOR_TABS, "Input", "Output", "Schema", "Error"] as const;
 
 /** All edits are written to the draft while the selected node still owns focus. */
 export function Inspector(props: Inspection): React.JSX.Element {
-  const { editing, node, kinds, run } = props;
+  const { editing, node, kinds, run, summary } = props;
   const { document, isSelectionToolOnly: toolOnly } = editing;
+  const savedTrigger =
+    document.trigger?.id === node.id &&
+    editing.saved?.document.trigger.id === node.id &&
+    editing.saved.document.trigger.kind === node.kind
+      ? editing.saved
+      : undefined;
+  const currentTrigger =
+    (node.kind === "trigger.schedule" || node.kind === "trigger.webhook") &&
+    summary?.triggerKind === node.kind &&
+    summary.latestWorkflowVersionId === savedTrigger?.workflowVersionId
+      ? summary
+      : undefined;
   const kind = kindOf(kinds, node);
   const tabs = toolOnly ? EDITOR_TABS : TABS;
   const step = run === undefined ? undefined : latestStepByNode(run.steps).get(node.id);
@@ -133,17 +146,21 @@ export function Inspector(props: Inspection): React.JSX.Element {
             {node.id === document.trigger?.id && (
               <TriggerInputs node={node} editing={editing} change={edit} />
             )}
+            {currentTrigger && (
+              <SkippedFire definition={currentTrigger} locale={props.locale} inInspector />
+            )}
             {node.kind === "flow.setVars" &&
               node.params["keepForLater"] === true &&
               editing.saved !== undefined && (
                 <KeptValues inspection={props} definitionId={editing.saved.id} />
               )}
             {node.kind === "trigger.webhook" &&
-              (editing.saved?.document.trigger.kind === "trigger.webhook" &&
-              editing.saved.document.trigger.id === node.id ? (
+              (savedTrigger ? (
                 <Webhook
-                  key={editing.saved.workflowVersionId}
-                  saved={editing.saved}
+                  key={savedTrigger.workflowVersionId}
+                  saved={savedTrigger}
+                  locale={props.locale}
+                  skippedAt={currentTrigger?.lastSkippedFire?.scheduledAt}
                   feed={props.location.sources.feed}
                 />
               ) : (

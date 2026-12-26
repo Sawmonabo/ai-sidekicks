@@ -2,6 +2,7 @@ import type {
   WorkflowDocument,
   WorkflowTriggerNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import type { BuilderLocation } from "../author.js";
@@ -11,6 +12,8 @@ import type { WorkflowEditing } from "../hooks/useEditing.js";
 export interface Inspection {
   readonly node: WorkflowTriggerNode;
   readonly editing: WorkflowEditing;
+  readonly summary: WorkflowDefinitionSummary | undefined;
+  readonly locale: string;
   readonly kinds: WorkflowNodeKindSpec[];
   readonly run: WorkflowRunReadResponse | undefined;
   readonly runDocument: WorkflowDocument | undefined;
