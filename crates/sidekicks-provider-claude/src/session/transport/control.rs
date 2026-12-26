@@ -302,6 +302,9 @@ pub(crate) enum ClaudeThinkingDisplay {
 /// The hooks `initialize` registers, by the event each runs on; an event with none is left out.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct ClaudeHooks {
+    /// When Claude Code starts a context, matched by its source.
+    #[serde(rename = "SessionStart", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) session_start: Vec<ClaudeHookMatcher>,
     /// When the session submits its next prompt.
     #[serde(rename = "UserPromptSubmit", skip_serializing_if = "Vec::is_empty")]
     pub(crate) user_prompt_submit: Vec<ClaudeHookMatcher>,
@@ -336,8 +339,7 @@ pub(crate) struct ClaudeHooks {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudeHookMatcher {
-    /// A regular expression on what the event names: a tool's name, or a changed settings file's
-    /// source; absent, every one.
+    /// A regular expression on the event's tool name or source. Absent matches every one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) matcher: Option<String>,
     /// The callback ids the hook calls, each answered over this channel.

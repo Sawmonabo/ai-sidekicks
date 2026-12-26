@@ -1,0 +1,102 @@
+//! Restores a handed-off plan as context after compaction in the destination process.
+
+use std::error::Error;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use sidekicks_provider::lenient_object;
+use sidekicks_provider::port::plan::PlanPort;
+
+use super::callbacks::{ClaudeRequestRoute, answer_claude_request};
+use super::pause::ClaudeHookAnswer;
+use crate::session::state::LiveClaudeSession;
+use crate::session::transport::inbound::{ClaudeHookCallback, ClaudeInboundRequestId, read_object};
+
+const SESSION_START: &str = "SessionStart";
+
+// A callback id alone does not identify the hook's source or the conversation it runs in.
+#[derive(Deserialize)]
+struct Start {
+    hook_event_name: String,
+    source: String,
+    session_id: String,
+    agent_id: Option<String>,
+    tool_use_id: Option<String>,
+}
+
+lenient_object!(Start);
+
+/// A compact callback on the main thread of a particular Claude Code conversation.
+#[derive(Debug)]
+pub(crate) struct ClaudePlanRequest {
+    request_id: ClaudeInboundRequestId,
+    conversation: String,
+}
+
+impl ClaudePlanRequest {
+    /// Only a compact start outside a tool or helper can ask for the plan.
+    pub(super) fn route(
+        request_id: ClaudeInboundRequestId,
+        callback: &ClaudeHookCallback,
+    ) -> ClaudeRequestRoute {
+        if callback.tool_use_id.is_none()
+            && let Some(input) = &callback.input
+            && let Some(start) = read_object::<Start>(input.get())
+            && start.hook_event_name == SESSION_START
+            && start.source == "compact"
+            && start.agent_id.is_none()
+            && start.tool_use_id.is_none()
+        {
+            return ClaudeRequestRoute::ResupplyPlan(Self {
+                request_id,
+                conversation: start.session_id,
+            });
+        }
+        ClaudeRequestRoute::Answer {
+            request_id,
+            answer: ClaudeHookAnswer::Pass,
+        }
+    }
+
+    /// Read just for this callback. A retired channel or an ended hand-off gets no context.
+    /// Keep read failures out of the provider response and plan text out of diagnostics.
+    pub(crate) async fn answer(
+        self,
+        live: &LiveClaudeSession,
+        plans: Option<&Arc<dyn PlanPort>>,
+        authorized: impl Fn() -> bool,
+    ) {
+        let session_id = live.session_id;
+        let current = || authorized() && !self.request_id.withdrawn.is_cancelled();
+        let mut answer = ClaudeHookAnswer::Pass;
+        if let Some(plans) = plans
+            && live.provider_session_id == self.conversation
+            && current()
+        {
+            match plans.read_hand_off_plan(session_id).await {
+                Ok(Some(context)) if current() => {
+                    answer = ClaudeHookAnswer::AddContext {
+                        hook_event_name: SESSION_START,
+                        context,
+                    };
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %session_id,
+                        error = &*error as &(dyn Error + 'static),
+                        "could not read the hand-off plan after compaction"
+                    );
+                }
+            }
+        }
+        answer_claude_request(
+            &*live.channel,
+            &session_id,
+            &live.admitted_provider_account_id(),
+            self.request_id,
+            &answer,
+        )
+        .await;
+    }
+}

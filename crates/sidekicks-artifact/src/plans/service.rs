@@ -39,6 +39,7 @@ use crate::plans::record::compose_plan_proposed_payload;
 use crate::plans::store::{
     hold_end_write, insert_plan_statement, read_held_plans, read_waiting_plans_of_session,
 };
+use crate::plans::text::read_seed;
 use crate::publish::{ArtifactPublishService, DaemonPayload};
 use crate::refusals::ArtifactError;
 use crate::validation::file_name_metadata;
@@ -47,9 +48,9 @@ use crate::validation::file_name_metadata;
 pub mod test_fixture;
 
 /// The statements the plans' services prepare on a read connection: the plans of a session still
-/// waiting with and without a held request, a verdict's row and text, the seed manifest,
+/// waiting with and without a held request, a verdict's row and text, the seed id and text,
 /// and the outstanding proposal and failed hand-offs.
-pub const PLANS_STATEMENT_CAPACITY: usize = 7;
+pub const PLANS_STATEMENT_CAPACITY: usize = 8;
 
 /// The media type a plan's artifact, and its seed copy in a fresh session, is kept under.
 pub(crate) const PLAN_MEDIA_TYPE: &str = "text/markdown";
@@ -283,6 +284,15 @@ pub(super) async fn end_hold(
 impl PlanPort for PlansService {
     fn requests(&self) -> &Arc<PlanRequests> {
         &self.requests
+    }
+
+    fn read_hand_off_plan(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Option<String>, Box<dyn Error + Send + Sync>>> {
+        read_seed(&self.reads, &self.publisher, session_id)
+            .map(|result| result.map_err(Into::into))
+            .boxed()
     }
 
     fn take_plan(

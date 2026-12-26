@@ -429,6 +429,7 @@ impl ClaudeDriver {
         let started = self
             .starts
             .start_session(ClaudeBringUpRequest {
+                has_hand_off_plan: false,
                 confirm_model_for: None,
                 spawn: ClaudeSessionSpawn {
                     agent_pack: &[],

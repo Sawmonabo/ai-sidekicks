@@ -79,6 +79,18 @@ impl ClaudeSessionEstablishment {
         } = start;
         let session_id = legs.session_id;
         let sources = &self.sources;
+        // A fork copies its predecessor's legs. Decide again here for every new process,
+        // including a resume, without keeping any of the plan's words in the process state.
+        let has_hand_off_plan = match (sources.agent.as_ref(), sources.ports.plans.port()) {
+            (None, Some(plans)) => match plans.read_hand_off_plan(session_id).await {
+                Ok(plan) => plan.is_some(),
+                Err(error) => {
+                    callback_tools.roll_back();
+                    return Err(ClaudeEstablishmentError::HandOffPlan(error));
+                }
+            },
+            _ => false,
+        };
         let session_rules =
             match read_claude_session_rules(&sources.ports.session_rules, session_id).await {
                 Ok(rules) => rules,
@@ -265,6 +277,7 @@ impl ClaudeSessionEstablishment {
         let started = self
             .starts
             .start_session(ClaudeBringUpRequest {
+                has_hand_off_plan,
                 confirm_model_for: matches!(model_check, super::ClaudeModelCheck::Requested(_))
                     .then_some(agent_id),
                 spawn: ClaudeSessionSpawn {
@@ -482,7 +495,14 @@ impl ClaudeSessionEstablishment {
             ),
             started.settings_readback.settings_report,
         );
-        self.adopt(&live, stream, band, receiver, level_reports);
+        self.adopt(
+            &live,
+            stream,
+            band,
+            receiver,
+            level_reports,
+            has_hand_off_plan,
+        );
         (live.added_folder_reports)
             .report(session_id, &started.settings_readback.added_folders)
             .await;
@@ -503,6 +523,7 @@ impl ClaudeSessionEstablishment {
         band: Arc<Mutex<ClaudeSessionRoutingBand>>,
         receiver: ClaudeArrivalReceiver,
         level_reports: watch::Receiver<Option<ClaudePermissionMode>>,
+        has_hand_off_plan: bool,
     ) {
         let session_id = live.session_id;
         // A native fork's bring-up left the channel on its predecessor's process until now.
@@ -524,8 +545,12 @@ impl ClaudeSessionEstablishment {
         );
         self.task_services.controls.send_live_list(session_id);
         let account = stream.account();
-        let mut task =
-            ClaudeSessionTask::new(Arc::clone(&self.task_services), Arc::clone(live), stream);
+        let mut task = ClaudeSessionTask::new(
+            Arc::clone(&self.task_services),
+            Arc::clone(live),
+            stream,
+            has_hand_off_plan,
+        );
         tokio::spawn(async move {
             drain_claude_session_arrivals(receiver, &mut task, account).await;
         });

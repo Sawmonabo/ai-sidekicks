@@ -60,6 +60,13 @@ pub trait PlanPort: Send + Sync {
     /// The held requests shared by all the drivers that hand this record their plans.
     fn requests(&self) -> &Arc<PlanRequests>;
 
+    /// Reads the saved Markdown of an active hand-off destination's own seed. Returns
+    /// `None` without a current hand-off and fails if the seed cannot be read.
+    fn read_hand_off_plan(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Option<String>, Box<dyn Error + Send + Sync>>>;
+
     /// Records `plan` under its `plan_id` and releases the requests of the plans its record
     /// set aside. Returns `Withdrawn` if the request ended before the write, or an error
     /// if recording failed.

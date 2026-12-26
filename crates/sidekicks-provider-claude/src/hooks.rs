@@ -18,6 +18,7 @@ pub(super) mod hold_renewal;
 pub(super) mod interrupt;
 pub(super) mod pause;
 pub(super) mod peer_send;
+pub(super) mod plan_resupply;
 pub(super) mod registration;
 pub(super) mod stopped_helpers;
 

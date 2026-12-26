@@ -117,7 +117,7 @@ pub(crate) struct ClaudeSessionTaskServices {
     /// The daemon's session directory, once registered, which the send hook looks another session
     /// up in.
     pub(crate) session_directory_lookup: Arc<PortRegistration<Arc<dyn SessionDirectoryLookup>>>,
-    /// The accounts, login environment and distribution channel for the send hook.
+    /// Spawn sources for peer checks and the current session's hand-off plan.
     pub(crate) sources: Arc<ClaudeSpawnSources>,
     /// The copy kept before each edit a passed pre-tool hook lets run, once registered.
     pub(crate) edit_checkpoint: Arc<PortRegistration<Arc<dyn EditCheckpoint>>>,
@@ -140,11 +140,9 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) ignored_settings: Arc<ClaudeIgnoredSettings>,
     /// Where each reading of the folders the person's own settings add is written on the record.
     pub(crate) added_folder_reports: Arc<ClaudeAddedFolderReports>,
-    /// Each session process's export, which its streamed usage and lead `result`s feed and its
-    /// end decides.
+    /// Each process's export of usage and lead results, settled at its end.
     pub(crate) exports: Arc<ClaudeExports>,
-    /// What each session's processes showed the inspector, which keeps each `system/init`'s
-    /// memory stores.
+    /// Each process's inspector readings, including the memory stores in `system/init`.
     pub(crate) inspector_reads: Arc<ClaudeInspectorReads>,
 }
 
@@ -153,6 +151,7 @@ pub(crate) struct ClaudeSessionTask {
     services: Arc<ClaudeSessionTaskServices>,
     live: Arc<LiveClaudeSession>,
     stream: Arc<ClaudeSessionStream>,
+    has_hand_off_plan: bool,
     tool_server_calls: ClaudeToolServerCalls,
     // The turn-ending `result` the stream set aside, whose settlement, the next `Terminal`
     // arrival, does not run.
@@ -167,11 +166,13 @@ impl ClaudeSessionTask {
         services: Arc<ClaudeSessionTaskServices>,
         live: Arc<LiveClaudeSession>,
         stream: Arc<ClaudeSessionStream>,
+        has_hand_off_plan: bool,
     ) -> Self {
         Self {
             services,
             live,
             stream,
+            has_hand_off_plan,
             tool_server_calls: ClaudeToolServerCalls::default(),
             is_settlement_withheld: false,
             hold: ClaudeConversationHold::default(),
@@ -190,18 +191,11 @@ impl ClaudeSessionTask {
             .map(ExecutionPosture::permission_level)
     }
 
-    // Whether the session's slot still binds this process's channel and the process runs the
-    // conversation it was resumed on: a process the slot no longer binds was retired by a close or
-    // a rewind, and one running another conversation is being closed; neither acts on anything of
-    // the session.
+    // Closing and rewind predecessors can still drain frames into this conversation.
     fn is_bound(&self) -> bool {
+        let slots = &self.services.self_started.start.slots;
         !self.stream.is_answering_other_conversation()
-            && self
-                .services
-                .self_started
-                .start
-                .slots
-                .binds_channel(self.live.session_id, &self.live.channel)
+            && slots.binds_channel(self.live.session_id, &self.live.channel)
     }
 
     async fn take_routed_frame(&mut self, routed: ClaudeRoutedFrame) {
@@ -466,6 +460,14 @@ impl ClaudeSessionTask {
         let session_id = live.session_id;
         let account = &live.admitted_provider_account_id();
         match route {
+            ClaudeRequestRoute::ResupplyPlan(hook) => {
+                hook.answer(live, services.sources.ports.plans.port(), || {
+                    self.has_hand_off_plan
+                        && !self.stream.is_answering_other_conversation()
+                        && services.self_started.start.is_live(live)
+                })
+                .await;
+            }
             ClaudeRequestRoute::CheckHelperStart {
                 request_id,
                 agent_id,

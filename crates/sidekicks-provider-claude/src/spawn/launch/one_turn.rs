@@ -217,6 +217,7 @@ pub(crate) async fn run_claude_one_turn(
         launcher,
         executable,
         ClaudeBringUpRequest {
+            has_hand_off_plan: false,
             confirm_model_for: None,
             spawn: request.spawn,
             provider_session_id: provider_session_id.clone(),

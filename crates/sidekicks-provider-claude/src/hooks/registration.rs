@@ -43,6 +43,8 @@ const CLAUDE_SETTINGS_SOURCES_MATCHER: &str = "^(user|project|local|policy)_sett
 /// A hook the daemon registers, by what answers it; its callback id names it on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeHookCallback {
+    /// Returns the destination's plan after Claude Code compacts its context.
+    ResupplyPlan,
     /// Holds a tool call while the run is paused.
     PauseBeforeTool,
     /// Holds the turn after a batch of tool calls while the run is paused.
@@ -92,6 +94,7 @@ pub(crate) fn compose_claude_initialize_request(
     agent_pack: &[sidekicks_provider::driver::native_helpers::PackAgent],
     in_process_servers: Vec<String>,
     wrapped: bool,
+    has_hand_off_plan: bool,
 ) -> ClaudeControlRequest {
     let held = |matcher: Option<String>, hook: ClaudeHookCallback| ClaudeHookMatcher {
         matcher,
@@ -136,6 +139,14 @@ pub(crate) fn compose_claude_initialize_request(
     ClaudeControlRequest::Initialize {
         disallowed_tools: None,
         hooks: Some(ClaudeHooks {
+            session_start: if has_hand_off_plan {
+                vec![unheld(
+                    Some("compact".to_owned()),
+                    ClaudeHookCallback::ResupplyPlan,
+                )]
+            } else {
+                Vec::new()
+            },
             user_prompt_submit: vec![unheld(None, ClaudeHookCallback::DeliveryAtPrompt)],
             pre_tool_use,
             post_tool_use: vec![
@@ -190,7 +201,8 @@ pub(crate) fn compose_claude_initialize_request(
 
 impl ClaudeHookCallback {
     /// Every hook, so a callback id is read back against each.
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
+        Self::ResupplyPlan,
         Self::PauseBeforeTool,
         Self::PauseAfterBatch,
         Self::QuestionBridge,
@@ -212,6 +224,7 @@ impl ClaudeHookCallback {
     /// The callback id the hook is registered under.
     pub(crate) const fn id(self) -> &'static str {
         match self {
+            Self::ResupplyPlan => "sidekicks-resupply-plan",
             Self::PauseBeforeTool => "sidekicks-pause-before-tool",
             Self::PauseAfterBatch => "sidekicks-pause-after-batch",
             Self::QuestionBridge => "sidekicks-question-bridge",

@@ -85,6 +85,8 @@ pub(crate) struct ClaudeSessionSpawn<'a> {
 
 /// What one session process is brought up from.
 pub(crate) struct ClaudeBringUpRequest<'a> {
+    /// Whether this process can ask for a fresh copy of its plan after compaction.
+    pub(crate) has_hand_off_plan: bool,
     /// The agent whose requested model needs confirmation before permissions are calculated.
     pub(crate) confirm_model_for: Option<AgentId>,
     /// What the session's processes are spawned from.
@@ -364,6 +366,7 @@ pub(crate) async fn bring_up_claude_process(
             spawn.agent_pack,
             in_process_servers,
             legs.command_channel.is_some(),
+            request.has_hand_off_plan,
         )
     };
     match configure(

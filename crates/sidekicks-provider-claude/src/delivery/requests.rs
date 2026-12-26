@@ -566,7 +566,8 @@ impl ClaudeInboundRequests {
                     .await;
             }
             Some(
-                RegisteredHook::PauseBeforeTool
+                RegisteredHook::ResupplyPlan
+                | RegisteredHook::PauseBeforeTool
                 | RegisteredHook::PauseAfterBatch
                 | RegisteredHook::BackgroundWork
                 | RegisteredHook::DeliveryAtPrompt

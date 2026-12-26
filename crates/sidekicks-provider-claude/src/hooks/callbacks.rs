@@ -38,6 +38,7 @@ use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::{
     ClaudeHookAnswer, ClaudePauseAnswer, ClaudeReleasedCallback, ClaudeRunPauses,
 };
+use crate::hooks::plan_resupply::ClaudePlanRequest;
 use crate::hooks::registration::{
     CLAUDE_HELPER_TOOL_NAME, CLAUDE_MESSAGE_TOOL_NAME, ClaudeHookCallback as RegisteredHook,
 };
@@ -60,6 +61,8 @@ const CLAUDE_FORK_SUBAGENT_TYPE: &str = "fork";
 /// Where one request a process sent goes.
 #[derive(Debug)]
 pub(crate) enum ClaudeRequestRoute {
+    /// Check the current destination before returning a plan after compaction.
+    ResupplyPlan(ClaudePlanRequest),
     /// Answer it now.
     Answer {
         /// The request's id.
@@ -349,7 +352,9 @@ pub(crate) fn route_claude_request(
         let route = ClaudeRequestRoute::Forward(ClaudeInboundRequestEvent::Request(request));
         return (route, None);
     };
-    let input = read_hook_input(callback);
+    let input = (hook != RegisteredHook::ResupplyPlan)
+        .then(|| read_hook_input(callback))
+        .flatten();
     if matches!(hook, RegisteredHook::PauseBeforeTool)
         && let Some(tools) = agent_tools
         && !input
@@ -405,6 +410,7 @@ pub(crate) fn route_claude_request(
         }
     };
     let route = match hook {
+        RegisteredHook::ResupplyPlan => ClaudePlanRequest::route(request.request_id, callback),
         // The check comes before the pause, since a paused helper's call is held and later
         // released straight from the pause store.
         RegisteredHook::PauseBeforeTool if is_helper_start => {

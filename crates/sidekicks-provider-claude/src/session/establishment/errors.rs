@@ -42,6 +42,9 @@ pub(crate) enum ClaudeEstablishmentError {
     /// The session's standing rules could not be read.
     #[error("the session's standing rules could not be read")]
     SessionRules(#[source] Box<dyn Error + Send + Sync>),
+    /// The destination's hand-off plan could not be read at spawn.
+    #[error("the session's hand-off plan could not be read")]
+    HandOffPlan(#[source] Box<dyn Error + Send + Sync>),
     /// The tool calls the session's log holds in the background could not be read.
     #[error("the session's held tool calls could not be read")]
     HeldToolCalls(#[source] Box<dyn Error + Send + Sync>),
@@ -98,6 +101,7 @@ impl ClaudeEstablishmentError {
             | Self::Legs(_)
             | Self::AgentMemory(_)
             | Self::SessionRules(_)
+            | Self::HandOffPlan(_)
             | Self::HeldToolCalls(_)
             | Self::AdvisorRecord(_)
             | Self::OutputSchema(_)
@@ -136,6 +140,7 @@ impl From<ClaudeEstablishmentError> for DriverError {
             | ClaudeEstablishmentError::Legs(_)
             | ClaudeEstablishmentError::AgentMemory(_)
             | ClaudeEstablishmentError::SessionRules(_)
+            | ClaudeEstablishmentError::HandOffPlan(_)
             | ClaudeEstablishmentError::HeldToolCalls(_)
             | ClaudeEstablishmentError::AdvisorRecord(_)
             | ClaudeEstablishmentError::OutputSchema(_)

@@ -16,10 +16,13 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use rusqlite::OptionalExtension as _;
+use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_platforms::HeldFolder;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::missing_entry::{MissingEntry as _, is_missing_entry};
 use sidekicks_std::scheduler::budget::run_blocking;
@@ -137,11 +140,7 @@ impl PayloadStore {
         let _key_hold = self.storage_key_lock.acquire(content_hash.clone()).await;
         let file = tokio::fs::metadata(self.object_path_of(content_hash)).await?;
         if !file.is_file() || file.len() != size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The stored artifact has changed.",
-            )
-            .into());
+            return Err(changed_payload().into());
         }
         record_reference.await
     }
@@ -225,6 +224,39 @@ impl PayloadStore {
         Ok(())
     }
 
+    /// Reads one UTF-8 payload through its held parent. Fails on a link, a shared or special
+    /// file, an unreadable file or a mismatch with the manifest's size or content hash.
+    pub(crate) async fn read_text(
+        &self,
+        content_hash: &ContentHash,
+        size: SafeInt<0>,
+    ) -> Result<String, ArtifactError> {
+        let root = self.objects_folder.clone();
+        let path = self.object_path_of(content_hash);
+        let expected = content_hash.clone();
+        run_blocking(move || {
+            let folder = path.parent().expect("each payload has a fan-out folder");
+            let parent = HeldFolder::open_stored(&root, folder)?;
+            let (file, facts) = parent
+                .open_isolated_file(folder, Path::new(expected.hex()))?
+                .ok_or(io::ErrorKind::NotFound)?;
+            if facts.size != size.get() {
+                return Err(changed_payload());
+            }
+            // One byte beyond the manifest catches growth after the handle was checked.
+            let mut text = String::new();
+            let count = file.take(size.get() + 1).read_to_string(&mut text)?;
+            if u64::try_from(count).ok() != Some(size.get())
+                || ContentHash::of_sha256(&Sha256::digest(text.as_bytes())) != expected
+            {
+                return Err(changed_payload());
+            }
+            Ok(text)
+        })
+        .await?
+        .map_err(ArtifactError::from)
+    }
+
     /// Where the payload stored under `content_hash` sits, `sha256/ab/abcd…` under the store's
     /// folder: the first two hex digits fan the payloads out over 256 folders.
     pub fn object_path_of(&self, content_hash: &ContentHash) -> PathBuf {
@@ -234,6 +266,13 @@ impl PayloadStore {
             .join(&hex[..2])
             .join(hex)
     }
+}
+
+fn changed_payload() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "The stored artifact has changed.",
+    )
 }
 
 impl ContentHash {

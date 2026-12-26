@@ -12,7 +12,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes as ByteBuffer;
@@ -36,7 +35,9 @@ use sidekicks_session::plan_holds::HeldPlan;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, safe_int_column, text_column,
+};
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
@@ -50,7 +51,6 @@ use crate::payload_store::ContentHash;
 use crate::plans::service::{PLAN_MEDIA_TYPE, PlanError};
 use crate::plans::store::{hold_end_write, restored_plan_run, settle_verdict_statement};
 use crate::publish::{ArtifactPublishService, DaemonPayload};
-use crate::refusals::ArtifactError;
 
 pub(crate) mod pending;
 
@@ -63,9 +63,8 @@ const PLAN_BY_ID_SQL: &str =
     "SELECT session_id, state, holds_request, fresh_session_id, title, run_id
   FROM plans WHERE id = @planId";
 
-// The stored bytes' hash of a plan's own artifact, by the plan's id; never by the manifests'
-// `plan_id`, which the seed copies carry too.
-const PLAN_TEXT_HASH_SQL: &str = "SELECT artifact_manifests.content_hash
+// The hash and size of the plan's own artifact. Seed copies carry the same plan id.
+const PLAN_TEXT_SQL: &str = "SELECT artifact_manifests.content_hash, artifact_manifests.size_bytes
   FROM plans JOIN artifact_manifests ON artifact_manifests.id = plans.artifact_id
   WHERE plans.id = @planId";
 
@@ -192,33 +191,35 @@ impl PlanVerdicts {
 
     /// The Markdown of `plan_id`'s own artifact, or `None` when no plan has the id. Fails as the
     /// row read fails, and with [`PlanError::Artifact`] as the payload file's read fails or its
-    /// bytes are not UTF-8.
+    /// bytes differ from the manifest or are not UTF-8.
     pub async fn read_plan_text(&self, plan_id: PlanId) -> Result<Option<String>, PlanError> {
-        let content_hash = self
+        let payload = self
             .reads
             .read(ReadLength::Short, move |reader| {
-                let content_hash = reader
-                    .prepare_cached(PLAN_TEXT_HASH_SQL)?
+                let payload = reader
+                    .prepare_cached(PLAN_TEXT_SQL)?
                     .query_row(
                         named_params! { "@planId": plan_id.text().as_str() },
-                        |row| text_column(row, 0, ContentHash::from_stored),
+                        |row| {
+                            Ok((
+                                text_column(row, 0, ContentHash::from_stored)?,
+                                safe_int_column::<0>(row, 1)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                Ok::<_, PlanError>(content_hash)
+                Ok::<_, PlanError>(payload)
             })
             .await?;
-        let Some(content_hash) = content_hash else {
+        let Some((content_hash, size)) = payload else {
             return Ok(None);
         };
-        let payload_path = self.publisher.payload_store().object_path_of(&content_hash);
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(payload_path))
-            .await
-            .map_err(ArtifactError::from)?
-            .map_err(ArtifactError::from)?;
-        let text = String::from_utf8(bytes).map_err(|error| {
-            ArtifactError::from(io::Error::new(io::ErrorKind::InvalidData, error))
-        })?;
-        Ok(Some(text))
+        Ok(Some(
+            self.publisher
+                .payload_store()
+                .read_text(&content_hash, size)
+                .await?,
+        ))
     }
 
     /// Resolves a lost provider request even when its withdrawal notification is still in flight.
